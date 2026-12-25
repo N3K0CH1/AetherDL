@@ -58,6 +58,7 @@ pub const VALID_LANGUAGES: &[&str] = &[
 pub const VALID_PROXY_MODES: &[&str] = &["off", "auto_rotate", "always_proxy"];
 
 pub const VALID_THEMES: &[&str] = &["dark", "light"];
+pub const VALID_ACCENT_VARIANTS: &[&str] = &["prism", "aurora", "ember", "mint", "mono"];
 pub const VALID_GLOW_INTENSITIES: &[&str] = &["none", "subtle", "vivid", "ultra"];
 pub const VALID_CARD_DENSITIES: &[&str] = &["comfortable", "compact"];
 pub const VALID_QUALITIES: &[&str] = &[
@@ -236,11 +237,16 @@ fn default_true() -> bool {
     true
 }
 
+fn default_accent_variant() -> String {
+    "prism".into()
+}
+
 fn default_window_coord() -> i32 {
     i32::MIN
 }
 
-fn is_sensitive_header_name(name: &str) -> bool {
+/// Return true if an HTTP header name carries sensitive credentials or session tokens.
+pub fn is_sensitive_header_name(name: &str) -> bool {
     let low = name.trim().to_ascii_lowercase();
     matches!(
         low.as_str(),
@@ -403,10 +409,8 @@ impl DownloadItem {
     }
 
     pub fn strip_sensitive_headers(&mut self) {
-        self.extra_headers.retain(|k, _| {
-            let kl = k.to_ascii_lowercase();
-            kl != "cookie" && kl != "authorization" && kl != "proxy-authorization"
-        });
+        self.extra_headers
+            .retain(|k, _| !is_sensitive_header_name(k));
     }
 
     pub fn progress_ratio(&self) -> f32 {
@@ -656,6 +660,10 @@ pub struct AppSettings {
     pub chunks_per_download: u32,
     pub speed_limit_kbps: u64,
     pub theme: String,
+    #[serde(default = "default_accent_variant")]
+    pub accent_variant: String,
+    #[serde(default)]
+    pub high_contrast: bool,
     pub glow_intensity: String,
     pub card_density: String,
     pub clipboard_monitor: bool,
@@ -727,6 +735,8 @@ impl fmt::Debug for AppSettings {
             .field("chunks_per_download", &self.chunks_per_download)
             .field("speed_limit_kbps", &self.speed_limit_kbps)
             .field("theme", &self.theme)
+            .field("accent_variant", &self.accent_variant)
+            .field("high_contrast", &self.high_contrast)
             .field("glow_intensity", &self.glow_intensity)
             .field("card_density", &self.card_density)
             .field("clipboard_monitor", &self.clipboard_monitor)
@@ -794,6 +804,8 @@ impl Default for AppSettings {
             chunks_per_download: 8,
             speed_limit_kbps: 0,
             theme: "dark".into(),
+            accent_variant: "prism".into(),
+            high_contrast: false,
             glow_intensity: "vivid".into(),
             card_density: "comfortable".into(),
             clipboard_monitor: true,
@@ -854,6 +866,9 @@ impl AppSettings {
         self.chunks_per_download = self.chunks_per_download.clamp(1, 32);
         if !VALID_THEMES.contains(&self.theme.as_str()) {
             self.theme = "dark".into();
+        }
+        if !VALID_ACCENT_VARIANTS.contains(&self.accent_variant.as_str()) {
+            self.accent_variant = "prism".into();
         }
         if !VALID_GLOW_INTENSITIES.contains(&self.glow_intensity.as_str()) {
             self.glow_intensity = "vivid".into();
@@ -983,6 +998,8 @@ impl AppSettings {
         get_u32("chunks_per_download", &mut s.chunks_per_download);
         get_u64("speed_limit_kbps", &mut s.speed_limit_kbps);
         get_str("theme", &mut s.theme);
+        get_str("accent_variant", &mut s.accent_variant);
+        get_bool("high_contrast", &mut s.high_contrast);
         get_str("glow_intensity", &mut s.glow_intensity);
         get_str("card_density", &mut s.card_density);
         get_bool("clipboard_monitor", &mut s.clipboard_monitor);
@@ -1602,5 +1619,54 @@ mod tests {
         assert_eq!(def.window_height, 0);
         assert_eq!(def.window_x, i32::MIN);
         assert_eq!(def.window_y, i32::MIN);
+    }
+
+    #[test]
+    fn sensitive_header_classifier_and_strip_cover_all_auth_headers() {
+        for hdr in [
+            "Cookie",
+            "  cookie  ",
+            "Set-Cookie",
+            "AUTHORIZATION",
+            "Proxy-Authorization",
+            "X-API-Key",
+            " x-auth-token ",
+        ] {
+            assert!(
+                is_sensitive_header_name(hdr),
+                "expected sensitive header: {hdr:?}"
+            );
+        }
+        for safe in ["Referer", "User-Agent", "Accept", "Range", "X-Custom"] {
+            assert!(
+                !is_sensitive_header_name(safe),
+                "expected non-sensitive header: {safe:?}"
+            );
+        }
+
+        let mut item = DownloadItem::new(
+            "https://example.com/a.bin".into(),
+            "a.bin".into(),
+            "/tmp".into(),
+        );
+        item.extra_headers.insert(" Cookie ".into(), "sid=1".into());
+        item.extra_headers
+            .insert("Set-Cookie".into(), "sid=2".into());
+        item.extra_headers
+            .insert("Authorization".into(), "Bearer tok".into());
+        item.extra_headers
+            .insert("Proxy-Authorization".into(), "Basic abc".into());
+        item.extra_headers.insert("X-Api-Key".into(), "k123".into());
+        item.extra_headers
+            .insert("X-Auth-Token".into(), "t456".into());
+        item.extra_headers
+            .insert("Referer".into(), "https://example.com/".into());
+
+        item.strip_sensitive_headers();
+        assert_eq!(item.extra_headers.len(), 1);
+        assert_eq!(
+            item.extra_headers.get("Referer").map(String::as_str),
+            Some("https://example.com/")
+        );
     }
 }

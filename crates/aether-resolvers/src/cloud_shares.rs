@@ -25,8 +25,8 @@ use url::Url;
 use crate::{
     browser_headers, build_initial_jar, build_resolver_client, check_html_cooldown,
     fetch_html_or_direct, finalize_probed_headers, make_direct_item, make_error_item,
-    probe_resolved_direct, read_bounded_text, redact_err_for_ctx, resolve_generic_direct,
-    resolve_relative_url, scoped_cookie_header, send_get_single, ResolverContext, ResolverError,
+    probe_resolved_direct, redact_err_for_ctx, resolve_generic_direct, resolve_relative_url,
+    scoped_cookie_header, send_get_single, try_read_bounded_text, ResolverContext, ResolverError,
     MAX_RESOLVER_HTML_BYTES,
 };
 
@@ -209,7 +209,7 @@ async fn resolve_gdrive_inner(
     ctx: &ResolverContext,
 ) -> Result<Vec<GrabbedItem>, ResolverError> {
     let client = build_resolver_client(direct, ctx, 15)?;
-    let mut jar = build_initial_jar(ctx, direct);
+    let mut jar = build_initial_jar(ctx, url);
     let mut hdrs = HashMap::new();
     hdrs.insert("User-Agent".into(), DEFAULT_USER_AGENT.into());
 
@@ -439,6 +439,7 @@ pub async fn resolve_onedrive(
     };
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
     let mut direct = url.to_string();
+    let mut extra_hdrs = HashMap::new();
 
     if host == "1drv.ms" {
         let client = build_resolver_client(url, ctx, 12)?;
@@ -449,6 +450,12 @@ pub async fn resolve_onedrive(
             }
         match probe_resolved_direct(&client, url, url, &hdrs, ctx).await {
             Ok(p_short) => {
+                if !p_short.resolved_cookie_header.trim().is_empty() {
+                    extra_hdrs.insert(
+                        "Cookie".into(),
+                        p_short.resolved_cookie_header.trim().to_string(),
+                    );
+                }
                 if !p_short.is_html && p_short.status_code < 400 {
                     return Ok(vec![make_direct_item(
                         url,
@@ -458,7 +465,7 @@ pub async fn resolve_onedrive(
                         p_short.content_length,
                         p_short.supports_range,
                         &p_short.content_type,
-                        HashMap::new(),
+                        extra_hdrs,
                         "",
                     )]);
                 }
@@ -482,7 +489,7 @@ pub async fn resolve_onedrive(
             direct = p_dir.to_string();
         }
 
-    match resolve_generic_direct(&direct, "OneDrive", url, &HashMap::new(), ctx).await {
+    match resolve_generic_direct(&direct, "OneDrive", url, &extra_hdrs, ctx).await {
         Ok(Some(item)) => Ok(vec![item]),
         Ok(None) => Ok(Vec::new()),
         Err(e @ ResolverError::ProxyRequired(_)) => Err(e),
@@ -635,7 +642,20 @@ pub async fn resolve_yandex_disk(
             Some(status != 404),
         )]);
     }
-    let body = read_bounded_text(meta_r, MAX_RESOLVER_HTML_BYTES).await;
+    let body = match try_read_bounded_text(meta_r, MAX_RESOLVER_HTML_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            return Ok(vec![make_error_item(
+                url,
+                "Yandex Disk",
+                &format!(
+                    "Yandex Disk error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
+                Some(true),
+            )]);
+        }
+    };
     let Ok(data) = serde_json::from_str::<Value>(&body) else {
         return Ok(vec![make_error_item(
             url,
@@ -664,8 +684,9 @@ pub async fn resolve_yandex_disk(
         );
         match send_get_single(&client, url, &dl_api, &hdrs, ctx, &mut jar).await {
             Ok(dl_r) if dl_r.status().as_u16() == 200 => {
-                let txt = read_bounded_text(dl_r, 512 * 1024).await;
-                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if let Ok(txt) = try_read_bounded_text(dl_r, 512 * 1024).await
+                    && let Ok(v) = serde_json::from_str::<Value>(&txt)
+                {
                     dl_href = v
                         .get("href")
                         .and_then(Value::as_str)
@@ -741,13 +762,72 @@ pub fn parse_pcloud_json(payload: &Value, url: &str, fallback_name: &str) -> Vec
     )]
 }
 
+/// Extract the file `"name"` inside pCloud's embedded `"metadata": { ... }` object
+/// rather than blindly matching the first `"name"` token on the HTML page.
+pub(crate) fn extract_pcloud_metadata_name(html: &str) -> Option<String> {
+    static META_OPEN_RE: OnceLock<Regex> = OnceLock::new();
+    static META_NAME_RE: OnceLock<Regex> = OnceLock::new();
+    let open_re = META_OPEN_RE.get_or_init(|| Regex::new(r#""metadata"\s*:\s*\{"#).unwrap());
+    if let Some(m) = open_re.find(html) {
+        let start = m.end() - 1; // points at '{'
+        let bytes = html.as_bytes();
+        let mut depth: usize = 0;
+        let mut in_str = false;
+        let mut esc = false;
+        let limit = (start + 64 * 1024).min(bytes.len());
+        let mut end_idx = None;
+        for (i, &b) in bytes.iter().enumerate().take(limit).skip(start) {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_str = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end_idx = Some(i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(end) = end_idx
+            && let Ok(meta_val) = serde_json::from_str::<Value>(&html[start..end])
+            && let Some(name) = meta_val
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_string());
+        }
+        let name_re = META_NAME_RE
+            .get_or_init(|| Regex::new(r#""metadata"\s*:\s*\{[^{}]*"name"\s*:\s*"([^"]+)""#).unwrap());
+        if let Some(c) = name_re.captures(&html[m.start()..limit]) {
+            let n = c[1].trim();
+            if !n.is_empty() {
+                return Some(n.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Resolve a pCloud public link (`eapi.pcloud.com` / `api.pcloud.com`).
 pub async fn resolve_pcloud(
     url: &str,
     ctx: &ResolverContext,
 ) -> Result<Vec<GrabbedItem>, ResolverError> {
     static CODE_RE: OnceLock<Regex> = OnceLock::new();
-    static NAME_RE: OnceLock<Regex> = OnceLock::new();
     let Ok(parsed) = Url::parse(url) else {
         return Ok(Vec::new());
     };
@@ -797,8 +877,8 @@ pub async fn resolve_pcloud(
         match send_get_single(&client, url, &ep, &api_hdrs, ctx, &mut jar).await {
             Ok(r) => {
                 api_status = r.status().as_u16();
-                let txt = read_bounded_text(r, 512 * 1024).await;
-                if let Ok(val) = serde_json::from_str::<Value>(&txt)
+                if let Ok(txt) = try_read_bounded_text(r, 512 * 1024).await
+                    && let Ok(val) = serde_json::from_str::<Value>(&txt)
                     && val.get("result").and_then(Value::as_i64) == Some(0)
                 {
                     p_json = Some(val);
@@ -859,10 +939,8 @@ pub async fn resolve_pcloud(
                     code = c[1].to_string();
                 }
             }
-            let name_re =
-                NAME_RE.get_or_init(|| Regex::new(r#""name"\s*:\s*"([^"]+)""#).unwrap());
-            if let Some(c) = name_re.captures(&res.html) {
-                fallback_name = c[1].to_string();
+            if let Some(name) = extract_pcloud_metadata_name(&res.html) {
+                fallback_name = name;
             }
         }
         if code.is_empty() {
@@ -880,8 +958,9 @@ pub async fn resolve_pcloud(
         match send_get_single(&client, url, &ep, &api_hdrs, ctx, &mut jar).await {
             Ok(r) => {
                 api_status = r.status().as_u16();
-                let txt = read_bounded_text(r, 512 * 1024).await;
-                p_json = serde_json::from_str::<Value>(&txt).ok();
+                if let Ok(txt) = try_read_bounded_text(r, 512 * 1024).await {
+                    p_json = serde_json::from_str::<Value>(&txt).ok();
+                }
             }
             Err(e @ ResolverError::ProxyRequired(_)) => return Err(e),
             Err(ResolverError::BlockedInternal(_)) => return Ok(vec![blocked_item(url, "pCloud")]),
@@ -1056,7 +1135,20 @@ pub async fn resolve_swisstransfer(
             Some(status != 404),
         )]);
     }
-    let txt = read_bounded_text(r, MAX_RESOLVER_HTML_BYTES).await;
+    let txt = match try_read_bounded_text(r, MAX_RESOLVER_HTML_BYTES).await {
+        Ok(t) => t,
+        Err(e) => {
+            return Ok(vec![make_error_item(
+                url,
+                "SwissTransfer",
+                &format!(
+                    "SwissTransfer error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
+                Some(true),
+            )]);
+        }
+    };
     let Ok(val) = serde_json::from_str::<Value>(&txt) else {
         return Ok(vec![make_error_item(
             url,
@@ -1164,7 +1256,8 @@ pub async fn resolve_box_or_mailru_or_viking(
         });
         let id_re = MAILRU_ID_RE.get_or_init(|| Regex::new(r"/public/([^?#]+)").unwrap());
         if let (Some(c_disp), Some(c_id)) = (disp_re.captures(&res.html), id_re.captures(url)) {
-            let direct = format!("{}/{}", c_disp[1].trim_end_matches('/'), &c_id[1]);
+            let disp_url = c_disp[1].replace("\\/", "/");
+            let direct = format!("{}/{}", disp_url.trim_end_matches('/'), &c_id[1]);
             let mut extra = HashMap::new();
             let ck = scoped_cookie_header(&jar, &direct, &res.final_url);
             if !ck.is_empty() {
@@ -1172,7 +1265,13 @@ pub async fn resolve_box_or_mailru_or_viking(
             }
             match probe_resolved_direct(&client, url, &direct, &extra, ctx).await {
                 Ok(info) if !info.is_html && info.status_code < 400 => {
-                    let final_hdrs = finalize_probed_headers(&jar, extra, &direct, &info.final_url);
+                    let final_hdrs = finalize_probed_headers(
+                        &jar,
+                        extra,
+                        &direct,
+                        &info.final_url,
+                        &info.resolved_cookie_header,
+                    );
                     return Ok(vec![make_direct_item(
                         url,
                         &info.final_url,
@@ -1217,7 +1316,13 @@ pub async fn resolve_box_or_mailru_or_viking(
             }
             match probe_resolved_direct(&client, url, &direct, &extra, ctx).await {
                 Ok(info) if !info.is_html && info.status_code < 400 => {
-                    let final_hdrs = finalize_probed_headers(&jar, extra, &direct, &info.final_url);
+                    let final_hdrs = finalize_probed_headers(
+                        &jar,
+                        extra,
+                        &direct,
+                        &info.final_url,
+                        &info.resolved_cookie_header,
+                    );
                     return Ok(vec![make_direct_item(
                         url,
                         &info.final_url,
@@ -1247,7 +1352,13 @@ pub async fn resolve_box_or_mailru_or_viking(
         }
         match probe_resolved_direct(&client, url, &direct, &extra, ctx).await {
             Ok(info) if !info.is_html && info.status_code < 400 => {
-                let final_hdrs = finalize_probed_headers(&jar, extra, &direct, &info.final_url);
+                let final_hdrs = finalize_probed_headers(
+                    &jar,
+                    extra,
+                    &direct,
+                    &info.final_url,
+                    &info.resolved_cookie_header,
+                );
                 return Ok(vec![make_direct_item(
                     url,
                     &info.final_url,
@@ -1337,7 +1448,13 @@ pub async fn resolve_nextcloud(
     }
     match probe_resolved_direct(&client, url, &direct, &extra, ctx).await {
         Ok(info) if !info.is_html && info.status_code < 400 => {
-            let final_hdrs = finalize_probed_headers(&jar, extra, &direct, &info.final_url);
+            let final_hdrs = finalize_probed_headers(
+                &jar,
+                extra,
+                &direct,
+                &info.final_url,
+                &info.resolved_cookie_header,
+            );
             Ok(vec![make_direct_item(
                 url,
                 &info.final_url,
@@ -1551,6 +1668,27 @@ mod tests {
         assert!(
             matches!(err2, ResolverError::ProxyRequired(_)),
             "resolve_gdrive pass-2 confirm fetch must propagate ProxyRequired, got {err2:?}"
+        );
+    }
+
+    #[test]
+    fn extract_pcloud_metadata_name_ignores_earlier_page_name_fields() {
+        let html = r#"
+            <script>
+              var appConfig = {"name": "pCloud Public Share", "version": 2};
+              var publinkData = {
+                "result": 0,
+                "metadata": {
+                  "id": "f123",
+                  "name": "actual_archive.tar.gz",
+                  "size": 1048576
+                }
+              };
+            </script>
+        "#;
+        assert_eq!(
+            extract_pcloud_metadata_name(html).as_deref(),
+            Some("actual_archive.tar.gz")
         );
     }
 }

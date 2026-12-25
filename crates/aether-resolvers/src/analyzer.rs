@@ -54,9 +54,9 @@ use crate::direct_code::resolve_file_host;
 use crate::{
     build_initial_jar, build_resolver_client, check_proxy_hop, host_matches_domain, html_unescape,
     is_bunkr_or_cyberdrop, is_direct_extension, is_file_host, is_remote_to_internal,
-    is_viking_mirror, make_error_item, make_proxy_hop_guard, map_net_err, read_bounded_bytes,
-    read_bounded_text, redact_err_for_ctx, resolve_relative_url, same_site_for_cookies,
-    send_get_single, ResolverContext, ResolverError, FAST_FREE_HOSTS, KNOWN_MEDIA_HOSTS,
+    is_viking_mirror, make_error_item, make_proxy_hop_guard, map_net_err, redact_err_for_ctx,
+    resolve_relative_url, same_site_for_cookies, send_get_single, try_read_bounded_bytes,
+    try_read_bounded_text, ResolverContext, ResolverError, FAST_FREE_HOSTS, KNOWN_MEDIA_HOSTS,
     MAX_RESOLVER_HTML_BYTES,
 };
 
@@ -562,14 +562,10 @@ pub fn decode_adfly_ysmm(ysmm: &str) -> Option<String> {
     let pad_len = (4 - (b64_str.len() % 4)) % 4;
     let padded = format!("{b64_str}{}", "=".repeat(pad_len));
     let raw = B64_STD.decode(padded.as_bytes()).ok()?;
-    let decoded = String::from_utf8_lossy(&raw);
-    let dec_chars: Vec<char> = decoded.chars().collect();
-    if dec_chars.len() <= 32 {
+    if raw.len() <= 32 {
         return None;
     }
-    let candidate: String = dec_chars[16..dec_chars.len() - 16]
-        .iter()
-        .collect::<String>()
+    let candidate = String::from_utf8_lossy(&raw[16..raw.len() - 16])
         .trim()
         .to_string();
     if is_http_url(&candidate) {
@@ -783,8 +779,9 @@ pub async fn unwrap_redirect_chain(
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if ctype.contains("html") {
-                    let body = read_bounded_text(r, 2 * 1024 * 1024).await;
+                if ctype.contains("html")
+                    && let Ok(body) = try_read_bounded_text(r, 2 * 1024 * 1024).await
+                {
                     if is_ad {
                         let ysmm_re = YSMM_RE.get_or_init(|| {
                             Regex::new(r#"var\s+ysmm\s*=\s*['"]([^'"]+)['"]"#).unwrap()
@@ -949,12 +946,25 @@ fn format_size_bytes(f: &Value, duration: u64) -> u64 {
     0
 }
 
+fn json_duration_secs(v: &Value) -> u64 {
+    if let Some(u) = v.as_u64() {
+        return u;
+    }
+    if let Some(f) = v.as_f64()
+        && f.is_finite()
+        && f >= 0.0
+    {
+        return f.round() as u64;
+    }
+    0
+}
+
 /// Normalize a `yt-dlp` JSON info payload into deduplicated `(media_streams, audio_streams)`.
 pub fn extract_media_catalog(info: &Value) -> (Vec<MediaStreamInfo>, Vec<MediaStreamInfo>) {
     let Some(formats) = info.get("formats").and_then(Value::as_array) else {
         return (Vec::new(), Vec::new());
     };
-    let duration = info.get("duration").and_then(Value::as_u64).unwrap_or(0);
+    let duration = info.get("duration").map(json_duration_secs).unwrap_or(0);
     let is_live = info.get("is_live").and_then(Value::as_bool).unwrap_or(false);
 
     let has_direct_video = formats.iter().any(|f| {
@@ -1584,7 +1594,7 @@ fn apply_media_info(item: &mut GrabbedItem, info: &Value, default_quality: &str)
         return;
     }
 
-    let duration = info.get("duration").and_then(Value::as_u64).unwrap_or(0);
+    let duration = info.get("duration").map(json_duration_secs).unwrap_or(0);
     if duration > 0 {
         let mut sizes = HashMap::new();
         for &tier in DEFAULT_MEDIA_FORMATS {
@@ -1803,18 +1813,40 @@ fn find_newest_firefox_profile_dir(roots: &[std::path::PathBuf]) -> Option<std::
     best.map(|(_, p)| p)
 }
 
+const ALLOWED_YTDLP_COOKIE_BROWSERS: &[&str] = &[
+    "firefox",
+    "chrome",
+    "chromium",
+    "brave",
+    "edge",
+    "opera",
+    "vivaldi",
+    "safari",
+    "whale",
+    "librewolf",
+    "waterfox",
+];
+
 /// Map AetherDL's `cookies_browser` ID into a valid `yt-dlp --cookies-from-browser` value.
 ///
-/// Maps Firefox forks (`librewolf`, `waterfox`) to `firefox:<profile_dir>` when a profile
-/// directory containing `cookies.sqlite` is found, or returns `None` rather than passing an
-/// unsupported browser name to `yt-dlp`.
+/// Validates against an explicit browser allowlist (rejecting `:`, `+`, `/`, `\`, or leading `-`),
+/// maps Firefox forks (`librewolf`, `waterfox`) to `firefox:<profile_dir>` when a profile
+/// directory containing `cookies.sqlite` is found, or returns `None`.
 fn resolve_ytdlp_browser_arg_with_roots(
     browser_id: &str,
     fork_roots: &[std::path::PathBuf],
 ) -> Option<String> {
     let b = browser_id.trim().to_ascii_lowercase();
+    if b.is_empty()
+        || b == "none"
+        || b == "file"
+        || b.starts_with('-')
+        || b.contains([':', '+', '/', '\\'])
+        || !ALLOWED_YTDLP_COOKIE_BROWSERS.contains(&b.as_str())
+    {
+        return None;
+    }
     match b.as_str() {
-        "" | "none" | "file" => None,
         "librewolf" | "waterfox" => find_newest_firefox_profile_dir(fork_roots)
             .map(|profile_dir| format!("firefox:{}", profile_dir.to_string_lossy())),
         _ => Some(b),
@@ -2037,14 +2069,27 @@ async fn run_ytdlp_json(
         .take()
         .ok_or_else(|| "Failed to capture yt-dlp stderr".to_string())?;
 
+    struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                h.abort();
+            }
+        }
+    }
+
     let exec_fut = async {
-        let stdout_task = read_bounded_pipe(stdout_pipe, MAX_YTDLP_STDOUT_BYTES, false);
-        let stderr_task = read_bounded_pipe(stderr_pipe, MAX_YTDLP_STDERR_BYTES, true);
-        let (out_res, err_res) = tokio::join!(stdout_task, stderr_task);
+        let mut stderr_guard = AbortOnDrop(Some(tokio::spawn(read_bounded_pipe(
+            stderr_pipe,
+            MAX_YTDLP_STDERR_BYTES,
+            true,
+        ))));
         let (stdout_bytes, stdout_exceeded) =
-            out_res.map_err(|e| format!("Failed reading yt-dlp stdout: {e}"))?;
-        let (stderr_bytes, _) = err_res.map_err(|e| format!("Failed reading yt-dlp stderr: {e}"))?;
+            read_bounded_pipe(stdout_pipe, MAX_YTDLP_STDOUT_BYTES, false)
+                .await
+                .map_err(|e| format!("Failed reading yt-dlp stdout: {e}"))?;
         if stdout_exceeded {
+            drop(stderr_guard);
             if let Some(pid) = child_pid {
                 kill_process_tree_async(pid).await;
             }
@@ -2052,6 +2097,11 @@ async fn run_ytdlp_json(
             let _ = child.wait().await;
             return Err("yt-dlp metadata output exceeded 32 MiB limit".to_string());
         }
+        let stderr_handle = stderr_guard.0.take().expect("stderr handle present");
+        let (stderr_bytes, _) = stderr_handle
+            .await
+            .map_err(|e| format!("Failed joining yt-dlp stderr reader: {e}"))?
+            .map_err(|e| format!("Failed reading yt-dlp stderr: {e}"))?;
         let status = child
             .wait()
             .await
@@ -2131,7 +2181,7 @@ pub async fn analyze_with_ytdlp(url: &str, ctx: &ResolverContext) -> Vec<Grabbed
     let has_cookies = {
         let cb = ctx.settings.cookies_browser.trim().to_ascii_lowercase();
         (cb == "file" && !ctx.settings.cookies_file.trim().is_empty())
-            || (!cb.is_empty() && cb != "none" && cb != "file")
+            || resolve_ytdlp_browser_arg(&cb).is_some()
     };
 
     let mut result = run_ytdlp_json(&ytdlp_bin, url, ctx, has_cookies).await;
@@ -2279,7 +2329,7 @@ pub async fn analyze_with_ytdlp(url: &str, ctx: &ResolverContext) -> Vec<Grabbed
                 "video".into()
             };
             item.thumbnail = pick_thumbnail(entry);
-            item.duration = entry.get("duration").and_then(Value::as_u64).unwrap_or(0);
+            item.duration = entry.get("duration").map(json_duration_secs).unwrap_or(0);
             item.uploader = entry
                 .get("uploader")
                 .or_else(|| entry.get("channel"))
@@ -2395,7 +2445,7 @@ pub async fn analyze_with_ytdlp(url: &str, ctx: &ResolverContext) -> Vec<Grabbed
         "video".into()
     };
     single.thumbnail = pick_thumbnail(&info);
-    single.duration = info.get("duration").and_then(Value::as_u64).unwrap_or(0);
+    single.duration = info.get("duration").map(json_duration_secs).unwrap_or(0);
     single.uploader = uploader;
     single.formats = DEFAULT_MEDIA_FORMATS.iter().map(|s| (*s).to_string()).collect();
     single.selected_format = default_quality.to_string();
@@ -2636,7 +2686,9 @@ pub async fn scrape_download_links(url: &str, ctx: &ResolverContext) -> Vec<Grab
     if !ctype.contains("html") {
         return Vec::new();
     }
-    let html_text = read_bounded_text(rr.response, MAX_RESOLVER_HTML_BYTES).await;
+    let Ok(html_text) = try_read_bounded_text(rr.response, MAX_RESOLVER_HTML_BYTES).await else {
+        return Vec::new();
+    };
     if detect_captcha_or_challenge(&html_text, status).is_some() {
         return Vec::new();
     }
@@ -2944,7 +2996,13 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
 
     // Step 6: `ftp://` / `ftps://` (respecting Always-Proxy direct-FTP block)
     if low.starts_with("ftp://") || low.starts_with("ftps://") {
-        if !eff_ctx.allow_direct_ftp {
+        if !eff_ctx.allow_direct_ftp
+            || eff_ctx.check_proxy_required(&url)
+            || eff_ctx
+                .proxy_required_check
+                .as_ref()
+                .is_some_and(|cb| cb(&url))
+        {
             let mut err = make_error_item(
                 &url,
                 "FTP",
@@ -3109,7 +3167,13 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
         return analyze_torrent_source(&url, None, &eff_ctx).await;
     }
     if low_unwrapped.starts_with("ftp://") || low_unwrapped.starts_with("ftps://") {
-        if !eff_ctx.allow_direct_ftp {
+        if !eff_ctx.allow_direct_ftp
+            || eff_ctx.check_proxy_required(&url)
+            || eff_ctx
+                .proxy_required_check
+                .as_ref()
+                .is_some_and(|cb| cb(&url))
+        {
             let mut err = make_error_item(
                 &url,
                 "FTP",
@@ -3318,12 +3382,13 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
                                         "Blocked: the remote link redirects to a local (loopback) or internal network address.",
                                     )];
                                 }
-                                if rr.response.status().as_u16() < 400 {
-                                    let t_body = read_bounded_bytes(
+                                if rr.response.status().as_u16() < 400
+                                    && let Ok(t_body) = try_read_bounded_bytes(
                                         rr.response,
                                         MAX_MAGNET_TORRENT_BYTES + 1,
                                     )
-                                    .await;
+                                    .await
+                                {
                                     let trimmed_start = t_body
                                         .iter()
                                         .position(|b| !b.is_ascii_whitespace())
@@ -3369,6 +3434,7 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
             item.formats = vec!["best".into()];
             item.selected_format = "best".into();
             item.supports_range = p.supports_range;
+            apply_probe_headers(&mut item, p, &effective_url);
             item.host_key = host_key_from_url(if p.final_url.is_empty() {
                 &url
             } else {
@@ -3492,7 +3558,7 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
     item.resolved_url = probe
         .as_ref()
         .map(|p| p.final_url.clone())
-        .unwrap_or(effective_url);
+        .unwrap_or_else(|| effective_url.clone());
     item.package_name = host_pkg;
     item.size_bytes = probe.as_ref().map(|p| p.content_length).unwrap_or(0);
     item.engine = "http".into();
@@ -3503,7 +3569,38 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
     item.formats = vec!["best".into()];
     item.selected_format = "best".into();
     item.supports_range = probe.as_ref().map(|p| p.supports_range).unwrap_or(false);
+    if let Some(ref p) = probe {
+        apply_probe_headers(&mut item, p, &effective_url);
+    }
     vec![item]
+}
+
+fn apply_probe_headers(
+    item: &mut GrabbedItem,
+    probe: &aether_net::client::ProbeResult,
+    origin_url: &str,
+) {
+    let ck = probe.resolved_cookie_header.trim();
+    if !ck.is_empty() {
+        item.extra_headers.insert("Cookie".into(), ck.to_string());
+    }
+    let target_url = if probe.final_url.is_empty() {
+        origin_url
+    } else {
+        probe.final_url.as_str()
+    };
+    let is_https_downgrade = Url::parse(origin_url)
+        .map(|u| u.scheme().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+        && Url::parse(target_url)
+            .map(|u| !u.scheme().eq_ignore_ascii_case("https"))
+            .unwrap_or(false);
+    if !is_https_downgrade && !origin_url.is_empty() {
+        let rf = origin_referer(origin_url);
+        if !rf.is_empty() {
+            item.extra_headers.insert("Referer".into(), rf);
+        }
+    }
 }
 
 fn build_torrent_fetch_headers(resolved_cookie_header: &str) -> HashMap<String, String> {
@@ -4558,5 +4655,131 @@ mod tests {
                 && !cfg_text.contains("s3cr3t"),
             "upstream SOCKS5 credentials must never appear in yt-dlp config file, saw: {cfg_text:?}"
         );
+    }
+
+    #[test]
+    fn json_duration_secs_handles_integers_floats_and_invalid_values() {
+        assert_eq!(json_duration_secs(&serde_json::json!(90)), 90);
+        assert_eq!(json_duration_secs(&serde_json::json!(123.6)), 124);
+        assert_eq!(json_duration_secs(&serde_json::json!(185.7)), 186);
+        assert_eq!(json_duration_secs(&serde_json::json!(0.4)), 0);
+        assert_eq!(json_duration_secs(&serde_json::json!(-5.5)), 0);
+        assert_eq!(json_duration_secs(&serde_json::json!("120")), 0);
+        assert_eq!(json_duration_secs(&serde_json::Value::Null), 0);
+        assert_eq!(
+            serde_json::json!({ "duration": 185.7 })
+                .get("duration")
+                .map(json_duration_secs)
+                .unwrap_or(0),
+            186
+        );
+    }
+
+    #[test]
+    fn cookies_browser_allowlist_rejects_injection_and_unknown_tokens() {
+        for good in [
+            "firefox",
+            "Chrome",
+            "CHROMIUM",
+            "brave",
+            "edge",
+            "opera",
+            "vivaldi",
+            "safari",
+            "whale",
+        ] {
+            assert_eq!(
+                resolve_ytdlp_browser_arg_with_roots(good, &[]),
+                Some(good.to_ascii_lowercase()),
+                "expected allowlisted browser {good:?} to pass"
+            );
+        }
+
+        for bad in [
+            "firefox:/etc/passwd",
+            "chrome+gnomekeyring",
+            "firefox/profile",
+            "chrome\\profile",
+            "-firefox",
+            "--exec",
+            "firefox::container",
+            "unknown_browser",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                resolve_ytdlp_browser_arg_with_roots(bad, &[]),
+                None,
+                "expected invalid/injection browser token {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_adfly_ysmm_slices_raw_bytes_before_utf8_conversion() {
+        // Construct payload with non-UTF-8 0xFF bytes in the 16-byte leading & trailing padding!
+        let url = "https://example.org/file/ok";
+        let mut raw = vec![0xFFu8; 16];
+        raw.extend_from_slice(url.as_bytes());
+        raw.extend_from_slice(&[0xFEu8; 16]);
+        let b64 = B64_STD.encode(&raw).trim_end_matches('=').to_string();
+        let mut chars: Vec<char> = b64.chars().collect();
+        // Reverse the digit-XOR pass (only applies to consecutive pairs when XOR < 10)
+        // Use all-non-digit test payload or reverse the forward transform:
+        // Note: 0xFF*16 encodes to "/+..." (no digits), and we can verify by testing a clean encoding
+        // where we invert the digit-XOR pass directly!
+        let mut digit_pairs: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut i = 0usize;
+            while i < chars.len() {
+                if chars[i].is_ascii_digit() {
+                    let mut j = i + 1;
+                    while j < chars.len() {
+                        if chars[j].is_ascii_digit() {
+                            digit_pairs.push((i, j));
+                            i = j;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                i += 1;
+            }
+        }
+        for (i, j) in digit_pairs {
+            let d1 = chars[i].to_digit(10).unwrap();
+            let d2 = chars[j].to_digit(10).unwrap();
+            let s = d1 ^ d2;
+            if s < 10 {
+                chars[i] = char::from_digit(s, 10).unwrap();
+            }
+        }
+        let half = chars.len().div_ceil(2);
+        let evens = &chars[..half];
+        let odds_rev = &chars[half..];
+        let mut ysmm = String::with_capacity(chars.len());
+        for idx in 0..chars.len() {
+            if idx % 2 == 0 {
+                ysmm.push(evens[idx / 2]);
+            } else {
+                let odd_idx = idx / 2;
+                ysmm.push(odds_rev[odds_rev.len() - 1 - odd_idx]);
+            }
+        }
+        assert_eq!(decode_adfly_ysmm(&ysmm).as_deref(), Some(url));
+    }
+
+    #[tokio::test]
+    async fn analyze_url_blocks_ftp_when_always_proxy_required() {
+        let ctx = ResolverContext {
+            allow_direct_ftp: true,
+            proxy_url: Some("socks5h://127.0.0.1:1080".into()),
+            proxy_required_check: Some(std::sync::Arc::new(|u| u.starts_with("ftp://"))),
+            ..Default::default()
+        };
+        let items = analyze_url("ftp://files.example.org/pub/archive.tar.gz", &ctx).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].status, "error");
+        assert!(items[0].error.contains("Always-Proxy"));
     }
 }

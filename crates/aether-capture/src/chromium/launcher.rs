@@ -16,28 +16,31 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 use url::Url;
 
-use aether_core::fs_io::{
-    enforce_private_permissions, safe_replace, safe_rmtree, safe_unlink, win_long_fs_path,
+use aether_core::fs_io::{safe_replace, safe_rmtree, safe_unlink, win_long_fs_path};
+use aether_core::platform::{
+    attach_child_to_kill_on_close_job, bind_exclusive_loopback, kill_process_tree,
 };
-use aether_core::platform::{bind_exclusive_loopback, kill_process_tree};
 use aether_core::proxy::LocalSocksHttpRelay;
+use aether_core::security::is_loopback_url;
 
 use crate::cdp::{
     fetch_cdp_json_version, read_devtools_active_port, wait_devtools_active_port, CdpClient,
     DEFAULT_ISOLATED_WORLD_NAME,
 };
+use crate::cookies::StoredCookie;
 use crate::js_assets;
 use crate::policy::{
     build_chromium_launch_args, build_headless_ua_override, format_accept_language,
     offscreen_window_xy, percent_decode_utf8, pick_capture_browser, resolve_chromium_capture_root,
-    should_use_hidden_first, validate_capture_target_url, CaptureBrowserKind, CaptureBrowserSpec,
-    CDP_BLOCKED_AD_URL_PATTERNS, DEFAULT_CAPTURE_USER_AGENT,
+    should_use_hidden_first, validate_capture_target_url, validate_chromium_launch_args,
+    CaptureBrowserKind, CaptureBrowserSpec, CDP_BLOCKED_AD_URL_PATTERNS,
+    DEFAULT_CAPTURE_USER_AGENT,
 };
 use crate::{CaptureError, CaptureEvent};
 
 use super::{
-    is_internal_browser_url, CaptureSessionManager, CaptureSessionRequest, LiveBrowserDownload,
-    ManagerShared, OpenUrlLaunchSpec, SessionContext,
+    create_private_dir_all, is_internal_browser_url, CaptureSessionManager, CaptureSessionRequest,
+    LiveBrowserDownload, ManagerShared, OpenUrlLaunchSpec, SessionContext,
 };
 
 // ---------------------------------------------------------------------------
@@ -59,8 +62,20 @@ pub(super) fn is_proc_stat_zombie(stat_contents: &str) -> bool {
 pub fn is_chromium_profile_live(profile_dir: &Path) -> bool {
     #[cfg(windows)]
     {
+        use std::os::windows::fs::OpenOptionsExt;
         let win_lock = profile_dir.join("lockfile");
-        win_lock.exists() && fs::remove_file(win_long_fs_path(&win_lock)).is_err()
+        if !win_lock.exists() {
+            return false;
+        }
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(win_long_fs_path(&win_lock))
+        {
+            Ok(_) => false,
+            Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+        }
     }
     #[cfg(unix)]
     {
@@ -343,6 +358,7 @@ pub(super) fn build_flatpak_run_args(
 // ---------------------------------------------------------------------------
 
 impl CaptureSessionManager {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn open_url_internal(
         &self,
         mut req: CaptureSessionRequest,
@@ -351,6 +367,7 @@ impl CaptureSessionManager {
         expected_cancel_gen: Option<u64>,
         initial_state: &str,
         navigate_url_override: Option<String>,
+        seed_cookies: Vec<StoredCookie>,
     ) -> Result<(), CaptureError> {
         let mut clean = req.url.trim().to_string();
         if !clean.is_empty()
@@ -401,6 +418,7 @@ impl CaptureSessionManager {
                 browser_spec,
                 capture_root_override: None,
                 navigate_url_override: validated_nav_override,
+                seed_cookies,
             },
         )
         .await
@@ -419,6 +437,7 @@ impl CaptureSessionManager {
             browser_spec,
             capture_root_override,
             navigate_url_override,
+            seed_cookies,
         } = spec;
         let orig_url = req.url.clone();
         let nav_url = navigate_url_override
@@ -498,8 +517,7 @@ impl CaptureSessionManager {
         let profile_dir = root.join(&prof_sub);
         let staging_dir = root.join("staging");
         for d in [&root, &profile_dir, &staging_dir] {
-            fs::create_dir_all(d)?;
-            enforce_private_permissions(d, true);
+            create_private_dir_all(d)?;
         }
 
         {
@@ -560,6 +578,7 @@ impl CaptureSessionManager {
             }
             let cur_seq = inner.session_seq;
             inner.in_human_gate = false;
+            inner.non_human_gate_ticks = 0;
             inner.recent_requests.clear();
             inner.recent_req_headers.clear();
             inner.last_click_at = None;
@@ -612,6 +631,9 @@ impl CaptureSessionManager {
         if let Some(ref client) = live_cdp {
             for st in &stale_tids {
                 let _ = client.target_close_target(st);
+            }
+            if !seed_cookies.is_empty() {
+                let _ = client.storage_set_cookies(&seed_cookies).await;
             }
             let nav_focus = !eff_hidden && !self.shared.inner.lock().headless_mode;
             if self.navigate_existing(&nav_url, nav_focus).await {
@@ -693,11 +715,10 @@ impl CaptureSessionManager {
         let mut ephemeral_dir: Option<PathBuf> = None;
         let launch_profile = if profile_is_live {
             let ep = root.join(format!("profile-session-{cdp_port}"));
-            if let Err(err) = fs::create_dir_all(&ep) {
+            if let Err(err) = create_private_dir_all(&ep) {
                 self.emit_idle_if_still_active_session(cur_seq, my_cancel_gen);
                 return Err(err.into());
             }
-            enforce_private_permissions(&ep, true);
             ephemeral_dir = Some(ep.clone());
             ep
         } else {
@@ -706,15 +727,26 @@ impl CaptureSessionManager {
 
         let _ = safe_unlink(&launch_profile.join("DevToolsActivePort"));
 
-        let chrome_args = build_chromium_launch_args(
+        let target_is_loopback = is_loopback_url(&orig_url);
+        let chrome_args = match build_chromium_launch_args(
             &launch_profile,
             cdp_port,
             &proxy_server_arg,
+            target_is_loopback,
             eff_hidden,
             want_headless,
             None,
             &req.extra_args,
-        );
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                if let Some(ep) = ephemeral_dir {
+                    let _ = safe_rmtree(&ep);
+                }
+                self.emit_idle_if_still_active_session(cur_seq, my_cancel_gen);
+                return Err(err);
+            }
+        };
 
         let (program, full_args) = if browser_spec.kind == CaptureBrowserKind::Flatpak {
             (
@@ -928,6 +960,10 @@ impl CaptureSessionManager {
                 self.bind_primary_target(&chosen_tid).await;
             }
             cdp.target_set_discover_targets(true).await?;
+
+            if !seed_cookies.is_empty() {
+                let _ = cdp.storage_set_cookies(&seed_cookies).await;
+            }
 
             if !self.navigate_existing(&nav_url, !eff_hidden).await {
                 let new_tid = cdp.target_create_target("about:blank").await?;
@@ -1526,7 +1562,7 @@ impl CaptureSessionManager {
             promote_seq,
         };
 
-        self.export_cookies_persist().await;
+        let exported = self.export_cookies_persist().await;
         self.close_internal(true, true, Some(promote_seq)).await;
 
         drop(clear_guard);
@@ -1548,6 +1584,7 @@ impl CaptureSessionManager {
             Some(promote_cancel_gen),
             initial_state,
             nav_override,
+            exported,
         ))
         .await;
 
@@ -1830,6 +1867,13 @@ fn spawn_chromium_process(
     args: &[String],
     hidden: bool,
 ) -> Result<(u32, Option<SpawnedChild>), CaptureError> {
+    if program.contains(['\0', '\r', '\n']) {
+        return Err(CaptureError::Launch(
+            "Chromium executable path contains disallowed NUL/CR/LF character".into(),
+        ));
+    }
+    validate_chromium_launch_args(args)?;
+
     #[cfg(windows)]
     {
         if hidden && let Ok(pair) = spawn_windows_noactivate(program, args) {
@@ -1847,6 +1891,7 @@ fn spawn_chromium_process(
         );
         let child = cmd.spawn()?;
         let pid = child.id();
+        let _ = attach_child_to_kill_on_close_job(pid);
         Ok((pid, Some(SpawnedChild::Std(child))))
     }
 
@@ -1864,6 +1909,7 @@ fn spawn_chromium_process(
             .process_group(0);
         let child = cmd.spawn()?;
         let pid = child.id();
+        let _ = attach_child_to_kill_on_close_job(pid);
         Ok((pid, Some(SpawnedChild::Std(child))))
     }
 }
@@ -1949,6 +1995,7 @@ fn spawn_windows_noactivate(
         return Err(CaptureError::Io(std::io::Error::last_os_error()));
     }
     let pid = pi.dwProcessId;
+    let _ = attach_child_to_kill_on_close_job(pid);
     unsafe {
         let _ = CloseHandle(pi.hThread);
     }

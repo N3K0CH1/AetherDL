@@ -8,6 +8,8 @@
 //! LinkGrabber analysis & batch staging, guided Chromium CDP capture, multi-part
 //! archive extraction barriers, quota tracking, and SQLite persistence.
 
+#![deny(clippy::significant_drop_in_scrutinee)]
+
 pub mod manager;
 
 mod archives_ctrl;
@@ -78,6 +80,12 @@ pub struct EngineSnapshot {
     pub quotas: QuotaSnapshot,
     pub disk_free_bytes: u64,
     pub disk_total_bytes: u64,
+    #[serde(default)]
+    pub lifetime_biggest_bytes: u64,
+    #[serde(default)]
+    pub lifetime_total_bytes: u64,
+    #[serde(default)]
+    pub lifetime_completed_count: u64,
 }
 
 /// Snapshot of currently staged LinkGrabber entries and active background analyzers.

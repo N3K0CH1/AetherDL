@@ -22,7 +22,7 @@ use aether_core::security::{
     is_internal_host, is_internal_ip, is_internal_url, is_valid_remote_api_host,
     is_valid_remote_http_url, sanitize_filename,
 };
-use aether_net::client::{build_http_client, send_with_redirects, HttpClientConfig};
+use aether_net::client::{build_http_client, send_with_redirects_guarded, HttpClientConfig};
 use aether_net::DEFAULT_USER_AGENT;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
@@ -1607,9 +1607,10 @@ pub fn resolve_local_torrent_path(url_or_path: &str) -> PathBuf {
 fn build_magnet_cache_client_config(
     cache_url: &str,
     proxy_url: Option<&str>,
+    local_address: Option<&str>,
 ) -> Option<HttpClientConfig> {
     let validated_proxy = crate::resolve_validated_proxy(cache_url, proxy_url).ok()?;
-    let mut cfg = HttpClientConfig::for_target(cache_url, validated_proxy.as_deref(), None);
+    let mut cfg = HttpClientConfig::for_target(cache_url, validated_proxy.as_deref(), local_address);
     cfg.connect_timeout = Duration::from_secs(2);
     cfg.read_timeout = Some(Duration::from_millis(2500));
     cfg.timeout = Some(Duration::from_secs(5));
@@ -1621,6 +1622,20 @@ fn build_magnet_cache_client_config(
 pub async fn fetch_magnet_torrent_bytes(
     info_hash: &str,
     proxy_url: Option<&str>,
+    allow_network_cache: bool,
+) -> Option<Vec<u8>> {
+    let ctx = ResolverContext {
+        proxy_url: proxy_url.map(str::to_string),
+        ..Default::default()
+    };
+    fetch_magnet_torrent_bytes_with_ctx(info_hash, &ctx, allow_network_cache).await
+}
+
+/// Resolve SHA-1 verified `.torrent` metadata honoring `ctx.proxy_url`, `ctx.local_address`,
+/// and Always-Proxy redirect hop guards.
+pub async fn fetch_magnet_torrent_bytes_with_ctx(
+    info_hash: &str,
+    ctx: &ResolverContext,
     allow_network_cache: bool,
 ) -> Option<Vec<u8>> {
     let hex_hash = normalize_infohash_hex(info_hash)?;
@@ -1639,14 +1654,22 @@ pub async fn fetch_magnet_torrent_bytes(
         return None;
     }
 
-    // 2. Bounded public metadata cache fetch from itorrents.org (fail closed on invalid proxy)
+    // 2. Bounded public metadata cache fetch from itorrents.org (fail closed on invalid proxy or Always-Proxy)
     let cache_url = format!("https://itorrents.org/torrent/{hex_hash}.torrent");
-    let cfg = build_magnet_cache_client_config(&cache_url, proxy_url)?;
+    if ctx.check_proxy_required(&cache_url) {
+        return None;
+    }
+    let cfg = build_magnet_cache_client_config(
+        &cache_url,
+        ctx.proxy_url.as_deref(),
+        ctx.local_address.as_deref(),
+    )?;
     let client = build_http_client(&cfg).ok()?;
 
     let mut hdrs = std::collections::HashMap::new();
     hdrs.insert("User-Agent".into(), DEFAULT_USER_AGENT.into());
-    let rr = send_with_redirects(
+    let hop_guard = crate::make_proxy_hop_guard(ctx, &cache_url);
+    let rr = send_with_redirects_guarded(
         &client,
         Method::GET,
         &cache_url,
@@ -1654,9 +1677,13 @@ pub async fn fetch_magnet_torrent_bytes(
         false,
         cfg.proxy_url.as_deref(),
         None,
+        hop_guard.as_deref(),
     )
     .await
     .ok()?;
+    if crate::check_proxy_hop(ctx, &cache_url, &rr.final_url).is_err() {
+        return None;
+    }
     if rr.response.status().as_u16() != 200 {
         return None;
     }
@@ -1793,7 +1820,9 @@ async fn scrape_http_tracker(
         return None;
     }
 
-    let body = crate::read_bounded_bytes(resp, MAX_SCRAPE_RESPONSE_BYTES).await;
+    let body = crate::try_read_bounded_bytes(resp, MAX_SCRAPE_RESPONSE_BYTES)
+        .await
+        .ok()?;
     if body.is_empty() {
         return None;
     }
@@ -2209,9 +2238,9 @@ pub async fn analyze_torrent_source(
         let mut scrape_trackers = meta.trackers.clone();
         if !is_priv_magnet {
             let allow_net_cache = should_allow_magnet_net_cache(&norm_hash, ctx);
-            if let Some(mut cached_raw) = fetch_magnet_torrent_bytes(
+            if let Some(mut cached_raw) = fetch_magnet_torrent_bytes_with_ctx(
                 &norm_hash,
-                ctx.proxy_url.as_deref(),
+                ctx,
                 allow_net_cache,
             )
             .await
@@ -2696,7 +2725,7 @@ mod tests {
             "invalid://proxy",
         ] {
             assert!(
-                build_magnet_cache_client_config(cache_url, Some(bad_proxy)).is_none(),
+                build_magnet_cache_client_config(cache_url, Some(bad_proxy), None).is_none(),
                 "invalid proxy {bad_proxy:?} must never build a direct itorrents.org config"
             );
             assert!(
@@ -2713,12 +2742,20 @@ mod tests {
 
         // None / whitespace-only allow direct config; valid proxy preserves normalized proxy
         for empty in [None, Some(""), Some("   \t ")] {
-            let cfg = build_magnet_cache_client_config(cache_url, empty).unwrap();
+            let cfg = build_magnet_cache_client_config(cache_url, empty, None).unwrap();
             assert!(cfg.proxy_url.is_none());
         }
-        let proxied =
-            build_magnet_cache_client_config(cache_url, Some("socks5h://127.0.0.1:1080")).unwrap();
+        let local_bound =
+            build_magnet_cache_client_config(cache_url, None, Some("127.0.0.1")).unwrap();
+        assert_eq!(local_bound.local_address.as_deref(), Some("127.0.0.1"));
+        let proxied = build_magnet_cache_client_config(
+            cache_url,
+            Some("socks5h://127.0.0.1:1080"),
+            Some("127.0.0.1"),
+        )
+        .unwrap();
         assert_eq!(proxied.proxy_url.as_deref(), Some("socks5h://127.0.0.1:1080"));
+        assert!(proxied.local_address.is_none());
     }
 
     #[tokio::test]

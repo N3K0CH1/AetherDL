@@ -697,7 +697,19 @@
   };
   const hasHumanGate = () => {
     try {
-      return !!(_cmpQs(document, GATE_SEL));
+      if (_cmpQs(document, GATE_SEL)) {
+        const gates = _cmpQsa(document, GATE_SEL);
+        const len = _cmpListLen(gates);
+        for (let i = 0; i < len; i++) {
+          const g = gates[i];
+          if (!g) continue;
+          const checkNode = (_cmpTagName(g) === 'INPUT' && _safeLower(_cmpGetAttr(g, 'type')) === 'hidden')
+            ? (_cmpParentElement(g) || g)
+            : g;
+          if (_cmpIsNotDisplayHidden(checkNode)) return true;
+        }
+      }
+      return false;
     } catch (_) {
       return true;
     }

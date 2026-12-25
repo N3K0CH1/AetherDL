@@ -278,21 +278,29 @@ impl CaptureSessionManager {
                                 .get("url")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            let mut inner = self.shared.inner.lock();
-                            if inner.session_seq == expected_seq {
-                                inner.primary_target_id = sub_tid.clone();
-                                inner.primary_session_id = sub_sid;
-                                inner.allowed_page_targets.insert(sub_tid.clone());
-                                inner.visited_primary_targets.insert(sub_tid);
-                                if !sub_url.is_empty()
-                                    && validate_capture_target_url(
-                                        &inner.context.orig_url,
-                                        sub_url,
-                                    )
-                                    .is_ok()
-                                {
-                                    inner.current_url = sub_url.to_string();
+                            let switched_tid = {
+                                let mut inner = self.shared.inner.lock();
+                                if inner.session_seq == expected_seq {
+                                    inner.primary_target_id = sub_tid.clone();
+                                    inner.primary_session_id = sub_sid;
+                                    inner.allowed_page_targets.insert(sub_tid.clone());
+                                    inner.visited_primary_targets.insert(sub_tid.clone());
+                                    if !sub_url.is_empty()
+                                        && validate_capture_target_url(
+                                            &inner.context.orig_url,
+                                            sub_url,
+                                        )
+                                        .is_ok()
+                                    {
+                                        inner.current_url = sub_url.to_string();
+                                    }
+                                    Some(sub_tid)
+                                } else {
+                                    None
                                 }
+                            };
+                            if let Some(active_tid) = switched_tid {
+                                let _ = client.target_activate_target(&active_tid);
                             }
                             break;
                         }
@@ -369,6 +377,9 @@ impl CaptureSessionManager {
             if inner.session_seq != expected_seq || inner.preintercept_claimed {
                 return;
             }
+            let url_changed = !probe.url.is_empty()
+                && !inner.last_observed_url.is_empty()
+                && probe.url != inner.last_observed_url;
             if !probe.url.is_empty() && probe.url != inner.last_observed_url {
                 inner.last_observed_url = probe.url.clone();
                 inner.stuck_ticks = 0;
@@ -376,7 +387,24 @@ impl CaptureSessionManager {
                 inner.in_progress_ticks = 0;
             }
             let was = inner.in_human_gate;
-            inner.in_human_gate = probe.state == FlowProbeState::HumanGate;
+            if probe.state == FlowProbeState::HumanGate {
+                inner.in_human_gate = true;
+                inner.non_human_gate_ticks = 0;
+                if url_changed && inner.human_gate_notified_seq == expected_seq {
+                    inner.human_gate_notified_seq = 0;
+                }
+            } else {
+                inner.in_human_gate = false;
+                if inner.human_gate_notified_seq == expected_seq {
+                    inner.non_human_gate_ticks = inner.non_human_gate_ticks.saturating_add(1);
+                    if url_changed || inner.non_human_gate_ticks >= 2 {
+                        inner.human_gate_notified_seq = 0;
+                        inner.non_human_gate_ticks = 0;
+                    }
+                } else {
+                    inner.non_human_gate_ticks = 0;
+                }
+            }
             was
         };
 
@@ -415,6 +443,9 @@ impl CaptureSessionManager {
                         && let Some(ref client) = cdp
                         && !sid.is_empty()
                     {
+                        if !tid.is_empty() {
+                            let _ = client.target_activate_target(&tid);
+                        }
                         client.dispatch_trusted_click(probe.x, probe.y, &sid).await;
                     }
                     if !hit_cap {

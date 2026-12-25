@@ -794,9 +794,6 @@ impl CaptureSessionManager {
             let resp = if !is_proxy {
                 json!({ "response": "Default" })
             } else if has_creds && !inner.proxy_auth_attempted.contains(req_id) {
-                if inner.proxy_auth_attempted.len() >= 256 {
-                    inner.proxy_auth_attempted.clear();
-                }
                 inner.proxy_auth_attempted.insert(req_id.to_string());
                 json!({
                     "response": "ProvideCredentials",
@@ -935,6 +932,22 @@ impl CaptureSessionManager {
             return;
         }
 
+        // Subresources (`Fetch`, `XHR`, `Image`, `Script`, `WebSocket`, etc.) are ONLY intercepted
+        // by our resource-type-agnostic internal/metadata/non-HTTP SSRF patterns. Any subresource
+        // that passed the SSRF check above (e.g. a loopback session targeting its own loopback
+        // subresources, or a public `172.67.*` IP) continues immediately without touching download state.
+        if !matches!(res_type, "Document" | "Other") {
+            let cdp = self.shared.inner.lock().cdp.clone();
+            if let Some(client) = cdp {
+                if is_response_stage && !has_resp_err {
+                    let _ = client.fetch_continue_response(req_id, fetch_sid);
+                } else {
+                    let _ = client.fetch_continue_request(req_id, fetch_sid);
+                }
+            }
+            return;
+        }
+
         // Fast pass-through for static sub-resources (`resourceType == "Other"`)
         if res_type == "Other"
             && !is_response_stage
@@ -1011,9 +1024,6 @@ impl CaptureSessionManager {
                 inner.last_post_at = Some(Instant::now());
             }
             if !url.is_empty() && !req_headers.is_empty() {
-                if inner.recent_req_headers.len() >= 64 {
-                    inner.recent_req_headers.clear();
-                }
                 for (hk, hv) in &req_headers {
                     if hk.eq_ignore_ascii_case("accept-language") && !hv.trim().is_empty() {
                         inner.accept_language = hv.trim().to_string();
@@ -1033,9 +1043,6 @@ impl CaptureSessionManager {
             } else {
                 (String::new(), String::new())
             };
-            if inner.recent_requests.len() >= 64 {
-                inner.recent_requests.clear();
-            }
             inner.recent_requests.insert(
                 req_id.to_string(),
                 (http_method.to_ascii_uppercase(), url.to_string()),
@@ -1380,6 +1387,7 @@ impl CaptureSessionManager {
                 .get("User-Agent")
                 .cloned()
                 .unwrap_or_else(|| ua.clone());
+            let (retry_vtx, retry_vrx) = oneshot::channel::<PreInterceptVerdict>();
             let still_ok = {
                 let inner = self.shared.inner.lock();
                 if !inner.shut_down
@@ -1395,6 +1403,7 @@ impl CaptureSessionManager {
                         headers: headers.clone(),
                         host_key: host_key.clone(),
                         route_id: ctx.route_id.clone(),
+                        verdict_tx: Some(retry_vtx),
                     });
                     true
                 } else {
@@ -1404,24 +1413,61 @@ impl CaptureSessionManager {
             if !still_ok {
                 return;
             }
-            self.complete_preintercept(
-                cur_seq,
-                CaptureResult {
-                    orig_url,
-                    final_url,
-                    filename,
-                    referer,
-                    user_agent: effective_ua,
-                    cookie_header: cookie_hdr,
-                    headers,
-                    host_key,
-                    route_id: ctx.route_id,
-                    content_length: resp_clen,
-                    supports_range: resp_range,
-                    downloaded_file: None,
+            let retry_verdict = match tokio::time::timeout(verdict_timeout, retry_vrx).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(_)) => PreInterceptVerdict::Rejected {
+                    reason: "retry-receiver-dropped".into(),
                 },
-            )
-            .await;
+                Err(_) => PreInterceptVerdict::Rejected {
+                    reason: "retry-verdict-timeout".into(),
+                },
+            };
+            if matches!(retry_verdict, PreInterceptVerdict::Claimed) {
+                self.complete_preintercept(
+                    cur_seq,
+                    CaptureResult {
+                        orig_url,
+                        final_url,
+                        filename,
+                        referer,
+                        user_agent: effective_ua,
+                        cookie_header: cookie_hdr,
+                        headers,
+                        host_key,
+                        route_id: ctx.route_id,
+                        content_length: resp_clen,
+                        supports_range: resp_range,
+                        downloaded_file: None,
+                    },
+                )
+                .await;
+            } else {
+                let fail_reason = match retry_verdict {
+                    PreInterceptVerdict::Rejected { reason }
+                    | PreInterceptVerdict::SlotContention { reason } => reason,
+                    PreInterceptVerdict::Claimed => unreachable!(),
+                };
+                warn!(
+                    url = %final_url,
+                    reason = %fail_reason,
+                    "Native single-slot retry did not claim stream; keeping browser open for retry"
+                );
+                mark_preintercept_bypass(&final_url);
+                let new_stop = {
+                    let mut inner = self.shared.inner.lock();
+                    if inner.session_seq == cur_seq && !inner.shut_down {
+                        inner.preintercept_claimed = false;
+                        let stop = Arc::new(Notify::new());
+                        inner.flow_stop = stop.clone();
+                        Some(stop)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(stop) = new_stop {
+                    self.spawn_flow_assistant(cur_seq, stop);
+                }
+            }
             return;
         }
 
@@ -1731,7 +1777,7 @@ impl CaptureSessionManager {
         let dl_or_cancel = {
             let mut inner = self.shared.inner.lock();
             inner.in_flight_download_begins.remove(guid);
-            inner.handoff_cancelled_guids.remove(guid);
+            let was_handoff_cancelled = inner.handoff_cancelled_guids.remove(guid);
             let buffered_progress = inner
                 .pending_download_progress
                 .remove(guid)
@@ -1743,15 +1789,41 @@ impl CaptureSessionManager {
                 _ => false,
             };
             if was_cancelled_by_guid
+                || was_handoff_cancelled
                 || inner.shut_down
                 || inner.session_seq != snap_seq
                 || inner.cancel_gen != snap_cancel_gen
                 || !same_live_cdp
             {
+                let mut should_close_after_handoff_cancel = false;
+                if was_handoff_cancelled
+                    && !was_cancelled_by_guid
+                    && !inner.shut_down
+                    && inner.session_seq == snap_seq
+                    && inner.cancel_gen == snap_cancel_gen
+                    && same_live_cdp
+                {
+                    inner.emit(CaptureEvent::BrowserStreamFailed {
+                        guid: guid.to_string(),
+                        error: "Browser download cancelled during handoff".into(),
+                    });
+                    let no_streams = !inner.has_active_stream();
+                    if no_streams && inner.last_activity.state == "streaming" {
+                        let idle = CaptureActivity::default();
+                        inner.last_activity = idle.clone();
+                        inner.emit(CaptureEvent::Activity(idle));
+                    }
+                    should_close_after_handoff_cancel = no_streams && !inner.in_human_gate;
+                }
                 Err((
-                    cdp_for_cancel.or_else(|| inner.cdp.clone()),
+                    if was_handoff_cancelled {
+                        None
+                    } else {
+                        cdp_for_cancel.or_else(|| inner.cdp.clone())
+                    },
                     buffered_progress,
                     inner.staging_dir.clone(),
+                    should_close_after_handoff_cancel,
                 ))
             } else {
                 inner.flow_stop.notify_waiters();
@@ -1834,10 +1906,12 @@ impl CaptureSessionManager {
         inflight_guard.disarm();
         let (dl, outcomes) = match dl_or_cancel {
             Ok(pair) => pair,
-            Err((cdp_opt, buffered_progress, stage_root)) => {
+            Err((cdp_opt, buffered_progress, stage_root, should_close_after_handoff_cancel)) => {
                 if let Some(client) = cdp_opt {
                     let _ = client.browser_cancel_download(guid).await;
                 }
+                let part_path = stage_root.join(sanitize_filename(guid));
+                unlink_safe_staging_file(&part_path, &[stage_root.as_path()]);
                 for ev_params in buffered_progress {
                     if let Some(fp) = ev_params
                         .get("filePath")
@@ -1848,6 +1922,12 @@ impl CaptureSessionManager {
                     {
                         unlink_safe_staging_file(&safe_fp, &[stage_root.as_path()]);
                     }
+                }
+                if should_close_after_handoff_cancel {
+                    let mgr = self.clone();
+                    tokio::spawn(async move {
+                        mgr.close_internal(false, false, Some(snap_seq)).await;
+                    });
                 }
                 return;
             }

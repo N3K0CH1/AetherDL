@@ -1237,6 +1237,8 @@ pub fn settings_to_slint(s: &AppSettings) -> SettingsState {
         chunks_per_download: s.chunks_per_download as i32,
         speed_limit_kbps: s.speed_limit_kbps.min(i32::MAX as u64) as i32,
         theme: SharedString::from(&s.theme),
+        accent_variant: SharedString::from(&s.accent_variant),
+        high_contrast: s.high_contrast,
         glow_intensity: SharedString::from(&s.glow_intensity),
         card_density: SharedString::from(&s.card_density),
         clipboard_monitor: s.clipboard_monitor,
@@ -2135,12 +2137,24 @@ mod tests {
 
     #[test]
     fn wcag_aa_contrast_passes_for_all_cta_and_warning_gradients() {
-        // CTA dark & light gradient endpoints vs #ffffff (>= 4.5:1)
-        assert!(wcag_contrast_ratio(0x0369a1, 0xffffff) >= 5.5);
-        assert!(wcag_contrast_ratio(0x4338ca, 0xffffff) >= 7.5);
-        // CTA hover endpoints vs #ffffff (>= 4.5:1)
-        assert!(wcag_contrast_ratio(0x0277b6, 0xffffff) >= 4.8);
-        assert!(wcag_contrast_ratio(0x4f46e5, 0xffffff) >= 6.0);
+        // "Nebula" CTA gradient stops (cyan-700 -> violet-700 -> fuchsia-700) vs #ffffff (>= 4.5:1)
+        for stop in [0x0e7490, 0x6d28d9, 0xa21caf] {
+            assert!(
+                wcag_contrast_ratio(stop, 0xffffff) >= 5.0,
+                "CTA stop {stop:06x} must keep white text readable"
+            );
+        }
+        // CTA hover stops vs #ffffff (>= 4.5:1)
+        for stop in [0x0f7f9c, 0x7c3aed, 0xb21ccb] {
+            assert!(
+                wcag_contrast_ratio(stop, 0xffffff) >= 4.5,
+                "CTA hover stop {stop:06x} must keep white text readable"
+            );
+        }
+        // Vivid category tile gradient ends behind the white glyph (>= 3:1 non-text UI contrast)
+        for stop in [0x9d174d, 0x6b21a8, 0x4c1d95, 0x155e75, 0x92400e, 0x065f46, 0x1e293b] {
+            assert!(wcag_contrast_ratio(stop, 0xffffff) >= 3.0);
+        }
         // GlowButton warning-mode normal & hover vs #ffffff (>= 5.0:1)
         assert!(wcag_contrast_ratio(0x92400e, 0xffffff) >= 6.5);
         assert!(wcag_contrast_ratio(0x78350f, 0xffffff) >= 8.0);

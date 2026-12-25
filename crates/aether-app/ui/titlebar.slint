@@ -12,6 +12,7 @@ component MenuRow inherits Rectangle {
     in property <string> label;
     in property <string> shortcut: "";
     in property <bool> checkable: false;
+    in property <bool> has-check-gutter: false;
     in property <bool> checked: false;
     in property <bool> danger: false;
     callback clicked;
@@ -22,19 +23,23 @@ component MenuRow inherits Rectangle {
 
     height: 30px;
     border-radius: 7px;
-    background: ta.has-hover
-        ? (danger ? Theme.accent-rose.with-alpha(0.18) : Theme.pill-hover)
-        : transparent;
+    background: ta.pressed
+        ? (danger ? Theme.accent-rose.with-alpha(0.28) : Theme.pill-hover.darker(0.10))
+        : (ta.has-hover
+            ? (danger ? Theme.accent-rose.with-alpha(0.18) : Theme.pill-hover)
+            : transparent);
+
+    animate background { duration: 100ms; easing: ease-out; }
 
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
         spacing: 8px;
 
-        if checkable: VerticalLayout {
+        if checkable || has-check-gutter: VerticalLayout {
             width: 14px;
             alignment: center;
-            if checked: VectorIcon {
+            if checkable && checked: VectorIcon {
                 width: 13px;
                 height: 13px;
                 icon-color: Theme.accent-emerald;
@@ -53,8 +58,12 @@ component MenuRow inherits Rectangle {
             overflow: elide;
         }
 
-        if shortcut != "": KeyCap {
-            text: root.shortcut;
+        if shortcut != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            KeyCap {
+                text: root.shortcut;
+            }
         }
     }
 
@@ -78,13 +87,31 @@ component MenuSep inherits Rectangle {
 component MenuInlinePill inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
+    in property <bool> monospace: false;
     callback clicked;
 
     height: 24px;
     border-radius: 6px;
-    background: active ? Theme.cta-gradient : (ta.has-hover ? Theme.pill-hover : Theme.pill-bg);
+    transform-scale: ta.pressed ? 0.95 : 1.0;
+    background: active
+        ? (ta.pressed ? Theme.cta-pressed-grad : (ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient))
+        : (ta.pressed ? Theme.btn-glass-pressed-grad : (ta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad));
     border-width: 1px;
-    border-color: active ? Theme.accent-cyan.with-alpha(0.55) : Theme.border-card;
+    border-color: active ? Theme.accent-cyan.with-alpha(0.55) : (ta.has-hover ? Theme.border-strong : Theme.border-card);
+    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent : (active ? rgba(255, 255, 255, 0.30) : Theme.specular-top);
+
+    animate background, border-color { duration: 100ms; easing: ease-out; }
+    animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+    if active && !Theme.high-contrast: Rectangle {
+        width: 100%;
+        height: 55%;
+        y: 0px;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.0) 100%);
+    }
 
     HorizontalLayout {
         padding-left: 7px;
@@ -93,7 +120,8 @@ component MenuInlinePill inherits Rectangle {
         Text {
             text: root.text;
             font-size: 11px;
-            font-weight: active ? 650 : 500;
+            font-family: root.monospace ? Theme.font-mono : "";
+            font-weight: active ? 650 : 520;
             color: active ? #ffffff : Theme.text-secondary;
             vertical-alignment: center;
         }
@@ -148,7 +176,11 @@ export component TitleBar inherits Rectangle {
     in property <string> active-status-text: "Idle";
     in property <bool> has-active-downloads: false;
     in property <CapturePillState> capture-pill;
-    in property <string> app-version: "2.1.1";
+    in property <bool> hide-capture-pill: false;
+    in property <string> app-version: "3.0.0";
+    in property <string> route-shield-label: "Direct";
+    in property <string> route-shield-tone: "neutral"; // neutral | emerald | indigo | amber
+    in property <bool> focus-mode: false;
     in property <bool> compact-brand: false;
     in property <bool> compact-layout: false;
 
@@ -167,6 +199,8 @@ export component TitleBar inherits Rectangle {
     callback close-window;
 
     callback toggle-theme;
+    callback toggle-focus-mode;
+    callback open-route-settings;
     callback jump-active-downloads;
     callback capture-show-browser;
     callback capture-cancel;
@@ -199,6 +233,7 @@ export component TitleBar inherits Rectangle {
     callback menu-open-updater-modal;
 
     callback menu-toggle-speed-graph;
+    callback menu-toggle-high-contrast;
     callback menu-set-glow(string);
     callback menu-set-density(string);
 
@@ -220,21 +255,9 @@ export component TitleBar inherits Rectangle {
     }
 
     accessible-role: window-title-bar;
+    // Chromeless: brand, menus and window controls float directly on the nebula canvas
     height: 44px;
-    border-radius: Theme.is-maximized ? 0px : 14px;
-    background: Theme.chrome-bg;
-    border-width: 1px;
-    border-color: Theme.border-chrome;
-    backdrop-blur: Theme.blur-chrome;
-
-    // Top specular glass gleam
-    Rectangle {
-        x: 16px;
-        y: 0px;
-        width: max(0px, parent.width - 32px);
-        height: 1px;
-        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
-    }
+    background: transparent;
 
     HorizontalLayout {
         padding-left: 10px;
@@ -266,9 +289,10 @@ export component TitleBar inherits Rectangle {
 
                 if !root.compact-brand: Text {
                     text: Tr.app-name;
-                    font-size: 14px;
-                    font-weight: 750;
-                    letter-spacing: 0.2px;
+                    font-family: Theme.font-display;
+                    font-size: 15.5px;
+                    font-weight: 700;
+                    letter-spacing: -0.3px;
                     color: Theme.text-primary;
                     vertical-alignment: center;
                 }
@@ -319,7 +343,7 @@ export component TitleBar inherits Rectangle {
                     x: 0px;
                     y: 34px;
                     width: 268px;
-                    height: 214px;
+                    height: file-col.preferred-height + 2px;
                     close-policy: PopupClosePolicy.close-on-click-outside;
 
                     Rectangle {
@@ -329,11 +353,20 @@ export component TitleBar inherits Rectangle {
                         border-width: 1px;
                         border-color: Theme.border-strong;
                         backdrop-blur: Theme.blur-overlay;
-                        drop-shadow-blur: 24px;
-                        drop-shadow-offset-y: 8px;
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
+                        drop-shadow-blur: Theme.high-contrast ? 0px : 24px;
+                        drop-shadow-offset-y: Theme.high-contrast ? 0px : 8px;
                         drop-shadow-color: Theme.shadow-deep;
+                        clip: true;
 
-                        VerticalLayout {
+                        if !Theme.high-contrast: Rectangle {
+                            x: 8px; y: 0px; width: max(0px, parent.width - 16px); height: 1px;
+                            background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                        }
+
+                        file-col := VerticalLayout {
                             padding: 6px;
                             spacing: 2px;
                             MenuRow { label: Tr.menu-file-add-links; shortcut: "Ctrl+N"; clicked => { file-pop.close(); root.menu-focus-omnibar(); } }
@@ -359,7 +392,7 @@ export component TitleBar inherits Rectangle {
                     x: 0px;
                     y: 34px;
                     width: 288px;
-                    height: 256px;
+                    height: dl-col.preferred-height + 2px;
                     close-policy: PopupClosePolicy.close-on-click-outside;
 
                     Rectangle {
@@ -369,18 +402,27 @@ export component TitleBar inherits Rectangle {
                         border-width: 1px;
                         border-color: Theme.border-strong;
                         backdrop-blur: Theme.blur-overlay;
-                        drop-shadow-blur: 24px;
-                        drop-shadow-offset-y: 8px;
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
+                        drop-shadow-blur: Theme.high-contrast ? 0px : 24px;
+                        drop-shadow-offset-y: Theme.high-contrast ? 0px : 8px;
                         drop-shadow-color: Theme.shadow-deep;
+                        clip: true;
 
-                        VerticalLayout {
+                        if !Theme.high-contrast: Rectangle {
+                            x: 8px; y: 0px; width: max(0px, parent.width - 16px); height: 1px;
+                            background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                        }
+
+                        dl-col := VerticalLayout {
                             padding: 6px;
                             spacing: 2px;
-                            MenuRow { label: Tr.menu-dl-start-all; shortcut: "F5"; clicked => { dl-pop.close(); root.menu-start-all(); } }
-                            MenuRow { label: Tr.menu-dl-pause-all; shortcut: "F6"; clicked => { dl-pop.close(); root.menu-pause-all(); } }
-                            MenuRow { label: Tr.menu-dl-clear-completed; clicked => { dl-pop.close(); root.menu-clear-completed(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-dl-start-all; shortcut: "F5"; clicked => { dl-pop.close(); root.menu-start-all(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-dl-pause-all; shortcut: "F6"; clicked => { dl-pop.close(); root.menu-pause-all(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-dl-clear-completed; clicked => { dl-pop.close(); root.menu-clear-completed(); } }
                             MenuSep {}
-                            MenuRow { label: Tr.menu-dl-auto-extract; checkable: true; checked: root.auto-extract; clicked => { dl-pop.close(); root.menu-toggle-auto-extract(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-dl-auto-extract; checkable: true; checked: root.auto-extract; clicked => { dl-pop.close(); root.menu-toggle-auto-extract(); } }
                             MenuSep {}
                             VerticalLayout {
                                 padding-left: 8px;
@@ -396,15 +438,15 @@ export component TitleBar inherits Rectangle {
                                 }
                                 HorizontalLayout {
                                     spacing: 4px;
-                                    MenuInlinePill { horizontal-stretch: 1; text: Tr.common-unlimited; active: root.speed-limit-kbps == 0; clicked => { dl-pop.close(); root.menu-set-speed-limit(0); } }
-                                    MenuInlinePill { horizontal-stretch: 1; text: "50 MB/s"; active: root.speed-limit-kbps == 51200; clicked => { dl-pop.close(); root.menu-set-speed-limit(51200); } }
-                                    MenuInlinePill { horizontal-stretch: 1; text: "20 MB/s"; active: root.speed-limit-kbps == 20480; clicked => { dl-pop.close(); root.menu-set-speed-limit(20480); } }
+                                    MenuInlinePill { horizontal-stretch: 1; monospace: true; text: Tr.common-unlimited; active: root.speed-limit-kbps == 0; clicked => { dl-pop.close(); root.menu-set-speed-limit(0); } }
+                                    MenuInlinePill { horizontal-stretch: 1; monospace: true; text: "50 MB/s"; active: root.speed-limit-kbps == 51200; clicked => { dl-pop.close(); root.menu-set-speed-limit(51200); } }
+                                    MenuInlinePill { horizontal-stretch: 1; monospace: true; text: "20 MB/s"; active: root.speed-limit-kbps == 20480; clicked => { dl-pop.close(); root.menu-set-speed-limit(20480); } }
                                 }
                                 HorizontalLayout {
                                     spacing: 4px;
-                                    MenuInlinePill { horizontal-stretch: 1; text: "10 MB/s"; active: root.speed-limit-kbps == 10240; clicked => { dl-pop.close(); root.menu-set-speed-limit(10240); } }
-                                    MenuInlinePill { horizontal-stretch: 1; text: "5 MB/s"; active: root.speed-limit-kbps == 5120; clicked => { dl-pop.close(); root.menu-set-speed-limit(5120); } }
-                                    MenuInlinePill { horizontal-stretch: 1; text: "1 MB/s"; active: root.speed-limit-kbps == 1024; clicked => { dl-pop.close(); root.menu-set-speed-limit(1024); } }
+                                    MenuInlinePill { horizontal-stretch: 1; monospace: true; text: "10 MB/s"; active: root.speed-limit-kbps == 10240; clicked => { dl-pop.close(); root.menu-set-speed-limit(10240); } }
+                                    MenuInlinePill { horizontal-stretch: 1; monospace: true; text: "5 MB/s"; active: root.speed-limit-kbps == 5120; clicked => { dl-pop.close(); root.menu-set-speed-limit(5120); } }
+                                    MenuInlinePill { horizontal-stretch: 1; monospace: true; text: "1 MB/s"; active: root.speed-limit-kbps == 1024; clicked => { dl-pop.close(); root.menu-set-speed-limit(1024); } }
                                 }
                             }
                         }
@@ -422,8 +464,8 @@ export component TitleBar inherits Rectangle {
                 grab-pop := PopupWindow {
                     x: 0px;
                     y: 34px;
-                    width: 268px;
-                    height: 186px;
+                    width: 286px;
+                    height: grab-col.preferred-height + 2px;
                     close-policy: PopupClosePolicy.close-on-click-outside;
 
                     Rectangle {
@@ -433,19 +475,28 @@ export component TitleBar inherits Rectangle {
                         border-width: 1px;
                         border-color: Theme.border-strong;
                         backdrop-blur: Theme.blur-overlay;
-                        drop-shadow-blur: 24px;
-                        drop-shadow-offset-y: 8px;
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
+                        drop-shadow-blur: Theme.high-contrast ? 0px : 24px;
+                        drop-shadow-offset-y: Theme.high-contrast ? 0px : 8px;
                         drop-shadow-color: Theme.shadow-deep;
+                        clip: true;
 
-                        VerticalLayout {
+                        if !Theme.high-contrast: Rectangle {
+                            x: 8px; y: 0px; width: max(0px, parent.width - 16px); height: 1px;
+                            background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                        }
+
+                        grab-col := VerticalLayout {
                             padding: 6px;
                             spacing: 2px;
-                            MenuRow { label: Tr.menu-grab-start-selected; clicked => { grab-pop.close(); root.menu-grabber-start-selected(); } }
-                            MenuRow { label: Tr.menu-grab-clear; clicked => { grab-pop.close(); root.menu-grabber-clear(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-grab-start-selected; shortcut: "Ctrl+↵"; clicked => { grab-pop.close(); root.menu-grabber-start-selected(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-grab-clear; clicked => { grab-pop.close(); root.menu-grabber-clear(); } }
                             MenuSep {}
-                            MenuRow { label: Tr.menu-grab-clipboard; shortcut: "Ctrl+M"; checkable: true; checked: root.clipboard-monitor; clicked => { grab-pop.close(); root.menu-toggle-clipboard(); } }
-                            MenuRow { label: Tr.menu-grab-deep-scan; checkable: true; checked: root.deep-page-scan; clicked => { grab-pop.close(); root.menu-toggle-deep-scan(); } }
-                            MenuRow { label: Tr.menu-grab-auto-direct; checkable: true; checked: root.auto-start-direct; clicked => { grab-pop.close(); root.menu-toggle-auto-direct(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-grab-clipboard; shortcut: "Ctrl+M"; checkable: true; checked: root.clipboard-monitor; clicked => { grab-pop.close(); root.menu-toggle-clipboard(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-grab-deep-scan; checkable: true; checked: root.deep-page-scan; clicked => { grab-pop.close(); root.menu-toggle-deep-scan(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-grab-auto-direct; checkable: true; checked: root.auto-start-direct; clicked => { grab-pop.close(); root.menu-toggle-auto-direct(); } }
                         }
                     }
                 }
@@ -462,7 +513,7 @@ export component TitleBar inherits Rectangle {
                     x: 0px;
                     y: 34px;
                     width: 284px;
-                    height: 214px;
+                    height: tools-col.preferred-height + 2px;
                     close-policy: PopupClosePolicy.close-on-click-outside;
 
                     Rectangle {
@@ -472,11 +523,20 @@ export component TitleBar inherits Rectangle {
                         border-width: 1px;
                         border-color: Theme.border-strong;
                         backdrop-blur: Theme.blur-overlay;
-                        drop-shadow-blur: 24px;
-                        drop-shadow-offset-y: 8px;
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
+                        drop-shadow-blur: Theme.high-contrast ? 0px : 24px;
+                        drop-shadow-offset-y: Theme.high-contrast ? 0px : 8px;
                         drop-shadow-color: Theme.shadow-deep;
+                        clip: true;
 
-                        VerticalLayout {
+                        if !Theme.high-contrast: Rectangle {
+                            x: 8px; y: 0px; width: max(0px, parent.width - 16px); height: 1px;
+                            background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                        }
+
+                        tools-col := VerticalLayout {
                             padding: 6px;
                             spacing: 2px;
                             MenuRow { label: Tr.menu-tools-cmd-palette; shortcut: "Ctrl+K"; clicked => { tools-pop.close(); root.menu-open-command-palette(); } }
@@ -501,8 +561,8 @@ export component TitleBar inherits Rectangle {
                 view-pop := PopupWindow {
                     x: 0px;
                     y: 34px;
-                    width: 280px;
-                    height: 204px;
+                    width: 288px;
+                    height: view-col.preferred-height + 2px;
                     close-policy: PopupClosePolicy.close-on-click-outside;
 
                     Rectangle {
@@ -512,15 +572,26 @@ export component TitleBar inherits Rectangle {
                         border-width: 1px;
                         border-color: Theme.border-strong;
                         backdrop-blur: Theme.blur-overlay;
-                        drop-shadow-blur: 24px;
-                        drop-shadow-offset-y: 8px;
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
+                        drop-shadow-blur: Theme.high-contrast ? 0px : 24px;
+                        drop-shadow-offset-y: Theme.high-contrast ? 0px : 8px;
                         drop-shadow-color: Theme.shadow-deep;
+                        clip: true;
 
-                        VerticalLayout {
+                        if !Theme.high-contrast: Rectangle {
+                            x: 8px; y: 0px; width: max(0px, parent.width - 16px); height: 1px;
+                            background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                        }
+
+                        view-col := VerticalLayout {
                             padding: 6px;
                             spacing: 2px;
-                            MenuRow { label: Tr.menu-view-toggle-theme; shortcut: "Ctrl+T"; clicked => { view-pop.close(); root.toggle-theme(); } }
-                            MenuRow { label: Tr.menu-view-speed-graph; checkable: true; checked: root.show-speed-graph; clicked => { view-pop.close(); root.menu-toggle-speed-graph(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-view-toggle-theme; shortcut: "Ctrl+T"; clicked => { view-pop.close(); root.toggle-theme(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-view-focus-mode; shortcut: "F"; checkable: true; checked: root.focus-mode; clicked => { view-pop.close(); root.toggle-focus-mode(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-view-high-contrast; checkable: true; checked: Theme.high-contrast; clicked => { view-pop.close(); root.menu-toggle-high-contrast(); } }
+                            MenuRow { has-check-gutter: true; label: Tr.menu-view-speed-graph; checkable: true; checked: root.show-speed-graph; clicked => { view-pop.close(); root.menu-toggle-speed-graph(); } }
                             MenuSep {}
                             VerticalLayout {
                                 padding-left: 8px;
@@ -531,10 +602,10 @@ export component TitleBar inherits Rectangle {
                                 Text { text: Tr.menu-view-glow; font-size: 10.5px; font-weight: 700; color: Theme.text-muted; }
                                 HorizontalLayout {
                                     spacing: 4px;
-                                    MenuInlinePill { text: Tr.glow-none; active: Theme.glow-intensity == "none"; clicked => { view-pop.close(); root.menu-set-glow("none"); } }
-                                    MenuInlinePill { text: Tr.glow-subtle; active: Theme.glow-intensity == "subtle"; clicked => { view-pop.close(); root.menu-set-glow("subtle"); } }
-                                    MenuInlinePill { text: Tr.glow-vivid; active: Theme.glow-intensity == "vivid"; clicked => { view-pop.close(); root.menu-set-glow("vivid"); } }
-                                    MenuInlinePill { text: Tr.glow-ultra; active: Theme.glow-intensity == "ultra"; clicked => { view-pop.close(); root.menu-set-glow("ultra"); } }
+                                    MenuInlinePill { horizontal-stretch: 1; text: Tr.glow-none; active: Theme.glow-intensity == "none"; clicked => { view-pop.close(); root.menu-set-glow("none"); } }
+                                    MenuInlinePill { horizontal-stretch: 1; text: Tr.glow-subtle; active: Theme.glow-intensity == "subtle"; clicked => { view-pop.close(); root.menu-set-glow("subtle"); } }
+                                    MenuInlinePill { horizontal-stretch: 1; text: Tr.glow-vivid; active: Theme.glow-intensity == "vivid"; clicked => { view-pop.close(); root.menu-set-glow("vivid"); } }
+                                    MenuInlinePill { horizontal-stretch: 1; text: Tr.glow-ultra; active: Theme.glow-intensity == "ultra"; clicked => { view-pop.close(); root.menu-set-glow("ultra"); } }
                                 }
                             }
                             VerticalLayout {
@@ -546,8 +617,8 @@ export component TitleBar inherits Rectangle {
                                 Text { text: Tr.menu-view-density; font-size: 10.5px; font-weight: 700; color: Theme.text-muted; }
                                 HorizontalLayout {
                                     spacing: 4px;
-                                    MenuInlinePill { text: Tr.density-comfortable; active: !Theme.compact-density; clicked => { view-pop.close(); root.menu-set-density("comfortable"); } }
-                                    MenuInlinePill { text: Tr.density-compact; active: Theme.compact-density; clicked => { view-pop.close(); root.menu-set-density("compact"); } }
+                                    MenuInlinePill { horizontal-stretch: 1; text: Tr.density-comfortable; active: !Theme.compact-density; clicked => { view-pop.close(); root.menu-set-density("comfortable"); } }
+                                    MenuInlinePill { horizontal-stretch: 1; text: Tr.density-compact; active: Theme.compact-density; clicked => { view-pop.close(); root.menu-set-density("compact"); } }
                                 }
                             }
                         }
@@ -566,7 +637,7 @@ export component TitleBar inherits Rectangle {
                     x: 0px;
                     y: 34px;
                     width: 244px;
-                    height: 146px;
+                    height: help-col.preferred-height + 2px;
                     close-policy: PopupClosePolicy.close-on-click-outside;
 
                     Rectangle {
@@ -576,11 +647,20 @@ export component TitleBar inherits Rectangle {
                         border-width: 1px;
                         border-color: Theme.border-strong;
                         backdrop-blur: Theme.blur-overlay;
-                        drop-shadow-blur: 24px;
-                        drop-shadow-offset-y: 8px;
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
+                        drop-shadow-blur: Theme.high-contrast ? 0px : 24px;
+                        drop-shadow-offset-y: Theme.high-contrast ? 0px : 8px;
                         drop-shadow-color: Theme.shadow-deep;
+                        clip: true;
 
-                        VerticalLayout {
+                        if !Theme.high-contrast: Rectangle {
+                            x: 8px; y: 0px; width: max(0px, parent.width - 16px); height: 1px;
+                            background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                        }
+
+                        help-col := VerticalLayout {
                             padding: 6px;
                             spacing: 2px;
                             MenuRow { label: Tr.menu-help-shortcuts; shortcut: "?"; clicked => { help-pop.close(); root.menu-open-shortcuts-modal(); } }
@@ -625,8 +705,8 @@ export component TitleBar inherits Rectangle {
             }
         }
 
-        // ── Capture Assistant Live Pill ───────────────────────────────────
-        if capture-pill.active: VerticalLayout {
+        // ── Capture Assistant Live Pill (hidden on Downloads where inline Mission Card lives) ──
+        if capture-pill.active && !root.hide-capture-pill: VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
 
@@ -667,7 +747,7 @@ export component TitleBar inherits Rectangle {
                         font-weight: 600;
                         color: Theme.text-primary;
                         vertical-alignment: center;
-                        max-width: root.compact-layout ? 130px : 210px;
+                        max-width: root.compact-layout ? 110px : (root.width < 1160px ? 145px : 210px);
                         overflow: elide;
                     }
 
@@ -772,6 +852,76 @@ export component TitleBar inherits Rectangle {
             }
         }
 
+        // ── Live Route Shield Pill (Direct / Proxy / Tor / Mullvad) ───────
+        if !root.compact-layout && !(capture-pill.active && !root.hide-capture-pill && root.width < 1160px) && root.route-shield-label != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+
+            Rectangle {
+                property <string> route-tip: Tr.titlebar-route-tooltip-prefix + root.route-shield-label + Tr.titlebar-route-tooltip-suffix;
+                horizontal-stretch: 0;
+                height: 28px;
+                border-radius: Theme.radius-pill;
+                transform-scale: route-ta.pressed ? 0.95 : 1.0;
+                background: route-ta.has-hover
+                    ? Theme.pill-hover
+                    : (Theme.dark-mode
+                        ? (root.route-shield-tone == "neutral" ? Theme.floating-pill-bg : Theme.chip-bg(root.route-shield-tone))
+                        : Theme.floating-pill-bg);
+                border-width: 1px;
+                border-color: root.route-shield-tone == "neutral"
+                    ? Theme.border-card
+                    : Theme.chip-border(root.route-shield-tone);
+                drop-shadow-blur: (Theme.dark-mode || Theme.high-contrast) ? 0px : 10px;
+                drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 2px;
+                drop-shadow-color: rgba(20, 22, 34, 0.08);
+
+                animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 10px;
+                    spacing: 5px;
+                    alignment: center;
+
+                    VerticalLayout {
+                        alignment: center;
+                        VectorIcon {
+                            width: 12px;
+                            height: 12px;
+                            icon-stroke: 2.0px;
+                            icon-color: root.route-shield-tone == "neutral"
+                                ? Theme.text-muted
+                                : Theme.chip-fg(root.route-shield-tone);
+                            commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
+                        }
+                    }
+
+                    Text {
+                        text: root.route-shield-label;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: root.route-shield-tone == "neutral"
+                            ? Theme.text-secondary
+                            : Theme.chip-fg(root.route-shield-tone);
+                        vertical-alignment: center;
+                    }
+                }
+
+                route-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    changed has-hover => {
+                        if (self.has-hover) {
+                            TooltipState.show(route-tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                        } else {
+                            TooltipState.hide-if(route-tip);
+                        }
+                    }
+                    clicked => { TooltipState.hide(); root.open-route-settings(); }
+                }
+            }
+        }
+
         // ── Live Speed Pill ───────────────────────────────────────────────
         VerticalLayout {
             alignment: center;
@@ -781,28 +931,61 @@ export component TitleBar inherits Rectangle {
                 horizontal-stretch: 0;
                 height: 28px;
                 border-radius: Theme.radius-pill;
-                background: spd-ta.has-hover ? Theme.pill-hover : Theme.pill-bg;
+                background: spd-ta.has-hover
+                    ? Theme.pill-hover
+                    : (Theme.dark-mode
+                        ? (has-active-downloads ? Theme.live-pill-grad : Theme.floating-pill-bg)
+                        : Theme.floating-pill-bg);
                 border-width: 1px;
-                border-color: has-active-downloads
-                    ? Theme.accent-cyan.with-alpha(0.45)
-                    : Theme.border-card;
+                border-color: Theme.dark-mode
+                    ? (has-active-downloads ? Theme.accent-cyan.with-alpha(0.45) : Theme.border-card)
+                    : (has-active-downloads ? Theme.accent-cyan.with-alpha(0.28) : Theme.border-card);
+                // Dark: soft cyan glow while live · Light: crisp porcelain elevation (zero in AAA)
+                drop-shadow-blur: Theme.high-contrast ? 0px
+                    : (Theme.dark-mode
+                        ? (has-active-downloads ? (10px * Theme.halo-strength) : 0px)
+                        : 10px);
+                drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 2px;
+                drop-shadow-color: Theme.dark-mode ? Theme.glow-cyan : rgba(16, 24, 40, 0.08);
+                transform-scale: spd-ta.pressed ? 0.96 : 1.0;
+                animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
                 HorizontalLayout {
-                    padding-left: 10px;
+                    padding-left: 8px;
                     padding-right: 11px;
-                    spacing: 6px;
+                    spacing: 5px;
                     alignment: center;
 
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
+                        // Live "sonar" ping radiating from the activity dot while transferring
                         Rectangle {
-                            width: 7px;
-                            height: 7px;
-                            border-radius: 4px;
-                            background: has-active-downloads ? Theme.accent-cyan : Theme.text-muted;
-                            drop-shadow-blur: has-active-downloads ? (8px * Theme.glow-strength) : 0px;
-                            drop-shadow-color: Theme.accent-cyan;
+                            width: 15px;
+                            height: 15px;
+
+                            if has-active-downloads && Theme.motion-enabled: Rectangle {
+                                property <float> ping: mod(animation-tick() / 1700ms, 1.0);
+                                width: 7px + 8px * self.ping;
+                                height: self.width;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: self.width / 2;
+                                background: transparent;
+                                border-width: 1.5px;
+                                border-color: Theme.accent-cyan.with-alpha(0.75 * (1.0 - self.ping));
+                            }
+
+                            Rectangle {
+                                x: 4px;
+                                y: 4px;
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 4px;
+                                background: has-active-downloads ? Theme.accent-cyan : Theme.text-muted;
+                                drop-shadow-blur: has-active-downloads ? (8px * Theme.halo-strength) : 0px;
+                                drop-shadow-color: Theme.accent-cyan;
+                            }
                         }
                     }
 
@@ -816,7 +999,7 @@ export component TitleBar inherits Rectangle {
                     }
 
                     if !root.compact-layout: Text {
-                        text: "•";
+                        text: "·";
                         font-size: 11px;
                         color: Theme.text-muted;
                         vertical-alignment: center;
@@ -855,9 +1038,16 @@ export component TitleBar inherits Rectangle {
                 width: 28px;
                 height: 28px;
                 border-radius: 14px;
-                background: theme-ta.pressed ? Theme.pill-hover.darker(0.10) : (theme-ta.has-hover ? Theme.pill-hover : Theme.pill-bg);
+                transform-scale: theme-ta.pressed ? 0.91 : (theme-ta.has-hover ? 1.04 : 1.0);
+                background: theme-ta.pressed
+                    ? Theme.pill-hover.darker(0.10)
+                    : (theme-ta.has-hover ? Theme.pill-hover : Theme.floating-pill-bg);
                 border-width: 1px;
                 border-color: theme-ta.has-hover ? Theme.border-strong : Theme.border-card;
+                drop-shadow-blur: (Theme.dark-mode || Theme.high-contrast) ? 0px : 10px;
+                drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 2px;
+                drop-shadow-color: rgba(16, 24, 40, 0.08);
+                animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                 accessible-role: button;
                 accessible-label: Tr.top-theme-toggle-title;
                 accessible-action-default => { root.toggle-theme(); }
@@ -865,6 +1055,7 @@ export component TitleBar inherits Rectangle {
                 VectorIcon {
                     width: 14px;
                     height: 14px;
+                    icon-stroke: 2.0px;
                     icon-color: Theme.dark-mode ? Theme.text-secondary : Theme.accent-amber;
                     commands: Theme.dark-mode
                         ? "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
@@ -894,9 +1085,12 @@ export component TitleBar inherits Rectangle {
                 horizontal-stretch: 0;
                 height: 28px;
                 border-radius: Theme.radius-pill;
-                background: Theme.pill-bg;
+                background: Theme.floating-pill-bg;
                 border-width: 1px;
                 border-color: Theme.border-card;
+                drop-shadow-blur: (Theme.dark-mode || Theme.high-contrast) ? 0px : 10px;
+                drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 2px;
+                drop-shadow-color: rgba(16, 24, 40, 0.08);
 
                 HorizontalLayout {
                     padding-left: 2px;
@@ -912,7 +1106,9 @@ export component TitleBar inherits Rectangle {
                             width: 30px;
                             height: 24px;
                             border-radius: 12px;
+                            transform-scale: min-ta.pressed ? 0.90 : 1.0;
                             background: min-ta.pressed ? Theme.pill-hover.darker(0.10) : (min-ta.has-hover ? Theme.pill-hover : transparent);
+                            animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                             accessible-role: button;
                             accessible-label: Tr.win-minimize;
                             accessible-action-default => { root.minimize-window(); }
@@ -944,7 +1140,9 @@ export component TitleBar inherits Rectangle {
                             width: 30px;
                             height: 24px;
                             border-radius: 12px;
+                            transform-scale: max-ta.pressed ? 0.90 : 1.0;
                             background: max-ta.pressed ? Theme.pill-hover.darker(0.10) : (max-ta.has-hover ? Theme.pill-hover : transparent);
+                            animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                             accessible-role: button;
                             accessible-label: Theme.is-maximized ? Tr.win-restore : Tr.win-maximize;
                             accessible-action-default => { root.toggle-maximize(); }
@@ -970,7 +1168,7 @@ export component TitleBar inherits Rectangle {
                         }
                     }
 
-                    // Close
+                    // Close (crisp solid rose hover pill with white ×)
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
@@ -978,14 +1176,17 @@ export component TitleBar inherits Rectangle {
                             width: 30px;
                             height: 24px;
                             border-radius: 12px;
-                            background: cls-ta.pressed ? Theme.accent-rose.with-alpha(0.38) : (cls-ta.has-hover ? Theme.accent-rose.with-alpha(0.28) : transparent);
+                            transform-scale: cls-ta.pressed ? 0.90 : 1.0;
+                            background: cls-ta.pressed ? #be123c : (cls-ta.has-hover ? Theme.accent-rose : transparent);
+                            animate background { duration: 100ms; easing: ease-out; }
+                            animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                             accessible-role: button;
                             accessible-label: Tr.win-close;
                             accessible-action-default => { root.close-window(); }
                             VectorIcon {
                                 width: 11px;
                                 height: 11px;
-                                icon-color: cls-ta.has-hover ? Theme.accent-rose : Theme.text-secondary;
+                                icon-color: (cls-ta.has-hover || cls-ta.pressed) ? #ffffff : Theme.text-secondary;
                                 commands: "M18 6L6 18 M6 6l12 12";
                             }
                             cls-ta := TouchArea {

@@ -12,7 +12,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::safe_rmtree;
-use aether_core::platform::{app_data_dir, configure_background_command, find_binary};
+use aether_core::platform::{
+    app_data_dir, attach_child_to_kill_on_close_job, configure_background_command, find_binary,
+};
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
 use http::header::CONTENT_TYPE;
@@ -24,9 +26,9 @@ use crate::bencode::{parse_torrent_bytes, validate_magnet_uri, DEFAULT_PUBLIC_TR
 use crate::torrent_native::{NativeTorrentConfig, TorrentLiveStats};
 
 use super::{
-    build_loopback_http_client, child_is_alive, create_private_dir_all, make_temp_daemon_dir,
-    pick_free_loopback_port, prepare_rpc_magnet_url, prepare_rpc_torrent_bytes,
-    prune_empty_parent_dirs_within, random_secret_hex, remove_dir_async,
+    build_loopback_http_client, child_is_alive, create_private_dir_all, is_rpc_not_found_error,
+    make_temp_daemon_dir, pick_free_loopback_port, prepare_rpc_magnet_url,
+    prepare_rpc_torrent_bytes, prune_empty_parent_dirs_within, random_secret_hex, remove_dir_async,
     safe_delete_path_within_dir, stop_child, stop_child_async, write_private_file,
 };
 
@@ -57,6 +59,19 @@ pub fn build_aria2_add_options(
     is_priv: bool,
     is_magnet: bool,
 ) -> serde_json::Map<String, Value> {
+    build_aria2_add_options_with_files(save_dir, cfg, is_priv, is_magnet, None)
+        .expect("unfiltered aria2 add options cannot fail")
+}
+
+/// Build per-download RPC options for `aria2.addUri` / `aria2.addTorrent`, translating
+/// 0-based `only_files` indices into aria2c's 1-based `select-file` option.
+pub fn build_aria2_add_options_with_files(
+    save_dir: &Path,
+    cfg: &NativeTorrentConfig,
+    is_priv: bool,
+    is_magnet: bool,
+    only_files: Option<&[usize]>,
+) -> Result<serde_json::Map<String, Value>, String> {
     let mut opts = serde_json::Map::new();
     opts.insert("dir".into(), json!(save_dir.to_string_lossy()));
     if !is_magnet {
@@ -77,7 +92,20 @@ pub fn build_aria2_add_options(
     if cfg.sequential {
         opts.insert("bt-prioritize-piece".into(), json!("head=5M,tail=2M"));
     }
-    opts
+    if let Some(files) = only_files {
+        let mut sorted: Vec<usize> = files.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.is_empty() {
+            return Err("aria2c selective file list cannot be empty".into());
+        }
+        let one_based: Vec<String> = sorted
+            .into_iter()
+            .map(|i| i.saturating_add(1).to_string())
+            .collect();
+        opts.insert("select-file".into(), json!(one_based.join(",")));
+    }
+    Ok(opts)
 }
 
 /// Build `aria2c` CLI arguments for either a public or strictly isolated private daemon.
@@ -350,8 +378,11 @@ impl Aria2Rpc {
                 configure_background_command(&mut cmd);
                 cmd.args(args);
                 cmd.stdout(Stdio::null()).stderr(Stdio::null());
-                cmd.spawn()
-                    .map_err(|e| format!("Failed to spawn aria2c: {e}"))
+                let child = cmd
+                    .spawn()
+                    .map_err(|e| format!("Failed to spawn aria2c: {e}"))?;
+                let _ = attach_child_to_kill_on_close_job(child.id());
+                Ok(child)
             })();
 
             match setup_res {
@@ -405,11 +436,23 @@ impl Aria2Rpc {
         save_dir: &Path,
         cfg: &NativeTorrentConfig,
     ) -> Result<String, String> {
+        self.add_magnet_with_files(magnet_url, save_dir, cfg, None)
+            .await
+    }
+
+    pub async fn add_magnet_with_files(
+        &self,
+        magnet_url: &str,
+        save_dir: &Path,
+        cfg: &NativeTorrentConfig,
+        only_files: Option<&[usize]>,
+    ) -> Result<String, String> {
         let _meta = validate_magnet_uri(magnet_url).map_err(|e| e.to_string())?;
         let clean_url = magnet_url.trim_matches(' ');
         let (target_url, is_priv) = prepare_rpc_magnet_url(clean_url, cfg);
+        let opts =
+            build_aria2_add_options_with_files(save_dir, cfg, is_priv, true, only_files)?;
         self.ensure_running_for(cfg, is_priv).await?;
-        let opts = build_aria2_add_options(save_dir, cfg, is_priv, true);
 
         let st = self.slot_for(is_priv).lock().await;
         let res = Self::call_locked(
@@ -432,10 +475,22 @@ impl Aria2Rpc {
         save_dir: &Path,
         cfg: &NativeTorrentConfig,
     ) -> Result<String, String> {
+        self.add_torrent_bytes_with_files(raw, save_dir, cfg, None)
+            .await
+    }
+
+    pub async fn add_torrent_bytes_with_files(
+        &self,
+        raw: &[u8],
+        save_dir: &Path,
+        cfg: &NativeTorrentConfig,
+        only_files: Option<&[usize]>,
+    ) -> Result<String, String> {
         let _parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
         let (payload, is_priv) = prepare_rpc_torrent_bytes(raw, cfg);
+        let opts =
+            build_aria2_add_options_with_files(save_dir, cfg, is_priv, false, only_files)?;
         self.ensure_running_for(cfg, is_priv).await?;
-        let opts = build_aria2_add_options(save_dir, cfg, is_priv, false);
 
         let st = self.slot_for(is_priv).lock().await;
         let res = Self::call_locked(
@@ -602,7 +657,7 @@ impl Aria2Rpc {
         let is_priv = self.is_gid_private(gid, &cached_gid);
         let st = self.slot_for(is_priv).lock().await;
         let (active_gid, _) = self.resolve_live_followed_by_chain(&st, gid, is_priv).await;
-        let _ = Self::call_locked(&st, "aria2.forcePause", vec![json!(active_gid)]).await;
+        Self::call_locked(&st, "aria2.forcePause", vec![json!(active_gid)]).await?;
         Ok(())
     }
 
@@ -611,7 +666,7 @@ impl Aria2Rpc {
         let is_priv = self.is_gid_private(gid, &cached_gid);
         let st = self.slot_for(is_priv).lock().await;
         let (active_gid, _) = self.resolve_live_followed_by_chain(&st, gid, is_priv).await;
-        let _ = Self::call_locked(&st, "aria2.unpause", vec![json!(active_gid)]).await;
+        Self::call_locked(&st, "aria2.unpause", vec![json!(active_gid)]).await?;
         Ok(())
     }
 
@@ -657,14 +712,30 @@ impl Aria2Rpc {
             }
 
             // Force-remove terminal active GID first, then any intermediate/root GIDs in the chain.
+            // Ignore only "not found / already removed" errors; propagate real RPC/transport failures.
+            let mut first_real_err: Option<String> = None;
             for target_gid in chain.iter().rev() {
-                let _ = Self::call_locked(&st, "aria2.forceRemove", vec![json!(target_gid)]).await;
-                let _ = Self::call_locked(
+                if let Err(e) =
+                    Self::call_locked(&st, "aria2.forceRemove", vec![json!(target_gid)]).await
+                    && !is_rpc_not_found_error(&e)
+                    && first_real_err.is_none()
+                {
+                    first_real_err = Some(e);
+                }
+                if let Err(e) = Self::call_locked(
                     &st,
                     "aria2.removeDownloadResult",
                     vec![json!(target_gid)],
                 )
-                .await;
+                .await
+                    && !is_rpc_not_found_error(&e)
+                    && first_real_err.is_none()
+                {
+                    first_real_err = Some(e);
+                }
+            }
+            if let Some(err) = first_real_err {
+                return Err(err);
             }
             (base_dir, file_paths, chain)
         };

@@ -12,7 +12,7 @@ mod overlays;
 mod settings;
 mod window;
 
-pub use window::restore_window_geometry;
+pub use window::{cleanup_tray, restore_window_geometry};
 
 #[cfg(test)]
 mod tests;
@@ -42,13 +42,17 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 use tracing::{debug, warn};
 
 use crate::clipboard::ClipboardHandle;
+use crate::gpu_renderer::{borrowed_gl_image, GpuSharedState};
 use crate::i18n_sync::{apply_translations, apply_tray_translations};
 use crate::models_bridge::{
     build_command_palette_items, build_context_menu_for_stage, build_shortcuts_rows,
     capture_activity_to_pill, compute_settings_search_matches, format_bytes, format_limit_kbps,
     format_speed, proxy_ui_to_row, quota_snapshot_to_rows, settings_to_slint,
 };
-use crate::sparkline::render_sparkline;
+use crate::motion::{category_rgb, CoreSatellite, MotionEngine, UniverseStar};
+use crate::software_canvas::{render_core_software, render_starmap_software};
+use crate::sparkline::render_sparkline_styled;
+use crate::taskbar::{update_dock_progress, TaskbarState};
 use crate::{
     AppTray, AppWindow, ChunkBarData, DownloadRow, GrabbedRow, QuotaRow, Theme, ToastRow, Tr,
 };
@@ -73,6 +77,10 @@ thread_local! {
     /// in place on `DownloadsUpdated` so progress animations, hover/click states, and error
     /// text selection are preserved across 500ms telemetry ticks.
     pub(super) static DOWNLOADS_MODEL: RefCell<Option<Rc<VecModel<DownloadRow>>>> = const { RefCell::new(None) };
+
+    /// Pre-filtered top-4 active/seeding downloads bound to `AppWindow.focus-active-downloads`
+    /// so Focus Mode's satellite legend stays centered with zero invisible `0×0` flex gaps.
+    pub(super) static FOCUS_DOWNLOADS_MODEL: RefCell<Option<Rc<VecModel<DownloadRow>>>> = const { RefCell::new(None) };
 
     /// Persistent `VecModel<DownloadRow>` bound once to `AppWindow.history-items` and mutated
     /// in place so completed history cards preserve stable widget identity across updates.
@@ -125,14 +133,24 @@ pub(super) struct SparklineKey {
     pub(super) samples_bits: Vec<u64>,
     pub(super) dark_mode: bool,
     pub(super) glow_bits: u32,
+    pub(super) accent_index: u32,
+    pub(super) high_contrast: bool,
 }
 
 impl SparklineKey {
-    pub(super) fn from_inputs(samples: &[f64], dark_mode: bool, glow_strength: f32) -> Self {
+    pub(super) fn from_inputs(
+        samples: &[f64],
+        dark_mode: bool,
+        glow_strength: f32,
+        accent_index: u32,
+        high_contrast: bool,
+    ) -> Self {
         Self {
             samples_bits: samples.iter().map(|v| v.to_bits()).collect(),
             dark_mode,
             glow_bits: glow_strength.to_bits(),
+            accent_index,
+            high_contrast,
         }
     }
 }
@@ -185,8 +203,6 @@ pub(super) struct UiState {
     pub(super) last_sparkline_key: Option<SparklineKey>,
     pub(super) last_tray_tooltip: String,
     pub(super) last_history_completed_count: Option<usize>,
-    pub(super) history_dirty: bool,
-    pub(super) quotas_dirty: bool,
     pub(super) latest_app_update_tag: Option<String>,
     pub(super) pending_geometry: Option<PendingWindowGeometry>,
     pub(super) has_tray: bool,
@@ -240,8 +256,6 @@ impl UiState {
             last_sparkline_key: None,
             last_tray_tooltip: String::new(),
             last_history_completed_count: None,
-            history_dirty: true,
-            quotas_dirty: true,
             latest_app_update_tag: None,
             pending_geometry: None,
             has_tray: false,
@@ -338,6 +352,26 @@ impl UiState {
     }
 }
 
+/// Extract a compact, safe display hostname (e.g. `fileq.net`, `mega.nz`, or `Magnet`) from a URL.
+pub(super) fn extract_display_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.to_ascii_lowercase().starts_with("magnet:") {
+        return Some("Magnet Link".to_string());
+    }
+    let after_scheme = trimmed.split_once("://")?.1;
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = host_port
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| host_port.split(':').next().unwrap_or(""));
+    let clean = host.trim_start_matches("www.").trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 42 || !clean.contains('.') {
+        return None;
+    }
+    Some(clean)
+}
+
 /// Central desktop UI controller shared between Slint callbacks and Tokio tasks.
 pub struct UiController {
     pub engine: Arc<AetherEngine>,
@@ -354,6 +388,13 @@ pub struct UiController {
     pub(super) geometry_save_gen: Arc<AtomicU64>,
     pub(super) db_tx: mpsc::UnboundedSender<DbJob>,
     pub(super) thumb_sem: Arc<Semaphore>,
+    pub(super) gpu_shared: Arc<Mutex<GpuSharedState>>,
+    pub(crate) motion: Arc<Mutex<MotionEngine>>,
+    pub(super) session_record_bps: Mutex<f64>,
+    pub(super) record_flare_until: Mutex<Option<Instant>>,
+    pub(super) last_completed_count: Mutex<Option<usize>>,
+    pub(super) hovered_star_id: Mutex<String>,
+    pub(super) star_ids: Mutex<Vec<String>>,
 }
 
 /// Build an `rfd::AsyncFileDialog` parented to the live `AppWindow` (when available) so
@@ -385,6 +426,7 @@ impl UiController {
         clipboard: ClipboardHandle,
         window: &AppWindow,
         tray: Option<AppTray>,
+        gpu_shared: Arc<Mutex<GpuSharedState>>,
     ) -> Arc<Self> {
         let settings = engine.get_settings();
         let snap = engine.snapshot();
@@ -406,6 +448,12 @@ impl UiController {
         window.set_downloads(ModelRc::from(downloads_model.clone()));
         DOWNLOADS_MODEL.with(|cell| {
             *cell.borrow_mut() = Some(downloads_model);
+        });
+
+        let focus_downloads_model = Rc::new(VecModel::<DownloadRow>::default());
+        window.set_focus_active_downloads(ModelRc::from(focus_downloads_model.clone()));
+        FOCUS_DOWNLOADS_MODEL.with(|cell| {
+            *cell.borrow_mut() = Some(focus_downloads_model);
         });
 
         let history_model = Rc::new(VecModel::<DownloadRow>::default());
@@ -445,6 +493,13 @@ impl UiController {
             geometry_save_gen: Arc::new(AtomicU64::new(0)),
             db_tx,
             thumb_sem: Arc::new(Semaphore::new(grabber::THUMB_MAX_CONCURRENT)),
+            gpu_shared,
+            motion: Arc::new(Mutex::new(MotionEngine::new())),
+            session_record_bps: Mutex::new(0.0),
+            record_flare_until: Mutex::new(None),
+            last_completed_count: Mutex::new(None),
+            hovered_star_id: Mutex::new(String::new()),
+            star_ids: Mutex::new(Vec::new()),
         });
 
         // Apply initial i18n, Theme, Settings, and projections before wiring callbacks
@@ -470,6 +525,57 @@ impl UiController {
         ctrl.wire_settings(window);
         ctrl.wire_overlays_and_modals(window);
 
+        // Wire v3 Focus Mode & cursor parallax callbacks
+        {
+            let m = Arc::clone(&ctrl.motion);
+            let w_weak = window.as_weak();
+            window.on_toggle_focus_mode(move || {
+                if let Some(w) = w_weak.upgrade() {
+                    let fm = w.get_focus_mode();
+                    w.global::<Theme>().set_focus_mode(fm);
+                    m.lock().set_focus_mode(fm);
+                    w.window().request_redraw();
+                }
+            });
+        }
+        {
+            let m = Arc::clone(&ctrl.motion);
+            window.on_cursor_moved(move |nx, ny| {
+                m.lock().set_cursor(nx, ny);
+            });
+        }
+        {
+            let c = Arc::clone(&ctrl);
+            let w_weak = window.as_weak();
+            window.on_hover_history_star(move |id| {
+                let id_str = id.to_string();
+                let changed = {
+                    let mut h = c.hovered_star_id.lock();
+                    if *h != id_str {
+                        *h = id_str.clone();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    let ids = c.star_ids.lock().clone();
+                    {
+                        let mut m = c.motion.lock();
+                        for (idx, st) in m.scene.stars.iter_mut().enumerate() {
+                            if let Some(sid) = ids.get(idx) {
+                                st.highlighted = !id_str.is_empty() && sid == &id_str;
+                            }
+                        }
+                        m.wake();
+                    }
+                    if let Some(w) = w_weak.upgrade() {
+                        w.window().request_redraw();
+                    }
+                }
+            });
+        }
+
         // Wire optional AppTray and keep it alive on the UI thread
         if let Some(t) = tray {
             ctrl.wire_tray(&t);
@@ -487,6 +593,270 @@ impl UiController {
         ctrl.spawn_engine_event_pump();
 
         ctrl
+    }
+
+    /// Start the 60Hz active / 0Hz idle kinetic animation timer driving `MotionEngine` and
+    /// binding zero-copy GPU FBO textures (or `tiny-skia` software fallbacks) to `AppWindow`.
+    pub fn start_motion_timer(self: &Arc<Self>, window: &AppWindow) -> slint::Timer {
+        let timer = slint::Timer::default();
+        let weak = window.as_weak();
+        let ctrl = Arc::clone(self);
+        let last_tick = Rc::new(RefCell::new(Instant::now()));
+        let bound_core_tex: Rc<RefCell<Option<(u32, u32, u32)>>> = Rc::new(RefCell::new(None));
+        let bound_wave_tex: Rc<RefCell<Option<(u32, u32, u32)>>> = Rc::new(RefCell::new(None));
+        let bound_starmap_tex: Rc<RefCell<Option<(u32, u32, u32)>>> = Rc::new(RefCell::new(None));
+        let bound_gl_epoch = Rc::new(RefCell::new(0u64));
+        let sw_counter = Rc::new(RefCell::new(0u32));
+        let last_visual_key = Rc::new(RefCell::new((true, false, 0u32, 2u32, false)));
+        let last_failure_count = Rc::new(RefCell::new(0i32));
+
+        // Seed initial software Core & StarMap immediately so frame 0 is never blank
+        {
+            let scene_init = ctrl.motion.lock().scene.clone();
+            window.set_core_image(render_core_software(&scene_init, 256));
+            window.set_starmap_image(render_starmap_software(&scene_init, 1280, 256));
+        }
+
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(16),
+            move || {
+                let now = Instant::now();
+                // Pause 60Hz animation ticks while hidden in tray or minimized, keeping `last_tick`
+                // fresh so `dt` never spikes when the window is restored.
+                if !ctrl.window_visible.load(Ordering::Acquire)
+                    || ctrl.window_minimized.load(Ordering::Acquire)
+                {
+                    *last_tick.borrow_mut() = now;
+                    return;
+                }
+                let Some(w) = weak.upgrade() else {
+                    return;
+                };
+                let dt = {
+                    let mut lt = last_tick.borrow_mut();
+                    let d = now.saturating_duration_since(*lt).as_secs_f32();
+                    *lt = now;
+                    d
+                };
+
+                let theme = w.global::<Theme>();
+                let dark = theme.get_dark_mode();
+                let hc = theme.get_high_contrast();
+                let accent_idx = accent_index_from_str(theme.get_accent_variant().as_str());
+                let (tier, glow_scale) = match theme.get_glow_intensity().as_str() {
+                    "none" => (0u32, 0.0f32),
+                    "subtle" => (1u32, 0.45f32),
+                    "vivid" => (2u32, 1.0f32),
+                    _ => (3u32, 1.35f32),
+                };
+                let view_is_history = w.get_active_view() == "history";
+                let starmap_open = view_is_history && w.get_starmap_visible();
+                // Live exact logical aspect ratio & 1:1 physical pixel dimensions of the Universe Star Map sky box
+                let starmap_aspect = w.get_starmap_aspect().clamp(1.5, 10.0);
+                let scale = w.window().scale_factor().max(0.5);
+                let sm_phys_w = (w.get_starmap_logical_w() * scale).round().clamp(320.0, 3840.0) as u32;
+                let sm_phys_h = (w.get_starmap_logical_h() * scale).round().clamp(120.0, 1024.0) as u32;
+                let vis_key = (dark, hc, accent_idx, tier, starmap_open);
+                let vis_changed = {
+                    let mut prev = last_visual_key.borrow_mut();
+                    if *prev != vis_key {
+                        *prev = vis_key;
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                // Gracefully expire Champagne Gold banner after 8s so Gold stays scarce & memorable
+                let expire_record = {
+                    let mut until = ctrl.record_flare_until.lock();
+                    if until.is_some_and(|t| now >= t) {
+                        *until = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if expire_record && w.get_speed_record_active() {
+                    w.set_speed_record_active(false);
+                }
+
+                let (scene_snap, frozen) = {
+                    let orb_center = [w.get_orb_center_x(), w.get_orb_center_y()];
+                    let err_toast_cnt = ctrl
+                        .state
+                        .lock()
+                        .toasts
+                        .iter()
+                        .filter(|t| t.kind == "error")
+                        .count() as i32;
+                    let failure_total = w
+                        .get_failed_count()
+                        .saturating_add(w.get_grabber_error_count())
+                        .saturating_add(err_toast_cnt);
+                    let failure_increased = {
+                        let mut prev_fail = last_failure_count.borrow_mut();
+                        let inc = failure_total > *prev_fail;
+                        *prev_fail = failure_total;
+                        inc
+                    };
+                    let has_failure = failure_total > 0;
+                    let mut m = ctrl.motion.lock();
+                    if hc {
+                        m.snap_dark_mode(dark);
+                        m.snap_error_alert(has_failure);
+                    } else {
+                        m.set_dark_mode(dark);
+                        m.set_error_alert(has_failure);
+                        if failure_increased && has_failure {
+                            m.pulse_error_agitation();
+                        }
+                    }
+                    m.set_orb_center(orb_center);
+                    m.scene.high_contrast = hc;
+                    m.scene.accent_index = accent_idx;
+                    m.scene.effects_tier = if hc { 0 } else { tier };
+                    m.scene.glow_scale = if hc { 0.0 } else { glow_scale };
+                    m.set_starmap_view(starmap_open, starmap_aspect);
+                    if vis_changed {
+                        m.wake();
+                    }
+                    m.tick(dt);
+                    (m.scene.clone(), m.is_idle_frozen())
+                };
+
+                let next_err_ui = if hc { 0.0 } else { scene_snap.error_blend };
+                let cur_err_ui = theme.get_error_blend();
+                if (cur_err_ui - next_err_ui).abs() >= 0.003
+                    || (next_err_ui == 0.0 && cur_err_ui != 0.0)
+                    || (next_err_ui == 1.0 && cur_err_ui != 1.0)
+                {
+                    theme.set_error_blend(next_err_ui);
+                }
+
+                let (gpu_active, gl_epoch, core_tex, wave_tex, star_tex) = {
+                    let mut g = ctrl.gpu_shared.lock();
+                    g.scene = scene_snap.clone();
+                    g.render_starmap = starmap_open;
+                    g.starmap_desired_size = (sm_phys_w, sm_phys_h);
+                    (
+                        g.active_gpu,
+                        g.gl_epoch,
+                        g.core_tex,
+                        g.waveform_tex,
+                        g.starmap_tex,
+                    )
+                };
+
+                let want_gpu_atmo = gpu_active && scene_snap.effects_tier >= 1 && !hc;
+                if theme.get_gpu_atmosphere_active() != want_gpu_atmo {
+                    theme.set_gpu_atmosphere_active(want_gpu_atmo);
+                }
+
+                let gl_epoch_changed = {
+                    let mut prev = bound_gl_epoch.borrow_mut();
+                    if gl_epoch != *prev {
+                        *prev = gl_epoch;
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                if gpu_active {
+                    if gl_epoch_changed {
+                        *bound_core_tex.borrow_mut() = None;
+                        *bound_wave_tex.borrow_mut() = None;
+                        *bound_starmap_tex.borrow_mut() = None;
+                    }
+                    let mut rebound = false;
+                    if core_tex.is_some()
+                        && *bound_core_tex.borrow() != core_tex
+                        && let Some(ci) = core_tex.and_then(borrowed_gl_image)
+                    {
+                        w.set_core_image(ci);
+                        *bound_core_tex.borrow_mut() = core_tex;
+                        rebound = true;
+                    }
+                    if wave_tex.is_some()
+                        && *bound_wave_tex.borrow() != wave_tex
+                        && let Some(wi) = wave_tex.and_then(borrowed_gl_image)
+                    {
+                        w.set_sparkline_image(wi);
+                        *bound_wave_tex.borrow_mut() = wave_tex;
+                        rebound = true;
+                    }
+                    if star_tex.is_some()
+                        && *bound_starmap_tex.borrow() != star_tex
+                        && let Some(si) = star_tex.and_then(borrowed_gl_image)
+                    {
+                        w.set_starmap_image(si);
+                        *bound_starmap_tex.borrow_mut() = star_tex;
+                        if let Some((tex_id, _, _)) = star_tex {
+                            ctrl.gpu_shared.lock().bound_starmap_tex_id = tex_id;
+                        }
+                        rebound = true;
+                    }
+                    if rebound || !frozen || vis_changed {
+                        w.window().request_redraw();
+                    }
+                } else {
+                    let had_bound = bound_core_tex.borrow_mut().take().is_some()
+                        | bound_wave_tex.borrow_mut().take().is_some()
+                        | bound_starmap_tex.borrow_mut().take().is_some();
+                    if had_bound || gl_epoch_changed {
+                        ctrl.gpu_shared.lock().bound_starmap_tex_id = 0;
+                        ctrl.state.lock().last_sparkline_key = None;
+                        w.set_core_image(render_core_software(&scene_snap, 256));
+                        w.set_starmap_image(render_starmap_software(&scene_snap, 1280, 256));
+                        let samples_f64: Vec<f64> =
+                            scene_snap.speed_samples.iter().map(|&v| v as f64).collect();
+                        w.set_sparkline_image(render_sparkline_styled(
+                            &samples_f64,
+                            dark,
+                            glow_scale,
+                            accent_idx,
+                            hc,
+                        ));
+                        w.window().request_redraw();
+                    } else if !frozen || vis_changed {
+                        // Software fallback updates at ~20fps when active (or immediately on theme/accent change)
+                        let mut cnt = sw_counter.borrow_mut();
+                        *cnt = cnt.wrapping_add(1);
+                        if vis_changed || *cnt % 3 == 0 {
+                            w.set_core_image(render_core_software(&scene_snap, 256));
+                            if starmap_open {
+                                w.set_starmap_image(render_starmap_software(&scene_snap, 1280, 256));
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        timer
+    }
+
+    /// Peek the OS clipboard once (e.g. on window focus) and populate the smart Omnibar
+    /// `Paste <host>` pill if a supported URL is ready, without any background polling.
+    pub fn refresh_clipboard_host_hint(self: &Arc<Self>) {
+        let ctrl = Arc::clone(self);
+        self.rt.spawn(async move {
+            let host = match ctrl.clipboard.get_text().await {
+                Ok(text) => {
+                    let urls = aether_resolvers::extract_urls(&text);
+                    urls.first().and_then(|u| extract_display_host(u)).unwrap_or_default()
+                }
+                Err(_) => String::new(),
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = ctrl.window_weak.upgrade()
+                    && w.get_clipboard_url_host().as_str() != host
+                {
+                    w.set_clipboard_url_host(SharedString::from(host));
+                }
+            });
+        });
     }
 
     /// Return the cached [`Translator`] without cloning `AppSettings` or querying `sys_locale`.
@@ -677,8 +1047,6 @@ impl UiController {
                                     st.last_proxies = proxies;
                                     st.last_proxy_summary = proxy_summary;
                                     st.capture_activity = capture_activity;
-                                    st.history_dirty = true;
-                                    st.quotas_dirty = true;
                                 }
                                 let c = Arc::clone(&ctrl);
                                 let _ = slint::invoke_from_event_loop(move || {
@@ -722,8 +1090,6 @@ impl UiController {
                 {
                     let mut st = self.state.lock();
                     st.last_snapshot = snap;
-                    st.history_dirty = true;
-                    st.quotas_dirty = true;
                 }
                 // Coalesce bursty DownloadsUpdated dispatches into a single Slint event-loop turn.
                 if self.downloads_dirty.swap(true, Ordering::AcqRel) {
@@ -779,7 +1145,6 @@ impl UiController {
                     let mut st = self.state.lock();
                     st.last_proxies = proxies;
                     st.last_proxy_summary = summary;
-                    st.quotas_dirty = true;
                 }
                 if !self.window_visible.load(Ordering::Acquire) {
                     return;
@@ -874,8 +1239,11 @@ impl UiController {
     pub(super) fn apply_theme_to_window(&self, window: &AppWindow, settings: &AppSettings) {
         let theme = window.global::<Theme>();
         theme.set_dark_mode(settings.theme != "light");
+        theme.set_accent_variant(SharedString::from(&settings.accent_variant));
+        theme.set_high_contrast(settings.high_contrast);
         theme.set_glow_intensity(SharedString::from(&settings.glow_intensity));
         theme.set_compact_density(settings.card_density == "compact");
+        self.motion.lock().wake();
     }
 
     pub(super) fn sync_settings_to_window(
@@ -1094,7 +1462,15 @@ impl UiController {
     pub(super) fn refresh_capture_pill(&self, window: &AppWindow) {
         let tr = self.translator();
         let act = self.state.lock().capture_activity.clone();
-        window.set_capture_pill(capture_activity_to_pill(&act, tr));
+        let pill = capture_activity_to_pill(&act, tr);
+        {
+            let mut m = self.motion.lock();
+            m.scene.capture_active = pill.active;
+            m.scene.capture_progress = pill.progress;
+            m.wake();
+        }
+        window.set_capture_pill(pill);
+        window.window().request_redraw();
     }
 
     pub(super) fn refresh_toasts(&self, window: &AppWindow) {
@@ -1167,7 +1543,7 @@ impl UiController {
     pub(super) fn refresh_quotas_view(&self, window: &AppWindow) {
         let tr = self.translator();
         // Always update sidebar cooldown badge cheaply; only rebuild/diff QUOTAS_MODEL when active!
-        let (active_view, cooling_badge, quotas_dirty) = {
+        let (active_view, cooling_badge) = {
             let st = self.state.lock();
             let cooling = st
                 .last_snapshot
@@ -1176,20 +1552,16 @@ impl UiController {
                 .iter()
                 .filter(|h| h.remaining_seconds > 0 || h.route_cooling_count > 0)
                 .count() as i32;
-            (st.active_view.clone(), cooling, st.quotas_dirty)
+            (st.active_view.clone(), cooling)
         };
         window.set_quota_cooldown_count(cooling_badge);
 
-        if active_view != "quotas" && !quotas_dirty {
-            return;
-        }
         if active_view != "quotas" {
             return;
         }
 
         let (snap, proxy_summary, filter, search) = {
-            let mut st = self.state.lock();
-            st.quotas_dirty = false;
+            let st = self.state.lock();
             (
                 st.last_snapshot.quotas.clone(),
                 st.last_proxy_summary.clone(),
@@ -1265,10 +1637,31 @@ impl UiController {
         }
     }
 
+    /// Recompute Universe Star Map spotlight/dim state immediately (e.g. while typing in
+    /// Universe search or pressing Escape to clear the search query, even when idle).
+    pub(super) fn refresh_universe_stars(&self, window: &AppWindow) {
+        let hovered_id = self.hovered_star_id.lock().clone();
+        let (stars, star_id_list) = {
+            let st = self.state.lock();
+            let (s, ids, _, _, _) =
+                build_universe_stars(&st.last_snapshot.downloads, &st.hist_search, &hovered_id);
+            (s, ids)
+        };
+        *self.star_ids.lock() = star_id_list;
+        {
+            let mut m = self.motion.lock();
+            m.scene.stars = stars;
+            m.wake();
+        }
+        window.window().request_redraw();
+    }
+
     pub(super) fn refresh_telemetry_and_sparkline(&self, window: &AppWindow) {
         let settings = self.engine.get_settings();
         let tr = self.translator();
         let dark_mode = settings.theme != "light";
+        let high_contrast = settings.high_contrast;
+        let accent_idx = accent_index_from_str(&settings.accent_variant);
         let glow_strength = match settings.glow_intensity.as_str() {
             "none" => 0.0f32,
             "subtle" => 0.45,
@@ -1283,6 +1676,9 @@ impl UiController {
             active_count,
             queued_count,
             disk_free_bytes,
+            lifetime_biggest_bytes,
+            lifetime_total_bytes,
+            lifetime_completed_count,
             active_dl_slots,
             active_cooldowns,
             proxy_summary,
@@ -1295,6 +1691,9 @@ impl UiController {
             let active_count = snap.active_count;
             let queued_count = snap.queued_count;
             let disk_free_bytes = snap.disk_free_bytes;
+            let lifetime_biggest_bytes = snap.lifetime_biggest_bytes;
+            let lifetime_total_bytes = snap.lifetime_total_bytes;
+            let lifetime_completed_count = snap.lifetime_completed_count;
             let active_dl_slots = snap
                 .downloads
                 .iter()
@@ -1304,7 +1703,13 @@ impl UiController {
             let proxy_summary = st.last_proxy_summary.clone();
 
             let spark_opt = if settings.show_speed_graph {
-                let key = SparklineKey::from_inputs(&snap.speed_history, dark_mode, glow_strength);
+                let key = SparklineKey::from_inputs(
+                    &snap.speed_history,
+                    dark_mode,
+                    glow_strength,
+                    accent_idx,
+                    high_contrast,
+                );
                 if st.last_sparkline_key.as_ref() != Some(&key) {
                     let samples = snap.speed_history.clone();
                     st.last_sparkline_key = Some(key);
@@ -1322,6 +1727,9 @@ impl UiController {
                 active_count,
                 queued_count,
                 disk_free_bytes,
+                lifetime_biggest_bytes,
+                lifetime_total_bytes,
+                lifetime_completed_count,
                 active_dl_slots,
                 active_cooldowns,
                 proxy_summary,
@@ -1363,16 +1771,280 @@ impl UiController {
             ],
         );
 
-        window.set_speed_text(SharedString::from(speed_txt));
+        window.set_speed_text(SharedString::from(speed_txt.clone()));
         window.set_active_status_text(SharedString::from(active_status));
         window.set_has_active_downloads(has_active);
         window.set_active_queued_text(SharedString::from(active_queued));
         window.set_peak_speed_text(SharedString::from(peak_txt));
         window.global::<Theme>().set_is_downloading(has_active);
 
+        // Sync live Aether Core satellites, Universe stars, speed records, Route Shield,
+        // window-title live progress, and OS dock/taskbar progress.
+        let (
+            agg_progress,
+            inactive_progress,
+            any_error,
+            all_paused,
+            satellites,
+            stars,
+            star_id_list,
+            biggest_bytes,
+            total_done_bytes,
+            completed_total_count,
+            newest_completed_rgb,
+            queue_eta_secs,
+            capture_act,
+            speed_samples_f32,
+        ) = {
+            let hovered_id = self.hovered_star_id.lock().clone();
+            let st = self.state.lock();
+            let snap = &st.last_snapshot;
+            let mut sum_done: u64 = 0;
+            let mut sum_tot: u64 = 0;
+            let mut inactive_done: u64 = 0;
+            let mut inactive_tot: u64 = 0;
+            let mut any_err = false;
+            let mut paused_cnt = 0usize;
+            let mut sats = Vec::new();
+            let mut newest_comp: Option<(f64, [f32; 3])> = None;
+
+            for (idx, d) in snap.downloads.iter().enumerate() {
+                match d.status {
+                    DownloadStatus::Downloading
+                    | DownloadStatus::Seeding
+                    | DownloadStatus::Extracting => {
+                        sum_done = sum_done.saturating_add(d.downloaded_bytes);
+                        sum_tot = sum_tot.saturating_add(d.total_bytes.max(d.downloaded_bytes));
+                        let share = if total_speed_bps > 1.0 {
+                            (d.speed_bps / total_speed_bps).clamp(0.08, 1.0) as f32
+                        } else {
+                            0.35
+                        };
+                        let prog = if d.total_bytes > 0 {
+                            (d.downloaded_bytes as f64 / d.total_bytes as f64).clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        };
+                        sats.push(CoreSatellite {
+                            category_rgb: category_rgb(&d.category),
+                            share,
+                            progress: prog,
+                            seeding: d.status == DownloadStatus::Seeding,
+                            extracting: d.status == DownloadStatus::Extracting,
+                            error: false,
+                            phase_offset: (idx as f32) * 1.37,
+                        });
+                    }
+                    DownloadStatus::Queued => {
+                        sum_tot = sum_tot.saturating_add(d.total_bytes);
+                    }
+                    DownloadStatus::Paused => {
+                        paused_cnt += 1;
+                        inactive_done = inactive_done.saturating_add(d.downloaded_bytes);
+                        inactive_tot =
+                            inactive_tot.saturating_add(d.total_bytes.max(d.downloaded_bytes));
+                    }
+                    DownloadStatus::Failed => {
+                        any_err = true;
+                        inactive_done = inactive_done.saturating_add(d.downloaded_bytes);
+                        inactive_tot =
+                            inactive_tot.saturating_add(d.total_bytes.max(d.downloaded_bytes));
+                    }
+                    DownloadStatus::Completed => {
+                        let ts = d.completed_at.unwrap_or(d.created_at);
+                        if newest_comp.is_none_or(|(prev_ts, _)| ts > prev_ts) {
+                            newest_comp = Some((ts, category_rgb(&d.category)));
+                        }
+                    }
+                }
+            }
+            let (st_stars, st_star_ids, biggest, completed_vol, comp_cnt) =
+                build_universe_stars(&snap.downloads, &st.hist_search, &hovered_id);
+
+            let agg = if sum_tot > 0 {
+                (sum_done as f64 / sum_tot as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let inactive_agg = if inactive_tot > 0 {
+                (inactive_done as f64 / inactive_tot as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let rem_bytes = sum_tot.saturating_sub(sum_done);
+            let eta_s = if total_speed_bps > 1024.0 && rem_bytes > 0 {
+                (rem_bytes as f64 / total_speed_bps) as u64
+            } else {
+                0
+            };
+            let samples_f32: Vec<f32> = snap.speed_history.iter().map(|&v| v as f32).collect();
+            (
+                agg,
+                inactive_agg,
+                any_err,
+                active_count == 0 && paused_cnt > 0,
+                sats,
+                st_stars,
+                st_star_ids,
+                biggest,
+                completed_vol,
+                comp_cnt,
+                newest_comp.map(|(_, rgb)| rgb),
+                eta_s,
+                st.capture_activity.clone(),
+                samples_f32,
+            )
+        };
+        *self.star_ids.lock() = star_id_list;
+
+        // Trigger speed record gold moment when breaking previous record above 15 MB/s
+        let mut new_record = false;
+        {
+            let mut rec = self.session_record_bps.lock();
+            if peak_speed_bps > *rec {
+                if *rec > 15.0 * 1024.0 * 1024.0 && peak_speed_bps > *rec * 1.05 {
+                    new_record = true;
+                }
+                *rec = peak_speed_bps;
+            }
+        }
+        // Trigger supernova orb arc whenever a new transfer finishes — seeded on first snapshot
+        // so a brand-new user's very first completed download (0 -> 1) fires Supernova!
+        let just_completed = {
+            let mut prev_c = self.last_completed_count.lock();
+            let fired = prev_c.is_some_and(|prev| completed_total_count > prev);
+            *prev_c = Some(completed_total_count);
+            fired
+        };
+
+        {
+            let orb_center = [window.get_orb_center_x(), window.get_orb_center_y()];
+            let rail_universe = [window.get_rail_universe_x(), window.get_rail_universe_y()];
+            let mut m = self.motion.lock();
+            m.set_orb_center(orb_center);
+            m.scene.active_downloads = active_count as u32;
+            m.scene.satellites = satellites;
+            m.scene.stars = stars;
+            m.scene.speed_samples = speed_samples_f32;
+            m.scene.peak_speed_bps = peak_speed_bps as f32;
+            m.scene.capture_active = capture_act.active;
+            m.scene.capture_progress = capture_activity_to_pill(&capture_act, tr).progress;
+            m.set_throughput_bps(total_speed_bps as f32, peak_speed_bps as f32);
+            m.set_paused_all(all_paused);
+            if new_record {
+                m.trigger_speed_record(orb_center);
+            }
+            if just_completed {
+                let sup_rgb =
+                    newest_completed_rgb.unwrap_or(crate::motion::tokens::PRISM_CYAN_DARK);
+                m.trigger_supernova([0.55, 0.44], rail_universe, sup_rgb);
+            }
+        }
+
+        if new_record {
+            *self.record_flare_until.lock() = Some(Instant::now() + Duration::from_secs(8));
+            window.set_speed_record_active(true);
+            window.set_speed_record_badge(SharedString::from(format_speed(peak_speed_bps)));
+        } else if !has_active {
+            *self.record_flare_until.lock() = None;
+            window.set_speed_record_active(false);
+        }
+
+        // Queue Horizon ETA text (localized)
+        let queue_eta_txt = if queue_eta_secs > 0 {
+            tr.fmt_or(
+                "telemetry.eta_done",
+                "All done in ~{eta}",
+                &[("eta", &aether_core::fs_io::format_eta(queue_eta_secs))],
+            )
+        } else {
+            String::new()
+        };
+        window.set_queue_eta_text(SharedString::from(queue_eta_txt));
+
+        // Universe Personal Records (persistent lifetime records survive restart & Clear History)
+        let display_biggest = biggest_bytes.max(lifetime_biggest_bytes);
+        let display_total = total_done_bytes.max(lifetime_total_bytes);
+        let display_files = (completed_total_count as u64).max(lifetime_completed_count);
+        window.set_record_fastest_text(SharedString::from(format_speed(peak_speed_bps)));
+        window.set_record_biggest_text(SharedString::from(format_bytes(display_biggest)));
+        window.set_record_total_text(SharedString::from(format_bytes(display_total)));
+        window.set_record_files_text(SharedString::from(tr.fmt_or(
+            "universe.files_count",
+            "{count} files",
+            &[("count", &display_files.to_string())],
+        )));
+
+        // Top-bar Live Route Shield (localized)
+        let (shield_label, shield_tone) = match settings.proxy_mode.as_str() {
+            "always_proxy" => (
+                tr.fmt_or(
+                    "titlebar.route_protected",
+                    "Protected · {n} ready",
+                    &[("n", &proxy_summary.healthy_proxies.to_string())],
+                ),
+                if proxy_summary.healthy_proxies > 0 { "emerald" } else { "amber" },
+            ),
+            "auto_rotate" => (
+                tr.fmt_or(
+                    "titlebar.route_auto",
+                    "Auto-Route · {n}",
+                    &[("n", &proxy_summary.healthy_proxies.to_string())],
+                ),
+                if proxy_summary.healthy_proxies > 0 { "indigo" } else { "neutral" },
+            ),
+            _ => (tr.t_or("titlebar.route_direct", "Direct"), "neutral"),
+        };
+        window.set_route_shield_label(SharedString::from(shield_label));
+        window.set_route_shield_tone(SharedString::from(shield_tone));
+
+        // Live Window Title Progress & OS Dock/Taskbar Progress
+        let live_title = if has_active {
+            format!("{}% · {} — AetherDL", (agg_progress * 100.0).round() as u32, speed_txt)
+        } else {
+            "AetherDL".to_string()
+        };
+        let win_hwnd: Option<isize> = window
+            .window()
+            .with_winit_window(|ww| {
+                ww.set_title(&live_title);
+                #[cfg(windows)]
+                {
+                    use slint::winit_030::winit::raw_window_handle::{
+                        HasWindowHandle, RawWindowHandle,
+                    };
+                    if let Ok(handle) = ww.window_handle()
+                        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+                    {
+                        return Some(win32.hwnd.get());
+                    }
+                }
+                None
+            })
+            .flatten();
+        let (dock_state, dock_progress) = if has_active {
+            (TaskbarState::Active, agg_progress)
+        } else if any_error {
+            (TaskbarState::Error, inactive_progress)
+        } else if all_paused {
+            (TaskbarState::Paused, inactive_progress)
+        } else {
+            (TaskbarState::Idle, 0.0)
+        };
+        update_dock_progress(&self.rt, win_hwnd, dock_state, dock_progress, active_count as u32);
+
         if let Some(samples) = sparkline_samples_opt {
-            let img = render_sparkline(&samples, dark_mode, glow_strength);
-            window.set_sparkline_image(img);
+            let gpu_active = self.gpu_shared.lock().active_gpu;
+            if !gpu_active {
+                let img = render_sparkline_styled(
+                    &samples,
+                    dark_mode,
+                    glow_strength,
+                    accent_idx,
+                    high_contrast,
+                );
+                window.set_sparkline_image(img);
+            }
         }
 
         // Bottom Telemetry Bar
@@ -1503,8 +2175,6 @@ impl UiController {
         {
             let mut st = self.state.lock();
             st.cached_translator = tr_preview;
-            st.history_dirty = true;
-            st.quotas_dirty = true;
             st.last_tray_tooltip.clear();
         }
         apply_translations(window, tr_preview);
@@ -1578,11 +2248,7 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_select_category(move |cat| {
-            {
-                let mut st = ctrl.state.lock();
-                st.active_category = cat.to_string();
-                st.history_dirty = true;
-            }
+            ctrl.state.lock().active_category = cat.to_string();
             if let Some(w) = weak.upgrade() {
                 w.set_active_category(cat);
                 ctrl.refresh_downloads_and_history(&w);
@@ -1657,6 +2323,12 @@ impl UiController {
             let tr = ctrl.translator();
             if count > 0 {
                 if let Some(w) = weak.upgrade() {
+                    let omni = [w.get_omnibar_center_x(), w.get_omnibar_center_y()];
+                    ctrl.motion.lock().trigger_warp_in(
+                        omni,
+                        [0.36, 0.42],
+                        crate::motion::tokens::PRISM_CYAN_DARK,
+                    );
                     w.set_omnibar_text(SharedString::default());
                     ctrl.switch_view(&w, "grabber");
                 }
@@ -1682,6 +2354,12 @@ impl UiController {
             let tr = ctrl.translator();
             if count > 0 {
                 if let Some(w) = weak.upgrade() {
+                    let omni = [w.get_omnibar_center_x(), w.get_omnibar_center_y()];
+                    ctrl.motion.lock().trigger_warp_in(
+                        omni,
+                        [0.36, 0.46],
+                        crate::motion::tokens::PRISM_CYAN_DARK,
+                    );
                     w.set_omnibar_text(SharedString::default());
                     ctrl.switch_view(&w, "downloads");
                 }
@@ -1703,49 +2381,55 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_start_all(move || {
-            let started = ctrl.engine.start_all();
-            if started > 0 {
-                let tr = ctrl.translator();
-                ctrl.push_toast(
-                    "info",
-                    tr.t_or("dl.start_all", "Start All"),
-                    tr.fmt_or(
-                        "toast.queued_transfers",
-                        "Queued {count} transfer(s).",
-                        &[("count", &started.to_string())],
-                    ),
-                    false,
-                    "",
-                    "",
-                );
-            }
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
             }
+            let c = Arc::clone(&ctrl);
+            ctrl.run_bg_db(move |eng| {
+                let started = eng.start_all();
+                if started > 0 {
+                    let tr = c.translator();
+                    c.push_toast(
+                        "info",
+                        tr.t_or("dl.start_all", "Start All"),
+                        tr.fmt_or(
+                            "toast.queued_transfers",
+                            "Queued {count} transfer(s).",
+                            &[("count", &started.to_string())],
+                        ),
+                        false,
+                        "",
+                        "",
+                    );
+                }
+            });
         });
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_pause_all(move || {
-            let paused = ctrl.engine.pause_all();
-            if paused > 0 {
-                let tr = ctrl.translator();
-                ctrl.push_toast(
-                    "info",
-                    tr.t_or("dl.pause_all", "Pause All"),
-                    tr.fmt_or(
-                        "toast.paused_transfers",
-                        "Paused {count} transfer(s).",
-                        &[("count", &paused.to_string())],
-                    ),
-                    false,
-                    "",
-                    "",
-                );
-            }
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
             }
+            let c = Arc::clone(&ctrl);
+            ctrl.run_bg_db(move |eng| {
+                let paused = eng.pause_all();
+                if paused > 0 {
+                    let tr = c.translator();
+                    c.push_toast(
+                        "info",
+                        tr.t_or("dl.pause_all", "Pause All"),
+                        tr.fmt_or(
+                            "toast.paused_transfers",
+                            "Paused {count} transfer(s).",
+                            &[("count", &paused.to_string())],
+                        ),
+                        false,
+                        "",
+                        "",
+                    );
+                }
+            });
         });
 
         let ctrl = Arc::clone(self);
@@ -1855,12 +2539,10 @@ impl UiController {
                     }
                     "history" if !st.hist_search.is_empty() => {
                         st.hist_search.clear();
-                        st.history_dirty = true;
                         Some("history")
                     }
                     "quotas" if !st.quota_search.is_empty() => {
                         st.quota_search.clear();
-                        st.quotas_dirty = true;
                         Some("quotas")
                     }
                     "settings" if !st.settings_search.is_empty() => {
@@ -1884,6 +2566,7 @@ impl UiController {
                         "history" => {
                             w.set_history_search_query(SharedString::default());
                             ctrl.refresh_downloads_and_history(&w);
+                            ctrl.refresh_universe_stars(&w);
                         }
                         "quotas" => {
                             w.set_quotas_search_query(SharedString::default());
@@ -1978,11 +2661,7 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_set_quotas_filter(move |mode| {
-            {
-                let mut st = ctrl.state.lock();
-                st.quota_filter = mode.to_string();
-                st.quotas_dirty = true;
-            }
+            ctrl.state.lock().quota_filter = mode.to_string();
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_quotas_view(&w);
             }
@@ -1991,11 +2670,7 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_quotas_search_changed(move |q| {
-            {
-                let mut st = ctrl.state.lock();
-                st.quota_search = q.to_string();
-                st.quotas_dirty = true;
-            }
+            ctrl.state.lock().quota_search = q.to_string();
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_quotas_view(&w);
             }
@@ -2005,11 +2680,7 @@ impl UiController {
         let weak = window.as_weak();
         window.on_refresh_quotas(move || {
             let snap = ctrl.engine.snapshot();
-            {
-                let mut st = ctrl.state.lock();
-                st.last_snapshot = snap;
-                st.quotas_dirty = true;
-            }
+            ctrl.state.lock().last_snapshot = snap;
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_quotas_view(&w);
                 ctrl.refresh_telemetry_and_sparkline(&w);
@@ -2018,12 +2689,18 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         window.on_reset_host_quota_counter(move |host| {
-            ctrl.engine.reset_host_quota(host.as_str());
+            let h = host.to_string();
+            ctrl.run_bg_db(move |eng| {
+                eng.reset_host_quota(&h);
+            });
         });
 
         let ctrl = Arc::clone(self);
         window.on_clear_host_quota_cooldown(move |host| {
-            ctrl.engine.clear_host_cooldown(host.as_str(), None);
+            let h = host.to_string();
+            ctrl.run_bg_db(move |eng| {
+                eng.clear_host_cooldown(&h, None);
+            });
         });
     }
 
@@ -2054,6 +2731,17 @@ impl UiController {
                 let c = Arc::clone(&ctrl);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = c.window_weak.upgrade() {
+                        let omni = [w.get_omnibar_center_x(), w.get_omnibar_center_y()];
+                        {
+                            let mut m = c.motion.lock();
+                            m.trigger_paste_portal(omni);
+                            m.trigger_warp_in(
+                                omni,
+                                [0.36, 0.42],
+                                crate::motion::tokens::PRISM_CYAN_DARK,
+                            );
+                        }
+                        w.set_clipboard_url_host(SharedString::default());
                         c.switch_view(&w, "grabber");
                     }
                 });
@@ -2100,6 +2788,17 @@ impl UiController {
                 let c = Arc::clone(&ctrl);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = c.window_weak.upgrade() {
+                        let omni = [w.get_omnibar_center_x(), w.get_omnibar_center_y()];
+                        {
+                            let mut m = c.motion.lock();
+                            m.trigger_paste_portal(omni);
+                            m.trigger_warp_in(
+                                omni,
+                                [0.36, 0.46],
+                                crate::motion::tokens::PRISM_CYAN_DARK,
+                            );
+                        }
+                        w.set_clipboard_url_host(SharedString::default());
                         c.switch_view(&w, "downloads");
                     }
                 });
@@ -2185,6 +2884,83 @@ impl UiController {
 }
 
 // ── Shared Pure Projection / Diff Helpers ──────────────────────────────────
+
+pub(super) fn accent_index_from_str(variant: &str) -> u32 {
+    match variant {
+        "aurora" => 1,
+        "ember" => 2,
+        "mint" => 3,
+        "mono" => 4,
+        _ => 0,
+    }
+}
+
+/// Build up to 48 Universe Constellation stars from completed downloads, awarding `is_record = true`
+/// strictly to the SINGLE largest completed transfer (> 500 MiB) via a first-pass scan.
+/// Returns `(stars, star_ids, biggest_bytes, total_completed_bytes, completed_count)`.
+pub(super) fn build_universe_stars(
+    downloads: &[DownloadItem],
+    hist_search: &str,
+    hovered_id: &str,
+) -> (Vec<UniverseStar>, Vec<String>, u64, u64, usize) {
+    let mut biggest: u64 = 0;
+    let mut biggest_id: Option<&str> = None;
+    let mut completed_vol: u64 = 0;
+    let mut comp_cnt: usize = 0;
+
+    for d in downloads {
+        if d.status == DownloadStatus::Completed {
+            comp_cnt += 1;
+            let sz = d.total_bytes.max(d.downloaded_bytes);
+            completed_vol = completed_vol.saturating_add(sz);
+            if sz > biggest {
+                biggest = sz;
+                biggest_id = Some(d.id.as_str());
+            }
+        }
+    }
+
+    let record_id = if biggest > 500 * 1024 * 1024 {
+        biggest_id
+    } else {
+        None
+    };
+    let q = hist_search.trim().to_ascii_lowercase();
+    let mut stars = Vec::new();
+    let mut star_ids = Vec::new();
+
+    for (idx, d) in downloads.iter().enumerate() {
+        if d.status != DownloadStatus::Completed {
+            continue;
+        }
+        if stars.len() >= 48 {
+            break;
+        }
+        let sz = d.total_bytes.max(d.downloaded_bytes);
+        let h = d
+            .id
+            .bytes()
+            .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+        let nx = 0.08 + ((h % 840) as f32 / 1000.0);
+        let ny = 0.14 + (((h / 13) % 620) as f32 / 1000.0);
+        let log_sz = ((sz.max(1024) as f64).log10() as f32 - 3.0) / 7.5;
+        let matches = q.is_empty() || d.filename.to_ascii_lowercase().contains(&q);
+        let is_hovered = !hovered_id.is_empty() && hovered_id == d.id;
+        stars.push(UniverseStar {
+            x: nx,
+            y: ny,
+            size: log_sz.clamp(0.18, 1.0),
+            rgb: category_rgb(&d.category),
+            cluster: (idx / 5) as u32,
+            highlighted: is_hovered || (!q.is_empty() && matches),
+            dimmed: !q.is_empty() && !matches,
+            is_record: record_id == Some(d.id.as_str()),
+        });
+        star_ids.push(d.id.clone());
+    }
+
+    (stars, star_ids, biggest, completed_vol, comp_cnt)
+}
 
 /// Send a fence job onto a serialized FIFO `db_tx` channel and await its completion.
 pub(super) async fn flush_db_channel(db_tx: &mpsc::UnboundedSender<DbJob>) {

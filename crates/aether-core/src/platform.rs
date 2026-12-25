@@ -23,6 +23,7 @@ use url::Url;
 use crate::fs_io::{
     enforce_private_permissions, safe_replace, strip_win_long_prefix, win_long_fs_path,
 };
+use crate::security::constant_time_eq;
 #[cfg(windows)]
 use crate::{APP_ID, APP_NAME};
 
@@ -32,9 +33,16 @@ pub const CREATE_NO_WINDOW: u32 = windows_sys::Win32::System::Threading::CREATE_
 pub const CREATE_NEW_PROCESS_GROUP: u32 =
     windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 
-/// Apply hidden/detached child process creation flags (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` on Windows).
+/// Apply hidden/detached child process creation flags (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`
+/// on Windows, `process_group(0)` on Unix so `kill_process_tree` terminates grandchildren cleanly
+/// without sharing the parent's process group).
 pub fn configure_background_command(cmd: &mut Command) {
     cmd.stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -42,12 +50,87 @@ pub fn configure_background_command(cmd: &mut Command) {
     }
 }
 
-/// Apply hidden/detached child process creation flags to a `tokio::process::Command`.
+/// Apply hidden/detached child process creation flags to a `tokio::process::Command`
+/// (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` on Windows, `process_group(0)` on Unix).
 pub fn configure_async_background_command(cmd: &mut tokio::process::Command) {
     cmd.stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+/// Assign a spawned child process (by PID) to a process-wide Win32 Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, ensuring Windows automatically terminates the child
+/// and all of its descendants if AetherDL exits or crashes.
+///
+/// Unlike Linux `PR_SET_PDEATHSIG`, Win32 Job Objects are process-scoped and unaffected by
+/// worker-thread teardown in Tokio thread pools. No-op returning `false` on non-Windows.
+pub fn attach_child_to_kill_on_close_job(pid: u32) -> bool {
+    if !is_safe_kill_target_pid(pid) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+
+        static KILL_ON_CLOSE_JOB: OnceLock<Option<isize>> = OnceLock::new();
+        let job_opt = *KILL_ON_CLOSE_JOB.get_or_init(|| {
+            // SAFETY: creates an anonymous Win32 Job Object kept open for the lifetime of this
+            // process so closing the handle on process exit/crash kills all assigned children.
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                unsafe {
+                    CloseHandle(job);
+                }
+                return None;
+            }
+            Some(job as isize)
+        });
+        let Some(job_raw) = job_opt else {
+            return false;
+        };
+        // SAFETY: `pid` has been validated by `is_safe_kill_target_pid`, and `proc_handle` is
+        // closed immediately after `AssignProcessToJobObject`.
+        unsafe {
+            let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc_handle.is_null() {
+                return false;
+            }
+            let ok = AssignProcessToJobObject(job_raw as HANDLE, proc_handle);
+            CloseHandle(proc_handle);
+            ok != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -159,20 +242,39 @@ pub fn default_download_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+#[cfg(any(windows, test))]
+fn windows_binary_candidate_names(name: &str) -> Vec<String> {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        None => vec![format!("{name}.exe")],
+        Some("exe" | "com") => vec![name.to_string()],
+        Some(_) => vec![format!("{name}.exe"), name.to_string()],
+    }
+}
+
+#[cfg(any(windows, test))]
+fn has_windows_executable_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com"))
+}
+
 /// Locate an external binary safely across Linux and Windows.
-/// On Windows, avoids CWD hijacking by checking standard/bundled locations and absolute `PATH` entries only.
+/// On Windows, avoids CWD hijacking by checking standard/bundled locations and absolute `PATH` entries only,
+/// and searches only `format!("{name}.exe")` when `name` has no extension so POSIX scripts never match.
 pub fn find_binary(name: &str) -> Option<PathBuf> {
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let bin_dir = app_data_dir().join("bin");
 
-    #[allow(unused_mut)]
-    let mut candidates_names = vec![name.to_string()];
     #[cfg(windows)]
-    if !name.to_ascii_lowercase().ends_with(".exe") {
-        candidates_names.insert(0, format!("{name}.exe"));
-    }
+    let candidates_names = windows_binary_candidate_names(name);
+    #[cfg(not(windows))]
+    let candidates_names = vec![name.to_string()];
 
     // 1. Sibling binary / app data bin dir
     for base in [
@@ -262,7 +364,11 @@ pub fn is_executable_file(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        meta.is_file() && has_windows_executable_ext(path)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         meta.is_file()
     }
@@ -819,10 +925,32 @@ pub fn has_linux_status_notifier_tray() -> bool {
     }
 }
 
-/// Open a local file or directory with the OS default handler.
-pub fn open_path(path: &Path) -> bool {
+fn resolve_existing_open_target(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
     let clean = strip_win_long_prefix(path);
-    open::that_detached(&clean).is_ok()
+    let abs = if clean.is_absolute() {
+        clean
+    } else {
+        env::current_dir().ok()?.join(&clean)
+    };
+    let long_abs = win_long_fs_path(&abs);
+    if !long_abs.exists() {
+        return None;
+    }
+    let canonical = fs::canonicalize(&long_abs).unwrap_or(abs);
+    Some(strip_win_long_prefix(&canonical))
+}
+
+/// Open a local file or directory with the OS default handler.
+/// Verifies the target exists on disk and resolves relative paths to an absolute path
+/// before invoking the OS shell handler.
+pub fn open_path(path: &Path) -> bool {
+    let Some(target) = resolve_existing_open_target(path) else {
+        return false;
+    };
+    open::that_detached(&target).is_ok()
 }
 
 /// Reveal and highlight a file or folder inside the system file manager.
@@ -1051,8 +1179,44 @@ $txt.Item(1).AppendChild($xml.CreateTextNode($env:AETHER_TOAST_BODY)) | Out-Null
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:AETHER_TOAST_APP_ID).Show([Windows.UI.Notifications.ToastNotification]::new($xml))";
 
 #[cfg(any(windows, target_os = "macos", test))]
+const MAX_TOAST_TITLE_CHARS: usize = 256;
+#[cfg(any(windows, target_os = "macos", test))]
+const MAX_TOAST_BODY_CHARS: usize = 512;
+#[cfg(any(windows, target_os = "macos", test))]
+const TOAST_PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn sanitize_toast_env_value_max(raw: &str, max_chars: usize) -> String {
+    raw.chars().filter(|&c| c != '\0').take(max_chars).collect()
+}
+
+#[cfg(test)]
 fn sanitize_toast_env_value(raw: &str) -> String {
-    raw.replace('\0', "")
+    sanitize_toast_env_value_max(raw, MAX_TOAST_BODY_CHARS)
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn wait_child_bounded(child: &mut std::process::Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_process_tree(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1151,9 +1315,10 @@ fn deliver_desktop_notification(title: String, body: String) {
     #[cfg(windows)]
     {
         // Serialized WinRT toast via single-worker PowerShell hidden process (zero string
-        // interpolation; user-controlled title/body are passed strictly via environment variables).
-        let safe_t = sanitize_toast_env_value(&title);
-        let safe_b = sanitize_toast_env_value(&body);
+        // interpolation; user-controlled title/body are clamped and passed strictly via env vars,
+        // with a bounded 5s wait/kill guard so a hung PowerShell process cannot wedge notifications).
+        let safe_t = sanitize_toast_env_value_max(&title, MAX_TOAST_TITLE_CHARS);
+        let safe_b = sanitize_toast_env_value_max(&body, MAX_TOAST_BODY_CHARS);
         let sysroot = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         let ps = PathBuf::from(sysroot)
             .join("System32")
@@ -1174,12 +1339,14 @@ fn deliver_desktop_notification(title: String, body: String) {
             ]);
         configure_background_command(&mut cmd);
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        let _ = cmd.status();
+        if let Ok(mut child) = cmd.spawn() {
+            let _ = wait_child_bounded(&mut child, TOAST_PROCESS_TIMEOUT);
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        let safe_t = sanitize_toast_env_value(&title);
-        let safe_b = sanitize_toast_env_value(&body);
+        let safe_t = sanitize_toast_env_value_max(&title, MAX_TOAST_TITLE_CHARS);
+        let safe_b = sanitize_toast_env_value_max(&body, MAX_TOAST_BODY_CHARS);
         let mut cmd = Command::new("osascript");
         cmd.env("AETHER_TOAST_TITLE", &safe_t)
             .env("AETHER_TOAST_BODY", &safe_b)
@@ -1189,7 +1356,9 @@ fn deliver_desktop_notification(title: String, body: String) {
             ]);
         configure_background_command(&mut cmd);
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        let _ = cmd.status();
+        if let Ok(mut child) = cmd.spawn() {
+            let _ = wait_child_bounded(&mut child, TOAST_PROCESS_TIMEOUT);
+        }
     }
     #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
     {
@@ -1419,8 +1588,21 @@ pub fn detect_system_monospace_font() -> String {
 
 // ── Process Tree Termination ──────────────────────────────────────────────────────────────
 
-fn is_safe_kill_target_pid(pid: u32) -> bool {
-    pid > 1 && pid <= i32::MAX as u32 && pid != std::process::id()
+/// Return true when `pid` is safe to target with `kill_process_tree` / Win32 Job assignment:
+/// rejects PID 0, PID 1, signed-`pid_t` overflow, our own PID, and (on Unix) our own process group ID.
+pub fn is_safe_kill_target_pid(pid: u32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `getpgrp()` is always safe and returns the caller's process group ID.
+        let self_pgid = unsafe { libc::getpgrp() };
+        if self_pgid > 0 && pid == self_pgid as u32 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Kill a spawned child process and its descendant process group safely across Linux & Windows.
@@ -1685,7 +1867,7 @@ fn handle_ipc_connection(
 ) {
     if let Ok(buf) = read_ipc_payload_bounded(&mut stream, IPC_MAX_PAYLOAD_BYTES, read_deadline)
         && let Ok(payload) = serde_json::from_slice::<SingleInstancePayload>(&buf)
-        && payload.token == token
+        && constant_time_eq(payload.token.as_bytes(), token.as_bytes())
     {
         let _ = stream.write_all(b"OK");
         if let Some(act_tok) = payload
@@ -1793,7 +1975,7 @@ fn remove_instance_meta_if_owned(meta_path: &Path, expected_pid: u32, expected_t
     if let Ok(raw) = fs::read_to_string(win_long_fs_path(meta_path))
         && let Ok(meta) = serde_json::from_str::<InstanceMeta>(&raw)
         && meta.pid == expected_pid
-        && meta.token == expected_token
+        && constant_time_eq(meta.token.as_bytes(), expected_token.as_bytes())
     {
         let _ = fs::remove_file(win_long_fs_path(meta_path));
     }
@@ -1847,13 +2029,26 @@ pub struct SingleInstanceGuard {
 impl SingleInstanceGuard {
     /// Attempt to become the primary instance. If another instance is already running,
     /// forwards `args` + caller `cwd` to it and returns `Ok(None)`.
+    /// Returns `Err(...)` if another instance holds the lock but fails to accept IPC handoff.
     pub fn acquire_or_forward<F>(args: &[String], on_remote_args: F) -> std::io::Result<Option<Self>>
     where
         F: Fn(Vec<String>) + Send + Sync + 'static,
     {
         let data_dir = app_data_dir();
-        fs::create_dir_all(win_long_fs_path(&data_dir))?;
-        enforce_private_permissions(&data_dir, true);
+        Self::acquire_or_forward_in_dir(&data_dir, args, 20, on_remote_args)
+    }
+
+    fn acquire_or_forward_in_dir<F>(
+        data_dir: &Path,
+        args: &[String],
+        max_retries: usize,
+        on_remote_args: F,
+    ) -> std::io::Result<Option<Self>>
+    where
+        F: Fn(Vec<String>) + Send + Sync + 'static,
+    {
+        fs::create_dir_all(win_long_fs_path(data_dir))?;
+        enforce_private_permissions(data_dir, true);
         let meta_path = data_dir.join("instance.json");
 
         // Fast-path: hand off to an already-running primary instance
@@ -1868,7 +2063,7 @@ impl SingleInstanceGuard {
             let mut acquired = try_acquire_unix_instance_lock(&lock_path)?;
             if acquired.is_none() {
                 // Another instance is racing startup or running: retry forwarding up to ~800ms
-                for _ in 0..20 {
+                for _ in 0..max_retries {
                     std::thread::sleep(Duration::from_millis(40));
                     if try_forward_from_meta_file(&meta_path, args) {
                         return Ok(None);
@@ -1881,7 +2076,12 @@ impl SingleInstanceGuard {
             }
             match acquired {
                 Some(f) => f,
-                None => return Ok(None),
+                None => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "single-instance lock is held by another process that did not accept IPC handoff",
+                    ));
+                }
             }
         };
 
@@ -1894,7 +2094,7 @@ impl SingleInstanceGuard {
             if acquired.is_none() {
                 // Another instance holds the mutex; retry forwarding while it finishes binding IPC,
                 // and retry mutex acquisition in case the primary is shutting down.
-                for _ in 0..20 {
+                for _ in 0..max_retries {
                     std::thread::sleep(Duration::from_millis(40));
                     if try_forward_from_meta_file(&meta_path, args) {
                         return Ok(None);
@@ -1907,7 +2107,12 @@ impl SingleInstanceGuard {
             }
             match acquired {
                 Some(h) => h,
-                None => return Ok(None),
+                None => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "single-instance mutex is held by another process that did not accept IPC handoff",
+                    ));
+                }
             }
         };
 
@@ -1922,7 +2127,7 @@ impl SingleInstanceGuard {
             token: token.clone(),
         };
 
-        write_instance_meta_atomic(&data_dir, &meta_path, &meta)?;
+        write_instance_meta_atomic(data_dir, &meta_path, &meta)?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let _ = spawn_ipc_listener_with_deadline(
@@ -2611,5 +2816,118 @@ mod tests {
         })
         .await;
         assert_eq!(cleaned.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn windows_find_binary_candidates_and_ext_reject_extensionless_scripts() {
+        // Extensionless name searches ONLY `.exe` on Windows so POSIX scripts never match
+        assert_eq!(windows_binary_candidate_names("ffmpeg"), vec!["ffmpeg.exe"]);
+        assert_eq!(windows_binary_candidate_names("yt-dlp"), vec!["yt-dlp.exe"]);
+        assert_eq!(windows_binary_candidate_names("7z.exe"), vec!["7z.exe"]);
+        assert_eq!(windows_binary_candidate_names("tool.com"), vec!["tool.com"]);
+
+        assert!(has_windows_executable_ext(Path::new("C:/bin/ffmpeg.exe")));
+        assert!(has_windows_executable_ext(Path::new("C:/bin/TOOL.COM")));
+        assert!(!has_windows_executable_ext(Path::new("C:/msys64/usr/bin/ffmpeg")));
+        assert!(!has_windows_executable_ext(Path::new("C:/bin/script.sh")));
+        assert!(!has_windows_executable_ext(Path::new("C:/bin/wrapper.bat")));
+    }
+
+    #[test]
+    fn kill_target_pid_rejects_self_pgid_and_background_cmd_isolates_pgid() {
+        #[cfg(unix)]
+        {
+            let self_pgid = unsafe { libc::getpgrp() };
+            assert!(self_pgid > 0);
+            assert!(
+                !is_safe_kill_target_pid(self_pgid as u32),
+                "is_safe_kill_target_pid must reject our own PGID ({self_pgid})"
+            );
+            // Calling kill_process_tree with self PGID must be a safe no-op
+            kill_process_tree(self_pgid as u32);
+
+            // Spawned background child must run in its own isolated process group (pgid == child.id())
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 5"]);
+            configure_background_command(&mut cmd);
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            let mut child = cmd.spawn().unwrap();
+            let child_pid = child.id() as libc::pid_t;
+            let child_pgid = unsafe { libc::getpgid(child_pid) };
+            assert_eq!(
+                child_pgid, child_pid,
+                "configure_background_command must isolate child into its own process group"
+            );
+            kill_process_tree(child.id());
+            let _ = child.wait();
+        }
+        // Job-object helper safely rejects invalid/self PIDs everywhere
+        assert!(!attach_child_to_kill_on_close_job(0));
+        assert!(!attach_child_to_kill_on_close_job(std::process::id()));
+    }
+
+    #[test]
+    fn open_path_resolution_requires_existing_file_and_absolutizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        fs::write(&file, b"hello").unwrap();
+
+        assert!(resolve_existing_open_target(Path::new("")).is_none());
+        assert!(resolve_existing_open_target(Path::new("https://example.com")).is_none());
+        assert!(resolve_existing_open_target(&dir.path().join("does-not-exist.bin")).is_none());
+        assert!(!open_path(&dir.path().join("does-not-exist.bin")));
+
+        let resolved = resolve_existing_open_target(&file).unwrap();
+        assert!(resolved.is_absolute());
+        assert!(resolved.exists());
+    }
+
+    #[test]
+    fn toast_clamping_and_bounded_child_wait() {
+        assert_eq!(TOAST_PROCESS_TIMEOUT, Duration::from_secs(5));
+        let long_title = format!("{}\0{}", "T".repeat(300), "X".repeat(100));
+        let clamped_t = sanitize_toast_env_value_max(&long_title, MAX_TOAST_TITLE_CHARS);
+        assert_eq!(clamped_t.chars().count(), MAX_TOAST_TITLE_CHARS);
+        assert!(!clamped_t.contains('\0'));
+
+        let long_body = "B".repeat(900);
+        let clamped_b = sanitize_toast_env_value(&long_body);
+        assert_eq!(clamped_b.chars().count(), MAX_TOAST_BODY_CHARS);
+
+        #[cfg(unix)]
+        {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 10"]);
+            configure_background_command(&mut cmd);
+            let mut child = cmd.spawn().unwrap();
+            let t0 = Instant::now();
+            let exited_in_time = wait_child_bounded(&mut child, Duration::from_millis(80));
+            assert!(!exited_in_time, "hung child should be killed on timeout");
+            assert!(t0.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_instance_guard_returns_err_on_retry_exhaustion_without_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("instance.lock");
+        // Hold exclusive flock without running an IPC server (simulating a hung primary instance)
+        let _held = try_acquire_unix_instance_lock(&lock_path)
+            .unwrap()
+            .expect("must acquire lock");
+
+        let res = SingleInstanceGuard::acquire_or_forward_in_dir(
+            dir.path(),
+            &["https://example.com/a.zip".into()],
+            2,
+            |_| {},
+        );
+        let err = match res {
+            Err(e) => e,
+            Ok(Some(_)) => panic!("expected Err on lock contention, got Ok(Some)"),
+            Ok(None) => panic!("expected Err on failed handoff, got Ok(None)"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

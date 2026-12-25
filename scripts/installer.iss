@@ -2,10 +2,10 @@
 ; Copyright (C) 2026 N3K0CH1
 ; Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 ;
-; Inno Setup 6 installer script for AetherDL 2.1 (Native Rust + Slint, Windows 10 / 11 x64).
+; Inno Setup 6 installer script for AetherDL 3.0 (Native Rust + Slint, Windows 10 / 11 x64).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.1.1"
+  #define MyAppVersion "3.0.0"
 #endif
 
 #define MyAppName "AetherDL"

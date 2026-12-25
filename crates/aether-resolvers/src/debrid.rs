@@ -36,10 +36,22 @@ use crate::{host_matches_domain, DEBRID_ONLY_DOMAINS};
 
 const DOMAINS_TTL_OK: Duration = Duration::from_secs(3600);
 const DOMAINS_TTL_ERR: Duration = Duration::from_secs(120);
+const MAX_DEBRID_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const ALLDEBRID_DELAYED_POLL_ATTEMPTS: usize = 8;
 const ALLDEBRID_DELAYED_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const TORBOX_POLL_ATTEMPTS: usize = 10;
 const TORBOX_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+async fn read_debrid_text(resp: wreq::Response) -> Result<String, String> {
+    crate::try_read_bounded_text(resp, MAX_DEBRID_RESPONSE_BYTES)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn read_debrid_json_or_null(resp: wreq::Response) -> Result<Value, String> {
+    let body = read_debrid_text(resp).await?;
+    Ok(serde_json::from_str::<Value>(&body).unwrap_or(Value::Null))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebridAccountStatus {
@@ -171,6 +183,7 @@ fn domain_cache() -> &'static SyncMutex<DomainCacheState> {
 pub fn invalidate_domain_cache() {
     let mut guard = domain_cache().lock();
     guard.entries.clear();
+    guard.locks.clear();
 }
 
 fn extract_domain_strings(val: &Value, out: &mut HashSet<String>) {
@@ -305,7 +318,8 @@ pub async fn get_provider_domains_with_local_address(
                     .send()
                     .await
                     && r.status().as_u16() == 200
-                        && let Ok(val) = r.json::<Value>().await {
+                        && let Ok(body) = read_debrid_text(r).await
+                        && let Ok(val) = serde_json::from_str::<Value>(&body) {
                             extract_domain_strings(&val, &mut domains);
                         }
             }
@@ -317,7 +331,8 @@ pub async fn get_provider_domains_with_local_address(
                     .send()
                     .await
                     && r.status().as_u16() == 200
-                        && let Ok(val) = r.json::<Value>().await
+                        && let Ok(body) = read_debrid_text(r).await
+                        && let Ok(val) = serde_json::from_str::<Value>(&body)
                             && val.get("status").and_then(Value::as_str) == Some("success")
                                 && let Some(hosts) = val.pointer("/data/hosts") {
                                     extract_domain_strings(hosts, &mut domains);
@@ -331,7 +346,8 @@ pub async fn get_provider_domains_with_local_address(
                     .send()
                     .await
                     && r.status().as_u16() == 200
-                        && let Ok(val) = r.json::<Value>().await
+                        && let Ok(body) = read_debrid_text(r).await
+                        && let Ok(val) = serde_json::from_str::<Value>(&body)
                             && val.get("success").and_then(Value::as_bool) == Some(true)
                                 && let Some(v) = val.get("value") {
                                     extract_domain_strings(v, &mut domains);
@@ -349,7 +365,8 @@ pub async fn get_provider_domains_with_local_address(
                     .send()
                     .await
                     && r.status().as_u16() == 200
-                        && let Ok(val) = r.json::<Value>().await
+                        && let Ok(body) = read_debrid_text(r).await
+                        && let Ok(val) = serde_json::from_str::<Value>(&body)
                             && let Some(ddl) = val.get("directdl") {
                                 extract_domain_strings(ddl, &mut domains);
                             }
@@ -364,7 +381,8 @@ pub async fn get_provider_domains_with_local_address(
                         .send()
                         .await
                         && r.status().as_u16() == 200
-                            && let Ok(val) = r.json::<Value>().await
+                            && let Ok(body) = read_debrid_text(r).await
+                            && let Ok(val) = serde_json::from_str::<Value>(&body)
                                 && val.get("success").and_then(Value::as_bool) == Some(true)
                                     && let Some(data) = val.get("data") {
                                         extract_domain_strings(data, &mut domains);
@@ -500,7 +518,7 @@ pub async fn test_account_with_local_address(
                         message: format!("Real-Debrid rejected key (HTTP {code})."),
                     });
                 }
-                let d: Value = r.json().await.unwrap_or(Value::Null);
+                let d: Value = read_debrid_json_or_null(r).await?;
                 let user = d.get("username").and_then(Value::as_str).unwrap_or("user");
                 let ptype = d.get("type").and_then(Value::as_str).unwrap_or("free");
                 Ok(DebridAccountStatus {
@@ -518,7 +536,7 @@ pub async fn test_account_with_local_address(
                     .await
                     .map_err(|e| e.to_string())?;
                 let code = r.status().as_u16();
-                let d: Value = r.json().await.unwrap_or(Value::Null);
+                let d: Value = read_debrid_json_or_null(r).await?;
                 if code != 200 || d.get("status").and_then(Value::as_str) != Some("success") {
                     let err = d
                         .pointer("/error/message")
@@ -559,7 +577,7 @@ pub async fn test_account_with_local_address(
                     .await
                     .map_err(|e| e.to_string())?;
                 let code = r.status().as_u16();
-                let d: Value = r.json().await.unwrap_or(Value::Null);
+                let d: Value = read_debrid_json_or_null(r).await?;
                 if code != 200 || d.get("success").and_then(Value::as_bool) != Some(true) {
                     let err = d
                         .get("detail")
@@ -591,7 +609,7 @@ pub async fn test_account_with_local_address(
                     .await
                     .map_err(|e| e.to_string())?;
                 let code = r.status().as_u16();
-                let d: Value = r.json().await.unwrap_or(Value::Null);
+                let d: Value = read_debrid_json_or_null(r).await?;
                 if code != 200 || d.get("success").and_then(Value::as_bool) != Some(true) {
                     let err = d
                         .get("error")
@@ -615,7 +633,7 @@ pub async fn test_account_with_local_address(
                     .and_then(Value::as_str)
                     .unwrap_or("user");
                 let is_prem = val.get("premium").and_then(Value::as_bool).unwrap_or(false)
-                    || json_u64(val.get("accountType")) == 1
+                    || json_u64(val.get("accountType")) >= 1
                     || json_u64(val.get("premiumLeft")) > 0;
                 let tier = if is_prem { "Premium" } else { "Free" };
                 Ok(DebridAccountStatus {
@@ -639,7 +657,7 @@ pub async fn test_account_with_local_address(
                     .await
                     .map_err(|e| e.to_string())?;
                 let code = r.status().as_u16();
-                let d: Value = r.json().await.unwrap_or(Value::Null);
+                let d: Value = read_debrid_json_or_null(r).await?;
                 if code != 200 || d.get("status").and_then(Value::as_str) != Some("success") {
                     let err = d
                         .get("message")
@@ -855,7 +873,7 @@ pub async fn unrestrict_link_with_local_address(
                 })
                 .await?;
                 let status = r.status().as_u16();
-                let raw_text = r.text().await.unwrap_or_default();
+                let raw_text = read_debrid_text(r).await?;
                 let d: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
                 if status != 200 {
                     let err = d
@@ -898,7 +916,7 @@ pub async fn unrestrict_link_with_local_address(
                 })
                 .await?;
                 let status = r.status().as_u16();
-                let d: Value = r.json().await.unwrap_or(Value::Null);
+                let d: Value = read_debrid_json_or_null(r).await?;
                 if status != 200 || d.get("status").and_then(Value::as_str) != Some("success") {
                     let err = d
                         .pointer("/error/message")
@@ -936,7 +954,7 @@ pub async fn unrestrict_link_with_local_address(
                             })
                             .await?;
                             let ds = dr.status().as_u16();
-                            let dd: Value = dr.json().await.unwrap_or(Value::Null);
+                            let dd: Value = read_debrid_json_or_null(dr).await?;
                             if ds != 200 || dd.get("status").and_then(Value::as_str) == Some("error")
                             {
                                 let err = dd
@@ -991,7 +1009,7 @@ pub async fn unrestrict_link_with_local_address(
                 })
                 .await?;
                 let status = r.status().as_u16();
-                let d: Value = r.json().await.unwrap_or(Value::Null);
+                let d: Value = read_debrid_json_or_null(r).await?;
                 if status != 200 || d.get("success").and_then(Value::as_bool) != Some(true) {
                     let err = d
                         .get("detail")
@@ -1023,7 +1041,7 @@ pub async fn unrestrict_link_with_local_address(
                     })
                     .await?;
                     let ms = my_resp.status().as_u16();
-                    let my_r: Value = my_resp.json().await.unwrap_or(Value::Null);
+                    let my_r: Value = read_debrid_json_or_null(my_resp).await?;
                     if matches!(ms, 401 | 403 | 404) {
                         let err = my_r
                             .get("detail")
@@ -1130,7 +1148,7 @@ pub async fn unrestrict_link_with_local_address(
                 })
                 .await?;
                 let dls = dl_resp.status().as_u16();
-                let dl_r: Value = dl_resp.json().await.unwrap_or(Value::Null);
+                let dl_r: Value = read_debrid_json_or_null(dl_resp).await?;
                 if dls != 200 || dl_r.get("success").and_then(Value::as_bool) != Some(true) {
                     let err = dl_r
                         .get("detail")
@@ -1159,7 +1177,7 @@ pub async fn unrestrict_link_with_local_address(
                 })
                 .await?;
                 let status = r.status().as_u16();
-                let d: Value = r.json().await.unwrap_or(Value::Null);
+                let d: Value = read_debrid_json_or_null(r).await?;
                 if status != 200 || d.get("success").and_then(Value::as_bool) != Some(true) {
                     let err = d
                         .get("error")
@@ -1203,7 +1221,7 @@ pub async fn unrestrict_link_with_local_address(
                 })
                 .await?;
                 let status = r.status().as_u16();
-                let d: Value = r.json().await.unwrap_or(Value::Null);
+                let d: Value = read_debrid_json_or_null(r).await?;
                 if status != 200 || d.get("status").and_then(Value::as_str) != Some("success") {
                     let err = d
                         .get("message")
@@ -1400,5 +1418,20 @@ mod tests {
             let pu = format!("http://127.0.0.1:{port}");
             assert!(get_or_build_debrid_client(Some(&pu), None).is_ok());
         }
+    }
+
+    #[test]
+    fn invalidate_domain_cache_clears_entries_and_locks() {
+        {
+            let mut guard = domain_cache().lock();
+            guard.locks.insert(
+                ("realdebrid".into(), "test".into()),
+                Arc::new(tokio::sync::Mutex::new(())),
+            );
+        }
+        invalidate_domain_cache();
+        let guard = domain_cache().lock();
+        assert!(guard.entries.is_empty());
+        assert!(guard.locks.is_empty());
     }
 }

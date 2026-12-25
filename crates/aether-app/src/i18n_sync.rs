@@ -389,8 +389,8 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
         "settings.language.sub",
         "Translates menus, controls, and status messages instantly",
     ));
-    g.set_settings_theme_dark(s("settings.theme.dark", "Dark Obsidian"));
-    g.set_settings_theme_light(s("settings.theme.light", "Light Pearl"));
+    g.set_settings_theme_dark(s("settings.theme.dark", "Obsidian Studio"));
+    g.set_settings_theme_light(s("settings.theme.light", "Porcelain Paper"));
     g.set_settings_glow_sub(s("settings.glow.sub", "Adjust ambient neon halo & progress aura"));
     g.set_settings_density_sub(s("settings.density.sub", "Choose spacious cards or dense queue rows"));
     g.set_settings_notifications_title(s("settings.notifications.title", "Desktop Notifications"));
@@ -401,7 +401,7 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
     g.set_settings_sparkline_title(s("settings.sparkline.title", "Live Speed Sparkline"));
     g.set_settings_sparkline_sub(s(
         "settings.sparkline.sub",
-        "Show real-time throughput graph in sidebar",
+        "Show live throughput curve in the Downloads hero",
     ));
     g.set_settings_tray_close_to_tray(s("settings.tray.close_to_tray", "Close to System Tray"));
     g.set_settings_tray_close_to_tray_sub(s(
@@ -798,4 +798,113 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
     g.set_tray_start_all(s("dl.start_all", "Start All"));
     g.set_tray_pause_all(s("dl.pause_all", "Pause All"));
     g.set_tray_quit(s("menu.file.quit", "Quit AetherDL"));
+
+    // v3 surfaces (Universe, Focus Mode, Capture Rail, View Menu)
+    g.set_menu_view_focus_mode(s("menu.view.focus_mode", "Focus Mode"));
+    g.set_menu_view_high_contrast(s("menu.view.high_contrast", "High Contrast"));
+    g.set_universe_heading(s("universe.heading", "Universe"));
+    g.set_universe_search_placeholder(s(
+        "universe.search_placeholder",
+        "Spotlight stars & search completed transfers…",
+    ));
+    g.set_universe_hide_sky(s("universe.hide_sky", "Hide Sky"));
+    g.set_universe_show_sky(s("universe.show_sky", "Star Map"));
+    g.set_universe_record_fastest(s("universe.record.fastest", "FASTEST SPEED"));
+    g.set_universe_record_biggest(s("universe.record.biggest", "BIGGEST TRANSFER"));
+    g.set_universe_record_lifetime(s("universe.record.lifetime", "LIFETIME VOLUME"));
+    g.set_quotas_reset_short(s("quotas.reset_short", "Reset"));
+    g.set_capture_step_loaded(s("capture.step.loaded", "Page Loaded"));
+    g.set_capture_step_verifying(s("capture.step.verifying", "Verifying"));
+    g.set_capture_step_human_gate(s("capture.step.human_gate", "Human Check"));
+    g.set_capture_step_countdown(s("capture.step.countdown", "Countdown"));
+    g.set_capture_step_capture(s("capture.step.capture", "Multi-Chunk Capture"));
+    g.set_capture_btn_focus_browser(s("capture.btn.focus_browser", "Focus Browser"));
+    g.set_capture_btn_show_browser(s("capture.btn.show_browser", "Show Browser"));
+    g.set_focus_badge(s("focus.badge", "FOCUS MODE"));
+    g.set_focus_theme_light(s("focus.theme_light", "Porcelain"));
+    g.set_focus_theme_dark(s("focus.theme_dark", "Obsidian"));
+    g.set_focus_exit_btn(s("focus.exit_btn", "Exit Focus (F)"));
+    g.set_focus_enter_btn(s("focus.enter_btn", "Focus Mode (F)"));
+    g.set_focus_tooltip(s("focus.tooltip", "Focus Mode — Aether Core Aquarium (F)"));
+    g.set_focus_velocity_header(s("focus.velocity_header", "AETHER CORE · LIVE VELOCITY"));
+    g.set_focus_record_header(s("focus.record_header", "PERSONAL SPEED RECORD"));
+    g.set_focus_active_suffix(s("focus.active_suffix", "ACTIVE"));
+    g.set_focus_queued_suffix(s("focus.queued_suffix", "QUEUED"));
+    g.set_focus_freeze_all(s("focus.freeze_all", "Freeze All"));
+    g.set_focus_ignite_queue(s("focus.ignite_queue", "Ignite Queue"));
+    g.set_focus_return_workspace(s("focus.return_workspace", "Return to Workspace"));
+    g.set_settings_appearance_live_preview(s(
+        "settings.appearance.live_preview",
+        "LIVE APPEARANCE PREVIEW",
+    ));
+
+    // v3 Optical Polish & Spectrum / Inspector / Horizon / Omnibar / Rail Keys
+    g.set_settings_spectrum_title(s("settings.spectrum.title", "Energy Spectrum"));
+    g.set_settings_spectrum_desc(s(
+        "settings.spectrum.desc",
+        "Re-maps the Aether Core & liquid lanes live; Champagne Gold stays reserved for records.",
+    ));
+    g.set_settings_spectrum_prism(s("settings.spectrum.prism", "Prism"));
+    g.set_settings_spectrum_aurora(s("settings.spectrum.aurora", "Aurora"));
+    g.set_settings_spectrum_ember(s("settings.spectrum.ember", "Ember"));
+    g.set_settings_spectrum_mint(s("settings.spectrum.mint", "Mint"));
+    g.set_settings_spectrum_mono(s("settings.spectrum.mono", "Mono"));
+    g.set_settings_high_contrast_title(s(
+        "settings.high_contrast.title",
+        "High Contrast Mode (WCAG AAA)",
+    ));
+    g.set_settings_high_contrast_desc(s(
+        "settings.high_contrast.desc",
+        "Crisp opaque surfaces, maximum text contrast, zero translucency.",
+    ));
+    g.set_inspector_seeding_outward(s("inspector.seeding_outward", "↑ Seeding Outward"));
+    g.set_inspector_swarm_active(s("inspector.swarm_active", "↓ Swarm Active"));
+    g.set_inspector_route_you(s("inspector.route_you", "You"));
+    g.set_inspector_route_host(s("inspector.route_host", "Host"));
+    g.set_horizon_expand_tooltip(s("horizon.expand_tooltip", "Expand Aether Core Horizon (H)"));
+    g.set_horizon_collapse_tooltip(s("horizon.collapse_tooltip", "Collapse Horizon (H)"));
+    g.set_horizon_speed_record(s_no_emoji("horizon.speed_record", "NEW SPEED RECORD"));
+    g.set_horizon_core_tooltip(s(
+        "horizon.core_tooltip",
+        "Click: Focus Mode (F) · Double-click: Pause / Resume All",
+    ));
+    g.set_sanctuary_core_tooltip(s(
+        "sanctuary.core_tooltip",
+        "Click: Focus Omnibar · Double-click: Focus Mode (F)",
+    ));
+    g.set_capture_badge_title(s("capture.badge_title", "CAPTURE ASSISTANT"));
+    g.set_universe_legend(s("universe.legend", "size = bytes · hue = category"));
+    let split_tpl = |key: &str, fallback: &str, token: &str| -> (SharedString, SharedString) {
+        let raw = tr.t_or(key, fallback);
+        if let Some((pre, suf)) = raw.split_once(token) {
+            (SharedString::from(pre), SharedString::from(suf))
+        } else {
+            (SharedString::from(format!("{raw} ")), SharedString::default())
+        }
+    };
+    let (paste_pre, paste_suf) = split_tpl("omnibar.paste_host", "Paste {host}", "{host}");
+    g.set_omnibar_paste_prefix(paste_pre);
+    g.set_omnibar_paste_suffix(paste_suf);
+    let (paste_tip_pre, paste_tip_suf) = split_tpl(
+        "omnibar.paste_host_tooltip",
+        "1-click grab link from clipboard ({host})",
+        "{host}",
+    );
+    g.set_omnibar_paste_tooltip_prefix(paste_tip_pre);
+    g.set_omnibar_paste_tooltip_suffix(paste_tip_suf);
+    let (route_tip_pre, route_tip_suf) = split_tpl(
+        "titlebar.route_tooltip",
+        "Privacy & Proxy Route ({route}) — Click to configure",
+        "{route}",
+    );
+    g.set_titlebar_route_tooltip_prefix(route_tip_pre);
+    g.set_titlebar_route_tooltip_suffix(route_tip_suf);
+    g.set_quotas_ring_wait(s("quotas.ring_wait", "WAIT"));
+    g.set_sidebar_cmd_palette_tooltip(s(
+        "sidebar.command_palette_tooltip",
+        "Command Palette (Ctrl+K)",
+    ));
+    g.set_cmd_group_nav(s("cmd.group.nav", "Navigation"));
+    g.set_cmd_group_transfers(s("cmd.group.transfers", "Transfers"));
+    g.set_cmd_group_appearance(s("cmd.group.appearance", "Interface & Tools"));
 }

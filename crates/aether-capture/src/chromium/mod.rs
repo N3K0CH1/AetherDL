@@ -13,10 +13,10 @@ mod launcher;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,119 @@ const MAX_POPUP_RETRY_CLICKS: u32 = 3;
 const STALL_IDENTICAL_COUNTDOWN_TICKS: u32 = 3;
 const STUCK_REVEAL_TICKS: u32 = 7;
 const SLOT_RELEASE_WAIT_MS: u64 = 450;
+const RECENT_REQUEST_CACHE_CAP: usize = 256;
+
+/// Create a directory tree with atomic `0o700` permissions on Unix and private ACLs everywhere.
+pub(super) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
+    enforce_private_permissions(dir, true);
+    Ok(())
+}
+
+/// Bounded insertion-order (LRU-refreshed) map that evicts only the oldest entry at capacity
+/// instead of blanket-clearing recent download headers or redirect history.
+pub(super) struct BoundedFifoMap<V> {
+    cap: usize,
+    map: HashMap<String, V>,
+    order: VecDeque<String>,
+}
+
+impl<V> BoundedFifoMap<V> {
+    pub(super) fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn insert(&mut self, key: String, value: V) {
+        if self.map.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        } else {
+            while self.map.len() >= self.cap {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+
+    pub(super) fn get(&self, key: &str) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// Bounded FIFO set that evicts only the oldest entry at capacity.
+pub(super) struct BoundedFifoSet {
+    cap: usize,
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedFifoSet {
+    pub(super) fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn contains(&self, key: &str) -> bool {
+        self.set.contains(key)
+    }
+
+    pub(super) fn insert(&mut self, key: String) -> bool {
+        if self.set.contains(&key) {
+            return false;
+        }
+        while self.set.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.set.insert(key)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+}
 
 const INTERNAL_BROWSER_URL_PREFIXES: &[&str] = &[
     "chrome://",
@@ -230,6 +343,7 @@ pub(super) struct OpenUrlLaunchSpec<'a> {
     pub(super) browser_spec: CaptureBrowserSpec,
     pub(super) capture_root_override: Option<PathBuf>,
     pub(super) navigate_url_override: Option<String>,
+    pub(super) seed_cookies: Vec<crate::cookies::StoredCookie>,
 }
 
 pub(super) struct SessionInner {
@@ -261,12 +375,12 @@ pub(super) struct SessionInner {
     pub(super) grace_popup_targets: HashMap<String, Instant>,
     pub(super) unwrap_flag_script_ids: HashMap<String, String>,
     pub(super) guard_script_ids: HashMap<String, String>,
-    pub(super) recent_requests: HashMap<String, (String, String)>,
-    pub(super) recent_req_headers: HashMap<String, HashMap<String, String>>,
+    pub(super) recent_requests: BoundedFifoMap<(String, String)>,
+    pub(super) recent_req_headers: BoundedFifoMap<HashMap<String, String>>,
     pub(super) proxy_auth: (String, String),
     pub(super) active_proxy_sig: (String, String, String),
     pub(super) active_upstream_proxy_sig: Option<String>,
-    pub(super) proxy_auth_attempted: HashSet<String>,
+    pub(super) proxy_auth_attempted: BoundedFifoSet,
     pub(super) browser_fetch_enabled: bool,
     pub(super) window_minimized: bool,
     pub(super) window_hidden: bool,
@@ -274,6 +388,7 @@ pub(super) struct SessionInner {
     pub(super) promoting_headless_seq: Option<u64>,
     pub(super) suppress_human_gate_toast_url: Option<String>,
     pub(super) in_human_gate: bool,
+    pub(super) non_human_gate_ticks: u32,
     pub(super) human_gate_notified_seq: u64,
     pub(super) cooldown_notified_seq: u64,
     pub(super) countdown_stall_revealed_seq: u64,
@@ -334,12 +449,12 @@ impl SessionInner {
             grace_popup_targets: HashMap::new(),
             unwrap_flag_script_ids: HashMap::new(),
             guard_script_ids: HashMap::new(),
-            recent_requests: HashMap::new(),
-            recent_req_headers: HashMap::new(),
+            recent_requests: BoundedFifoMap::new(RECENT_REQUEST_CACHE_CAP),
+            recent_req_headers: BoundedFifoMap::new(RECENT_REQUEST_CACHE_CAP),
             proxy_auth: (String::new(), String::new()),
             active_proxy_sig: (String::new(), String::new(), String::new()),
             active_upstream_proxy_sig: None,
-            proxy_auth_attempted: HashSet::new(),
+            proxy_auth_attempted: BoundedFifoSet::new(RECENT_REQUEST_CACHE_CAP),
             browser_fetch_enabled: true,
             window_minimized: false,
             window_hidden: false,
@@ -347,6 +462,7 @@ impl SessionInner {
             promoting_headless_seq: None,
             suppress_human_gate_toast_url: None,
             in_human_gate: false,
+            non_human_gate_ticks: 0,
             human_gate_notified_seq: 0,
             cooldown_notified_seq: 0,
             countdown_stall_revealed_seq: 0,
@@ -500,7 +616,7 @@ impl CaptureSessionManager {
         req: CaptureSessionRequest,
         event_tx: mpsc::UnboundedSender<CaptureEvent>,
     ) -> Result<(), CaptureError> {
-        self.open_url_internal(req, event_tx, None, None, "probing", None)
+        self.open_url_internal(req, event_tx, None, None, "probing", None, Vec::new())
             .await
     }
 
@@ -720,8 +836,7 @@ impl CaptureSessionManager {
                 if target.exists() {
                     let _ = safe_rmtree(&target);
                 }
-                fs::create_dir_all(&target)?;
-                enforce_private_permissions(&target, true);
+                create_private_dir_all(&target)?;
             }
         }
         Ok(())

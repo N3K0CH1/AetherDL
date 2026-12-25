@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 N3K0CH1
+# AetherDL v3 Design Tokens — Single Source of Truth
+# Parsed by build.rs to generate $OUT_DIR/tokens_generated.slint and $OUT_DIR/design_tokens.rs
+
+[meta]
+edition = "Aether Core v3 — Optical Kinetic Edition"
+
+[fonts]
+display = "Space Grotesk"
+ui = "Inter"
+mono = "JetBrains Mono"
+
+[palette.prism]
+# Velocity-mapped 3-stop Aether Prism (Dark / Light)
+cyan_dark = "#22d3ee"
+indigo_dark = "#6366f1"
+orchid_dark = "#e879f9"
+cyan_light = "#0891b2"
+indigo_light = "#4f46e5"
+orchid_light = "#c026d3"
+
+[palette.gold]
+# Scarce Champagne Gold — strictly reserved for Speed Records & Lifetime Milestones
+primary_dark = "#f5b942"
+highlight_dark = "#fff0b3"
+primary_light = "#b47b09"
+highlight_light = "#fde68a"
+
+[palette.semantic]
+emerald_dark = "#34d399"
+emerald_light = "#059669"
+amber_dark = "#f59e0b"
+amber_light = "#b45309"
+rose_dark = "#fb7185"
+rose_light = "#e11d48"
+purple_dark = "#a78bfa"
+purple_light = "#7c3aed"
+
+[palette.categories]
+# Colorblind-safe category hues paired with shapes (● ▲ ■ ◆ ⬟ ✚ ○)
+video_dark = "#f45b84"
+video_light = "#be185d"
+audio_dark = "#a78bfa"
+audio_light = "#6d28d9"
+archive_dark = "#60a5fa"
+archive_light = "#2563eb"
+software_dark = "#22d3ee"
+software_light = "#0891b2"
+document_dark = "#fbbf24"
+document_light = "#b45309"
+image_dark = "#34d399"
+image_light = "#059669"
+other_dark = "#94a3b8"
+other_light = "#475569"
+
+[surfaces.obsidian]
+# Neutral cool obsidian — never muddy neon-navy
+bg_base = "#08090d"
+bg_elevated = "#0e1118"
+chrome_bg = "rgba(13, 15, 22, 0.72)"
+glass_bg = "rgba(15, 17, 25, 0.78)"
+card_bg = "rgba(255, 255, 255, 0.032)"
+card_hover = "rgba(255, 255, 255, 0.062)"
+card_selected = "rgba(99, 102, 241, 0.14)"
+inset_bg = "rgba(255, 255, 255, 0.026)"
+input_bg = "rgba(6, 7, 11, 0.68)"
+pill_bg = "rgba(255, 255, 255, 0.055)"
+pill_hover = "rgba(255, 255, 255, 0.105)"
+dropdown_bg = "rgba(14, 16, 24, 0.94)"
+scrim_bg = "rgba(4, 5, 9, 0.68)"
+track_bg = "rgba(255, 255, 255, 0.075)"
+segment_bg = "rgba(255, 255, 255, 0.042)"
+border_chrome = "rgba(255, 255, 255, 0.09)"
+border_card = "rgba(255, 255, 255, 0.075)"
+border_strong = "rgba(255, 255, 255, 0.20)"
+specular_top = "rgba(255, 255, 255, 0.16)"
+divider = "rgba(255, 255, 255, 0.065)"
+text_primary = "#f4f6fb"
+text_secondary = "#a8b1c6"
+text_muted = "#6e778f"
+
+[surfaces.porcelain]
+# Warm archival porcelain paper — designed natively, never inverted from dark
+bg_base = "#f6f4ee"
+bg_elevated = "#fcfbf8"
+chrome_bg = "rgba(252, 251, 248, 0.84)"
+glass_bg = "rgba(255, 255, 253, 0.90)"
+card_bg = "rgba(255, 255, 253, 0.88)"
+card_hover = "#ffffff"
+card_selected = "rgba(79, 70, 229, 0.085)"
+inset_bg = "#efece4"
+input_bg = "#f1eee6"
+pill_bg = "rgba(24, 24, 32, 0.048)"
+pill_hover = "rgba(24, 24, 32, 0.09)"
+dropdown_bg = "rgba(255, 255, 253, 0.98)"
+scrim_bg = "rgba(232, 228, 218, 0.72)"
+track_bg = "rgba(24, 24, 32, 0.075)"
+segment_bg = "#eae6dc"
+border_chrome = "rgba(24, 24, 32, 0.085)"
+border_card = "rgba(24, 24, 32, 0.075)"
+border_strong = "rgba(24, 24, 32, 0.18)"
+specular_top = "rgba(255, 255, 255, 0.85)"
+divider = "rgba(24, 24, 32, 0.075)"
+text_primary = "#14161f"
+text_secondary = "#474d61"
+text_muted = "#73798c"
+
+[metrics]
+radius_sm = 9
+radius_md = 14
+radius_lg = 20
+blur_overlay = 22
+blur_chrome = 18
+hero_height = 164
+hero_compact_height = 64
+
+[springs.snappy]
+stiffness = 460.0
+damping = 30.0
+mass = 1.0
+
+[springs.bouncy]
+stiffness = 340.0
+damping = 19.0
+mass = 1.0
+
+[springs.smooth]
+stiffness = 220.0
+damping = 28.0
+mass = 1.0
+
+[springs.heavy]
+stiffness = 140.0
+damping = 22.0
+mass = 1.35

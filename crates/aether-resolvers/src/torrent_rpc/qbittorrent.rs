@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::safe_rmtree;
-use aether_core::platform::configure_background_command;
+use aether_core::platform::{attach_child_to_kill_on_close_job, configure_background_command};
 use aether_net::client::ManagedCookieJar;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
@@ -27,9 +27,9 @@ use crate::torrent_native::{NativeTorrentConfig, TorrentLiveStats};
 
 use super::{
     build_loopback_http_client, child_is_alive, create_private_dir_all, daemon_config_for_slot,
-    find_qbittorrent_binary, make_temp_daemon_dir, pick_free_loopback_port,
-    prepare_rpc_magnet_url, prepare_rpc_torrent_bytes, random_secret_hex, remove_dir_async,
-    stop_child, stop_child_async, write_private_file,
+    find_qbittorrent_binary, is_rpc_not_found_error, make_temp_daemon_dir,
+    pick_free_loopback_port, prepare_rpc_magnet_url, prepare_rpc_torrent_bytes, random_secret_hex,
+    remove_dir_async, stop_child, stop_child_async, write_private_file,
 };
 
 /// Encode a qBittorrent WebUI PBKDF2-HMAC-SHA512 digest (`@ByteArray(<b64_salt>:<b64_dk>)`).
@@ -356,8 +356,11 @@ impl QBittorrentRpc {
                     cmd.arg("--no-splash");
                 }
                 cmd.stdout(Stdio::null()).stderr(Stdio::null());
-                cmd.spawn()
-                    .map_err(|e| format!("Failed to spawn qbittorrent: {e}"))
+                let child = cmd
+                    .spawn()
+                    .map_err(|e| format!("Failed to spawn qbittorrent: {e}"))?;
+                let _ = attach_child_to_kill_on_close_job(child.id());
+                Ok(child)
             })();
 
             match setup_res {
@@ -625,16 +628,23 @@ impl QBittorrentRpc {
         let key = Self::normalize_gid(gid);
         let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
-        let (code, _) =
+        let (code, txt) =
             Self::post_form_locked(&mut st, &format!("/api/v2/torrents/{v5}"), &[("hashes", &key)])
                 .await?;
         if code == 404 {
-            let _ = Self::post_form_locked(
+            let (code4, txt4) = Self::post_form_locked(
                 &mut st,
                 &format!("/api/v2/torrents/{v4}"),
                 &[("hashes", &key)],
             )
             .await?;
+            if code4 >= 400 {
+                return Err(format!("qBittorrent {v4} failed (HTTP {code4}): {txt4}"));
+            }
+            return Ok(());
+        }
+        if code >= 400 {
+            return Err(format!("qBittorrent {v5} failed (HTTP {code}): {txt}"));
         }
         Ok(())
     }
@@ -649,15 +659,19 @@ impl QBittorrentRpc {
 
     pub async fn remove(&self, gid: &str, delete_files: bool) -> Result<(), String> {
         let key = Self::normalize_gid(gid);
-        let is_priv = self.gid_is_private.lock().remove(&key).unwrap_or(false);
+        let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
         let del = if delete_files { "true" } else { "false" };
-        let _ = Self::post_form_locked(
+        let (code, txt) = Self::post_form_locked(
             &mut st,
             "/api/v2/torrents/delete",
             &[("hashes", &key), ("deleteFiles", del)],
         )
-        .await;
+        .await?;
+        if code >= 400 && code != 404 && !is_rpc_not_found_error(&txt) {
+            return Err(format!("qBittorrent delete failed (HTTP {code}): {txt}"));
+        }
+        self.gid_is_private.lock().remove(&key);
         Ok(())
     }
 

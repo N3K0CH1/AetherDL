@@ -466,6 +466,7 @@ async fn mega_parallel_streaming_decryption_and_509_contiguous_prefix_truncation
         on_progress: None,
         on_encryption_detected: None,
         api_url_override: Some(api_url.clone()),
+        persisted_downloaded_bytes: None,
     })
     .await
     .unwrap();
@@ -492,6 +493,7 @@ async fn mega_parallel_streaming_decryption_and_509_contiguous_prefix_truncation
         on_progress: None,
         on_encryption_detected: None,
         api_url_override: Some(api_url),
+        persisted_downloaded_bytes: None,
     })
     .await
     .unwrap_err();

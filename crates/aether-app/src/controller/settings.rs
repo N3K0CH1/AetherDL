@@ -64,14 +64,45 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
+        window.on_set_accent_variant(move |accent| {
+            let val = accent.to_string();
+            ctrl.motion.lock().wake();
+            ctrl.update_settings_async(
+                move |s| s.accent_variant = val,
+                |c, w, ns| {
+                    c.apply_theme_to_window(w, &ns);
+                    c.sync_settings_to_window(w, &ns, false);
+                    c.refresh_telemetry_and_sparkline(w);
+                    w.window().request_redraw();
+                },
+            );
+        });
+
+        let ctrl = Arc::clone(self);
+        window.on_set_high_contrast(move |hc| {
+            ctrl.motion.lock().wake();
+            ctrl.update_settings_async(
+                move |s| s.high_contrast = hc,
+                |c, w, ns| {
+                    c.apply_theme_to_window(w, &ns);
+                    c.sync_settings_to_window(w, &ns, false);
+                    c.refresh_telemetry_and_sparkline(w);
+                    w.window().request_redraw();
+                },
+            );
+        });
+
+        let ctrl = Arc::clone(self);
         window.on_set_glow_intensity(move |g| {
             let val = g.to_string();
+            ctrl.motion.lock().wake();
             ctrl.update_settings_async(
                 move |s| s.glow_intensity = val,
                 |c, w, ns| {
                     c.apply_theme_to_window(w, &ns);
                     c.sync_settings_to_window(w, &ns, false);
                     c.refresh_telemetry_and_sparkline(w);
+                    w.window().request_redraw();
                 },
             );
         });

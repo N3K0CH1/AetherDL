@@ -31,7 +31,7 @@ pub use archives::{
     is_extractable_archive_name, sanitize_archive_member_path, split_archive_info, ArchiveError,
     ExtractOptions, MultiVolumeReader, SplitArchiveInfo, SplitArchiveKind,
 };
-pub use chunk_pool::ChunkPoolCoordinator;
+pub use chunk_pool::{ChunkPoolCoordinator, ChunkWritePipeline};
 pub use client::{
     build_http_client, clear_chrome_tls_hosts, clear_dns_cache, clear_http_client_pool,
     compute_sec_fetch_site, detect_captcha_or_challenge, get_or_build_http_client,
@@ -83,8 +83,10 @@ pub const HTTP_SLICE_THROTTLED: usize = 64 * 1024;
 pub const HTTP_SLICE_BASE: usize = 256 * 1024;
 /// Mid-scale coalesced write flush threshold once >= 2 MiB transferred (512 KiB).
 pub const HTTP_SLICE_MID: usize = 512 * 1024;
-/// Peak coalesced write flush threshold once >= 16 MiB transferred (1 MiB).
+/// High-throughput coalesced write flush threshold once >= 16 MiB transferred (1 MiB).
 pub const HTTP_SLICE_MAX: usize = 1024 * 1024;
+/// Peak coalesced write flush threshold once >= 64 MiB transferred (2 MiB).
+pub const HTTP_SLICE_PEAK: usize = 2 * 1024 * 1024;
 /// Per-chunk retry budget for transient transport errors.
 pub const MAX_CHUNK_RETRIES: u32 = 3;
 /// Runtime host concurrency cap TTL (15 minutes).
@@ -156,6 +158,14 @@ pub enum NetError {
     #[error("MEGA permanent error: {0}")]
     MegaPermanent(String),
 
+    /// Malicious or runaway compressed HTTP payload exceeded decompression expansion limits.
+    #[error("HTTP decompression bomb: {0}")]
+    DecompressionBomb(String),
+
+    /// Active socket or chunk stalled past its inactivity timeout.
+    #[error("{0}")]
+    Stalled(String),
+
     /// Catch-all transient network, I/O, protocol, or adapter error.
     #[error("{0}")]
     Other(String),
@@ -177,10 +187,15 @@ impl NetError {
             Self::PermanentHttp { .. }
                 | Self::ProxyRequired(_)
                 | Self::MegaPermanent(_)
+                | Self::DecompressionBomb(_)
                 | Self::InsufficientDiskSpace(_)
                 | Self::Cancelled
                 | Self::Paused
         )
+    }
+
+    pub fn is_stalled(&self) -> bool {
+        matches!(self, Self::Stalled(_))
     }
 
     pub fn is_quota(&self) -> bool {

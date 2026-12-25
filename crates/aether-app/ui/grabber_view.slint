@@ -26,16 +26,22 @@ component PackageHeaderCard inherits GlassSurface {
     accessible-label: item.package-name;
 
     corner-radius: 12px;
-    surface-bg: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.14 : 0.08);
-    surface-border: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.34 : 0.24);
+    surface-bg: Theme.high-contrast
+        ? Theme.card-bg
+        : Theme.accent-indigo.with-alpha(Theme.dark-mode ? (pkg-ta.has-hover ? 0.20 : 0.14) : (pkg-ta.has-hover ? 0.13 : 0.08));
+    surface-border: Theme.high-contrast
+        ? Theme.border-strong
+        : Theme.accent-indigo.with-alpha(Theme.dark-mode ? (pkg-ta.has-hover ? 0.48 : 0.34) : (pkg-ta.has-hover ? 0.36 : 0.24));
     height: 44px;
 
-    TouchArea {
+    pkg-ta := TouchArea {
+        mouse-cursor: pointer;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
                 root.context-menu(item.package-name, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
         }
+        clicked => { root.toggle-collapse(item.package-name); }
     }
 
     HorizontalLayout {
@@ -98,7 +104,7 @@ component PackageHeaderCard inherits GlassSurface {
             GlassChip {
                 text: item.pkg-summary-text != ""
                     ? item.pkg-summary-text
-                    : (item.pkg-count + " files" + (item.pkg-size-text != "" ? (" • " + item.pkg-size-text) : ""));
+                    : (item.pkg-count + " files" + (item.pkg-size-text != "" ? (" · " + item.pkg-size-text) : ""));
                 tone: "indigo";
                 monospace: true;
             }
@@ -141,6 +147,7 @@ component PackageHeaderCard inherits GlassSurface {
 component StagedItemCard inherits GlassCard {
     in property <GrabbedRow> item;
     in property <length> pane-width: 1000px;
+    in property <length> window-height: 0px;
 
     callback toggle-select(string, bool, bool); // (id, val, shift)
     callback rename-item(string, string);
@@ -186,7 +193,9 @@ component StagedItemCard inherits GlassCard {
     }
 
     hovered: sta.has-hover;
-    selected: item.selected && !is-error;
+    // The checkbox already tells "picked"; un-picked rows gently recede while preserving AA/AAA contrast
+    selected: false;
+    opacity: Theme.high-contrast ? 1.0 : (item.selected || is-error ? 1.0 : 0.78);
     kb-focused: item.is-kb-focused;
     show-accent: is-error;
     accent-color: Theme.accent-rose;
@@ -274,19 +283,23 @@ component StagedItemCard inherits GlassCard {
                     spacing: 6px;
                     alignment: stretch;
 
-                    // Inline-editable filename (Enter commits, Esc cancels & reverts cleanly)
+                    // Inline-editable filename (subtle hover frame + trailing edit pencil for discoverability)
                     Rectangle {
                         min-width: 140px;
                         horizontal-stretch: 1;
                         height: 24px;
                         border-radius: 6px;
-                        background: name-inp.has-focus ? Theme.input-bg : transparent;
-                        border-width: name-inp.has-focus ? 1px : 0px;
-                        border-color: Theme.accent-cyan;
+                        background: name-inp.has-focus
+                            ? Theme.input-bg
+                            : ((!is-error && sta.has-hover) ? Theme.pill-bg : transparent);
+                        border-width: (name-inp.has-focus || (!is-error && sta.has-hover)) ? 1px : 0px;
+                        border-color: name-inp.has-focus ? Theme.accent-cyan : Theme.border-card;
+
+                        animate background, border-color { duration: 110ms; easing: ease-out; }
 
                         name-inp := TextInput {
-                            x: 4px;
-                            width: parent.width - 8px;
+                            x: 5px;
+                            width: max(0px, parent.width - ((!is-error && (sta.has-hover || self.has-focus)) ? 26px : 10px));
                             height: parent.height;
                             enabled: !UiFocusState.overlay-active;
                             text: item.filename;
@@ -336,6 +349,15 @@ component StagedItemCard inherits GlassCard {
                                 }
                             }
                         }
+
+                        if !is-error && (sta.has-hover || name-inp.has-focus): VectorIcon {
+                            x: parent.width - 18px;
+                            y: (parent.height - self.height) / 2;
+                            width: 12px;
+                            height: 12px;
+                            icon-color: name-inp.has-focus ? Theme.accent-cyan : Theme.text-muted;
+                            commands: "M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7 M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z";
+                        }
                     }
 
                     if item.is-live: GlassChip { text: Tr.dl-badge-live; tone: "rose"; }
@@ -370,6 +392,7 @@ component StagedItemCard inherits GlassCard {
                     if item.meta-text != "" || item.size-text != "": Text {
                         text: item.meta-text != "" ? item.meta-text : item.size-text;
                         font-size: 11px;
+                        font-family: Theme.font-mono;
                         color: Theme.text-secondary;
                         vertical-alignment: center;
                         min-width: 0px;
@@ -419,6 +442,7 @@ component StagedItemCard inherits GlassCard {
                             compact: true;
                             width: 78px;
                             popup-min-width: 110px;
+                            window-height: root.window-height;
                             current-value: item.selected-container;
                             options: item.containers;
                             selected(v) => { root.select-container(item.id, v); }
@@ -428,6 +452,7 @@ component StagedItemCard inherits GlassCard {
                             compact: true;
                             width: 116px;
                             popup-min-width: 165px;
+                            window-height: root.window-height;
                             current-value: item.selected-format;
                             options: item.formats;
                             selected(v) => { root.select-format(item.id, v); }
@@ -437,6 +462,7 @@ component StagedItemCard inherits GlassCard {
                             compact: true;
                             width: 82px;
                             popup-min-width: 120px;
+                            window-height: root.window-height;
                             current-value: item.selected-codec;
                             options: item.codecs;
                             selected(v) => { root.select-codec(item.id, v); }
@@ -514,6 +540,7 @@ component StagedItemCard inherits GlassCard {
                 compact: true;
                 width: 82px;
                 popup-min-width: 110px;
+                window-height: root.window-height;
                 current-value: item.selected-container;
                 options: item.containers;
                 selected(v) => { root.select-container(item.id, v); }
@@ -524,6 +551,7 @@ component StagedItemCard inherits GlassCard {
                 compact: true;
                 width: 124px;
                 popup-min-width: 165px;
+                window-height: root.window-height;
                 current-value: item.selected-format;
                 options: item.formats;
                 selected(v) => { root.select-format(item.id, v); }
@@ -534,6 +562,7 @@ component StagedItemCard inherits GlassCard {
                 compact: true;
                 width: 86px;
                 popup-min-width: 120px;
+                window-height: root.window-height;
                 current-value: item.selected-codec;
                 options: item.codecs;
                 selected(v) => { root.select-codec(item.id, v); }
@@ -569,6 +598,7 @@ export component GrabberView inherits VerticalLayout {
     in-out property <string> search-query: "";
     in property <string> batch-quality: "";
     in property <length> pane-width: 1000px;
+    in property <length> window-height: 0px;
     out property <bool> search-has-focus: grab-search.has-focus;
 
     callback search-changed(string);
@@ -627,8 +657,10 @@ export component GrabberView inherits VerticalLayout {
 
             Text {
                 text: Tr.grabber-heading;
-                font-size: 15.5px;
-                font-weight: 750;
+                font-family: Theme.font-display;
+                font-size: 20px;
+                font-weight: 700;
+                letter-spacing: -0.5px;
                 color: Theme.text-primary;
                 vertical-alignment: center;
                 horizontal-stretch: 0;
@@ -655,61 +687,82 @@ export component GrabberView inherits VerticalLayout {
                 edited(q) => { root.search-changed(q); }
             }
 
-            if !root.narrow-toolbar: DropdownCycleButton {
+            if !root.narrow-toolbar: VerticalLayout {
+                alignment: center;
                 horizontal-stretch: 0;
-                compact: true;
-                width: 138px;
-                popup-min-width: 178px;
-                tooltip: Tr.grabber-batch-fmt-title;
-                a11y-label: Tr.grabber-batch-fmt-title;
-                current-value: root.batch-quality;
-                display-label:
-                    root.batch-quality == "best"  ? Tr.grabber-batch-best :
-                    root.batch-quality == "2160p" ? Tr.grabber-batch-2160p :
-                    root.batch-quality == "1440p" ? Tr.grabber-batch-1440p :
-                    root.batch-quality == "1080p" ? Tr.grabber-batch-1080p :
-                    root.batch-quality == "720p"  ? Tr.grabber-batch-720p :
-                    root.batch-quality == "480p"  ? Tr.grabber-batch-480p :
-                    root.batch-quality == "360p"  ? Tr.grabber-batch-360p :
-                    root.batch-quality == "mp3"   ? Tr.grabber-batch-mp3 :
-                    root.batch-quality == "flac"  ? Tr.grabber-batch-flac :
-                                                    Tr.grabber-batch-quality;
-                options: ["best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "mp3", "flac"];
-                option-labels: [
-                    Tr.grabber-batch-best, Tr.grabber-batch-2160p, Tr.grabber-batch-1440p,
-                    Tr.grabber-batch-1080p, Tr.grabber-batch-720p, Tr.grabber-batch-480p,
-                    Tr.grabber-batch-360p, Tr.grabber-batch-mp3, Tr.grabber-batch-flac
-                ];
-                selected(v) => { root.apply-batch-quality(v); }
+                DropdownCycleButton {
+                    compact: true;
+                    width: 138px;
+                    popup-min-width: 178px;
+                    window-height: root.window-height;
+                    align-right: true;
+                    tooltip: Tr.grabber-batch-fmt-title;
+                    a11y-label: Tr.grabber-batch-fmt-title;
+                    current-value: root.batch-quality;
+                    display-label:
+                        root.batch-quality == "best"  ? Tr.grabber-batch-best :
+                        root.batch-quality == "2160p" ? Tr.grabber-batch-2160p :
+                        root.batch-quality == "1440p" ? Tr.grabber-batch-1440p :
+                        root.batch-quality == "1080p" ? Tr.grabber-batch-1080p :
+                        root.batch-quality == "720p"  ? Tr.grabber-batch-720p :
+                        root.batch-quality == "480p"  ? Tr.grabber-batch-480p :
+                        root.batch-quality == "360p"  ? Tr.grabber-batch-360p :
+                        root.batch-quality == "mp3"   ? Tr.grabber-batch-mp3 :
+                        root.batch-quality == "flac"  ? Tr.grabber-batch-flac :
+                                                        Tr.grabber-batch-quality;
+                    options: ["best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "mp3", "flac"];
+                    option-labels: [
+                        Tr.grabber-batch-best, Tr.grabber-batch-2160p, Tr.grabber-batch-1440p,
+                        Tr.grabber-batch-1080p, Tr.grabber-batch-720p, Tr.grabber-batch-480p,
+                        Tr.grabber-batch-360p, Tr.grabber-batch-mp3, Tr.grabber-batch-flac
+                    ];
+                    selected(v) => { root.apply-batch-quality(v); }
+                }
             }
 
-            if !root.narrow-toolbar: GlassButton {
-                text: Tr.grabber-fastest-first;
-                tooltip: Tr.grabber-fastest-first-title;
-                compact: true;
-                clicked => { root.sort-fastest-first(); }
+            if !root.narrow-toolbar: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                GlassButton {
+                    text: Tr.grabber-fastest-first;
+                    tooltip: Tr.grabber-fastest-first-title;
+                    compact: true;
+                    clicked => { root.sort-fastest-first(); }
+                }
             }
 
-            if !root.narrow-toolbar: GlassButton {
-                text: Tr.grabber-folder-all;
-                tooltip: Tr.grabber-folder-all-title;
-                compact: true;
-                clicked => { root.set-folder-for-all(); }
+            if !root.narrow-toolbar: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                GlassButton {
+                    text: Tr.grabber-folder-all;
+                    tooltip: Tr.grabber-folder-all-title;
+                    compact: true;
+                    clicked => { root.set-folder-for-all(); }
+                }
             }
 
-            if !root.narrow-toolbar && root.error-count > 0: GlassButton {
-                text: Tr.dl-retry-failed + " (" + root.error-count + ")";
-                tooltip: Tr.grabber-retry-failed-title;
-                tone: "amber";
-                compact: true;
-                clicked => { root.retry-failed-all(); }
+            if !root.narrow-toolbar && root.error-count > 0: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                GlassButton {
+                    text: Tr.dl-retry-failed + " (" + root.error-count + ")";
+                    tooltip: Tr.grabber-retry-failed-title;
+                    tone: "amber";
+                    compact: true;
+                    clicked => { root.retry-failed-all(); }
+                }
             }
 
-            if !root.narrow-toolbar && root.error-count > 0: DangerButton {
-                text: Tr.grabber-clear-errors + " (" + root.error-count + ")";
-                tooltip: Tr.grabber-clear-errors-title;
-                compact: true;
-                clicked => { root.clear-errors(); }
+            if !root.narrow-toolbar && root.error-count > 0: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                DangerButton {
+                    text: Tr.grabber-clear-errors + " (" + root.error-count + ")";
+                    tooltip: Tr.grabber-clear-errors-title;
+                    compact: true;
+                    clicked => { root.clear-errors(); }
+                }
             }
         }
 
@@ -723,6 +776,7 @@ export component GrabberView inherits VerticalLayout {
                 compact: true;
                 width: 138px;
                 popup-min-width: 178px;
+                window-height: root.window-height;
                 tooltip: Tr.grabber-batch-fmt-title;
                 a11y-label: Tr.grabber-batch-fmt-title;
                 current-value: root.batch-quality;
@@ -777,104 +831,224 @@ export component GrabberView inherits VerticalLayout {
         }
     }
 
-    // ── Staged Cards & Package Groups ─────────────────────────────────────
-    if items.length > 0: GlassScrollView {
+    // ── Unified v3 Staging Sheet + Integrated Batch Footer (No Double Footer) ──
+    if total-items-count > 0: GlassSurface {
         vertical-stretch: 1;
-        content-height: grab-list.preferred-height + 12px;
+        corner-radius: Theme.radius-lg;
+        surface-bg: Theme.sheet-bg;
+        surface-border: exceeds-disk-space
+            ? Theme.accent-amber.with-alpha(0.55)
+            : Theme.border-card;
+        blur-amount: 0px;
 
-        // Stage background right-click target
-        TouchArea {
-            width: parent.width;
-            height: max(parent.height, grab-list.preferred-height + 12px);
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
-                    root.open-stage-context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-                }
-            }
-        }
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
 
-        grab-list := VerticalLayout {
-            width: parent.width - 14px;
-            spacing: 8px;
-            padding-bottom: 6px;
+            // Staged Cards & Package Groups
+            if items.length > 0: Rectangle {
+                vertical-stretch: 1;
+                background: transparent;
 
-            for item in root.items: Rectangle {
-                height: item.is-pkg-header ? 44px : card-box.preferred-height;
+                GlassScrollView {
+                    x: 4px;
+                    y: 4px;
+                    width: parent.width - 8px;
+                    height: parent.height - 8px;
+                    content-height: grab-list.preferred-height + 12px;
 
-                if item.is-pkg-header: PackageHeaderCard {
-                    width: parent.width;
-                    item: item;
-                    toggle-collapse(p) => { root.toggle-package-collapse(p); }
-                    toggle-select(p, v) => { root.toggle-package-select(p, v); }
-                    start-package(p) => { root.start-package(p); }
-                    set-package-folder(p) => { root.set-package-folder(p); }
-                    remove-package(p) => { root.remove-package(p); }
-                    context-menu(p, x, y) => { root.open-package-context-menu(p, x, y); }
-                }
+                    // Stage background right-click target
+                    TouchArea {
+                        width: parent.width;
+                        height: max(parent.height, grab-list.preferred-height + 12px);
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                root.open-stage-context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                            }
+                        }
+                    }
 
-                card-box := VerticalLayout {
-                    width: parent.width;
-                    if !item.is-pkg-header: StagedItemCard {
-                        item: item;
-                        pane-width: root.pane-width;
-                        toggle-select(id, v, shift) => { root.toggle-item-select(id, v, shift); }
-                        rename-item(id, n) => { root.rename-item(id, n); }
-                        select-format(id, f) => { root.select-item-format(id, f); }
-                        select-container(id, c) => { root.select-item-container(id, c); }
-                        select-codec(id, c) => { root.select-item-codec(id, c); }
-                        toggle-live-from-start(id, v) => { root.toggle-item-live-from-start(id, v); }
-                        start-item(id) => { root.start-item(id); }
-                        set-item-folder(id) => { root.set-item-folder(id); }
-                        remove-item(id) => { root.remove-item(id); }
-                        retry-item(id) => { root.retry-item(id); }
-                        verify-in-app(id) => { root.verify-in-app(id); }
-                        open-in-browser(id) => { root.open-in-browser(id); }
-                        context-menu(id, x, y) => { root.open-item-context-menu(id, x, y); }
-                        grabber-item-focus-changed(id, focused) => { root.grabber-item-focus-changed(id, focused); }
-                        restore-key-focus => { root.restore-key-focus(); }
+                    grab-list := VerticalLayout {
+                        width: parent.width - 14px;
+                        spacing: 7px;
+                        padding: 6px;
+
+                        for item in root.items: Rectangle {
+                            height: item.is-pkg-header ? 44px : card-box.preferred-height;
+
+                            if item.is-pkg-header: PackageHeaderCard {
+                                width: parent.width;
+                                item: item;
+                                toggle-collapse(p) => { root.toggle-package-collapse(p); }
+                                toggle-select(p, v) => { root.toggle-package-select(p, v); }
+                                start-package(p) => { root.start-package(p); }
+                                set-package-folder(p) => { root.set-package-folder(p); }
+                                remove-package(p) => { root.remove-package(p); }
+                                context-menu(p, x, y) => { root.open-package-context-menu(p, x, y); }
+                            }
+
+                            card-box := VerticalLayout {
+                                width: parent.width;
+                                if !item.is-pkg-header: StagedItemCard {
+                                    item: item;
+                                    pane-width: root.pane-width;
+                                    window-height: root.window-height;
+                                    toggle-select(id, v, shift) => { root.toggle-item-select(id, v, shift); }
+                                    rename-item(id, n) => { root.rename-item(id, n); }
+                                    select-format(id, f) => { root.select-item-format(id, f); }
+                                    select-container(id, c) => { root.select-item-container(id, c); }
+                                    select-codec(id, c) => { root.select-item-codec(id, c); }
+                                    toggle-live-from-start(id, v) => { root.toggle-item-live-from-start(id, v); }
+                                    start-item(id) => { root.start-item(id); }
+                                    set-item-folder(id) => { root.set-item-folder(id); }
+                                    remove-item(id) => { root.remove-item(id); }
+                                    retry-item(id) => { root.retry-item(id); }
+                                    verify-in-app(id) => { root.verify-in-app(id); }
+                                    open-in-browser(id) => { root.open-in-browser(id); }
+                                    context-menu(id, x, y) => { root.open-item-context-menu(id, x, y); }
+                                    grabber-item-focus-changed(id, focused) => { root.grabber-item-focus-changed(id, focused); }
+                                    restore-key-focus => { root.restore-key-focus(); }
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
 
-    // ── Empty Search State (total > 0 && filtered == 0) ───────────────────
-    if items.length == 0 && total-items-count > 0: Rectangle {
-        vertical-stretch: 1;
+            // Empty Search State (total > 0 && filtered == 0)
+            if items.length == 0: Rectangle {
+                vertical-stretch: 1;
 
-        GlassSurface {
-            width: min(440px, parent.width - 24px);
-            height: nm-col.preferred-height + 40px;
-            x: (parent.width - self.width) / 2;
-            y: max(16px, (parent.height - self.height) / 2 - 12px);
-            surface-bg: Theme.card-bg;
-
-            nm-col := VerticalLayout {
-                padding: 22px;
-                spacing: 10px;
-                alignment: center;
-
-                Text {
-                    text: Tr.grabber-no-match-title;
-                    font-size: 15.5px;
-                    font-weight: 700;
-                    color: Theme.text-primary;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    text: root.no-match-desc;
-                    font-size: 12.5px;
-                    color: Theme.text-secondary;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
+                nm-col := VerticalLayout {
+                    width: min(440px, parent.width - 32px);
+                    height: self.preferred-height;
+                    x: (parent.width - self.width) / 2;
+                    y: max(16px, (parent.height - self.height) / 2 - 8px);
+                    padding: 20px;
+                    spacing: 10px;
                     alignment: center;
-                    GlowButton {
-                        text: Tr.grabber-clear-search;
-                        clicked => {
-                            root.search-query = "";
-                            root.search-changed("");
+
+                    Text {
+                        text: Tr.grabber-no-match-title;
+                        font-family: Theme.font-display;
+                        font-size: 16.5px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: root.no-match-desc;
+                        font-size: 12.5px;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        GlowButton {
+                            text: Tr.grabber-clear-search;
+                            clicked => {
+                                root.search-query = "";
+                                root.search-changed("");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Hairline separator + sculpted optical glass batch action footer strip
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            Rectangle {
+                height: 48px;
+                background: Theme.high-contrast
+                    ? Theme.chrome-bg
+                    : (Theme.dark-mode
+                        ? @linear-gradient(180deg, rgba(22, 26, 40, 0.72) 0%, rgba(10, 12, 20, 0.68) 100%)
+                        : @linear-gradient(180deg, rgba(255, 255, 252, 0.88) 0%, rgba(242, 238, 229, 0.84) 100%));
+                inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                inner-shadow-color: Theme.specular-top;
+
+                if !Theme.high-contrast: Rectangle {
+                    x: 12px;
+                    y: 0px;
+                    width: max(0px, parent.width - 24px);
+                    height: 1px;
+                    background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                }
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 10px;
+                    spacing: 10px;
+                    alignment: stretch;
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        GlassButton {
+                            text: root.filter-active
+                                ? (root.all-selected ? Tr.grabber-deselect-visible : Tr.grabber-select-visible)
+                                : (root.all-selected ? Tr.grabber-deselect-all : Tr.grabber-select-all);
+                            compact: true;
+                            clicked => { root.toggle-select-all(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+                        alignment: start;
+
+                        Text {
+                            text: root.summary-text != ""
+                                ? root.summary-text
+                                : (root.selected-count + " of " + root.ready-count + " ready"
+                                    + (root.selected-size-text != "" ? (" · " + root.selected-size-text) : ""));
+                            font-size: 12px;
+                            font-weight: 600;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+
+                        if root.exceeds-disk-space && root.disk-warning-text != "": VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            GlassChip {
+                                text: root.disk-warning-text;
+                                icon-commands: "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z M12 9v4 M12 17h.01";
+                                tone: "rose";
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        DangerButton {
+                            text: root.clear-armed ? Tr.grabber-confirm-clear : Tr.grabber-clear;
+                            armed: root.clear-armed;
+                            compact: true;
+                            clicked => { root.clear-all(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        GlowButton {
+                            compact: true;
+                            text: (root.filter-active ? Tr.grabber-start-visible-prefix : Tr.grabber-start-selected-prefix)
+                                + root.selected-count
+                                + (root.selected-size-text != "" ? (" · " + root.selected-size-text) : "") + ")";
+                            enabled: root.selected-count > 0;
+                            warning-mode: root.exceeds-disk-space;
+                            clicked => { root.start-selected(); }
                         }
                     }
                 }
@@ -896,7 +1070,7 @@ export component GrabberView inherits VerticalLayout {
 
         GlassSurface {
             width: min(490px, parent.width - 24px);
-            height: ge-col.preferred-height + 44px;
+            height: ge-col.preferred-height + 2px;
             x: (parent.width - self.width) / 2;
             y: max(16px, (parent.height - self.height) / 2 - 12px);
             surface-bg: Theme.card-bg;
@@ -929,7 +1103,8 @@ export component GrabberView inherits VerticalLayout {
                     text: root.analyzing-count > 0
                         ? (root.analyzing-empty-title != "" ? root.analyzing-empty-title : ("Analyzing " + root.analyzing-count + " Link(s)…"))
                         : Tr.grabber-empty-title;
-                    font-size: 16px;
+                    font-family: Theme.font-display;
+                    font-size: 17px;
                     font-weight: 700;
                     color: Theme.text-primary;
                     horizontal-alignment: center;
@@ -954,92 +1129,6 @@ export component GrabberView inherits VerticalLayout {
                         text: Tr.grabber-batch-gen-btn;
                         clicked => { root.open-batch-modal(); }
                     }
-                }
-            }
-        }
-    }
-
-    // ── Floating Bottom Batch Dock (Visible-Scoped when Search Active) ────
-    if total-items-count > 0: GlassSurface {
-        height: 52px;
-        corner-radius: 14px;
-        surface-bg: Theme.chrome-bg;
-        surface-border: exceeds-disk-space
-            ? Theme.accent-amber.with-alpha(0.55)
-            : Theme.border-strong;
-        drop-shadow-blur: 18px;
-        drop-shadow-offset-y: 4px;
-        drop-shadow-color: Theme.shadow-soft;
-
-        HorizontalLayout {
-            padding-left: 12px;
-            padding-right: 10px;
-            spacing: 10px;
-            alignment: stretch;
-
-            VerticalLayout {
-                alignment: center;
-                GlassButton {
-                    text: root.filter-active
-                        ? (root.all-selected ? Tr.grabber-deselect-visible : Tr.grabber-select-visible)
-                        : (root.all-selected ? Tr.grabber-deselect-all : Tr.grabber-select-all);
-                    compact: true;
-                    clicked => { root.toggle-select-all(); }
-                }
-            }
-
-            HorizontalLayout {
-                min-width: 0px;
-                horizontal-stretch: 1;
-                spacing: 8px;
-                alignment: start;
-
-                Text {
-                    text: root.summary-text != ""
-                        ? root.summary-text
-                        : (root.selected-count + " of " + root.ready-count + " ready"
-                            + (root.selected-size-text != "" ? (" • " + root.selected-size-text) : ""));
-                    font-size: 12px;
-                    font-weight: 600;
-                    font-family: Theme.font-mono;
-                    color: Theme.text-secondary;
-                    vertical-alignment: center;
-                    min-width: 0px;
-                    overflow: elide;
-                }
-
-                if root.exceeds-disk-space && root.disk-warning-text != "": VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 0;
-                    GlassChip {
-                        text: root.disk-warning-text;
-                        icon-commands: "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z M12 9v4 M12 17h.01";
-                        tone: "rose";
-                    }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 0;
-                DangerButton {
-                    text: root.clear-armed ? Tr.grabber-confirm-clear : Tr.grabber-clear;
-                    armed: root.clear-armed;
-                    compact: true;
-                    clicked => { root.clear-all(); }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 0;
-                GlowButton {
-                    text: (root.filter-active ? Tr.grabber-start-visible-prefix : Tr.grabber-start-selected-prefix)
-                        + root.selected-count
-                        + (root.selected-size-text != "" ? (" • " + root.selected-size-text) : "") + ")";
-                    enabled: root.selected-count > 0;
-                    warning-mode: root.exceeds-disk-space;
-                    clicked => { root.start-selected(); }
                 }
             }
         }

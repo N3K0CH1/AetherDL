@@ -11,7 +11,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::safe_rmtree;
-use aether_core::platform::{configure_background_command, find_binary};
+use aether_core::platform::{
+    attach_child_to_kill_on_close_job, configure_background_command, find_binary,
+};
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
 use http::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
@@ -23,9 +25,10 @@ use crate::bencode::{parse_torrent_bytes, validate_magnet_uri};
 use crate::torrent_native::{NativeTorrentConfig, TorrentLiveStats};
 
 use super::{
-    build_loopback_http_client, child_is_alive, daemon_config_for_slot, make_temp_daemon_dir,
-    pick_free_loopback_port, prepare_rpc_magnet_url, prepare_rpc_torrent_bytes, random_secret_hex,
-    remove_dir_async, stop_child, stop_child_async, write_private_file,
+    build_loopback_http_client, child_is_alive, daemon_config_for_slot, is_rpc_not_found_error,
+    make_temp_daemon_dir, pick_free_loopback_port, prepare_rpc_magnet_url,
+    prepare_rpc_torrent_bytes, random_secret_hex, remove_dir_async, stop_child, stop_child_async,
+    write_private_file,
 };
 
 /// Generate a Transmission `settings.json` object for an isolated loopback daemon.
@@ -114,13 +117,46 @@ pub fn build_transmission_add_args(
     save_dir: &Path,
     cfg: &NativeTorrentConfig,
 ) -> Value {
+    build_transmission_add_args_with_files(source_key, source_val, save_dir, cfg, None, 0)
+        .expect("unfiltered transmission add args cannot fail")
+}
+
+/// Build Transmission `torrent-add` RPC arguments with optional 0-based `only_files` selection
+/// (populates both `"files-wanted"` and `"files-unwanted"` against `total_files`).
+pub fn build_transmission_add_args_with_files(
+    source_key: &str,
+    source_val: &str,
+    save_dir: &Path,
+    cfg: &NativeTorrentConfig,
+    only_files: Option<&[usize]>,
+    total_files: usize,
+) -> Result<Value, String> {
     let mut args = serde_json::Map::new();
     args.insert(source_key.into(), json!(source_val));
     args.insert("download-dir".into(), json!(save_dir.to_string_lossy()));
     if cfg.sequential {
         args.insert("sequential_download".into(), json!(true));
     }
-    Value::Object(args)
+    if let Some(files) = only_files {
+        let mut wanted: Vec<usize> = files
+            .iter()
+            .copied()
+            .filter(|&i| i < total_files)
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        if wanted.is_empty() {
+            return Err("Transmission selective file list has no valid file indices".into());
+        }
+        let unwanted: Vec<usize> = (0..total_files)
+            .filter(|i| wanted.binary_search(i).is_err())
+            .collect();
+        args.insert("files-wanted".into(), json!(wanted));
+        if !unwanted.is_empty() {
+            args.insert("files-unwanted".into(), json!(unwanted));
+        }
+    }
+    Ok(Value::Object(args))
 }
 
 pub(super) struct TrState {
@@ -327,8 +363,11 @@ impl TransmissionRpc {
                 configure_background_command(&mut cmd);
                 cmd.args(args);
                 cmd.stdout(Stdio::null()).stderr(Stdio::null());
-                cmd.spawn()
-                    .map_err(|e| format!("Failed to spawn transmission-daemon: {e}"))
+                let child = cmd
+                    .spawn()
+                    .map_err(|e| format!("Failed to spawn transmission-daemon: {e}"))?;
+                let _ = attach_child_to_kill_on_close_job(child.id());
+                Ok(child)
             })();
 
             match setup_res {
@@ -432,22 +471,31 @@ impl TransmissionRpc {
         save_dir: &Path,
         cfg: &NativeTorrentConfig,
     ) -> Result<String, String> {
-        let _parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
+        self.add_torrent_bytes_with_files(raw, save_dir, cfg, None)
+            .await
+    }
+
+    pub async fn add_torrent_bytes_with_files(
+        &self,
+        raw: &[u8],
+        save_dir: &Path,
+        cfg: &NativeTorrentConfig,
+        only_files: Option<&[usize]>,
+    ) -> Result<String, String> {
+        let parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
         let (payload, is_priv) = prepare_rpc_torrent_bytes(raw, cfg);
-        self.ensure_running_for(cfg, is_priv).await?;
         let b64_meta = B64_STD.encode(&payload);
+        let add_args = build_transmission_add_args_with_files(
+            "metainfo",
+            &b64_meta,
+            save_dir,
+            cfg,
+            only_files,
+            parsed.files.len(),
+        )?;
+        self.ensure_running_for(cfg, is_priv).await?;
         let mut st = self.slot_for(is_priv).lock().await;
-        let res = Self::rpc_call_locked(
-            &mut st,
-            "torrent-add",
-            Some(build_transmission_add_args(
-                "metainfo",
-                &b64_meta,
-                save_dir,
-                cfg,
-            )),
-        )
-        .await?;
+        let res = Self::rpc_call_locked(&mut st, "torrent-add", Some(add_args)).await?;
         let t = res
             .get("torrent-added")
             .or_else(|| res.get("torrent-duplicate"))
@@ -559,7 +607,7 @@ impl TransmissionRpc {
         let key = Self::normalize_gid(gid);
         let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
-        let _ = Self::rpc_call_locked(&mut st, "torrent-stop", Some(json!({ "ids": [gid] }))).await;
+        Self::rpc_call_locked(&mut st, "torrent-stop", Some(json!({ "ids": [gid] }))).await?;
         Ok(())
     }
 
@@ -567,21 +615,26 @@ impl TransmissionRpc {
         let key = Self::normalize_gid(gid);
         let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
-        let _ =
-            Self::rpc_call_locked(&mut st, "torrent-start", Some(json!({ "ids": [gid] }))).await;
+        Self::rpc_call_locked(&mut st, "torrent-start", Some(json!({ "ids": [gid] }))).await?;
         Ok(())
     }
 
     pub async fn remove(&self, gid: &str, delete_files: bool) -> Result<(), String> {
         let key = Self::normalize_gid(gid);
-        let is_priv = self.gid_is_private.lock().remove(&key).unwrap_or(false);
+        let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
-        let _ = Self::rpc_call_locked(
+        match Self::rpc_call_locked(
             &mut st,
             "torrent-remove",
             Some(json!({ "ids": [gid], "delete-local-data": delete_files })),
         )
-        .await;
+        .await
+        {
+            Ok(_) => {}
+            Err(e) if is_rpc_not_found_error(&e) => {}
+            Err(e) => return Err(e),
+        }
+        self.gid_is_private.lock().remove(&key);
         Ok(())
     }
 

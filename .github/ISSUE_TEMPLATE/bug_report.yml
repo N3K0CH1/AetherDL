@@ -31,7 +31,7 @@ body:
     attributes:
       label: AetherDL version
       description: Shown in **Help → About AetherDL**.
-      placeholder: "e.g. 2.0.0"
+      placeholder: "e.g. 3.0.0"
     validations:
       required: true
 
@@ -109,7 +109,7 @@ body:
         - Guided Browser Capture (Chromium / Edge CDP)
         - LinkGrabber / Deep Scan / Batch patterns
         - Archive extraction / Archive Passwords
-        - UI / UX / Theme (Dark Obsidian / Light Pearl)
+        - UI / UX / Theme (Obsidian Studio / Porcelain Paper / Focus Mode / Universe)
         - Localization (i18n) / Command Palette
         - Installer / Updater / Packaging
         - Other
@@ -172,7 +172,7 @@ body:
       label: Relevant dependency versions (optional)
       description: Fill in whichever apply.
       placeholder: |
-        aether-dl --version: 2.0.0
+        aether-dl --version: 3.0.0
         yt-dlp: 2026.11.30
         ffmpeg: 7.1
         qbittorrent-nox / transmission / rtorrent / aria2c: ...

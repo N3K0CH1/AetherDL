@@ -30,10 +30,12 @@ use crate::bencode::{normalize_infohash_hex, parse_torrent_bytes, validate_magne
 use crate::torrent_native::{NativeTorrentConfig, TorrentLiveStats};
 
 use super::{
-    child_is_alive, create_private_dir_all, daemon_config_for_slot, make_temp_daemon_dir,
-    prepare_rpc_magnet_url, prepare_rpc_torrent_bytes, remove_dir_async,
+    child_is_alive, create_private_dir_all, daemon_config_for_slot, is_rpc_not_found_error,
+    make_temp_daemon_dir, prepare_rpc_magnet_url, prepare_rpc_torrent_bytes, remove_dir_async,
     safe_delete_path_within_dir, stop_child, stop_child_async, write_private_file,
 };
+
+const MAX_SCGI_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// XML-RPC parameter values for rTorrent SCGI calls.
 #[derive(Debug, Clone)]
@@ -288,8 +290,12 @@ impl RtorrentScgi {
             .map_err(|e| format!("rTorrent SCGI write failed: {e}"))?;
         let mut resp = Vec::new();
         stream
+            .take((MAX_SCGI_RESPONSE_BYTES + 1) as u64)
             .read_to_end(&mut resp)
             .map_err(|e| format!("rTorrent SCGI read failed: {e}"))?;
+        if resp.len() > MAX_SCGI_RESPONSE_BYTES {
+            return Err("rTorrent SCGI response exceeded 16 MiB limit".into());
+        }
         parse_scgi_xmlrpc_scalars(&resp)
     }
 
@@ -637,7 +643,7 @@ impl RtorrentScgi {
         let h = gid.trim().to_ascii_uppercase();
         let is_priv = self.gid_is_private.lock().get(&h).copied().unwrap_or(false);
         let sock = self.slot_for(is_priv).lock().await.sock_path.clone();
-        let _ = Self::scgi_call(sock, "d.stop", vec![XmlRpcParam::Str(h)]).await;
+        Self::scgi_call(sock, "d.stop", vec![XmlRpcParam::Str(h)]).await?;
         Ok(())
     }
 
@@ -645,14 +651,13 @@ impl RtorrentScgi {
         let h = gid.trim().to_ascii_uppercase();
         let is_priv = self.gid_is_private.lock().get(&h).copied().unwrap_or(false);
         let sock = self.slot_for(is_priv).lock().await.sock_path.clone();
-        let _ = Self::scgi_call(sock, "d.start", vec![XmlRpcParam::Str(h)]).await;
+        Self::scgi_call(sock, "d.start", vec![XmlRpcParam::Str(h)]).await?;
         Ok(())
     }
 
     pub async fn remove(&self, gid: &str, delete_files: bool) -> Result<(), String> {
         let h = gid.trim().to_ascii_uppercase();
-        let is_priv = self.gid_is_private.lock().remove(&h).unwrap_or(false);
-        let tracked_save_dir = self.gid_save_dir.lock().remove(&h);
+        let is_priv = self.gid_is_private.lock().get(&h).copied().unwrap_or(false);
         let sock = self.slot_for(is_priv).lock().await.sock_path.clone();
 
         // Query `d.base_path` + `d.directory` BEFORE erasing the torrent so we can safely
@@ -685,8 +690,19 @@ impl RtorrentScgi {
             (None, None)
         };
 
-        let _ = Self::scgi_call(sock.clone(), "d.stop", vec![XmlRpcParam::Str(h.clone())]).await;
-        let _ = Self::scgi_call(sock, "d.erase", vec![XmlRpcParam::Str(h)]).await;
+        if let Err(e) = Self::scgi_call(sock.clone(), "d.stop", vec![XmlRpcParam::Str(h.clone())]).await
+            && !is_rpc_not_found_error(&e)
+        {
+            return Err(e);
+        }
+        if let Err(e) = Self::scgi_call(sock, "d.erase", vec![XmlRpcParam::Str(h.clone())]).await
+            && !is_rpc_not_found_error(&e)
+        {
+            return Err(e);
+        }
+
+        self.gid_is_private.lock().remove(&h);
+        let tracked_save_dir = self.gid_save_dir.lock().remove(&h);
 
         if delete_files
             && let Some(target) = base_path_opt

@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 N3K0CH1
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
-// Left Glass Navigation Sidebar, Category Grid, Sparkline & Clipboard Dock
+// AetherDL v3 Floating 68px Optical Icon Rail — Duotone Animated Icons, Gliding Liquid
+// Active Pill, Clipboard Watch Radar, and Focus Mode Core Trigger.
 
 import { Theme } from "theme.slint";
 import { Tr } from "i18n.slint";
-import { GlassSurface, VectorIcon, KeyCap, GlassSwitch, GlassScrollView, TooltipState } from "widgets.slint";
+import { GlassSurface, VectorIcon, TooltipState } from "widgets.slint";
 
-component NavItem inherits Rectangle {
+component RailItem inherits Rectangle {
     in property <string> label;
     in property <string> icon-commands;
+    in property <string> shortcut-hint: "";
     in property <bool> active: false;
     in property <int> badge-count: 0;
-    in property <string> badge-tone: "neutral"; // neutral | cyan | amber
+    in property <string> badge-tone: "neutral"; // neutral | cyan | amber | gold
     callback clicked;
 
     accessible-role: tab;
@@ -20,547 +22,372 @@ component NavItem inherits Rectangle {
     accessible-item-selected: root.active;
     accessible-action-default => { root.clicked(); }
 
-    height: 36px;
-    border-radius: 10px;
-    background: active
-        ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.16 : 0.12)
-        : (ta.has-hover ? Theme.pill-bg : transparent);
-    border-width: 1px;
-    border-color: active
-        ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.45 : 0.36)
-        : transparent;
+    height: 52px;
 
-    animate background, border-color { duration: 130ms; }
+    tile := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 44px;
+        height: 44px;
+        border-radius: 13px;
+        transform-scale: ta.pressed ? 0.91 : (ta.has-hover ? 1.04 : 1.0);
+        background: root.active
+            ? Theme.cta-gradient
+            : (ta.pressed ? Theme.pill-hover : (ta.has-hover ? Theme.pill-bg : transparent));
+        border-width: root.active ? 1px : (ta.has-hover ? 1px : 0px);
+        border-color: root.active ? rgba(255, 255, 255, 0.24) : Theme.border-card;
+        inner-shadow-blur: root.active ? 1px : 0px;
+        inner-shadow-offset-y: root.active ? 1px : 0px;
+        inner-shadow-color: root.active ? rgba(255, 255, 255, 0.32) : transparent;
+        drop-shadow-blur: root.active ? (Theme.dark-mode ? 14px * Theme.glow-strength : 10px) : 0px;
+        drop-shadow-offset-y: root.active ? 3px : 0px;
+        drop-shadow-color: Theme.dark-mode ? Theme.glow-indigo : Theme.accent-indigo.with-alpha(0.24);
 
-    // Left vertical neon bar when active
-    if active: Rectangle {
-        x: 2px;
-        y: 8px;
-        width: 3px;
-        height: parent.height - 16px;
-        border-radius: 2px;
-        background: Theme.accent-cyan;
-    }
+        animate background, border-color { duration: 150ms; easing: ease-out; }
+        animate transform-scale { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
-    HorizontalLayout {
-        padding-left: 11px;
-        padding-right: 9px;
-        spacing: 9px;
-        alignment: stretch;
-
-        VerticalLayout {
-            alignment: center;
-            VectorIcon {
-                width: 15px;
-                height: 15px;
-                icon-color: active ? Theme.accent-cyan : Theme.text-secondary;
-                commands: root.icon-commands;
-            }
+        // Soft duotone inner backing disc
+        if !root.active && ta.has-hover: Rectangle {
+            width: 28px;
+            height: 28px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 9px;
+            background: Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.10 : 0.08);
         }
 
-        Text {
-            text: root.label;
-            font-size: 12.5px;
-            font-weight: active ? 650 : 520;
-            color: active ? Theme.text-primary : Theme.text-secondary;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-            overflow: elide;
+        VectorIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 19px;
+            height: 19px;
+            icon-stroke: root.active ? 2.1px : 1.85px;
+            icon-color: root.active ? #ffffff : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+            commands: root.icon-commands;
         }
 
-        if badge-count > 0: VerticalLayout {
-            alignment: center;
-            Rectangle {
-                height: 19px;
-                min-width: 21px;
-                border-radius: 10px;
-                background:
-                    badge-tone == "cyan"  ? Theme.chip-bg("cyan") :
-                    badge-tone == "amber" ? Theme.chip-bg("amber") :
-                                            Theme.pill-bg;
-                border-width: 1px;
-                border-color:
-                    badge-tone == "cyan"  ? Theme.chip-border("cyan") :
-                    badge-tone == "amber" ? Theme.chip-border("amber") :
-                                            Theme.border-card;
+        // Crisp notification counter with cutout rim
+        if root.badge-count > 0: Rectangle {
+            x: parent.width - self.width + 4px;
+            y: -4px;
+            height: 17px;
+            width: max(17px, badge-txt.preferred-width + 8px);
+            border-radius: 9px;
+            background:
+                root.badge-tone == "amber" ? Theme.accent-amber :
+                root.badge-tone == "cyan"  ? Theme.accent-cyan :
+                root.badge-tone == "gold"  ? Theme.accent-gold :
+                                             Theme.accent-indigo;
+            border-width: 1.5px;
+            border-color: Theme.high-contrast ? Theme.chrome-bg : (Theme.dark-mode ? #0e111a : #fbf9f4);
 
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    alignment: center;
-                    Text {
-                        text: root.badge-count;
-                        font-size: 10.5px;
-                        font-weight: 700;
-                        font-family: Theme.font-mono;
-                        color:
-                            badge-tone == "cyan"  ? Theme.accent-cyan :
-                            badge-tone == "amber" ? Theme.accent-amber :
-                                                    Theme.text-secondary;
-                        vertical-alignment: center;
-                    }
-                }
+            badge-txt := Text {
+                text: root.badge-count;
+                font-size: 9.5px;
+                font-weight: 800;
+                font-family: Theme.font-mono;
+                color: Theme.badge-fg(root.badge-tone == "neutral" ? "indigo" : root.badge-tone);
+                horizontal-alignment: center;
+                vertical-alignment: center;
             }
         }
     }
 
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        changed has-hover => {
+            let tip = root.shortcut-hint != "" ? (root.label + "  (" + root.shortcut-hint + ")") : root.label;
+            if (self.has-hover) {
+                TooltipState.show-right(tip, self.absolute-position.x + self.width + 10px, self.absolute-position.y, self.height);
+            } else {
+                TooltipState.hide-if(tip);
+            }
+        }
+        clicked => {
+            TooltipState.hide();
+            root.clicked();
+        }
     }
 }
 
-component CategoryChipRow inherits Rectangle {
-    in property <string> label;
-    in property <int> count: 0;
-    in property <color> dot-color: Theme.accent-indigo;
-    in property <bool> active: false;
+component RailUtility inherits Rectangle {
+    in property <string> icon-commands;
+    in property <string> tooltip;
+    in property <bool> lit: false;
+    in property <bool> radar: false;
+    in property <color> lit-color: Theme.accent-emerald;
     callback clicked;
 
-    accessible-role: tab;
-    accessible-label: root.label;
-    accessible-item-selected: root.active;
+    accessible-role: button;
+    accessible-label: root.tooltip;
     accessible-action-default => { root.clicked(); }
 
-    height: 27px;
-    border-radius: 8px;
-    background: active
-        ? Theme.pill-hover
-        : (ta.has-hover ? Theme.pill-bg : transparent);
+    property <float> radar-phase: (root.radar && root.lit && Theme.motion-enabled)
+        ? mod(animation-tick() / 2100ms, 1.0)
+        : 0.0;
+
+    width: 42px;
+    height: 38px;
+    border-radius: 12px;
+    transform-scale: ta.pressed ? 0.92 : (ta.has-hover ? 1.05 : 1.0);
+    background: root.lit
+        ? @linear-gradient(180deg,
+            root.lit-color.with-alpha(Theme.dark-mode ? (ta.has-hover ? 0.26 : 0.18) : (ta.has-hover ? 0.19 : 0.13)) 0%,
+            root.lit-color.with-alpha(Theme.dark-mode ? (ta.has-hover ? 0.16 : 0.10) : (ta.has-hover ? 0.11 : 0.07)) 100%)
+        : (ta.pressed
+            ? Theme.btn-glass-pressed-grad
+            : (ta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad));
     border-width: 1px;
-    border-color: active ? Theme.border-strong : transparent;
+    border-color: root.lit ? root.lit-color.with-alpha(0.45) : (ta.has-hover ? Theme.border-strong : Theme.border-card);
+    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent : Theme.specular-top;
+    drop-shadow-blur: Theme.high-contrast ? 0px : (Theme.dark-mode ? 0px : (ta.has-hover ? 8px : 5px));
+    drop-shadow-offset-y: Theme.high-contrast ? 0px : (Theme.dark-mode ? 0px : 2px);
+    drop-shadow-color: rgba(20, 22, 34, 0.08);
 
-    HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 7px;
-        spacing: 6px;
+    animate background, border-color { duration: 120ms; easing: ease-out; }
+    animate transform-scale { duration: 160ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: 6px;
-                height: 6px;
-                border-radius: 3px;
-                background: root.dot-color;
-            }
-        }
+    // Living radar ring when Clipboard Watch is armed
+    if root.radar && root.lit && Theme.motion-enabled: Rectangle {
+        property <length> d: 14px + 22px * root.radar-phase;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: d;
+        height: d;
+        border-radius: d / 2;
+        background: transparent;
+        border-width: 1.5px;
+        border-color: root.lit-color.with-alpha(0.55 * (1.0 - root.radar-phase));
+    }
 
-        Text {
-            text: root.label;
-            font-size: 11.5px;
-            font-weight: active ? 650 : 500;
-            color: active ? Theme.text-primary : Theme.text-secondary;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-            overflow: elide;
-        }
+    VectorIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        icon-color: root.lit ? root.lit-color : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+        commands: root.icon-commands;
+    }
 
-        Text {
-            text: root.count;
-            font-size: 10.5px;
-            font-weight: 600;
-            font-family: Theme.font-mono;
-            color: active ? Theme.text-primary : Theme.text-muted;
-            vertical-alignment: center;
-        }
+    if root.lit: Rectangle {
+        x: parent.width - 10px;
+        y: 5px;
+        width: 5px;
+        height: 5px;
+        border-radius: 3px;
+        background: root.lit-color;
+        drop-shadow-blur: 5px * Theme.halo-strength;
+        drop-shadow-color: root.lit-color;
     }
 
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        changed has-hover => {
+            if (self.has-hover) {
+                TooltipState.show-right(root.tooltip, self.absolute-position.x + self.width + 14px, self.absolute-position.y, self.height);
+            } else {
+                TooltipState.hide-if(root.tooltip);
+            }
+        }
+        clicked => {
+            TooltipState.hide();
+            root.clicked();
+        }
     }
 }
 
 export component Sidebar inherits GlassSurface {
-    in property <bool> narrow-mode: false;
     in property <string> active-view: "downloads";
-    in property <string> active-category: "all";
 
-    // Nav counts
     in property <int> downloads-count: 0;
     in property <int> grabber-count: 0;
     in property <int> history-count: 0;
     in property <int> quota-cooldown-count: 0;
 
-    // Category counts
-    in property <int> cat-all-count: 0;
-    in property <int> cat-video-count: 0;
-    in property <int> cat-audio-count: 0;
-    in property <int> cat-archive-count: 0;
-    in property <int> cat-software-count: 0;
-    in property <int> cat-document-count: 0;
-    in property <int> cat-image-count: 0;
-    in property <int> cat-other-count: 0;
-
-    // Live Throughput sparkline dock
-    in property <bool> show-speed-graph: true;
-    in property <string> current-speed-text: "0 B/s";
-    in property <string> active-queued-text: "0 active • 0 queued";
-    in property <string> peak-speed-text: "Peak: 0 B/s";
-    in property <image> sparkline-image;
-
-    // Clipboard Watch
+    in property <image> core-image;
     in property <bool> clipboard-monitor: true;
+    in property <bool> focus-mode: false;
+
+    // Live geometric centers for Supernova arrival (Universe rail icon) & Mini Core
+    out property <length> universe-abs-x: nav-hist.absolute-position.x + nav-hist.width / 2;
+    out property <length> universe-abs-y: nav-hist.absolute-position.y + nav-hist.height / 2;
+    out property <length> mini-orb-abs-x: mini-core.absolute-position.x + mini-core.width / 2;
+    out property <length> mini-orb-abs-y: mini-core.absolute-position.y + mini-core.height / 2;
 
     callback open-command-palette;
     callback select-view(string);
-    callback select-category(string);
     callback toggle-clipboard(bool);
+    callback toggle-focus-mode;
+
+    // Gliding left optical indicator bar position (bound directly to active RailItem geometry)
+    property <length> indicator-y:
+        active-view == "downloads" ? (nav-dl.y + (nav-dl.height - 24px) / 2) :
+        active-view == "grabber"   ? (nav-grab.y + (nav-grab.height - 24px) / 2) :
+        active-view == "history"   ? (nav-hist.y + (nav-hist.height - 24px) / 2) :
+        active-view == "quotas"    ? (nav-quotas.y + (nav-quotas.height - 24px) / 2) :
+                                     (nav-settings.y + (nav-settings.height - 24px) / 2);
 
     accessible-role: navigation;
-    width: narrow-mode ? 210px : 232px;
+    width: 68px;
     surface-bg: Theme.chrome-bg;
     surface-border: Theme.border-chrome;
     corner-radius: Theme.radius-lg;
+    clip-content: false;
+
+    // Gliding active accent laser pill on left edge
+    Rectangle {
+        x: 2px;
+        y: root.indicator-y;
+        width: 3px;
+        height: 24px;
+        border-radius: 2px;
+        background: Theme.aurora-grad;
+        drop-shadow-blur: 8px * Theme.halo-strength;
+        drop-shadow-color: Theme.accent-cyan;
+
+        animate y { duration: 240ms; easing: cubic-bezier(0.34, 1.45, 0.64, 1.0); }
+    }
 
     VerticalLayout {
-        padding: 10px;
-        spacing: 8px;
+        padding-top: 14px;
+        padding-bottom: 12px;
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 2px;
 
-        // ── Command Palette Trigger ───────────────────────────────────────
-        Rectangle {
-            height: 34px;
-            border-radius: 10px;
-            background: cmd-ta.pressed ? Theme.pill-hover.darker(0.10) : (cmd-ta.has-hover ? Theme.pill-hover : Theme.input-bg);
-            border-width: 1px;
-            border-color: cmd-ta.has-hover ? Theme.border-strong : Theme.border-card;
-            accessible-role: button;
-            accessible-label: Tr.cmd-trigger-label;
-            accessible-action-default => { root.open-command-palette(); }
+        // 1. Downloads
+        nav-dl := RailItem {
+            label: Tr.nav-downloads;
+            shortcut-hint: "Ctrl+1";
+            icon-commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3";
+            active: root.active-view == "downloads";
+            badge-count: root.downloads-count;
+            clicked => { root.select-view("downloads"); }
+        }
 
-            HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 7px;
-                spacing: 7px;
+        // 2. LinkGrabber
+        nav-grab := RailItem {
+            label: Tr.nav-grabber;
+            shortcut-hint: "Ctrl+2";
+            icon-commands: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71 M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71";
+            active: root.active-view == "grabber";
+            badge-count: root.grabber-count;
+            badge-tone: "cyan";
+            clicked => { root.select-view("grabber"); }
+        }
 
-                VerticalLayout {
-                    alignment: center;
-                    VectorIcon {
-                        width: 14px;
-                        height: 14px;
-                        icon-color: Theme.text-muted;
-                        commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
-                    }
-                }
+        // 3. Universe (History + Star Map + Records)
+        nav-hist := RailItem {
+            label: Tr.universe-heading + " · " + Tr.nav-history;
+            shortcut-hint: "Ctrl+3";
+            icon-commands: "M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z";
+            active: root.active-view == "history";
+            clicked => { root.select-view("history"); }
+        }
 
-                Text {
-                    text: Tr.cmd-trigger-label;
-                    font-size: 12px;
-                    font-weight: 520;
-                    color: Theme.text-secondary;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    overflow: elide;
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    KeyCap { text: "Ctrl+K"; }
-                }
-            }
-
-            cmd-ta := TouchArea {
-                mouse-cursor: pointer;
-                changed has-hover => {
-                    if (self.has-hover) {
-                        TooltipState.show(Tr.cmd-trigger-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
-                    } else {
-                        TooltipState.hide-if(Tr.cmd-trigger-title);
-                    }
-                }
-                clicked => { TooltipState.hide(); root.open-command-palette(); }
+        // Group divider
+        HorizontalLayout {
+            alignment: center;
+            padding-top: 6px;
+            padding-bottom: 6px;
+            Rectangle {
+                width: 24px;
+                height: 1px;
+                background: Theme.divider;
             }
         }
 
-        // ── Scrollable Middle Navigation Area (with draggable scrollbar) ──
-        GlassScrollView {
-            vertical-stretch: 1;
-            content-height: nav-body.preferred-height + 4px;
+        // 4. Host Quotas
+        nav-quotas := RailItem {
+            label: Tr.nav-quotas;
+            shortcut-hint: "Ctrl+4";
+            icon-commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z M12 8v4 M12 16h.01";
+            active: root.active-view == "quotas";
+            badge-count: root.quota-cooldown-count;
+            badge-tone: "amber";
+            clicked => { root.select-view("quotas"); }
+        }
 
-            nav-body := VerticalLayout {
-                width: parent.width - 8px;
-                spacing: 4px;
+        // 5. Settings & Proxies
+        nav-settings := RailItem {
+            label: Tr.nav-settings;
+            shortcut-hint: "Ctrl+5";
+            icon-commands: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
+            active: root.active-view == "settings";
+            clicked => { root.select-view("settings"); }
+        }
 
-                // TRANSFERS section
-                Text {
-                    text: Tr.sidebar-transfers;
-                    font-size: 10px;
-                    font-weight: 700;
-                    letter-spacing: 0.9px;
-                    color: Theme.text-muted;
-                    height: 20px;
-                    vertical-alignment: bottom;
-                }
+        Rectangle { vertical-stretch: 1; }
 
-                NavItem {
-                    label: Tr.nav-downloads;
-                    icon-commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3";
-                    active: root.active-view == "downloads";
-                    badge-count: root.downloads-count;
-                    badge-tone: "neutral";
-                    clicked => { root.select-view("downloads"); }
-                }
-
-                NavItem {
-                    label: Tr.nav-grabber;
-                    icon-commands: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71 M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71";
-                    active: root.active-view == "grabber";
-                    badge-count: root.grabber-count;
-                    badge-tone: "cyan";
-                    clicked => { root.select-view("grabber"); }
-                }
-
-                NavItem {
-                    label: Tr.nav-history;
-                    icon-commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 6v6l4 2";
-                    active: root.active-view == "history";
-                    badge-count: root.history-count;
-                    badge-tone: "neutral";
-                    clicked => { root.select-view("history"); }
-                }
-
-                // SYSTEM section
-                Text {
-                    text: Tr.sidebar-system;
-                    font-size: 10px;
-                    font-weight: 700;
-                    letter-spacing: 0.9px;
-                    color: Theme.text-muted;
-                    height: 24px;
-                    vertical-alignment: bottom;
-                }
-
-                NavItem {
-                    label: Tr.nav-quotas;
-                    icon-commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z M12 8v4 M12 16h.01";
-                    active: root.active-view == "quotas";
-                    badge-count: root.quota-cooldown-count;
-                    badge-tone: "amber";
-                    clicked => { root.select-view("quotas"); }
-                }
-
-                NavItem {
-                    label: Tr.nav-settings;
-                    icon-commands: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
-                    active: root.active-view == "settings";
-                    badge-count: 0;
-                    clicked => { root.select-view("settings"); }
-                }
-
-                // CATEGORIES 2-col grid
-                Text {
-                    text: Tr.sidebar-categories;
-                    font-size: 10px;
-                    font-weight: 700;
-                    letter-spacing: 0.9px;
-                    color: Theme.text-muted;
-                    height: 26px;
-                    vertical-alignment: bottom;
-                }
-
-                CategoryChipRow {
-                    label: Tr.cat-all;
-                    count: root.cat-all-count;
-                    dot-color: Theme.accent-indigo;
-                    active: root.active-category == "all";
-                    clicked => { root.select-category("all"); }
-                }
-
-                HorizontalLayout {
-                    spacing: 4px;
-                    CategoryChipRow {
-                        horizontal-stretch: 1;
-                        label: Tr.cat-video;
-                        count: root.cat-video-count;
-                        dot-color: Theme.accent-pink;
-                        active: root.active-category == "video";
-                        clicked => { root.select-category("video"); }
-                    }
-                    CategoryChipRow {
-                        horizontal-stretch: 1;
-                        label: Tr.cat-audio;
-                        count: root.cat-audio-count;
-                        dot-color: Theme.accent-purple;
-                        active: root.active-category == "audio";
-                        clicked => { root.select-category("audio"); }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 4px;
-                    CategoryChipRow {
-                        horizontal-stretch: 1;
-                        label: Tr.cat-archive;
-                        count: root.cat-archive-count;
-                        dot-color: Theme.accent-indigo;
-                        active: root.active-category == "archive";
-                        clicked => { root.select-category("archive"); }
-                    }
-                    CategoryChipRow {
-                        horizontal-stretch: 1;
-                        label: Tr.cat-software;
-                        count: root.cat-software-count;
-                        dot-color: Theme.accent-cyan;
-                        active: root.active-category == "software";
-                        clicked => { root.select-category("software"); }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 4px;
-                    CategoryChipRow {
-                        horizontal-stretch: 1;
-                        label: Tr.cat-document;
-                        count: root.cat-document-count;
-                        dot-color: Theme.accent-amber;
-                        active: root.active-category == "document";
-                        clicked => { root.select-category("document"); }
-                    }
-                    CategoryChipRow {
-                        horizontal-stretch: 1;
-                        label: Tr.cat-image;
-                        count: root.cat-image-count;
-                        dot-color: Theme.accent-emerald;
-                        active: root.active-category == "image";
-                        clicked => { root.select-category("image"); }
-                    }
-                }
-
-                CategoryChipRow {
-                    label: Tr.cat-other;
-                    count: root.cat-other-count;
-                    dot-color: Theme.text-muted;
-                    active: root.active-category == "other";
-                    clicked => { root.select-category("other"); }
-                }
+        // ── Bottom Utilities: Command Palette + Clipboard Radar + Mini Core ──
+        HorizontalLayout {
+            alignment: center;
+            padding-bottom: 6px;
+            RailUtility {
+                icon-commands: "M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z";
+                tooltip: Tr.sidebar-cmd-palette-tooltip;
+                clicked => { root.open-command-palette(); }
             }
         }
 
-        // ── Bottom Dock: Live Throughput Sparkline ────────────────────────
-        if show-speed-graph: Rectangle {
-            border-radius: 12px;
-            background: Theme.card-bg;
-            border-width: 1px;
-            border-color: Theme.border-card;
-
-            VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
-
-                HorizontalLayout {
-                    Text {
-                        text: Tr.widget-live-throughput;
-                        font-size: 9.5px;
-                        font-weight: 700;
-                        letter-spacing: 0.7px;
-                        color: Theme.text-muted;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                    Text {
-                        text: root.current-speed-text;
-                        font-size: 11.5px;
-                        font-weight: 750;
-                        font-family: Theme.font-mono;
-                        color: Theme.accent-cyan;
-                        vertical-alignment: center;
-                    }
-                }
-
-                // Rust tiny-skia rendered HiDPI sparkline image (424x92 = 2x of 212x46)
-                Rectangle {
-                    height: 46px;
-                    border-radius: 7px;
-                    background: Theme.input-bg;
-                    border-width: 1px;
-                    border-color: Theme.divider;
-                    clip: true;
-
-                    Image {
-                        width: 100%;
-                        height: 100%;
-                        source: root.sparkline-image;
-                        image-fit: contain;
-                        accessible-role: none;
-                    }
-                }
-
-                HorizontalLayout {
-                    Text {
-                        text: root.active-queued-text;
-                        font-size: 10px;
-                        color: Theme.text-muted;
-                        horizontal-stretch: 1;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: root.peak-speed-text;
-                        font-size: 10px;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-secondary;
-                    }
-                }
+        HorizontalLayout {
+            alignment: center;
+            padding-bottom: 6px;
+            RailUtility {
+                icon-commands: "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2 M9 2h6v4H9z";
+                tooltip: Tr.sidebar-clip-watch + " — " + (root.clipboard-monitor ? Tr.sidebar-clip-active : Tr.sidebar-clip-paused);
+                lit: root.clipboard-monitor;
+                radar: true;
+                clicked => { root.toggle-clipboard(!root.clipboard-monitor); }
             }
         }
 
-        // ── Bottom Dock: Clipboard Watch Card ─────────────────────────────
-        Rectangle {
-            min-height: 48px;
-            border-radius: 12px;
-            background: Theme.card-bg;
-            border-width: 1px;
-            border-color: clipboard-monitor
-                ? Theme.accent-emerald.with-alpha(Theme.dark-mode ? 0.35 : 0.28)
-                : Theme.border-card;
+        // Living Mini Aether Core button — toggles Focus Mode (F)
+        HorizontalLayout {
+            alignment: center;
+            mini-core := Rectangle {
+                accessible-role: button;
+                accessible-label: Tr.focus-tooltip;
+                accessible-action-default => { root.toggle-focus-mode(); }
 
-            HorizontalLayout {
-                padding-left: 11px;
-                padding-right: 10px;
-                padding-top: 7px;
-                padding-bottom: 7px;
-                spacing: 8px;
-                alignment: stretch;
+                width: 44px;
+                height: 44px;
+                border-radius: 22px;
+                transform-scale: focus-ta.pressed ? 0.90 : (focus-ta.has-hover ? 1.08 : 1.0);
+                background: root.focus-mode
+                    ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.22 : 0.14)
+                    : (focus-ta.has-hover ? Theme.pill-hover : Theme.pill-bg);
+                border-width: 1px;
+                border-color: root.focus-mode ? Theme.accent-cyan : Theme.border-card;
+                drop-shadow-blur: root.focus-mode ? (12px * Theme.halo-strength) : 0px;
+                drop-shadow-color: Theme.accent-cyan;
 
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 0;
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: clipboard-monitor ? Theme.accent-emerald : Theme.text-muted;
-                        drop-shadow-blur: clipboard-monitor ? (8px * Theme.glow-strength) : 0px;
-                        drop-shadow-color: Theme.accent-emerald;
-                    }
+                animate transform-scale { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+                Image {
+                    x: 2px;
+                    y: 2px;
+                    width: 40px;
+                    height: 40px;
+                    source: root.core-image;
+                    image-fit: contain;
+                    accessible-role: none;
                 }
 
-                VerticalLayout {
-                    min-width: 0px;
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    spacing: 2px;
-                    Text {
-                        text: Tr.sidebar-clip-watch;
-                        font-size: 11.5px;
-                        font-weight: 650;
-                        color: Theme.text-primary;
-                        wrap: word-wrap;
+                focus-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    changed has-hover => {
+                        if (self.has-hover) {
+                            TooltipState.show-right(Tr.focus-tooltip, self.absolute-position.x + self.width + 13px, self.absolute-position.y, self.height);
+                        } else {
+                            TooltipState.hide-if(Tr.focus-tooltip);
+                        }
                     }
-                    Text {
-                        text: clipboard-monitor ? Tr.sidebar-clip-active : Tr.sidebar-clip-paused;
-                        font-size: 10.5px;
-                        color: clipboard-monitor ? Theme.accent-emerald : Theme.text-muted;
-                    }
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 0;
-                    GlassSwitch {
-                        checked: root.clipboard-monitor;
-                        a11y-label: Tr.sidebar-clip-watch;
-                        tooltip: Tr.sidebar-clip-watch-title;
-                        toggled(val) => { root.toggle-clipboard(val); }
+                    clicked => {
+                        TooltipState.hide();
+                        root.toggle-focus-mode();
                     }
                 }
             }

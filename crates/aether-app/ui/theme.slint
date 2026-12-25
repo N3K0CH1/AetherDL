@@ -1,95 +1,317 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 N3K0CH1
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
-// Liquid Glass Theme Engine — Dark Obsidian & Light Pearl
+// AetherDL v3 Optical Kinetic Theme Engine — Obsidian Studio (Dark), Porcelain Paper (Light),
+// High Contrast (AAA), Velocity-Mapped Aether Prism & Scarce Champagne Gold Records.
+
+import "../../../assets/fonts/SpaceGrotesk.ttf";
+import "../../../assets/fonts/Inter.ttf";
+import "../../../assets/fonts/JetBrainsMono.ttf";
+import { Tokens } from "tokens_generated.slint";
 
 export global Theme {
     in-out property <bool> dark-mode: true;
-    in-out property <string> glow-intensity: "vivid"; // "none" | "subtle" | "vivid" | "ultra"
+    in-out property <bool> high-contrast: false;
+    in-out property <bool> gpu-atmosphere-active: false;
+    in-out property <string> accent-variant: "prism"; // prism | aurora | ember | mint | mono
+    in-out property <string> glow-intensity: "vivid"; // none | subtle | vivid | ultra
     in-out property <bool> compact-density: false;
     in-out property <bool> is-downloading: false;
     in-out property <bool> is-maximized: false;
+    in-out property <bool> focus-mode: false;
+    in-out property <float> error-blend: 0.0;
+    in-out property <float> text-scale: 1.0;
+
+    out property <float> err-t: high-contrast ? 0.0 : clamp(error-blend, 0.0, 1.0);
+
+    pure function err-tint(base: color, dark-tint: color, light-tint: color, strength: float) -> color {
+        return err-t > 0.001
+            ? (dark-mode ? dark-tint : light-tint).mix(base, clamp(err-t * strength, 0.0, 0.85))
+            : base;
+    }
 
     out property <float> glow-strength:
+        high-contrast ? 0.0 :
         glow-intensity == "none" ? 0.0 :
         glow-intensity == "subtle" ? 0.45 :
-        glow-intensity == "ultra" ? 1.6 : 1.0;
+        glow-intensity == "ultra" ? 1.55 : 1.0;
+    out property <bool> motion-enabled: glow-strength > 0.01 && !high-contrast;
 
-    // ── Base & Glass Surfaces ─────────────────────────────────────────────
-    out property <color> bg-base:       dark-mode ? #040711                 : #edf2fb;
-    out property <color> chrome-bg:     dark-mode ? rgba(9, 14, 29, 0.72)   : rgba(248, 251, 255, 0.82);
-    out property <color> glass-bg:      dark-mode ? rgba(12, 19, 38, 0.68)  : rgba(255, 255, 255, 0.78);
-    out property <color> card-bg:       dark-mode ? rgba(18, 28, 52, 0.62)  : rgba(255, 255, 255, 0.88);
-    out property <color> card-hover:    dark-mode ? rgba(26, 40, 72, 0.80)  : rgba(255, 255, 255, 0.97);
-    out property <color> card-selected: dark-mode ? rgba(22, 39, 74, 0.82)  : rgba(235, 244, 255, 0.96);
-    out property <color> input-bg:      dark-mode ? rgba(7, 12, 27, 0.86)   : rgba(241, 246, 254, 0.96);
-    out property <color> pill-bg:       dark-mode ? rgba(255, 255, 255, 0.075) : rgba(15, 23, 42, 0.06);
-    out property <color> pill-hover:    dark-mode ? rgba(255, 255, 255, 0.13)  : rgba(15, 23, 42, 0.11);
-    out property <color> dropdown-bg:   dark-mode ? rgba(9, 15, 32, 0.96)   : rgba(255, 255, 255, 0.97);
-    out property <color> scrim-bg:      dark-mode ? rgba(3, 6, 16, 0.64)    : rgba(226, 234, 248, 0.64);
-    out property <color> track-bg:      dark-mode ? rgba(255, 255, 255, 0.10) : rgba(15, 23, 42, 0.10);
+    // ── Embedded SIL OFL Typography ───────────────────────────────────────
+    out property <string> font-display: Tokens.font-display; // "Space Grotesk"
+    out property <string> font-ui:      Tokens.font-ui;      // "Inter"
+    in-out property <string> font-mono: Tokens.font-mono;    // "JetBrains Mono"
 
-    // ── Text Hierarchy (WCAG 2.1 AA >= 4.5:1) ─────────────────────────────
-    out property <color> text-primary:   dark-mode ? #f4f8ff                    : #0c1527;
-    out property <color> text-secondary: dark-mode ? rgba(219, 232, 255, 0.86)  : rgba(15, 23, 42, 0.84);
-    out property <color> text-muted:     dark-mode ? rgba(196, 213, 245, 0.76)  : rgba(30, 41, 59, 0.76);
+    // ── 3-Layer Optical Surfaces (Obsidian Studio / Porcelain Paper / AAA) ─
+    out property <color> bg-base: err-tint(
+        high-contrast ? (dark-mode ? #040507 : #ffffff)
+            : (dark-mode ? Tokens.obs-bg-base : Tokens.por-bg-base),
+        #2b0711, #fde8ec, 0.24);
+    out property <color> bg-elevated: err-tint(
+        high-contrast ? (dark-mode ? #0b0d12 : #f4f4f6)
+            : (dark-mode ? Tokens.obs-bg-elevated : Tokens.por-bg-elevated),
+        #320914, #fce4e9, 0.22);
+    out property <color> chrome-bg: err-tint(
+        high-contrast ? (dark-mode ? #0b0d12 : #ffffff)
+            : (dark-mode ? (gpu-atmosphere-active ? rgba(11, 13, 20, 0.62) : Tokens.obs-chrome-bg)
+                         : (gpu-atmosphere-active ? rgba(255, 254, 250, 0.78) : Tokens.por-chrome-bg)),
+        rgba(96, 14, 34, 0.68), rgba(255, 232, 237, 0.84), 0.30);
+    out property <color> glass-bg: err-tint(
+        high-contrast ? (dark-mode ? #0f1219 : #ffffff)
+            : (dark-mode ? (gpu-atmosphere-active ? rgba(13, 16, 24, 0.72) : Tokens.obs-glass-bg)
+                         : (gpu-atmosphere-active ? rgba(255, 255, 252, 0.86) : Tokens.por-glass-bg)),
+        rgba(92, 14, 34, 0.76), rgba(255, 236, 240, 0.88), 0.26);
+    out property <color> card-bg: err-tint(
+        high-contrast ? (dark-mode ? #12151f : #ffffff)
+            : (dark-mode ? Tokens.obs-card-bg : Tokens.por-card-bg),
+        rgba(104, 18, 40, 0.45), #fff2f4, 0.20);
+    out property <color> card-hover:    high-contrast ? (dark-mode ? #1a1f2e : #f2f4f8)
+        : (dark-mode ? Tokens.obs-card-hover : Tokens.por-card-hover);
+    out property <color> card-selected: err-tint(
+        high-contrast ? (dark-mode ? #1e2942 : #e0e7ff)
+            : accent-indigo.with-alpha(dark-mode ? 0.15 : 0.09),
+        rgba(136, 20, 48, 0.32), rgba(254, 215, 226, 0.65), 0.24);
+    out property <color> inset-bg:      high-contrast ? (dark-mode ? #0a0c12 : #f1f5f9)
+        : (dark-mode ? Tokens.obs-inset-bg : Tokens.por-inset-bg);
+    out property <color> input-bg:      high-contrast ? (dark-mode ? #080a10 : #ffffff)
+        : (dark-mode ? Tokens.obs-input-bg : Tokens.por-input-bg);
+    out property <color> pill-bg:       high-contrast ? (dark-mode ? #141824 : #e2e8f0)
+        : (dark-mode ? Tokens.obs-pill-bg : Tokens.por-pill-bg);
+    out property <color> pill-hover:    high-contrast ? (dark-mode ? #22293d : #cbd5e1)
+        : (dark-mode ? Tokens.obs-pill-hover : Tokens.por-pill-hover);
+    out property <color> dropdown-bg:   high-contrast ? (dark-mode ? #0a0d14 : #ffffff)
+        : (dark-mode ? Tokens.obs-dropdown-bg : Tokens.por-dropdown-bg);
+    out property <color> scrim-bg:      dark-mode ? Tokens.obs-scrim-bg : Tokens.por-scrim-bg;
+    out property <color> track-bg:      high-contrast ? (dark-mode ? #242b3d : #cbd5e1)
+        : (dark-mode ? Tokens.obs-track-bg : Tokens.por-track-bg);
+    out property <color> segment-bg:    high-contrast ? (dark-mode ? #0a0c12 : #e2e8f0)
+        : (dark-mode ? Tokens.obs-segment-bg : Tokens.por-segment-bg);
+    out property <color> sheet-bg: err-tint(
+        high-contrast ? (dark-mode ? #0f1219 : #ffffff)
+            : (dark-mode ? rgba(13, 16, 24, 0.56) : rgba(255, 255, 252, 0.84)),
+        rgba(88, 14, 32, 0.62), rgba(255, 238, 242, 0.86), 0.24);
+    out property <color> floating-pill-bg: err-tint(
+        high-contrast ? (dark-mode ? #12151f : #ffffff)
+            : (dark-mode ? rgba(14, 17, 26, 0.72) : rgba(255, 255, 252, 0.90)),
+        rgba(96, 16, 36, 0.76), rgba(255, 236, 240, 0.92), 0.26);
+
+    // ── Elevation & Directional Shadows ───────────────────────────────────
+    out property <length> card-shadow-blur:     (dark-mode || high-contrast) ? 0px : 18px;
+    out property <length> card-shadow-y:        (dark-mode || high-contrast) ? 0px : 4px;
+    out property <color>  card-shadow-color:    (dark-mode || high-contrast) ? transparent : rgba(20, 22, 34, 0.065);
+    out property <length> surface-shadow-blur:  high-contrast ? 0px : (dark-mode ? 24px : 28px);
+    out property <color>  surface-shadow-color: high-contrast ? transparent : (dark-mode ? rgba(0, 0, 0, 0.42) : rgba(20, 22, 34, 0.075));
+
+    // ── Anti-Flat Optical Glass Button & Input Gradients ──────────────────
+    out property <brush> btn-glass-grad: high-contrast
+        ? (dark-mode ? @linear-gradient(180deg, #141824 0%, #141824 100%)
+                     : @linear-gradient(180deg, #e2e8f0 0%, #e2e8f0 100%))
+        : (dark-mode
+            ? @linear-gradient(180deg, rgba(255, 255, 255, 0.088) 0%, rgba(255, 255, 255, 0.036) 100%)
+            : @linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(242, 239, 231, 0.92) 100%));
+    out property <brush> btn-glass-hover-grad: high-contrast
+        ? (dark-mode ? @linear-gradient(180deg, #22293d 0%, #22293d 100%)
+                     : @linear-gradient(180deg, #cbd5e1 0%, #cbd5e1 100%))
+        : (dark-mode
+            ? @linear-gradient(180deg, rgba(255, 255, 255, 0.145) 0%, rgba(255, 255, 255, 0.068) 100%)
+            : @linear-gradient(180deg, #ffffff 0%, #f5f2ea 100%));
+    out property <brush> btn-glass-pressed-grad: high-contrast
+        ? (dark-mode ? @linear-gradient(180deg, #1b2234 0%, #1b2234 100%)
+                     : @linear-gradient(180deg, #cbd5e1 0%, #cbd5e1 100%))
+        : (dark-mode
+            ? @linear-gradient(180deg, rgba(255, 255, 255, 0.035) 0%, rgba(255, 255, 255, 0.075) 100%)
+            : @linear-gradient(180deg, #eae6dc 0%, #f4f1e8 100%));
+    out property <brush> input-glass-grad: high-contrast
+        ? (dark-mode ? @linear-gradient(180deg, #080a10 0%, #080a10 100%)
+                     : @linear-gradient(180deg, #ffffff 0%, #ffffff 100%))
+        : (dark-mode
+            ? @linear-gradient(180deg, rgba(255, 255, 255, 0.062) 0%, rgba(6, 8, 14, 0.70) 100%)
+            : @linear-gradient(180deg, #ffffff 0%, #f2efe7 100%));
+
+    // ── Depth, Overhead Specular Light & Fallback Canvas ──────────────────
+    out property <color> sheen-hi: high-contrast ? transparent : (dark-mode ? rgba(255, 255, 255, 0.04) : rgba(255, 255, 255, 0.35));
+    out property <brush> base-grad: high-contrast
+        ? (dark-mode
+            ? @linear-gradient(180deg, #040507 0%, #040507 100%)
+            : @linear-gradient(180deg, #ffffff 0%, #ffffff 100%))
+        : (dark-mode
+            ? @linear-gradient(165deg,
+                err-tint(#0d1018, #280a14, #280a14, 0.45) 0%,
+                err-tint(#08090d, #1c070e, #1c070e, 0.40) 55%,
+                err-tint(#050609, #14050a, #14050a, 0.35) 100%)
+            : @linear-gradient(165deg,
+                err-tint(#fbf9f4, #fdecee, #fdecee, 0.55) 0%,
+                err-tint(#f6f4ee, #fbe4e8, #fbe4e8, 0.50) 55%,
+                err-tint(#ede9df, #f5d8de, #f5d8de, 0.45) 100%));
+    out property <brush> nav-active-grad: @linear-gradient(135deg,
+        accent-indigo.with-alpha(dark-mode ? 0.32 : 0.14) 0%,
+        accent-cyan.with-alpha(dark-mode ? 0.18 : 0.09) 100%);
+    out property <brush> live-pill-grad: @linear-gradient(90deg,
+        accent-cyan.with-alpha(dark-mode ? 0.16 : 0.10) 0%,
+        accent-indigo.with-alpha(dark-mode ? 0.16 : 0.10) 100%);
+
+    // ── Accent Variant Energy Stops (3-stop Aether Prism, Gold stays scarce) ─
+    out property <color> accent-cyan:
+        accent-variant == "aurora" ? (dark-mode ? #34d399 : #059669) :
+        accent-variant == "ember"  ? (dark-mode ? #fb7185 : #e11d48) :
+        accent-variant == "mint"   ? (dark-mode ? #2dd4bf : #0d9488) :
+        accent-variant == "mono"   ? (dark-mode ? #e2e8f0 : #334155) :
+                                     (dark-mode ? Tokens.prism-cyan-dark : Tokens.prism-cyan-light);
+    out property <color> accent-indigo:
+        accent-variant == "aurora" ? (dark-mode ? #22d3ee : #0891b2) :
+        accent-variant == "ember"  ? (dark-mode ? #e879f9 : #a21caf) :
+        accent-variant == "mint"   ? (dark-mode ? #38bdf8 : #0284c7) :
+        accent-variant == "mono"   ? (dark-mode ? #94a3b8 : #475569) :
+                                     (dark-mode ? Tokens.prism-indigo-dark : Tokens.prism-indigo-light);
+    out property <color> accent-pink:
+        accent-variant == "aurora" ? (dark-mode ? #6366f1 : #4f46e5) :
+        accent-variant == "ember"  ? (dark-mode ? #f97316 : #c2410c) :
+        accent-variant == "mint"   ? (dark-mode ? #34d399 : #059669) :
+        accent-variant == "mono"   ? (dark-mode ? #cbd5e1 : #64748b) :
+                                     (dark-mode ? Tokens.prism-orchid-dark : Tokens.prism-orchid-light);
+
+    // ── Semantic Accents + Scarce Champagne Gold ──────────────────────────
+    out property <color> accent-emerald: dark-mode ? Tokens.emerald-dark : Tokens.emerald-light;
+    out property <color> accent-amber:   dark-mode ? Tokens.amber-dark   : Tokens.amber-light;
+    out property <color> accent-rose:    dark-mode ? Tokens.rose-dark    : Tokens.rose-light;
+    out property <color> accent-purple:  dark-mode ? Tokens.purple-dark  : Tokens.purple-light;
+    out property <color> accent-gold:    dark-mode ? Tokens.gold-dark    : Tokens.gold-light;
+    out property <color> accent-gold-hi: dark-mode ? Tokens.gold-hi-dark : Tokens.gold-hi-light;
+
+    out property <brush> aurora-grad: @linear-gradient(120deg,
+        err-tint(accent-cyan, accent-rose, accent-rose, 0.52) 0%,
+        err-tint(accent-indigo, #e11d48, #be123c, 0.52) 52%,
+        err-tint(accent-pink, #fb7185, #e11d48, 0.45) 100%);
+    out property <brush> aurora-edge: @linear-gradient(120deg,
+        err-tint(accent-cyan, accent-rose, accent-rose, 0.55).with-alpha(dark-mode ? 0.78 : 0.65) 0%,
+        err-tint(accent-indigo, #e11d48, #be123c, 0.55).with-alpha(dark-mode ? 0.80 : 0.68) 52%,
+        err-tint(accent-pink, #fb7185, #e11d48, 0.45).with-alpha(dark-mode ? 0.75 : 0.60) 100%);
+    out property <brush> gold-record-grad: @linear-gradient(115deg, accent-gold 0%, accent-gold-hi 52%, accent-gold 100%);
+
+    // ── Text Hierarchy (WCAG AA/AAA) ──────────────────────────────────────
+    out property <color> text-primary:   high-contrast ? (dark-mode ? #ffffff : #000000)
+        : (dark-mode ? Tokens.obs-text-primary : Tokens.por-text-primary);
+    out property <color> text-secondary: high-contrast ? (dark-mode ? #e2e8f0 : #1e293b)
+        : (dark-mode ? Tokens.obs-text-secondary : Tokens.por-text-secondary);
+    out property <color> text-muted:     high-contrast ? (dark-mode ? #cbd5e1 : #334155)
+        : (dark-mode ? Tokens.obs-text-muted : Tokens.por-text-muted);
     out property <color> text-on-accent: #ffffff;
 
-    // ── Borders & Specular Highlights ─────────────────────────────────────
-    out property <color> border-chrome:  dark-mode ? rgba(255, 255, 255, 0.11)  : rgba(15, 23, 42, 0.09);
-    out property <color> border-card:    dark-mode ? rgba(255, 255, 255, 0.13)  : rgba(15, 23, 42, 0.11);
-    out property <color> border-strong:  dark-mode ? rgba(255, 255, 255, 0.26)  : rgba(51, 65, 85, 0.38);
-    out property <color> specular-top:   dark-mode ? rgba(255, 255, 255, 0.28)  : rgba(255, 255, 255, 0.96);
-    out property <color> divider:        dark-mode ? rgba(255, 255, 255, 0.08)  : rgba(15, 23, 42, 0.08);
+    // ── Hairline Borders & Overhead Specular Catch ────────────────────────
+    out property <color> border-chrome: err-tint(
+        high-contrast ? (dark-mode ? #ffffff : #000000)
+            : (dark-mode ? Tokens.obs-border-chrome : Tokens.por-border-chrome),
+        rgba(244, 63, 94, 0.46), rgba(225, 29, 72, 0.34), 0.58);
+    out property <color> border-card: err-tint(
+        high-contrast ? (dark-mode ? rgba(255, 255, 255, 0.55) : rgba(0, 0, 0, 0.45))
+            : (dark-mode ? Tokens.obs-border-card : Tokens.por-border-card),
+        rgba(251, 113, 133, 0.36), rgba(225, 29, 72, 0.26), 0.50);
+    out property <color> border-strong: err-tint(
+        high-contrast ? (dark-mode ? #ffffff : #000000)
+            : (dark-mode ? Tokens.obs-border-strong : Tokens.por-border-strong),
+        rgba(251, 113, 133, 0.58), rgba(225, 29, 72, 0.42), 0.52);
+    out property <color> specular-top:   high-contrast ? transparent
+        : (dark-mode ? Tokens.obs-specular-top : Tokens.por-specular-top);
+    out property <color> divider:        high-contrast ? (dark-mode ? rgba(255, 255, 255, 0.45) : rgba(0, 0, 0, 0.35))
+        : (dark-mode ? Tokens.obs-divider : Tokens.por-divider);
 
-    // ── Semantic Accents ──────────────────────────────────────────────────
-    out property <color> accent-cyan:    dark-mode ? #38bdf8 : #0369a1;
-    out property <color> accent-indigo:  dark-mode ? #818cf8 : #4338ca;
-    out property <color> accent-pink:    dark-mode ? #f472b6 : #be185d;
-    out property <color> accent-emerald: dark-mode ? #34d399 : #047857;
-    out property <color> accent-amber:   dark-mode ? #fbbf24 : #92400e;
-    out property <color> accent-rose:    dark-mode ? #fb7185 : #be123c;
-    out property <color> accent-purple:  dark-mode ? #c084fc : #7e22ce;
+    // ── CTA & Kinetic Progress Gradients (tracks Energy Spectrum + AAA High Contrast) ──
+    out property <color> cta-start: err-tint(
+        high-contrast ? (dark-mode ? #0369a1 : #000000) :
+        accent-variant == "aurora" ? #059669 :
+        accent-variant == "ember"  ? #e11d48 :
+        accent-variant == "mint"   ? #0d9488 :
+        accent-variant == "mono"   ? #334155 :
+                                     #0891b2,
+        #e11d48, #e11d48, 0.42);
+    out property <color> cta-mid: err-tint(
+        high-contrast ? (dark-mode ? #1d4ed8 : #0f172a) :
+        accent-variant == "aurora" ? #0891b2 :
+        accent-variant == "ember"  ? #c026d3 :
+        accent-variant == "mint"   ? #0284c7 :
+        accent-variant == "mono"   ? #475569 :
+                                     #4f46e5,
+        #be123c, #be123c, 0.42);
+    out property <color> cta-end: err-tint(
+        high-contrast ? (dark-mode ? #1d4ed8 : #1e293b) :
+        accent-variant == "aurora" ? #4f46e5 :
+        accent-variant == "ember"  ? #ea580c :
+        accent-variant == "mint"   ? #059669 :
+        accent-variant == "mono"   ? #1e293b :
+                                     #9333ea,
+        #f43f5e, #e11d48, 0.42);
+    out property <brush> cta-gradient: high-contrast
+        ? (dark-mode
+            ? @linear-gradient(122deg, #0369a1 0%, #1d4ed8 100%)
+            : @linear-gradient(122deg, #000000 0%, #1e293b 100%))
+        : @linear-gradient(122deg, cta-start 0%, cta-mid 54%, cta-end 100%);
+    out property <brush> cta-hover-grad: high-contrast
+        ? (dark-mode
+            ? @linear-gradient(122deg, #0284c7 0%, #2563eb 100%)
+            : @linear-gradient(122deg, #1e293b 0%, #334155 100%))
+        : @linear-gradient(122deg,
+            cta-start.brighter(0.12) 0%,
+            cta-mid.brighter(0.12) 54%,
+            cta-end.brighter(0.12) 100%);
+    out property <brush> cta-pressed-grad: high-contrast
+        ? (dark-mode
+            ? @linear-gradient(122deg, #075985 0%, #1e40af 100%)
+            : @linear-gradient(122deg, #000000 0%, #0f172a 100%))
+        : @linear-gradient(122deg,
+            cta-start.darker(0.16) 0%,
+            cta-mid.darker(0.16) 54%,
+            cta-end.darker(0.16) 100%);
+    out property <brush> switch-checked-grad: high-contrast
+        ? (dark-mode
+            ? @linear-gradient(90deg, #0284c7 0%, #0369a1 100%)
+            : @linear-gradient(90deg, #000000 0%, #1e293b 100%))
+        : @linear-gradient(90deg, cta-start 0%, cta-mid 58%, cta-end 100%);
+    out property <brush> progress-grad:  @linear-gradient(90deg, accent-cyan 0%, accent-indigo 55%, accent-pink 100%);
+    out property <brush> seeding-grad:   @linear-gradient(90deg, #059669 0%, #10b981 55%, #34d399 100%);
+    out property <brush> unpack-grad:    @linear-gradient(90deg, #8b5cf6 0%, #6366f1 45%, #34d399 100%);
+    out property <brush> quota-cool-grad:@linear-gradient(90deg, #e11d48 0%, #fb7185 55%, #f59e0b 100%);
+    out property <brush> scan-beam-grad: @linear-gradient(90deg, accent-cyan 0%, accent-indigo 50%, accent-pink 100%);
 
-    // ── CTA Gradients & Glows (WCAG 2.1 AA >= 4.5:1 with #ffffff) ─────────
-    out property <color> cta-start:      #0369a1;
-    out property <color> cta-end:        #4338ca;
-    out property <brush> cta-gradient:   @linear-gradient(135deg, cta-start 0%, cta-end 100%);
-    out property <brush> cta-hover-grad: @linear-gradient(135deg, #0277b6 0%, #4f46e5 100%);
-    out property <brush> progress-grad:  @linear-gradient(90deg, #0ea5e9 0%, #38bdf8 55%, #818cf8 100%);
-    out property <brush> seeding-grad:   @linear-gradient(90deg, #059669 0%, #10b981 60%, #34d399 100%);
-    out property <brush> quota-cool-grad:@linear-gradient(90deg, #f43f5e 0%, #fb7185 55%, #fbbf24 100%);
-    out property <brush> scan-beam-grad: @linear-gradient(90deg, #38bdf8 0%, #818cf8 50%, #f472b6 100%);
-
-    // ── Shadows & Blur Metrics ────────────────────────────────────────────
-    out property <length> blur-chrome:   20px;
-    out property <length> blur-card:     18px;
-    out property <length> blur-overlay:  26px;
-    out property <color> shadow-soft:    dark-mode ? rgba(0, 0, 0, 0.42) : rgba(15, 23, 42, 0.11);
-    out property <color> shadow-deep:    dark-mode ? rgba(0, 0, 0, 0.65) : rgba(15, 23, 42, 0.22);
-    out property <color> glow-cyan:      accent-cyan.with-alpha(clamp((dark-mode ? 0.26 : 0.16) * glow-strength, 0.0, 0.55));
-    out property <color> glow-indigo:    accent-indigo.with-alpha(clamp((dark-mode ? 0.24 : 0.14) * glow-strength, 0.0, 0.50));
-    out property <color> glow-pink:      accent-pink.with-alpha(clamp((dark-mode ? 0.16 : 0.09) * glow-strength, 0.0, 0.40));
-    out property <color> glow-emerald:   accent-emerald.with-alpha(clamp((dark-mode ? 0.20 : 0.12) * glow-strength, 0.0, 0.45));
+    // ── Optical Blur & Shadows ────────────────────────────────────────────
+    out property <length> blur-chrome:   high-contrast ? 0px : Tokens.blur-chrome;
+    out property <length> blur-card:     0px;
+    out property <length> blur-overlay:  high-contrast ? 0px : Tokens.blur-overlay;
+    out property <color> shadow-soft:    high-contrast ? transparent : (dark-mode ? rgba(0, 0, 0, 0.42) : rgba(20, 22, 34, 0.065));
+    out property <color> shadow-deep:    high-contrast ? transparent : (dark-mode ? rgba(0, 0, 0, 0.68) : rgba(20, 22, 34, 0.125));
+    out property <color> lift-shadow:    high-contrast ? transparent : rgba(20, 22, 34, 0.13);
+    out property <color> glow-cyan:      high-contrast ? transparent : (dark-mode ? err-tint(accent-cyan, accent-rose, accent-rose, 0.50).with-alpha(clamp(0.24 * glow-strength, 0.0, 0.48)) : lift-shadow);
+    out property <color> glow-indigo:    high-contrast ? transparent : (dark-mode ? err-tint(accent-indigo, accent-rose, accent-rose, 0.55).with-alpha(clamp(0.26 * glow-strength, 0.0, 0.50)) : lift-shadow);
+    out property <color> glow-pink:      high-contrast ? transparent : (dark-mode ? accent-pink.with-alpha(clamp(0.18 * glow-strength, 0.0, 0.36)) : lift-shadow);
+    out property <color> glow-emerald:   high-contrast ? transparent : (dark-mode ? accent-emerald.with-alpha(clamp(0.22 * glow-strength, 0.0, 0.42)) : lift-shadow);
+    out property <color> glow-gold:      high-contrast ? transparent : (dark-mode ? accent-gold.with-alpha(clamp(0.36 * glow-strength, 0.0, 0.65)) : rgba(180, 123, 9, 0.22));
+    out property <float> halo-strength:  dark-mode ? glow-strength : 0.0;
 
     // ── Spacing & Radii ───────────────────────────────────────────────────
-    out property <length> radius-sm:     8px;
-    out property <length> radius-md:     12px;
-    out property <length> radius-lg:     16px;
+    out property <length> radius-sm:     Tokens.radius-sm;
+    out property <length> radius-md:     Tokens.radius-md;
+    out property <length> radius-lg:     Tokens.radius-lg;
     out property <length> radius-pill:   999px;
-    out property <length> card-pad:      compact-density ? 8px : 11px;
-    out property <length> card-gap:      compact-density ? 6px : 8px;
-    in-out property <string> font-mono:  "Consolas";
+    out property <length> card-pad:      compact-density ? 9px : 13px;
+    out property <length> card-gap:      compact-density ? 5px : 8px;
 
     // ── Helper Functions ──────────────────────────────────────────────────
+    public pure function badge-fg(tone: string) -> color {
+        if (dark-mode && (tone == "cyan" || tone == "amber" || tone == "gold"
+            || ((tone == "indigo" || tone == "neutral") && accent-variant != "prism"))) {
+            return #08090d;
+        }
+        return #ffffff;
+    }
+
     public pure function chip-bg(tone: string) -> color {
-        if (tone == "cyan")    { return accent-cyan.with-alpha(dark-mode ? 0.15 : 0.11); }
-        if (tone == "indigo")  { return accent-indigo.with-alpha(dark-mode ? 0.17 : 0.11); }
-        if (tone == "emerald") { return accent-emerald.with-alpha(dark-mode ? 0.15 : 0.11); }
-        if (tone == "amber")   { return accent-amber.with-alpha(dark-mode ? 0.16 : 0.11); }
-        if (tone == "rose")    { return accent-rose.with-alpha(dark-mode ? 0.17 : 0.11); }
-        if (tone == "purple")  { return accent-purple.with-alpha(dark-mode ? 0.17 : 0.11); }
-        if (tone == "pink")    { return accent-pink.with-alpha(dark-mode ? 0.16 : 0.11); }
+        if (tone == "cyan")    { return accent-cyan.with-alpha(dark-mode ? 0.14 : 0.085); }
+        if (tone == "indigo")  { return accent-indigo.with-alpha(dark-mode ? 0.16 : 0.085); }
+        if (tone == "emerald") { return accent-emerald.with-alpha(dark-mode ? 0.14 : 0.085); }
+        if (tone == "amber")   { return accent-amber.with-alpha(dark-mode ? 0.15 : 0.09); }
+        if (tone == "rose")    { return accent-rose.with-alpha(dark-mode ? 0.16 : 0.085); }
+        if (tone == "purple")  { return accent-purple.with-alpha(dark-mode ? 0.16 : 0.085); }
+        if (tone == "pink")    { return accent-pink.with-alpha(dark-mode ? 0.15 : 0.085); }
+        if (tone == "gold")    { return accent-gold.with-alpha(dark-mode ? 0.18 : 0.12); }
         return pill-bg;
     }
 
@@ -101,28 +323,41 @@ export global Theme {
         if (tone == "rose")    { return accent-rose; }
         if (tone == "purple")  { return accent-purple; }
         if (tone == "pink")    { return accent-pink; }
+        if (tone == "gold")    { return accent-gold; }
         return text-secondary;
     }
 
     public pure function chip-border(tone: string) -> color {
-        if (tone == "cyan")    { return accent-cyan.with-alpha(dark-mode ? 0.36 : 0.28); }
-        if (tone == "indigo")  { return accent-indigo.with-alpha(dark-mode ? 0.36 : 0.28); }
-        if (tone == "emerald") { return accent-emerald.with-alpha(dark-mode ? 0.36 : 0.28); }
-        if (tone == "amber")   { return accent-amber.with-alpha(dark-mode ? 0.38 : 0.30); }
-        if (tone == "rose")    { return accent-rose.with-alpha(dark-mode ? 0.38 : 0.30); }
-        if (tone == "purple")  { return accent-purple.with-alpha(dark-mode ? 0.38 : 0.30); }
-        if (tone == "pink")    { return accent-pink.with-alpha(dark-mode ? 0.36 : 0.28); }
+        if (tone == "cyan")    { return accent-cyan.with-alpha(dark-mode ? 0.34 : 0.22); }
+        if (tone == "indigo")  { return accent-indigo.with-alpha(dark-mode ? 0.34 : 0.22); }
+        if (tone == "emerald") { return accent-emerald.with-alpha(dark-mode ? 0.34 : 0.22); }
+        if (tone == "amber")   { return accent-amber.with-alpha(dark-mode ? 0.38 : 0.24); }
+        if (tone == "rose")    { return accent-rose.with-alpha(dark-mode ? 0.38 : 0.24); }
+        if (tone == "purple")  { return accent-purple.with-alpha(dark-mode ? 0.36 : 0.22); }
+        if (tone == "pink")    { return accent-pink.with-alpha(dark-mode ? 0.34 : 0.22); }
+        if (tone == "gold")    { return accent-gold.with-alpha(dark-mode ? 0.55 : 0.38); }
         return border-card;
     }
 
     public pure function category-color(cat: string) -> color {
-        if (cat == "video")    { return accent-pink; }
-        if (cat == "audio")    { return accent-purple; }
-        if (cat == "archive")  { return accent-indigo; }
-        if (cat == "software") { return accent-cyan; }
-        if (cat == "document") { return accent-amber; }
-        if (cat == "image")    { return accent-emerald; }
-        return text-muted;
+        if (cat == "video")    { return dark-mode ? Tokens.cat-video-dark    : Tokens.cat-video-light; }
+        if (cat == "audio")    { return dark-mode ? Tokens.cat-audio-dark    : Tokens.cat-audio-light; }
+        if (cat == "archive")  { return dark-mode ? Tokens.cat-archive-dark  : Tokens.cat-archive-light; }
+        if (cat == "software") { return dark-mode ? Tokens.cat-software-dark : Tokens.cat-software-light; }
+        if (cat == "document") { return dark-mode ? Tokens.cat-document-dark : Tokens.cat-document-light; }
+        if (cat == "image")    { return dark-mode ? Tokens.cat-image-dark    : Tokens.cat-image-light; }
+        return dark-mode ? Tokens.cat-other-dark : Tokens.cat-other-light;
+    }
+
+    /// Colorblind-safe paired geometric glyphs for every file category
+    public pure function category-shape(cat: string) -> string {
+        if (cat == "video")    { return "●"; }
+        if (cat == "audio")    { return "▲"; }
+        if (cat == "archive")  { return "■"; }
+        if (cat == "software") { return "◆"; }
+        if (cat == "document") { return "⬟"; }
+        if (cat == "image")    { return "✚"; }
+        return "○";
     }
 
     public pure function status-tone(status: string) -> string {

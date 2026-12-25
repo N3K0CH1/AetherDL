@@ -4045,3 +4045,408 @@ async fn cross_origin_redirect_with_416_recovers_cleanly_to_byte_exact_file() {
     let out = download_http(opts).await.unwrap();
     assert_eq!(compute_file_sha256(&out.final_path).unwrap(), expected_sha);
 }
+
+#[tokio::test]
+async fn mode_a_and_mode_c_strong_etag_mutation_on_206_triggers_clean_restart() {
+    // Two distinct 1.2 MiB versions of the same file with identical length but different strong ETags
+    let total = 1_200_000usize;
+    let payload_v1: Arc<Vec<u8>> = Arc::new((0..total).map(|i| ((i * 7 + 1) % 251) as u8).collect());
+    let payload_v2: Arc<Vec<u8>> = Arc::new((0..total).map(|i| ((i * 19 + 5) % 251) as u8).collect());
+    let sha_v2 = hex::encode(Sha256::digest(&*payload_v2));
+
+    // Mode A server: very first Range request gets v1 (`"v1"`), all subsequent requests get v2 (`"v2"`).
+    // Even if server ignores If-Range and still sends 206, Mode A MUST detect the strong ETag mismatch
+    // and cleanly restart from byte 0 rather than splicing v1 + v2!
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    let req_seq_a = Arc::new(AtomicUsize::new(0));
+    let v1_a = Arc::clone(&payload_v1);
+    let v2_a = Arc::clone(&payload_v2);
+    let seq_a_srv = Arc::clone(&req_seq_a);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener_a.accept().await {
+            let v1 = Arc::clone(&v1_a);
+            let v2 = Arc::clone(&v2_a);
+            let seq = Arc::clone(&seq_a_srv);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut range_hdr = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("range")
+                    {
+                        range_hdr = v.trim().to_string();
+                    }
+                }
+                drop(reader);
+                let n = seq.fetch_add(1, Ordering::SeqCst);
+                let (body, etag) = if n == 0 {
+                    (&*v1, "\"v1\"")
+                } else {
+                    (&*v2, "\"v2\"")
+                };
+                if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                    let (s_s, e_s) = spec.split_once('-').unwrap_or(("0", ""));
+                    let start: usize = s_s.parse().unwrap_or(0);
+                    let end: usize = if e_s.is_empty() {
+                        body.len() - 1
+                    } else {
+                        e_s.parse().unwrap_or(body.len() - 1).min(body.len() - 1)
+                    };
+                    let slice = &body[start..=end];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        slice.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                }
+            });
+        }
+    });
+
+    let dir_a = tempdir().unwrap();
+    let mut opts_a = HttpDownloadOptions::simple(
+        format!("http://127.0.0.1:{port_a}/mutating.bin"),
+        dir_a.path().to_path_buf(),
+        "mutating.bin",
+    );
+    opts_a.total_bytes = total as u64;
+    opts_a.supports_range = true;
+    opts_a.desired_chunks = 4;
+    opts_a.host_caps = Some(Arc::new(RuntimeHostCapTable::new()));
+
+    let out_a = download_http(opts_a).await.unwrap();
+    assert_eq!(
+        compute_file_sha256(&out_a.final_path).unwrap(),
+        sha_v2,
+        "Mode A MUST cleanly restart on 206 strong ETag mismatch and produce byte-exact v2"
+    );
+    assert_eq!(out_a.etag, "\"v2\"");
+
+    // Mode C resume: existing part has first half of v1 with ETag `"v1"`, server ignores If-Range
+    // and replies 206 with ETag `"v2"` -> Mode C MUST unlink stale part and download clean v2!
+    let dir_c = tempdir().unwrap();
+    let stale_part = aether_core::fs_io::part_path(&dir_c.path().join("resume_mut.bin"));
+    std::fs::write(&stale_part, &payload_v1[..total / 2]).unwrap();
+    let mut opts_c = HttpDownloadOptions::simple(
+        format!("http://127.0.0.1:{port_a}/mutating.bin"),
+        dir_c.path().to_path_buf(),
+        "resume_mut.bin",
+    );
+    opts_c.total_bytes = total as u64;
+    opts_c.supports_range = true;
+    opts_c.desired_chunks = 1;
+    opts_c.etag = "\"v1\"".into();
+    let out_c = download_http(opts_c).await.unwrap();
+    assert_eq!(
+        compute_file_sha256(&out_c.final_path).unwrap(),
+        sha_v2,
+        "Mode C MUST reject 206 with mismatched strong ETag and restart cleanly from byte 0"
+    );
+    assert_eq!(out_c.etag, "\"v2\"");
+}
+
+#[tokio::test]
+async fn mode_b_rejects_compressed_206_probe_and_detects_tail_zip_encryption() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+
+    // Build a > 1.2 MiB ZIP archive whose FIRST entry is an unencrypted stored file (> 1.1 MiB,
+    // so head 8 KiB shows NO encryption!), and whose SECOND entry at the tail is encrypted
+    // (detectable ONLY via the tail-64 KiB Central Directory check, BUG-5)!
+    let zip_bytes: Vec<u8> = {
+        let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let plain_opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("00_plain_padding.bin", plain_opts).unwrap();
+            let pad: Vec<u8> = (0..1_200_000usize)
+                .map(|i| ((i * 13 + 7) % 251) as u8)
+                .collect();
+            zw.write_all(&pad).unwrap();
+
+            let enc_opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .with_aes_encryption(zip::AesMode::Aes256, "s3cr3t");
+            zw.start_file("99_secret.txt", enc_opts).unwrap();
+            zw.write_all(b"top secret tail entry").unwrap();
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    };
+    let expected_sha = hex::encode(Sha256::digest(&zip_bytes));
+    let zip_arc = Arc::new(zip_bytes);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let zip_srv = Arc::clone(&zip_arc);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let body = Arc::clone(&zip_srv);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut range_hdr = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("range")
+                    {
+                        range_hdr = Some(v.trim().to_string());
+                    }
+                }
+                drop(reader);
+
+                if let Some(rh) = range_hdr {
+                    // Background tail probe gets a force-compressed gzip 206 -> Mode B MUST reject
+                    // the probe (BUG-4) and let Conn 0 finish uncompressed cleanly!
+                    let spec = rh.strip_prefix("bytes=").unwrap_or("0-0");
+                    let (s_s, e_s) = spec.split_once('-').unwrap_or(("0", "0"));
+                    let start: usize = s_s.parse().unwrap_or(0);
+                    let end: usize = e_s.parse().unwrap_or(body.len() - 1).min(body.len() - 1);
+                    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+                    gz.write_all(&body[start..=end]).unwrap();
+                    let gz_slice = gz.finish().unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        gz_slice.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&gz_slice).await;
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                }
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let enc_notified = Arc::new(AtomicBool::new(false));
+    let enc_cb_flag = Arc::clone(&enc_notified);
+    let mut opts = HttpDownloadOptions::simple(
+        format!("http://127.0.0.1:{port}/tail_enc.zip"),
+        dir.path().to_path_buf(),
+        "tail_enc.zip",
+    );
+    // Force Mode B (Stream-First: total_bytes == 0, desired_chunks > 1)
+    opts.total_bytes = 0;
+    opts.supports_range = false;
+    opts.desired_chunks = 4;
+    opts.host_caps = Some(Arc::new(RuntimeHostCapTable::new()));
+    opts.on_encryption_detected = Some(Arc::new(move |_| {
+        enc_cb_flag.store(true, Ordering::SeqCst);
+    }));
+
+    let out = download_http(opts).await.unwrap();
+    assert_eq!(
+        compute_file_sha256(&out.final_path).unwrap(),
+        expected_sha,
+        "Mode B must reject compressed 206 tail probe and deliver byte-exact uncompressed ZIP"
+    );
+    assert!(
+        !out.used_stream_first_split,
+        "compressed 206 probe must NOT activate dynamic multi-chunk split"
+    );
+    assert!(
+        out.password_protected && enc_notified.load(Ordering::SeqCst),
+        "Mode B MUST detect tail-64 KiB encrypted ZIP entry before completion"
+    );
+}
+
+#[tokio::test]
+async fn mode_c_http_decompression_bomb_aborts_on_first_attempt_without_retry() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+
+    // 40 MiB of zeros compresses to ~40 KiB (~1024x -> exceeds 32 MiB floor + 1024x limit at 44 MiB!)
+    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+    let chunk = vec![0u8; 1024 * 1024];
+    for _ in 0..48 {
+        gz.write_all(&chunk).unwrap();
+    }
+    let bomb_body = Arc::new(gz.finish().unwrap());
+    assert!(bomb_body.len() < 64 * 1024);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_srv = Arc::clone(&hit_count);
+    let body_srv = Arc::clone(&bomb_body);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            hit_srv.fetch_add(1, Ordering::SeqCst);
+            let body = Arc::clone(&body_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let mut opts = HttpDownloadOptions::simple(
+        format!("http://127.0.0.1:{port}/bomb.bin"),
+        dir.path().to_path_buf(),
+        "bomb.bin",
+    );
+    opts.desired_chunks = 1;
+
+    let err = download_http(opts)
+        .await
+        .expect_err("HTTP decompression bomb MUST fail closed");
+    assert!(
+        matches!(err, NetError::DecompressionBomb(_)),
+        "expected NetError::DecompressionBomb, got: {err:?}"
+    );
+    assert!(err.is_permanent());
+    assert!(is_http_fatal_or_policy_error(&err));
+    assert_eq!(
+        hit_count.load(Ordering::SeqCst),
+        1,
+        "decompression bomb MUST abort on attempt 1 with ZERO retries!"
+    );
+}
+
+#[tokio::test]
+async fn sequential_write_pipeline_after_in_flight_error_clears_wbuf_and_never_writes_batch2() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("seq_err.bin");
+    let fp = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&p)
+        .unwrap();
+    let mut writer = SequentialWritePipeline::new(fp, Vec::with_capacity(4096));
+
+    // Simulate Batch 1 failing in-flight on a writable file handle
+    let fp_in_flight = writer.fp.take().unwrap();
+    writer.in_flight_bytes = 4096;
+    writer.in_flight = Some(tokio::task::spawn_blocking(move || {
+        (
+            fp_in_flight,
+            Vec::with_capacity(4096),
+            Err(std::io::Error::other("simulated transient ENOSPC")),
+            4096,
+        )
+    }));
+
+    let mut wbuf = b"BATCH2_MUST_BE_CLEARED".to_vec();
+    let err = writer
+        .submit_and_drain(&mut wbuf)
+        .await
+        .expect_err("failed in-flight write must return Err");
+    assert!(err.to_string().contains("Disk write failed"));
+    assert!(
+        wbuf.is_empty(),
+        "submit_and_drain must clear wbuf when drain_in_flight fails"
+    );
+    assert!(writer.failed);
+    assert_eq!(writer.pending_bytes(), 0);
+
+    // Subsequent flush_all with non-empty wbuf must clear wbuf and NOT write to disk
+    wbuf.extend_from_slice(b"RESIDUAL_BATCH2_MUST_NOT_WRITE");
+    let flushed = writer
+        .flush_all(&mut wbuf)
+        .await
+        .expect("flush_all on failed SequentialWritePipeline must short-circuit to Ok(0)");
+    assert_eq!(flushed, 0);
+    assert!(wbuf.is_empty());
+    assert!(
+        fs::read(&p).unwrap().is_empty(),
+        "Batch 2 must never be written after Batch 1 failed"
+    );
+
+    // Subsequent submit_and_drain must also clear wbuf and error without writing
+    wbuf.extend_from_slice(b"BATCH3_MUST_NOT_WRITE");
+    assert!(writer.submit_and_drain(&mut wbuf).await.is_err());
+    assert!(wbuf.is_empty());
+    assert!(fs::read(&p).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mode_c_fast_transfer_emits_final_on_progress_after_flush_all() {
+    let payload: Vec<u8> = (0..16_384usize).map(|i| (i & 0xFF) as u8).collect();
+    let (url, _, _) = spawn_mock_http(MockServerCfg {
+        payload: Arc::new(payload.clone()),
+        etag: "\"fast-mode-c\"".into(),
+        support_range: false,
+        content_disposition: None,
+        html_gate: false,
+        delay_chunk0_ms: 0,
+    })
+    .await;
+
+    let dir = tempdir().unwrap();
+    let progress_events: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let progress_cb_events = Arc::clone(&progress_events);
+
+    let mut opts = HttpDownloadOptions::simple(url, dir.path().to_path_buf(), "fast_small.bin");
+    opts.desired_chunks = 1;
+    opts.on_progress = Some(Arc::new(move |u| {
+        progress_cb_events
+            .lock()
+            .push((u.downloaded_bytes, u.total_bytes));
+    }));
+
+    let out = download_http(opts).await.unwrap();
+    assert_eq!(out.downloaded_bytes, payload.len() as u64);
+    let events = progress_events.lock().clone();
+    assert!(
+        !events.is_empty(),
+        "sub-100ms Mode C transfer MUST emit final on_progress after flush_all"
+    );
+    assert_eq!(
+        events.last().copied(),
+        Some((payload.len() as u64, payload.len() as u64)),
+        "final Mode C on_progress must report exact flushed written bytes"
+    );
+}

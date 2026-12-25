@@ -289,14 +289,51 @@ mod tests {
         assert_eq!(SUPPORTED_LANGUAGES.len(), LOCALE_COUNT);
         assert_eq!(LOCALE_SOURCES.len(), LOCALE_COUNT);
 
+        // Verify every embedded locale source parses cleanly as a valid JSON object
+        // of non-empty string values, and matches SUPPORTED_LANGUAGES 1-to-1.
+        let supported_codes: BTreeSet<&str> =
+            SUPPORTED_LANGUAGES.iter().map(|(c, _)| *c).collect();
+        let source_codes: BTreeSet<&str> = LOCALE_SOURCES.iter().map(|(c, _)| *c).collect();
+        assert_eq!(source_codes, supported_codes, "LOCALE_SOURCES code mismatch");
+
+        for (code, raw) in LOCALE_SOURCES {
+            let val: serde_json::Value = serde_json::from_str(raw)
+                .unwrap_or_else(|e| panic!("locale {code}.json is not valid JSON: {e}"));
+            let obj = val
+                .as_object()
+                .unwrap_or_else(|| panic!("locale {code}.json root must be a JSON object"));
+            assert!(
+                !obj.is_empty(),
+                "locale {code}.json must not be an empty object"
+            );
+            for (k, v) in obj {
+                let s = v.as_str().unwrap_or_else(|| {
+                    panic!("locale {code}.json key `{k}` must map to a JSON string")
+                });
+                assert!(
+                    !s.trim().is_empty(),
+                    "empty translation value in {code}.json for key `{k}`"
+                );
+            }
+        }
+
         let en = locale_map("en").expect("en locale missing");
-        assert!(en.len() >= 700, "expected >=700 keys, got {}", en.len());
+        assert!(en.len() >= 750, "expected >=750 keys, got {}", en.len());
         let en_keys: BTreeSet<&String> = en.keys().collect();
 
         for (code, _) in SUPPORTED_LANGUAGES {
             let tbl = locale_map(code).unwrap_or_else(|| panic!("missing {code}"));
             let keys: BTreeSet<&String> = tbl.keys().collect();
-            assert_eq!(keys, en_keys, "key mismatch for locale {code}");
+            let missing: Vec<&&String> = en_keys.difference(&keys).collect();
+            let extra: Vec<&&String> = keys.difference(&en_keys).collect();
+            assert!(
+                missing.is_empty(),
+                "missing keys in {code}.json compared to en.json: {missing:?}"
+            );
+            assert!(
+                extra.is_empty(),
+                "extra keys in {code}.json not present in en.json: {extra:?}"
+            );
             for (k, en_val) in en {
                 let loc_val = tbl.get(k).unwrap();
                 assert!(
@@ -308,6 +345,150 @@ mod tests {
                 assert_eq!(
                     loc_ph, en_ph,
                     "placeholder mismatch for {code}:{k}: en={en_ph:?} loc={loc_ph:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v3_keys_present_theme_names_unified_and_legacy_python_keys_pruned() {
+        const NEW_V3_KEYS: &[(&str, &str)] = &[
+            ("settings.spectrum.title", "Energy Spectrum"),
+            (
+                "settings.spectrum.desc",
+                "Re-maps the Aether Core & liquid lanes live; Champagne Gold stays reserved for records.",
+            ),
+            ("settings.spectrum.prism", "Prism"),
+            ("settings.spectrum.aurora", "Aurora"),
+            ("settings.spectrum.ember", "Ember"),
+            ("settings.spectrum.mint", "Mint"),
+            ("settings.spectrum.mono", "Mono"),
+            (
+                "settings.high_contrast.title",
+                "High Contrast Mode (WCAG AAA)",
+            ),
+            (
+                "settings.high_contrast.desc",
+                "Crisp opaque surfaces, maximum text contrast, zero translucency.",
+            ),
+            ("inspector.seeding_outward", "↑ Seeding Outward"),
+            ("inspector.swarm_active", "↓ Swarm Active"),
+            ("inspector.route_you", "You"),
+            ("inspector.route_host", "Host"),
+            ("horizon.expand_tooltip", "Expand Aether Core Horizon (H)"),
+            ("horizon.collapse_tooltip", "Collapse Horizon (H)"),
+            ("horizon.speed_record", "NEW SPEED RECORD"),
+            (
+                "horizon.core_tooltip",
+                "Click: Focus Mode (F) · Double-click: Pause / Resume All",
+            ),
+            (
+                "sanctuary.core_tooltip",
+                "Click: Focus Omnibar · Double-click: Focus Mode (F)",
+            ),
+            ("capture.badge_title", "CAPTURE ASSISTANT"),
+            ("universe.legend", "size = bytes · hue = category"),
+            ("universe.files_count", "{count} files"),
+            ("omnibar.paste_host", "Paste {host}"),
+            (
+                "omnibar.paste_host_tooltip",
+                "1-click grab link from clipboard ({host})",
+            ),
+            (
+                "titlebar.route_tooltip",
+                "Privacy & Proxy Route ({route}) — Click to configure",
+            ),
+            ("titlebar.route_protected", "Protected · {n} ready"),
+            ("titlebar.route_auto", "Auto-Route · {n}"),
+            ("titlebar.route_direct", "Direct"),
+            ("telemetry.eta_done", "All done in ~{eta}"),
+            ("quotas.ring_wait", "WAIT"),
+            (
+                "sidebar.command_palette_tooltip",
+                "Command Palette (Ctrl+K)",
+            ),
+        ];
+        assert_eq!(NEW_V3_KEYS.len(), 30);
+
+        const DEAD_PYTHON_KEYS: &[&str] = &[
+            "settings.updater.included",
+            "updater.frozen_banner",
+            "updater.pep668_warn",
+        ];
+
+        const LEGACY_V2_THEME_NAMES: &[&str] = &[
+            "Dark Obsidian",
+            "Light Pearl",
+            "Obsidiana Oscuro",
+            "Perla Claro",
+            "Obsidienne Sombre",
+            "Perle Clair",
+            "Ossidiana Scuro",
+            "Perla Chiaro",
+            "ダーク・オブシディアン",
+            "ライト・パール",
+            "다크 옵시디언",
+            "라이트 펄",
+            "Ciemny obsydian",
+            "Jasna perła",
+            "Obsidiana Escuro",
+            "Pérola Claro",
+            "Тёмный обсидиан",
+            "Светлый жемчуг",
+            "Koyu Obsidyen",
+            "Açık İnci",
+            "深邃黑曜石",
+            "莹润珍珠白",
+        ];
+
+        let en = locale_map("en").expect("en locale missing");
+        assert_eq!(
+            en.get("settings.theme.dark").map(String::as_str),
+            Some("Obsidian Studio")
+        );
+        assert_eq!(
+            en.get("settings.theme.light").map(String::as_str),
+            Some("Porcelain Paper")
+        );
+
+        for (key, expected_en) in NEW_V3_KEYS {
+            assert_eq!(
+                en.get(*key).map(String::as_str),
+                Some(*expected_en),
+                "en.json mismatch for v3 key `{key}`"
+            );
+        }
+
+        for (code, _) in SUPPORTED_LANGUAGES {
+            let tbl = locale_map(code).unwrap_or_else(|| panic!("missing {code}"));
+
+            // All 30 new v3 keys exist and are non-empty in every locale.
+            for (key, _) in NEW_V3_KEYS {
+                let val = tbl
+                    .get(*key)
+                    .unwrap_or_else(|| panic!("v3 key `{key}` missing from {code}.json"));
+                assert!(
+                    !val.trim().is_empty(),
+                    "v3 key `{key}` is empty in {code}.json"
+                );
+            }
+
+            // All 3 dead Python keys are absent in every locale.
+            for dead in DEAD_PYTHON_KEYS {
+                assert!(
+                    !tbl.contains_key(*dead),
+                    "dead legacy key `{dead}` must be removed from {code}.json"
+                );
+            }
+
+            // Unified v3 theme names replaced all legacy v2 strings.
+            for theme_key in ["settings.theme.dark", "settings.theme.light"] {
+                let theme_val = tbl
+                    .get(theme_key)
+                    .unwrap_or_else(|| panic!("{theme_key} missing from {code}.json"));
+                assert!(
+                    !LEGACY_V2_THEME_NAMES.contains(&theme_val.as_str()),
+                    "locale {code}.json `{theme_key}` still uses legacy v2 theme name `{theme_val}`"
                 );
             }
         }

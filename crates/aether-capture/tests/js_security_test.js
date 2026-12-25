@@ -4202,6 +4202,7 @@ function createClobberableWebIdlEnv(pageUrl = 'https://example.com/file/12345') 
       shadowRoot: (el.shadowRoot && el.shadowRoot.nodeType === 11) ? el.shadowRoot : null,
       host: el.nodeType === 11 ? (el.host || null) : null,
       elementFromPoint: el.nodeType === 11 && typeof el.elementFromPoint === 'function' ? el.elementFromPoint : null,
+      getBoundingClientRect: typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect : MockElement.prototype.getBoundingClientRect,
       ownText: typeof el._ownText === 'string' ? el._ownText : '',
       disabled: !!el.disabled,
       suppressInnerText: false,
@@ -4226,6 +4227,9 @@ function createClobberableWebIdlEnv(pageUrl = 'https://example.com/file/12345') 
       if (node.nodeType === 11) {
         st.host = node.host || null;
         st.elementFromPoint = typeof node.elementFromPoint === 'function' ? node.elementFromPoint : null;
+      }
+      if (typeof node.getBoundingClientRect === 'function') {
+        st.getBoundingClientRect = node.getBoundingClientRect;
       }
       st.ownText = typeof node._ownText === 'string' ? node._ownText : '';
       st.disabled = !!node.disabled;
@@ -4382,6 +4386,10 @@ function createClobberableWebIdlEnv(pageUrl = 'https://example.com/file/12345') 
       cur = nodeSlots.get(cur)?.parentElement ?? null;
     }
     return null;
+  };
+  Element.prototype.getBoundingClientRect = function() {
+    const fn = nodeSlots.get(this)?.getBoundingClientRect || MockElement.prototype.getBoundingClientRect;
+    return fn.call(this);
   };
 
   function HTMLElement() {}
@@ -4972,8 +4980,8 @@ test('Pass 17 Finding 1: <form name="documentElement"> + <img name="elementFromP
     env.body.appendChild(clobberEfp);
     env.body.appendChild(shadowHost);
     env.finalize();
-    // Simulate popup-blocked retry timestamp on real <html> while documentElement & elementFromPoint are clobbered
-    realHtml.attrs['data-aether-popup-blocked-at'] = String(Date.now());
+    // Simulate popup-blocked retry timestamp via trusted Isolated-World window property while documentElement & elementFromPoint are clobbered
+    env.win.__aetherPopupBlockedAt = Date.now();
     btn.attrs['data-aether-clicked'] = '1';
     btn.attrs['data-aether-click-count'] = '1';
     btn.attrs['data-aether-total-clicks'] = '1';
@@ -5206,6 +5214,93 @@ test('Pass 17 Finding 3: Step E.3 <form class="modal"> clobbering of innerText /
     const res = JSON.parse(vm.runInContext(SCRIPTS.flow, vm.createContext(env.win)));
     assert.strictEqual(env.clicks.length, 0, `Step E.3 _safeQs must detect input[type="email"] despite querySelector clobber (res=${JSON.stringify(res)})`);
   }
+});
+
+test('Deep QC M-6: hidden Step-2 Turnstile does NOT disable anti_overlay_guard or cmp_auto_reject, while visible Turnstile halts both', () => {
+  // 1. Hidden Step-2 Turnstile (display:none & [hidden]) must NOT disable anti_overlay_guard overlay neutralization
+  for (const hiddenAttrs of [
+    { class: 'cf-turnstile', style: 'display: none' },
+    { class: 'cf-turnstile', hidden: '' },
+  ]) {
+    const env = createClobberableWebIdlEnv();
+    const hiddenGate = env.h('div', hiddenAttrs);
+    const overlay = env.h('div', { class: 'ad-shield' });
+    overlay.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 });
+    env.win.getComputedStyle = (el) => {
+      if (el === overlay) {
+        return { position: 'fixed', pointerEvents: 'auto', display: 'block', visibility: 'visible', zIndex: '99999', opacity: '0', backgroundColor: 'transparent' };
+      }
+      if (el === hiddenGate && hiddenAttrs.style) {
+        return { position: 'static', pointerEvents: 'auto', display: 'none', visibility: 'visible', zIndex: 'auto', opacity: '1', backgroundColor: 'transparent' };
+      }
+      return { position: 'static', pointerEvents: 'auto', display: 'block', visibility: 'visible', zIndex: 'auto', opacity: '1', backgroundColor: 'rgb(255,255,255)' };
+    };
+    env.body.appendChild(hiddenGate);
+    env.body.appendChild(overlay);
+    env.finalize();
+    // Also verify clobbered overlay.getBoundingClientRect cannot break anti_overlay_guard
+    clobberProp(overlay, 'getBoundingClientRect', env.h('img', { name: 'getBoundingClientRect' }));
+
+    vm.runInContext(SCRIPTS.guard, vm.createContext(env.win));
+    assert.strictEqual(
+      overlay.getAttribute('data-aether-overlay-neutralized'),
+      '1',
+      `hidden Step-2 Turnstile (${JSON.stringify(hiddenAttrs)}) must not disable Step-1 overlay neutralization`
+    );
+  }
+
+  // 2. Hidden Step-2 Turnstile must NOT disable cmp_auto_reject.js CMP rejection
+  {
+    const env = createClobberableWebIdlEnv();
+    const hiddenWrapper = env.h('div', { style: 'display: none' }, [
+      env.h('div', { class: 'cf-turnstile' }),
+    ]);
+    const rejectBtn = env.h('button', { type: 'button' }, 'Reject all');
+    env.body.appendChild(hiddenWrapper);
+    env.body.appendChild(rejectBtn);
+    env.finalize();
+
+    vm.runInContext(SCRIPTS.cmp, vm.createContext(env.win));
+    assert.strictEqual(env.clicks.length, 1, 'hidden Step-2 Turnstile must not disable CMP Reject all click');
+  }
+
+  // 3. Visible Turnstile STILL halts cmp_auto_reject.js
+  {
+    const env = createClobberableWebIdlEnv();
+    const visibleGate = env.h('div', { class: 'cf-turnstile' });
+    const rejectBtn = env.h('button', { type: 'button' }, 'Reject all');
+    env.body.appendChild(visibleGate);
+    env.body.appendChild(rejectBtn);
+    env.finalize();
+
+    vm.runInContext(SCRIPTS.cmp, vm.createContext(env.win));
+    assert.strictEqual(env.clicks.length, 0, 'visible Turnstile must still halt CMP auto-reject');
+  }
+});
+
+test('Deep QC M-6: attacker-writable data-aether-popup-blocked-at DOM attribute cannot bypass flow_assistant_probe click cooldown', () => {
+  const env = createClobberableWebIdlEnv();
+  env.win.__aetherCdpTrustedClick = true;
+  const realHtml = env.doc.documentElement;
+  const btn = env.h('a', { href: '/download/file.zip', class: 'download-btn' }, 'Free Download');
+  env.body.appendChild(btn);
+  env.finalize();
+
+  // Attacker writes data-aether-popup-blocked-at directly to <html> while Isolated World __aetherPopupBlockedAt is 0
+  realHtml.attrs['data-aether-popup-blocked-at'] = String(Date.now());
+  btn.attrs['data-aether-clicked'] = '1';
+  btn.attrs['data-aether-click-count'] = '1';
+  btn.attrs['data-aether-total-clicks'] = '1';
+  btn.attrs['data-aether-clicked-sig'] = 'free download|href=/download/file.zip||';
+  btn.attrs['data-aether-clicked-at'] = String(Date.now() - 500);
+
+  const res = JSON.parse(vm.runInContext(SCRIPTS.flow, vm.createContext(env.win)));
+  assert.notStrictEqual(
+    res.state,
+    'cdp_click',
+    `untrusted DOM attribute data-aether-popup-blocked-at must not bypass click cooldown (res=${JSON.stringify(res)})`
+  );
+  assert.strictEqual(env.clicks.length, 0);
 });
 
 if (process.exitCode) {

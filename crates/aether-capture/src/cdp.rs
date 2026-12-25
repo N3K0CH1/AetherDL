@@ -454,7 +454,21 @@ impl CdpClient {
         let tx_pong = tx.clone();
 
         tokio::spawn(async move {
-            while let Some(item) = ws_read.next().await {
+            loop {
+                let notified = disc_r.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                if closed_r.load(Ordering::SeqCst) {
+                    break;
+                }
+                let item = tokio::select! {
+                    biased;
+                    _ = notified => break,
+                    maybe_item = ws_read.next() => {
+                        let Some(it) = maybe_item else { break };
+                        it
+                    }
+                };
                 match item {
                     Ok(Message::Text(txt)) => {
                         let Ok(val) = serde_json::from_str::<Value>(txt.as_str()) else {
@@ -1227,7 +1241,7 @@ impl CdpClient {
             let _ = self
                 .eval_isolated(
                     session_id,
-                    r#"(() => { const el = window.__aetherLastClickedEl; if (el && el.isConnected && typeof el.click === 'function') { el.click(); } })()"#,
+                    r#"(() => { const el = window.__aetherLastClickedEl; if (el && el.isConnected) { if (typeof HTMLElement === 'function' && HTMLElement.prototype && typeof HTMLElement.prototype.click === 'function') { HTMLElement.prototype.click.call(el); } else if (typeof el.click === 'function') { el.click(); } } })()"#,
                     DEFAULT_ISOLATED_WORLD_NAME,
                     false,
                     Duration::from_millis(1500),
@@ -1246,6 +1260,40 @@ impl CdpClient {
             .cloned()
             .unwrap_or_default();
         Ok(parse_cdp_cookies(&raw))
+    }
+
+    pub async fn storage_set_cookies(&self, cookies: &[StoredCookie]) -> Result<(), CaptureError> {
+        if cookies.is_empty() {
+            return Ok(());
+        }
+        let cdp_cookies: Vec<Value> = cookies
+            .iter()
+            .filter_map(|c| c.sanitized())
+            .map(|c| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("name".into(), json!(c.name));
+                obj.insert("value".into(), json!(c.value));
+                obj.insert("domain".into(), json!(c.domain));
+                obj.insert("path".into(), json!(c.path));
+                obj.insert("secure".into(), json!(c.secure));
+                obj.insert("httpOnly".into(), json!(c.http_only));
+                if c.expires > 0 {
+                    obj.insert("expires".into(), json!(c.expires as f64));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        if cdp_cookies.is_empty() {
+            return Ok(());
+        }
+        self.call(
+            "Storage.setCookies",
+            json!({ "cookies": cdp_cookies }),
+            None,
+            Duration::from_secs(3),
+        )
+        .await?;
+        Ok(())
     }
 }
 
@@ -1885,6 +1933,10 @@ mod extra_cdp_tests {
                 "fallback must verify el.isConnected before clicking: {expr}"
             );
             assert!(
+                expr.contains("HTMLElement.prototype.click.call(el)"),
+                "fallback must invoke HTMLElement.prototype.click.call(el) to resist DOM clobbering: {expr}"
+            );
+            assert!(
                 !expr.contains("data-aether-clicked"),
                 "fallback MUST NEVER query attacker-controllable [data-aether-clicked]: {expr}"
             );
@@ -2084,5 +2136,118 @@ mod extra_cdp_tests {
         assert!(matches!(res2, Err(CaptureError::CdpProtocol(_))));
 
         let _ = hold_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn cdp_close_terminates_reader_task_immediately_against_hung_websocket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Server accepts WebSocket and never sends any frames or closes its side.
+        let (hold_tx, mut hold_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(_ws) = tokio_tungstenite::accept_async(tcp).await else {
+                return;
+            };
+            let _ = hold_rx.recv().await;
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/hung-reader");
+        let client = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+        let mut ev_rx = client.subscribe();
+        // Drop the client's own strong reference after closing so if the reader task leaked
+        // its clone of `events_tx`, `ev_rx.recv()` would hang instead of observing `Closed`!
+        let c_close = client.clone();
+        drop(client);
+        c_close.close().await;
+        drop(c_close);
+
+        let recv_res = tokio::time::timeout(Duration::from_millis(500), ev_rx.recv())
+            .await
+            .expect("reader task MUST exit promptly on close() even against a hung WS server");
+        assert!(
+            matches!(recv_res, Err(tokio::sync::broadcast::error::RecvError::Closed)),
+            "expected broadcast channel Closed once reader task exits, got: {recv_res:?}"
+        );
+
+        let _ = hold_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn storage_set_cookies_preserves_session_cookies_without_expires_and_sets_persistent_cookies() {
+        use futures::{SinkExt, StreamExt};
+        use parking_lot::Mutex as SyncMutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_cookies = Arc::new(SyncMutex::new(Vec::<Value>::new()));
+        let seen_srv = seen_cookies.clone();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                if method == "Storage.setCookies"
+                    && let Some(arr) = req.pointer("/params/cookies").and_then(|v| v.as_array())
+                {
+                    *seen_srv.lock() = arr.clone();
+                }
+                let resp = json!({ "id": id, "result": {} });
+                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/set-cookies");
+        let client = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let cookies = vec![
+            crate::StoredCookie {
+                include_subdomains: true,
+                name: "cf_clearance".into(),
+                value: "sess-tok".into(),
+                domain: ".example.com".into(),
+                path: "/".into(),
+                expires: 0,
+                secure: true,
+                http_only: true,
+            },
+            crate::StoredCookie {
+                include_subdomains: false,
+                name: "pref".into(),
+                value: "dark".into(),
+                domain: "example.com".into(),
+                path: "/dl".into(),
+                expires: 1_900_000_000,
+                secure: false,
+                http_only: false,
+            },
+        ];
+        client.storage_set_cookies(&cookies).await.unwrap();
+
+        {
+            let sent = seen_cookies.lock();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0]["name"], json!("cf_clearance"));
+            assert!(
+                sent[0].get("expires").is_none(),
+                "session cookie (expires == 0) must omit expires field: {:?}",
+                sent[0]
+            );
+            assert_eq!(sent[0]["httpOnly"], json!(true));
+            assert_eq!(sent[1]["name"], json!("pref"));
+            assert_eq!(sent[1]["expires"], json!(1_900_000_000.0));
+            assert_eq!(sent[1]["secure"], json!(false));
+        }
+
+        client.close().await;
     }
 }

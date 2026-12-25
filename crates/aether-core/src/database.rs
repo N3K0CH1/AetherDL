@@ -9,20 +9,155 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 
 use crate::fs_io::{enforce_private_permissions, win_long_fs_path};
 use crate::models::{
-    clean_chunks, sanitize_route_label, unix_now_f64, AppSettings, ChunkState, DownloadItem,
-    DownloadStatus, ProxyEntry,
+    clean_chunks, is_sensitive_header_name, sanitize_route_label, unix_now_f64, AppSettings,
+    ChunkState, DownloadItem, DownloadStatus, ProxyEntry,
 };
 use crate::platform::{app_data_dir, default_download_dir};
 use crate::security::{redact_proxy_secrets, sanitize_filename};
 
 const TOMBSTONE_CAP: usize = 4096;
+const LIFETIME_STATS_META_KEY: &str = "_meta_lifetime_stats";
+
+#[inline]
+fn clamp_u64_i64(v: u64) -> i64 {
+    v.min(i64::MAX as u64) as i64
+}
+
+#[inline]
+fn finite_non_neg(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct LifetimeStatsRow {
+    #[serde(default)]
+    peak_speed_bps: f64,
+    #[serde(default)]
+    biggest_transfer_bytes: u64,
+    #[serde(default)]
+    lifetime_bytes: u64,
+    #[serde(default)]
+    lifetime_completed_count: u64,
+}
+
+const UPSERT_DOWNLOAD_SQL: &str = "INSERT INTO downloads (
+    id, url, resolved_url, filename, package_name, save_dir, engine, format_id,
+    quality_label, category, thumbnail, total_bytes, downloaded_bytes, speed_bps,
+    eta_seconds, status, error, chunks_json, supports_range, created_at, completed_at,
+    auto_extract, priority, sha256, bitrate_kbps, is_live, live_from_start, container,
+    codec, ydl_format_spec, extra_headers_json, host_key, quota_reset_at, seeders,
+    peers, upload_bps, share_ratio, torrent_gid, etag, last_modified,
+    password_protected, uploaded_bytes, seeding_elapsed_secs, route_id, route_label,
+    extracted_dir
+) VALUES (
+    ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,
+    ?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,
+    ?41,?42,?43,?44,?45,?46
+)
+ON CONFLICT(id) DO UPDATE SET
+    url=excluded.url, resolved_url=excluded.resolved_url, filename=excluded.filename,
+    package_name=excluded.package_name, save_dir=excluded.save_dir, engine=excluded.engine,
+    format_id=excluded.format_id, quality_label=excluded.quality_label,
+    category=excluded.category, thumbnail=excluded.thumbnail, total_bytes=excluded.total_bytes,
+    downloaded_bytes=excluded.downloaded_bytes, speed_bps=excluded.speed_bps,
+    eta_seconds=excluded.eta_seconds, status=excluded.status, error=excluded.error,
+    chunks_json=excluded.chunks_json, supports_range=excluded.supports_range,
+    created_at=excluded.created_at, completed_at=excluded.completed_at,
+    auto_extract=excluded.auto_extract, priority=excluded.priority, sha256=excluded.sha256,
+    bitrate_kbps=excluded.bitrate_kbps, is_live=excluded.is_live,
+    live_from_start=excluded.live_from_start, container=excluded.container,
+    codec=excluded.codec, ydl_format_spec=excluded.ydl_format_spec,
+    extra_headers_json=excluded.extra_headers_json, host_key=excluded.host_key,
+    quota_reset_at=excluded.quota_reset_at, seeders=excluded.seeders, peers=excluded.peers,
+    upload_bps=excluded.upload_bps, share_ratio=excluded.share_ratio,
+    torrent_gid=excluded.torrent_gid, etag=excluded.etag,
+    last_modified=excluded.last_modified, password_protected=excluded.password_protected,
+    uploaded_bytes=excluded.uploaded_bytes, seeding_elapsed_secs=excluded.seeding_elapsed_secs,
+    route_id=excluded.route_id, route_label=excluded.route_label,
+    extracted_dir=excluded.extracted_dir";
+
+fn exec_upsert_download_stmt(
+    stmt: &mut rusqlite::Statement<'_>,
+    item: &DownloadItem,
+) -> std::result::Result<(), rusqlite::Error> {
+    let chunks_json = serde_json::to_string(&item.chunks).unwrap_or_else(|_| "[]".into());
+    let hdr_json = serde_json::to_string(&item.extra_headers).unwrap_or_else(|_| "{}".into());
+    let route_label = if item.route_id == "direct" {
+        String::new()
+    } else {
+        sanitize_route_label(&item.route_label)
+    };
+    let clean_err = redact_proxy_secrets(&item.error, &[]);
+    let created_at = if item.created_at.is_finite() && item.created_at >= 0.0 {
+        item.created_at
+    } else {
+        unix_now_f64()
+    };
+    let completed_at = item.completed_at.filter(|v| v.is_finite() && *v >= 0.0);
+
+    stmt.execute(params![
+        item.id,
+        item.url,
+        item.resolved_url,
+        item.filename,
+        item.package_name,
+        item.save_dir,
+        item.engine,
+        item.format_id,
+        item.quality_label,
+        item.category,
+        item.thumbnail,
+        clamp_u64_i64(item.total_bytes),
+        clamp_u64_i64(item.downloaded_bytes),
+        finite_non_neg(item.speed_bps),
+        clamp_u64_i64(item.eta_seconds),
+        item.status.as_str(),
+        clean_err,
+        chunks_json,
+        item.supports_range as i32,
+        created_at,
+        completed_at,
+        item.auto_extract as i32,
+        item.priority,
+        item.sha256,
+        item.bitrate_kbps as i64,
+        item.is_live as i32,
+        item.live_from_start as i32,
+        item.container,
+        item.codec,
+        item.ydl_format_spec,
+        hdr_json,
+        item.host_key,
+        finite_non_neg(item.quota_reset_at),
+        item.seeders as i64,
+        item.peers as i64,
+        finite_non_neg(item.upload_bps),
+        finite_non_neg(item.share_ratio),
+        item.torrent_gid,
+        item.etag,
+        item.last_modified,
+        item.password_protected as i32,
+        clamp_u64_i64(item.uploaded_bytes),
+        finite_non_neg(item.seeding_elapsed_secs),
+        item.route_id,
+        route_label,
+        item.extracted_dir,
+    ])?;
+    Ok(())
+}
 
 /// `(host_key, route_id, reset_at, reason, exact)` row returned by [`Database::load_active_cooldowns`].
 pub type ActiveCooldownRow = (String, String, f64, String, bool);
@@ -32,6 +167,7 @@ pub struct Database {
     conn: Mutex<Connection>,
     tombstones: Mutex<(HashSet<String>, VecDeque<String>)>,
     last_quota_prune: Mutex<f64>,
+    wal_perms_enforced: AtomicBool,
 }
 
 impl Database {
@@ -49,14 +185,17 @@ impl Database {
             fs::create_dir_all(win_long_fs_path(parent))?;
             enforce_private_permissions(parent, true);
         }
-        // Pre-create with 0o600 on POSIX before SQLite touches it
+        // Pre-create with 0o600 atomically on POSIX before SQLite touches it (zero readable window)
         let long_path = win_long_fs_path(path);
         if !long_path.exists() {
-            let _ = fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&long_path);
+            let mut opts = fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let _ = opts.open(&long_path);
             enforce_private_permissions(path, false);
         }
 
@@ -76,10 +215,12 @@ impl Database {
             conn: Mutex::new(conn),
             tombstones: Mutex::new((HashSet::new(), VecDeque::new())),
             last_quota_prune: Mutex::new(0.0),
+            wal_perms_enforced: AtomicBool::new(false),
         };
         db.init_schema()?;
         db.enforce_db_permissions();
         db.recover_interrupted()?;
+        db.enforce_db_permissions();
         Ok(db)
     }
 
@@ -87,14 +228,31 @@ impl Database {
         &self.path
     }
 
+    fn sidecar_path(&self, suffix: &str) -> PathBuf {
+        let mut os = self.path.as_os_str().to_os_string();
+        os.push(suffix);
+        PathBuf::from(os)
+    }
+
     fn enforce_db_permissions(&self) {
         enforce_private_permissions(&self.path, false);
-        let base = self.path.to_string_lossy();
+        let mut all_present = true;
         for suffix in ["-wal", "-shm"] {
-            let p = PathBuf::from(format!("{base}{suffix}"));
+            let p = self.sidecar_path(suffix);
             if win_long_fs_path(&p).exists() {
                 enforce_private_permissions(&p, false);
+            } else {
+                all_present = false;
             }
+        }
+        if all_present {
+            self.wal_perms_enforced.store(true, Ordering::Release);
+        }
+    }
+
+    fn enforce_sidecar_permissions_once(&self) {
+        if !self.wal_perms_enforced.load(Ordering::Acquire) {
+            self.enforce_db_permissions();
         }
     }
 
@@ -317,10 +475,7 @@ impl Database {
                 let final_done = (done.max(0) as u64).max(sz);
                 let mut hdrs: HashMap<String, String> =
                     serde_json::from_str(&hdr_json).unwrap_or_default();
-                hdrs.retain(|k, _| {
-                    let kl = k.to_ascii_lowercase();
-                    kl != "cookie" && kl != "authorization" && kl != "proxy-authorization"
-                });
+                hdrs.retain(|k, _| !is_sensitive_header_name(k));
                 let clean_hdrs = serde_json::to_string(&hdrs).unwrap_or_else(|_| "{}".into());
                 let warn_err = if err.trim().is_empty() {
                     "Archive extraction was interrupted — file is complete".to_string()
@@ -333,9 +488,9 @@ impl Database {
                          total_bytes=?1, downloaded_bytes=?2, completed_at=?3, error=?4, extra_headers_json=?5
                      WHERE id=?6",
                     params![
-                        final_tot as i64,
-                        final_done as i64,
-                        comp_at.unwrap_or(now),
+                        clamp_u64_i64(final_tot),
+                        clamp_u64_i64(final_done),
+                        comp_at.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(now),
                         warn_err,
                         clean_hdrs,
                         id
@@ -384,16 +539,6 @@ impl Database {
 
     /// Upsert a download item (blocked if tombstoned unless `allow_resurrect = true`).
     pub fn upsert_download(&self, item: &DownloadItem, allow_resurrect: bool) -> Result<()> {
-        let chunks_json = serde_json::to_string(&item.chunks).unwrap_or_else(|_| "[]".into());
-        let hdr_json =
-            serde_json::to_string(&item.extra_headers).unwrap_or_else(|_| "{}".into());
-        let route_label = if item.route_id == "direct" {
-            String::new()
-        } else {
-            sanitize_route_label(&item.route_label)
-        };
-        let clean_err = redact_proxy_secrets(&item.error, &[]);
-
         // Strict lock order: `conn` -> `tombstones` prevents TOCTOU resurrection racing `delete_download`.
         let conn = self.conn.lock();
         if !allow_resurrect && self.is_tombstoned(&item.id) {
@@ -402,91 +547,47 @@ impl Database {
         if allow_resurrect {
             self.clear_tombstone(&item.id);
         }
-        conn.execute(
-            "INSERT INTO downloads (
-                id, url, resolved_url, filename, package_name, save_dir, engine, format_id,
-                quality_label, category, thumbnail, total_bytes, downloaded_bytes, speed_bps,
-                eta_seconds, status, error, chunks_json, supports_range, created_at, completed_at,
-                auto_extract, priority, sha256, bitrate_kbps, is_live, live_from_start, container,
-                codec, ydl_format_spec, extra_headers_json, host_key, quota_reset_at, seeders,
-                peers, upload_bps, share_ratio, torrent_gid, etag, last_modified,
-                password_protected, uploaded_bytes, seeding_elapsed_secs, route_id, route_label,
-                extracted_dir
-            ) VALUES (
-                ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,
-                ?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,
-                ?41,?42,?43,?44,?45,?46
-            )
-            ON CONFLICT(id) DO UPDATE SET
-                url=excluded.url, resolved_url=excluded.resolved_url, filename=excluded.filename,
-                package_name=excluded.package_name, save_dir=excluded.save_dir, engine=excluded.engine,
-                format_id=excluded.format_id, quality_label=excluded.quality_label,
-                category=excluded.category, thumbnail=excluded.thumbnail, total_bytes=excluded.total_bytes,
-                downloaded_bytes=excluded.downloaded_bytes, speed_bps=excluded.speed_bps,
-                eta_seconds=excluded.eta_seconds, status=excluded.status, error=excluded.error,
-                chunks_json=excluded.chunks_json, supports_range=excluded.supports_range,
-                created_at=excluded.created_at, completed_at=excluded.completed_at,
-                auto_extract=excluded.auto_extract, priority=excluded.priority, sha256=excluded.sha256,
-                bitrate_kbps=excluded.bitrate_kbps, is_live=excluded.is_live,
-                live_from_start=excluded.live_from_start, container=excluded.container,
-                codec=excluded.codec, ydl_format_spec=excluded.ydl_format_spec,
-                extra_headers_json=excluded.extra_headers_json, host_key=excluded.host_key,
-                quota_reset_at=excluded.quota_reset_at, seeders=excluded.seeders, peers=excluded.peers,
-                upload_bps=excluded.upload_bps, share_ratio=excluded.share_ratio,
-                torrent_gid=excluded.torrent_gid, etag=excluded.etag,
-                last_modified=excluded.last_modified, password_protected=excluded.password_protected,
-                uploaded_bytes=excluded.uploaded_bytes, seeding_elapsed_secs=excluded.seeding_elapsed_secs,
-                route_id=excluded.route_id, route_label=excluded.route_label,
-                extracted_dir=excluded.extracted_dir",
-            params![
-                item.id,
-                item.url,
-                item.resolved_url,
-                item.filename,
-                item.package_name,
-                item.save_dir,
-                item.engine,
-                item.format_id,
-                item.quality_label,
-                item.category,
-                item.thumbnail,
-                item.total_bytes as i64,
-                item.downloaded_bytes as i64,
-                item.speed_bps,
-                item.eta_seconds as i64,
-                item.status.as_str(),
-                clean_err,
-                chunks_json,
-                item.supports_range as i32,
-                item.created_at,
-                item.completed_at,
-                item.auto_extract as i32,
-                item.priority,
-                item.sha256,
-                item.bitrate_kbps as i64,
-                item.is_live as i32,
-                item.live_from_start as i32,
-                item.container,
-                item.codec,
-                item.ydl_format_spec,
-                hdr_json,
-                item.host_key,
-                item.quota_reset_at,
-                item.seeders as i64,
-                item.peers as i64,
-                item.upload_bps,
-                item.share_ratio,
-                item.torrent_gid,
-                item.etag,
-                item.last_modified,
-                item.password_protected as i32,
-                item.uploaded_bytes as i64,
-                item.seeding_elapsed_secs,
-                item.route_id,
-                route_label,
-                item.extracted_dir,
-            ],
-        )?;
+        let mut stmt = conn.prepare_cached(UPSERT_DOWNLOAD_SQL)?;
+        exec_upsert_download_stmt(&mut stmt, item)?;
+        drop(stmt);
+        drop(conn);
+        self.enforce_sidecar_permissions_once();
+        Ok(())
+    }
+
+    /// Batch-upsert many download items inside a single SQLite `IMMEDIATE` transaction.
+    /// Tombstoned items are skipped unless `allow_resurrect = true`, in which case their
+    /// tombstones are cleared before upserting.
+    pub fn upsert_downloads_batch(
+        &self,
+        items: &[DownloadItem],
+        allow_resurrect: bool,
+    ) -> std::result::Result<(), rusqlite::Error> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        // Strict lock order: `conn` -> `tombstones`.
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(UPSERT_DOWNLOAD_SQL)?;
+            for item in items {
+                if !allow_resurrect && self.is_tombstoned(&item.id) {
+                    continue;
+                }
+                exec_upsert_download_stmt(&mut stmt, item)?;
+            }
+        }
+        tx.commit()?;
+        // Only clear in-memory tombstones after the SQLite transaction has committed
+        // (preserving strict `conn` -> `tombstones` lock order).
+        if allow_resurrect {
+            for item in items {
+                self.clear_tombstone(&item.id);
+            }
+        }
+        drop(conn);
+        self.enforce_sidecar_permissions_once();
         Ok(())
     }
 
@@ -506,23 +607,25 @@ impl Database {
                 password_protected=?14
              WHERE id=?15 AND status IN ('downloading', 'seeding')",
             params![
-                item.total_bytes as i64,
-                item.downloaded_bytes as i64,
-                item.speed_bps,
-                item.eta_seconds as i64,
+                clamp_u64_i64(item.total_bytes),
+                clamp_u64_i64(item.downloaded_bytes),
+                finite_non_neg(item.speed_bps),
+                clamp_u64_i64(item.eta_seconds),
                 chunks_json,
                 item.seeders as i64,
                 item.peers as i64,
-                item.upload_bps,
-                item.share_ratio,
-                item.uploaded_bytes as i64,
-                item.seeding_elapsed_secs,
+                finite_non_neg(item.upload_bps),
+                finite_non_neg(item.share_ratio),
+                clamp_u64_i64(item.uploaded_bytes),
+                finite_non_neg(item.seeding_elapsed_secs),
                 item.etag,
                 item.last_modified,
                 item.password_protected as i32,
                 item.id,
             ],
         )?;
+        drop(conn);
+        self.enforce_sidecar_permissions_once();
         Ok(())
     }
 
@@ -569,6 +672,18 @@ impl Database {
             let route_id: String = r.get::<_, Option<String>>(43)?.unwrap_or_else(|| "direct".into());
             let raw_rlabel: String = r.get::<_, Option<String>>(44)?.unwrap_or_default();
 
+            let raw_created = r.get::<_, f64>(19).unwrap_or_else(|_| unix_now_f64());
+            let created_at = if raw_created.is_finite() && raw_created >= 0.0 {
+                raw_created
+            } else {
+                unix_now_f64()
+            };
+            let completed_at = r
+                .get::<_, Option<f64>>(20)
+                .ok()
+                .flatten()
+                .filter(|v| v.is_finite() && *v >= 0.0);
+
             Ok(DownloadItem {
                 id: r.get(0)?,
                 url: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -583,14 +698,14 @@ impl Database {
                 thumbnail: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                 total_bytes: r.get::<_, i64>(11).unwrap_or(0).max(0) as u64,
                 downloaded_bytes: downloaded,
-                speed_bps: r.get::<_, f64>(13).unwrap_or(0.0).max(0.0),
+                speed_bps: finite_non_neg(r.get::<_, f64>(13).unwrap_or(0.0)),
                 eta_seconds: r.get::<_, i64>(14).unwrap_or(0).max(0) as u64,
                 status: DownloadStatus::from_str_lossy(&r.get::<_, Option<String>>(15)?.unwrap_or_default()),
                 error: redact_proxy_secrets(&r.get::<_, Option<String>>(16)?.unwrap_or_default(), &[]),
                 chunks: parsed_chunks,
                 supports_range: r.get::<_, i32>(18).unwrap_or(0) != 0,
-                created_at: r.get::<_, f64>(19).unwrap_or_else(|_| unix_now_f64()),
-                completed_at: r.get(20)?,
+                created_at,
+                completed_at,
                 auto_extract: r.get::<_, i32>(21).unwrap_or(1) != 0,
                 priority: r.get::<_, i32>(22).unwrap_or(0),
                 sha256: r.get::<_, Option<String>>(23)?.unwrap_or_default(),
@@ -602,17 +717,17 @@ impl Database {
                 ydl_format_spec: r.get::<_, Option<String>>(29)?.unwrap_or_default(),
                 extra_headers,
                 host_key: r.get::<_, Option<String>>(31)?.unwrap_or_default(),
-                quota_reset_at: r.get::<_, f64>(32).unwrap_or(0.0).max(0.0),
+                quota_reset_at: finite_non_neg(r.get::<_, f64>(32).unwrap_or(0.0)),
                 seeders: r.get::<_, i64>(33).unwrap_or(0).max(0) as u32,
                 peers: r.get::<_, i64>(34).unwrap_or(0).max(0) as u32,
-                upload_bps: r.get::<_, f64>(35).unwrap_or(0.0).max(0.0),
-                share_ratio: r.get::<_, f64>(36).unwrap_or(0.0).max(0.0),
+                upload_bps: finite_non_neg(r.get::<_, f64>(35).unwrap_or(0.0)),
+                share_ratio: finite_non_neg(r.get::<_, f64>(36).unwrap_or(0.0)),
                 torrent_gid: r.get::<_, Option<String>>(37)?.unwrap_or_default(),
                 etag: r.get::<_, Option<String>>(38)?.unwrap_or_default(),
                 last_modified: r.get::<_, Option<String>>(39)?.unwrap_or_default(),
                 password_protected: r.get::<_, i32>(40).unwrap_or(0) != 0,
                 uploaded_bytes: r.get::<_, i64>(41).unwrap_or(0).max(0) as u64,
-                seeding_elapsed_secs: r.get::<_, f64>(42).unwrap_or(0.0).max(0.0),
+                seeding_elapsed_secs: finite_non_neg(r.get::<_, f64>(42).unwrap_or(0.0)),
                 route_label: if route_id == "direct" { String::new() } else { sanitize_route_label(&raw_rlabel) },
                 route_id,
                 extracted_dir: r.get::<_, Option<String>>(45)?.unwrap_or_default(),
@@ -684,6 +799,8 @@ impl Database {
             }
         }
         tx.commit()?;
+        drop(conn);
+        self.enforce_sidecar_permissions_once();
         Ok(())
     }
 
@@ -709,6 +826,59 @@ impl Database {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, encoded],
         )?;
+        drop(conn);
+        self.enforce_sidecar_permissions_once();
+        Ok(())
+    }
+
+    /// Load persisted lifetime telemetry / Universe Personal Records:
+    /// `(peak_speed_bps, biggest_transfer_bytes, lifetime_bytes, lifetime_completed_count)`.
+    /// Stored under the `_meta_` settings namespace so records survive restarts and "Clear History".
+    pub fn load_lifetime_stats(&self) -> (f64, u64, u64, u64) {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![LIFETIME_STATS_META_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let row = raw
+            .and_then(|s| serde_json::from_str::<LifetimeStatsRow>(&s).ok())
+            .unwrap_or_default();
+        (
+            finite_non_neg(row.peak_speed_bps),
+            row.biggest_transfer_bytes,
+            row.lifetime_bytes,
+            row.lifetime_completed_count,
+        )
+    }
+
+    /// Persist lifetime telemetry / Universe Personal Records atomically in SQLite `settings`.
+    pub fn save_lifetime_stats(
+        &self,
+        peak_speed_bps: f64,
+        biggest_transfer_bytes: u64,
+        lifetime_bytes: u64,
+        lifetime_completed_count: u64,
+    ) -> Result<()> {
+        let row = LifetimeStatsRow {
+            peak_speed_bps: finite_non_neg(peak_speed_bps),
+            biggest_transfer_bytes,
+            lifetime_bytes,
+            lifetime_completed_count,
+        };
+        let encoded = serde_json::to_string(&row)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![LIFETIME_STATS_META_KEY, encoded],
+        )?;
+        drop(conn);
+        self.enforce_sidecar_permissions_once();
         Ok(())
     }
 
@@ -722,7 +892,7 @@ impl Database {
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO quota_events (host, bytes, ts) VALUES (?1, ?2, ?3)",
-            params![host, bytes as i64, now],
+            params![host, clamp_u64_i64(bytes), now],
         )?;
         let mut last = self.last_quota_prune.lock();
         if now - *last >= 300.0 {
@@ -730,6 +900,9 @@ impl Database {
             let _ = conn.execute("DELETE FROM quota_events WHERE ts < ?1", params![cutoff]);
             *last = now;
         }
+        drop(last);
+        drop(conn);
+        self.enforce_sidecar_permissions_once();
         Ok(())
     }
 
@@ -780,6 +953,7 @@ impl Database {
         reason: &str,
         exact: bool,
     ) -> Result<()> {
+        let clean_reason = redact_proxy_secrets(reason, &[]);
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO host_cooldowns (host_key, route_id, reset_at, reason, exact)
@@ -791,11 +965,13 @@ impl Database {
             params![
                 host_key,
                 if route_id.is_empty() { "direct" } else { route_id },
-                reset_at,
-                reason,
+                finite_non_neg(reset_at),
+                clean_reason,
                 exact as i32
             ],
         )?;
+        drop(conn);
+        self.enforce_sidecar_permissions_once();
         Ok(())
     }
 
@@ -807,11 +983,12 @@ impl Database {
         )?;
         let rows = stmt
             .query_map(params![now], |r| {
+                let raw_reason = r.get::<_, String>(3)?;
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, f64>(2)?,
-                    r.get::<_, String>(3)?,
+                    redact_proxy_secrets(&raw_reason, &[]),
                     r.get::<_, i32>(4)? != 0,
                 ))
             })?
@@ -902,9 +1079,9 @@ impl Database {
                     priority: r.get(9)?,
                     last_ip: r.get(10)?,
                     last_latency_ms: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u32),
-                    last_ok_at: r.get(12)?,
+                    last_ok_at: finite_non_neg(r.get::<_, f64>(12).unwrap_or(0.0)),
                     last_error: r.get(13)?,
-                    created_at: r.get(14)?,
+                    created_at: finite_non_neg(r.get::<_, f64>(14).unwrap_or(0.0)),
                 })
             })?
             .filter_map(|r| r.ok())
@@ -939,11 +1116,13 @@ impl Database {
                 p.priority,
                 p.last_ip,
                 p.last_latency_ms.map(|v| v as i64),
-                p.last_ok_at,
+                finite_non_neg(p.last_ok_at),
                 p.last_error,
-                p.created_at,
+                finite_non_neg(p.created_at),
             ],
         )?;
+        drop(conn);
+        self.enforce_sidecar_permissions_once();
         Ok(())
     }
 
@@ -1246,5 +1425,249 @@ mod tests {
         assert_eq!(loaded.window_x, -120);
         assert_eq!(loaded.window_y, 80);
         assert!(loaded.window_maximized);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_db_wal_and_shm_enforce_0o600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("private.db");
+        let db = Database::open(&db_path).unwrap();
+
+        // Trigger a write so `-wal` and `-shm` sidecars are materialized
+        let item = DownloadItem::new(
+            "https://example.com/priv.bin".into(),
+            "priv.bin".into(),
+            dir.path().to_string_lossy().into_owned(),
+        );
+        db.upsert_download(&item, true).unwrap();
+
+        let wal_path = db.sidecar_path("-wal");
+        let shm_path = db.sidecar_path("-shm");
+        assert!(wal_path.exists(), "expected -wal sidecar to exist");
+        assert!(shm_path.exists(), "expected -shm sidecar to exist");
+
+        for p in [&db_path, &wal_path, &shm_path] {
+            let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "expected 0o600 on {}, got {mode:#o}",
+                p.display()
+            );
+        }
+
+        // Reopen after deliberately widening permissions and verify recover/open tightens all back
+        drop(db);
+        for p in [&db_path, &wal_path, &shm_path] {
+            if p.exists() {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        let db2 = Database::open(&db_path).unwrap();
+        db2.save_lifetime_stats(1024.0, 2048, 4096, 1).unwrap();
+        for p in [&db_path, &wal_path, &shm_path] {
+            if p.exists() {
+                let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode,
+                    0o600,
+                    "reopened {} must be tightened back to 0o600, got {mode:#o}",
+                    p.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn upsert_downloads_batch_commits_200_items_atomically_and_respects_tombstones() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("batch.db")).unwrap();
+
+        let save_dir = dir.path().to_string_lossy().into_owned();
+        let mut items: Vec<DownloadItem> = (0..200)
+            .map(|i| {
+                let mut it = DownloadItem::new(
+                    format!("https://example.com/file_{i}.bin"),
+                    format!("file_{i}.bin"),
+                    save_dir.clone(),
+                );
+                it.total_bytes = 1024 * (i as u64 + 1);
+                it
+            })
+            .collect();
+
+        // Tombstone item #0 before batch upsert; it must be skipped while the other 199 commit.
+        db.delete_download(&items[0].id).unwrap();
+        db.upsert_downloads_batch(&items, false).unwrap();
+
+        let loaded = db.load_downloads().unwrap();
+        assert_eq!(loaded.len(), 199);
+        assert!(loaded.iter().all(|x| x.id != items[0].id));
+
+        // Update all 199 in one batch transaction
+        for it in &mut items[1..] {
+            it.status = DownloadStatus::Completed;
+            it.downloaded_bytes = it.total_bytes;
+        }
+        db.upsert_downloads_batch(&items, false).unwrap();
+        let updated = db.load_downloads().unwrap();
+        assert_eq!(updated.len(), 199);
+        assert!(updated.iter().all(|x| x.status == DownloadStatus::Completed));
+    }
+
+    #[test]
+    fn upsert_downloads_batch_allow_resurrect_controls_tombstoned_ids() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("batch_resurrect.db")).unwrap();
+        let save_dir = dir.path().to_string_lossy().into_owned();
+
+        let mut item_a = DownloadItem::new(
+            "https://example.com/a.bin".into(),
+            "a.bin".into(),
+            save_dir.clone(),
+        );
+        item_a.total_bytes = 1024;
+        let item_b = DownloadItem::new(
+            "https://example.com/b.bin".into(),
+            "b.bin".into(),
+            save_dir,
+        );
+
+        // Insert and delete item_a so its ID is tombstoned
+        db.upsert_download(&item_a, true).unwrap();
+        db.delete_download(&item_a.id).unwrap();
+
+        // allow_resurrect = false MUST skip tombstoned item_a while committing item_b
+        db.upsert_downloads_batch(&[item_a.clone(), item_b.clone()], false)
+            .unwrap();
+        let after_skip = db.load_downloads().unwrap();
+        assert_eq!(after_skip.len(), 1);
+        assert_eq!(after_skip[0].id, item_b.id);
+
+        // allow_resurrect = true MUST clear the tombstone and resurrect item_a
+        db.upsert_downloads_batch(&[item_a.clone(), item_b.clone()], true)
+            .unwrap();
+        let after_resurrect = db.load_downloads().unwrap();
+        assert_eq!(after_resurrect.len(), 2);
+        assert!(after_resurrect.iter().any(|x| x.id == item_a.id));
+
+        // Tombstone is cleared so subsequent allow_resurrect = false updates to item_a persist
+        item_a.status = DownloadStatus::Completed;
+        item_a.downloaded_bytes = 1024;
+        db.upsert_downloads_batch(&[item_a.clone()], false).unwrap();
+        let after_update = db.load_downloads().unwrap();
+        let reloaded_a = after_update.iter().find(|x| x.id == item_a.id).unwrap();
+        assert_eq!(reloaded_a.status, DownloadStatus::Completed);
+        assert_eq!(reloaded_a.downloaded_bytes, 1024);
+    }
+
+    #[test]
+    fn lifetime_stats_roundtrip_survives_restart_clear_history_and_settings_save() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("stats.db");
+        let db = Database::open(&db_path).unwrap();
+
+        assert_eq!(db.load_lifetime_stats(), (0.0, 0, 0, 0));
+
+        let mut done = DownloadItem::new(
+            "https://example.com/big.iso".into(),
+            "big.iso".into(),
+            dir.path().to_string_lossy().into_owned(),
+        );
+        done.status = DownloadStatus::Completed;
+        done.total_bytes = 4_500_000_000;
+        done.downloaded_bytes = 4_500_000_000;
+        db.upsert_download(&done, true).unwrap();
+
+        db.save_lifetime_stats(125_000_000.5, 4_500_000_000, 99_000_000_000, 42)
+            .unwrap();
+        db.save_settings(&AppSettings::default()).unwrap();
+        let cleared = db.clear_completed().unwrap();
+        assert_eq!(cleared.len(), 1);
+        drop(db);
+
+        let db2 = Database::open(&db_path).unwrap();
+        assert_eq!(
+            db2.load_lifetime_stats(),
+            (125_000_000.5, 4_500_000_000, 99_000_000_000, 42)
+        );
+        // Non-finite peak speed is sanitized to 0.0
+        db2.save_lifetime_stats(f64::NAN, 10, 20, 3).unwrap();
+        assert_eq!(db2.load_lifetime_stats(), (0.0, 10, 20, 3));
+    }
+
+    #[test]
+    fn recover_interrupted_strips_all_sensitive_headers_and_clamps_numeric_bounds() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("bounds.db");
+        let db = Database::open(&db_path).unwrap();
+
+        let done_path = dir.path().join("archive.7z");
+        fs::write(&done_path, b"0123456789").unwrap();
+
+        let mut ext = DownloadItem::new(
+            "https://example.com/archive.7z".into(),
+            "archive.7z".into(),
+            dir.path().to_string_lossy().into_owned(),
+        );
+        ext.status = DownloadStatus::Extracting;
+        ext.total_bytes = u64::MAX;
+        ext.downloaded_bytes = u64::MAX;
+        ext.eta_seconds = u64::MAX;
+        ext.uploaded_bytes = u64::MAX;
+        ext.speed_bps = f64::INFINITY;
+        ext.extra_headers.insert("X-Api-Key".into(), "secret-key".into());
+        ext.extra_headers.insert("X-Auth-Token".into(), "secret-tok".into());
+        ext.extra_headers.insert("Set-Cookie".into(), "sid=abc".into());
+        ext.extra_headers.insert(" Cookie ".into(), "sid=def".into());
+        ext.extra_headers.insert("Referer".into(), "https://example.com/".into());
+        db.upsert_download(&ext, true).unwrap();
+
+        // Inject non-finite floats directly via raw SQL to verify load_downloads guards them
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "UPDATE downloads SET speed_bps = 1e999, upload_bps = -1e999, share_ratio = 1e999, quota_reset_at = 1e999, seeding_elapsed_secs = -5.0 WHERE id = ?1",
+                params![ext.id],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let db2 = Database::open(&db_path).unwrap();
+        let rows = db2.load_downloads().unwrap();
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(r.status, DownloadStatus::Completed);
+        assert_eq!(r.total_bytes, i64::MAX as u64);
+        assert_eq!(r.downloaded_bytes, i64::MAX as u64);
+        assert_eq!(r.uploaded_bytes, i64::MAX as u64);
+        assert_eq!(r.speed_bps, 0.0);
+        assert_eq!(r.upload_bps, 0.0);
+        assert_eq!(r.share_ratio, 0.0);
+        assert_eq!(r.quota_reset_at, 0.0);
+        assert_eq!(r.seeding_elapsed_secs, 0.0);
+        assert_eq!(r.extra_headers.len(), 1);
+        assert_eq!(
+            r.extra_headers.get("Referer").map(String::as_str),
+            Some("https://example.com/")
+        );
+
+        // set_host_cooldown redacts secrets before persisting
+        db2.set_host_cooldown(
+            "mega",
+            "direct",
+            unix_now_f64() + 300.0,
+            "509 via http://bob:topSecret99@1.2.3.4:8080",
+            true,
+        )
+        .unwrap();
+        let cds = db2.load_active_cooldowns(1.0).unwrap();
+        assert_eq!(cds.len(), 1);
+        assert!(!cds[0].3.contains("topSecret99"));
+        assert!(cds[0].3.contains("http://***@1.2.3.4:8080"));
     }
 }

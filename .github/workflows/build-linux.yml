@@ -21,7 +21,7 @@ env:
 jobs:
   build-linux:
     name: Build Linux x64 Portable Tarball & Self-Extracting Installer
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout repository
@@ -53,6 +53,16 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Verify release tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          if [[ "${GITHUB_REF_NAME}" != "v${VER}" ]]; then
+            echo "ERROR: Git tag '${GITHUB_REF_NAME}' does not match Cargo.toml version 'v${VER}'" >&2
+            exit 1
+          fi
+
       - name: Build Linux release artifacts
         run: |
           bash scripts/build-release.sh
@@ -63,6 +73,13 @@ jobs:
           VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
           (cd dist && sha256sum -c SHA256SUMS-linux.txt)
           bash "dist/AetherDL-${VER}-linux-installer.run" --check
+          TMP_EXT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_EXT"' EXIT
+          tar -xzf "dist/AetherDL-${VER}-linux.tar.gz" -C "$TMP_EXT"
+          VER_OUT="$("$TMP_EXT/AetherDL-${VER}-linux/aether-dl" --version)"
+          echo "Verified extracted tarball CLI: $VER_OUT"
+          [[ "$VER_OUT" == *"$VER"* ]]
+          "$TMP_EXT/AetherDL-${VER}-linux/aether-dl" --help >/dev/null
 
       - name: Upload Linux build artifacts
         uses: actions/upload-artifact@v4

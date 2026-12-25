@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "aether-app"
-version = "2.1.1"
+version = "3.0.0"
 dependencies = [
  "aether-capture",
  "aether-core",
@@ -182,6 +182,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
+ "glow",
  "http",
  "image",
  "parking_lot 0.13.0",
@@ -194,11 +195,12 @@ dependencies = [
  "tracing-subscriber",
  "windows-sys 0.61.2",
  "winres",
+ "zbus",
 ]
 
 [[package]]
 name = "aether-capture"
-version = "2.1.1"
+version = "3.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -234,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "aether-core"
-version = "2.1.1"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -262,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "aether-engine"
-version = "2.1.1"
+version = "3.0.0"
 dependencies = [
  "aether-capture",
  "aether-core",
@@ -287,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "aether-i18n"
-version = "2.1.1"
+version = "3.0.0"
 dependencies = [
  "serde_json",
  "sys-locale",
@@ -295,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "aether-net"
-version = "2.1.1"
+version = "3.0.0"
 dependencies = [
  "aes",
  "aether-core",
@@ -312,6 +314,7 @@ dependencies = [
  "futures",
  "hex",
  "http",
+ "httpdate",
  "lzma-rust2 0.27.0",
  "parking_lot 0.13.0",
  "percent-encoding",
@@ -340,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "aether-resolvers"
-version = "2.1.1"
+version = "3.0.0"
 dependencies = [
  "aether-core",
  "aether-net",

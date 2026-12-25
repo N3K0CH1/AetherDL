@@ -16,7 +16,7 @@ use url::Url;
 
 use crate::database::Database;
 use crate::models::unix_now_f64;
-use crate::security::normalize_host_dots;
+use crate::security::{normalize_host_dots, redact_proxy_secrets};
 
 pub const MIN_COOLDOWN_SECONDS: f64 = 5.0;
 pub const MAX_COOLDOWN_SECONDS: f64 = 30.0 * 86_400.0;
@@ -279,7 +279,7 @@ pub fn lookup_quota_spec(host_key: &str) -> Option<&'static QuotaHostSpec> {
     QUOTA_HOSTS.iter().find(|s| s.key == host_key)
 }
 
-/// Parse `X-MEGA-Time-Left` or `Retry-After` (integer seconds or RFC 9110 HTTP-date).
+/// Parse `X-MEGA-Time-Left` or `Retry-After` (numeric seconds or RFC 9110 HTTP-date).
 /// Returns `(wait_seconds, is_exact)`.
 pub fn parse_retry_after_header(
     mega_time_left: Option<&str>,
@@ -291,16 +291,24 @@ pub fn parse_retry_after_header(
             continue;
         }
         if let Ok(secs) = trimmed.parse::<f64>()
-            && secs.is_finite() && secs >= 1.0 {
-                return (secs.clamp(MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS), true);
-            }
-        if let Ok(dt) = httpdate::parse_http_date(trimmed)
-            && let Ok(dur) = dt.duration_since(std::time::SystemTime::now()) {
-                let secs = dur.as_secs_f64();
-                if secs >= 1.0 {
+            && secs.is_finite()
+            && secs >= 0.0
+        {
+            return (secs.clamp(MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS), true);
+        }
+        if let Ok(dt) = httpdate::parse_http_date(trimmed) {
+            let now = std::time::SystemTime::now();
+            match dt.duration_since(now) {
+                Ok(dur) => {
+                    let secs = dur.as_secs_f64();
                     return (secs.clamp(MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS), true);
                 }
+                Err(skew) if skew.duration() <= Duration::from_secs(300) => {
+                    return (MIN_COOLDOWN_SECONDS, true);
+                }
+                Err(_) => {}
             }
+        }
     }
     (3600.0, false)
 }
@@ -473,16 +481,17 @@ impl QuotaTracker {
         } else {
             route_id.trim()
         };
+        let clean_reason = redact_proxy_secrets(reason, &[]);
         {
             let mut map = self.cooldown_cache.write();
             map.insert(
                 (host_key.to_string(), eff_route.to_string()),
-                (reset_at, reason.to_string(), exact),
+                (reset_at, clean_reason.clone(), exact),
             );
         }
         let _ = self
             .db
-            .set_host_cooldown(host_key, eff_route, reset_at, reason, exact);
+            .set_host_cooldown(host_key, eff_route, reset_at, &clean_reason, exact);
         reset_at
     }
 
@@ -973,5 +982,67 @@ mod tests {
         qt.record_bytes("mega", 8192);
         let recovered = qt.resolve_used_bytes_map(&keys, unix_now_f64());
         assert_eq!(recovered.get("mega").copied(), Some(8192));
+    }
+
+    #[test]
+    fn parse_retry_after_handles_zero_subsecond_and_recent_http_dates() {
+        // Numeric 0 and sub-second values clamp to MIN_COOLDOWN_SECONDS with exact=true
+        assert_eq!(
+            parse_retry_after_header(None, Some("0")),
+            (MIN_COOLDOWN_SECONDS, true)
+        );
+        assert_eq!(
+            parse_retry_after_header(Some("0.5"), None),
+            (MIN_COOLDOWN_SECONDS, true)
+        );
+        // Negative values still fall back to default
+        assert_eq!(parse_retry_after_header(None, Some("-10")), (3600.0, false));
+
+        // HTTP-date right at `now` and slightly behind `now` (clock skew) return (MIN, true)
+        let now_str = httpdate::fmt_http_date(std::time::SystemTime::now());
+        assert_eq!(
+            parse_retry_after_header(None, Some(&now_str)),
+            (MIN_COOLDOWN_SECONDS, true)
+        );
+        let behind_str =
+            httpdate::fmt_http_date(std::time::SystemTime::now() - Duration::from_secs(10));
+        assert_eq!(
+            parse_retry_after_header(None, Some(&behind_str)),
+            (MIN_COOLDOWN_SECONDS, true)
+        );
+
+        // Future HTTP-date returns exact clamped duration
+        let future_str =
+            httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(90));
+        let (secs, exact) = parse_retry_after_header(None, Some(&future_str));
+        assert!(exact);
+        assert!((80.0..=95.0).contains(&secs), "unexpected secs: {secs}");
+    }
+
+    #[test]
+    fn set_cooldown_redacts_secrets_in_memory_and_sqlite() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("q_redact.db")).unwrap());
+        let qt = QuotaTracker::new(db.clone());
+
+        qt.set_cooldown(
+            "mega",
+            120.0,
+            "HTTP 509 via socks5h://alice:superSecretPass@10.0.0.1:1080?apikey=KEY999",
+            true,
+            "direct",
+        );
+
+        let snap = qt.get_snapshot();
+        let mega = snap.hosts.iter().find(|h| h.host == "mega").unwrap();
+        assert!(!mega.reason.contains("superSecretPass"));
+        assert!(!mega.reason.contains("KEY999"));
+        assert!(mega.reason.contains("socks5h://***@10.0.0.1:1080"));
+
+        let reloaded = QuotaTracker::new(db);
+        let snap2 = reloaded.get_snapshot();
+        let mega2 = snap2.hosts.iter().find(|h| h.host == "mega").unwrap();
+        assert!(!mega2.reason.contains("superSecretPass"));
+        assert!(!mega2.reason.contains("KEY999"));
     }
 }

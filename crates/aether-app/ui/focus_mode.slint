@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// AetherDL v3 Focus Mode (F) — Full-Window Optical Bandwidth Aquarium with
+// Monumental Raymarched Aether Core, Space Grotesk Speed Readout, Dedicated Velocity
+// Waveform Strip, Orbiting Satellite Legend, and Zero-Overlap Playback Dock.
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { DownloadRow } from "types.slint";
+import { GlassSurface, GlassButton, GlowButton, GlassChip, VectorIcon, TooltipState } from "widgets.slint";
+
+export component FocusModeOverlay inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> speed-text: "0 B/s";
+    in property <string> peak-text: "";
+    in property <string> queue-eta-text: "";
+    in property <string> route-shield-label: "";
+    in property <string> route-shield-tone: "neutral";
+    in property <bool> speed-record-active: false;
+    in property <int> active-count: 0;
+    in property <int> queued-count: 0;
+    in property <image> core-image;
+    in property <image> sparkline-image;
+    in property <[DownloadRow]> active-downloads: [];
+
+    // Live geometric center of the Focus Mode Aether Core (DPI- & layout-exact)
+    out property <length> orb-abs-x: orb-focus.absolute-position.x + orb-focus.width / 2;
+    out property <length> orb-abs-y: orb-focus.absolute-position.y + orb-focus.height / 2;
+
+    callback close-focus;
+    callback pause-all;
+    callback start-all;
+    callback toggle-theme;
+    callback start-window-drag;
+    callback minimize-window;
+    callback toggle-maximize;
+    callback close-window;
+
+    // Pure Layer 1 GPU optical caustic atmosphere shines edge-to-edge when active
+    background: Theme.gpu-atmosphere-active ? transparent : Theme.bg-base;
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        padding-left: 24px;
+        padding-right: 24px;
+        padding-top: 18px;
+        padding-bottom: 22px;
+        spacing: 12px;
+
+        // ── Top Ambient Header Bar (Draggable + Frameless Window Controls) ─
+        Rectangle {
+            height: 36px;
+            background: transparent;
+
+            // Background frameless drag bar (double-click maximizes, press starts drag)
+            TouchArea {
+                mouse-cursor: default;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                        TooltipState.hide();
+                        root.start-window-drag();
+                    }
+                }
+                double-clicked => {
+                    TooltipState.hide();
+                    root.toggle-maximize();
+                }
+            }
+
+            HorizontalLayout {
+                width: 100%;
+                height: 100%;
+                alignment: stretch;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    horizontal-stretch: 0;
+                    spacing: 10px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            width: 22px;
+                            height: 22px;
+                            source: @image-url("../../../assets/icons/64.png");
+                            image-fit: contain;
+                            accessible-role: none;
+                        }
+                    }
+
+                    Text {
+                        text: Tr.app-name;
+                        font-family: Theme.font-display;
+                        font-size: 14px;
+                        font-weight: 700;
+                        letter-spacing: -0.2px;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        GlassChip {
+                            text: Tr.focus-badge;
+                            tone: "cyan";
+                            dot: true;
+                            pulse: root.active-count > 0;
+                        }
+                    }
+
+                    if root.route-shield-label != "": VerticalLayout {
+                        alignment: center;
+                        GlassChip {
+                            text: root.route-shield-label;
+                            tone: root.route-shield-tone;
+                            icon-commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
+                        }
+                    }
+                }
+
+                // Center stretch drag target
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 16px;
+                    background: transparent;
+                }
+
+                HorizontalLayout {
+                    horizontal-stretch: 0;
+                    spacing: 8px;
+                    alignment: end;
+
+                    VerticalLayout {
+                        alignment: center;
+                        GlassButton {
+                            text: Theme.dark-mode ? Tr.focus-theme-light : Tr.focus-theme-dark;
+                            compact: true;
+                            in-overlay: true;
+                            clicked => { root.toggle-theme(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        GlassButton {
+                            text: Tr.focus-exit-btn;
+                            tone: "cyan";
+                            compact: true;
+                            in-overlay: true;
+                            clicked => { root.close-focus(); }
+                        }
+                    }
+
+                    // Minimal Frameless Window Controls (_, □/❐, ×)
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            horizontal-stretch: 0;
+                            height: 28px;
+                            border-radius: Theme.radius-pill;
+                            background: Theme.floating-pill-bg;
+                            border-width: 1px;
+                            border-color: Theme.border-card;
+                            drop-shadow-blur: (Theme.dark-mode || Theme.high-contrast) ? 0px : 10px;
+                            drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 2px;
+                            drop-shadow-color: rgba(16, 24, 40, 0.08);
+
+                            HorizontalLayout {
+                                padding-left: 2px;
+                                padding-right: 2px;
+                                spacing: 2px;
+                                alignment: center;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 24px;
+                                        border-radius: 12px;
+                                        transform-scale: f-min-ta.pressed ? 0.90 : 1.0;
+                                        background: f-min-ta.pressed ? Theme.pill-hover.darker(0.10) : (f-min-ta.has-hover ? Theme.pill-hover : transparent);
+                                        animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                                        accessible-role: button;
+                                        accessible-label: Tr.win-minimize;
+                                        accessible-action-default => { root.minimize-window(); }
+                                        VectorIcon {
+                                            width: 11px;
+                                            height: 11px;
+                                            icon-color: Theme.text-secondary;
+                                            commands: "M5 12h14";
+                                        }
+                                        f-min-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            changed has-hover => {
+                                                if (self.has-hover) {
+                                                    TooltipState.show(Tr.win-minimize, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                                } else {
+                                                    TooltipState.hide-if(Tr.win-minimize);
+                                                }
+                                            }
+                                            clicked => { TooltipState.hide(); root.minimize-window(); }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 24px;
+                                        border-radius: 12px;
+                                        transform-scale: f-max-ta.pressed ? 0.90 : 1.0;
+                                        background: f-max-ta.pressed ? Theme.pill-hover.darker(0.10) : (f-max-ta.has-hover ? Theme.pill-hover : transparent);
+                                        animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                                        accessible-role: button;
+                                        accessible-label: Theme.is-maximized ? Tr.win-restore : Tr.win-maximize;
+                                        accessible-action-default => { root.toggle-maximize(); }
+                                        VectorIcon {
+                                            width: 11px;
+                                            height: 11px;
+                                            icon-color: Theme.text-secondary;
+                                            commands: Theme.is-maximized
+                                                ? "M8 8h10v10H8z M6 16H4V4h12v2"
+                                                : "M5 5h14v14H5z";
+                                        }
+                                        f-max-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            changed has-hover => {
+                                                if (self.has-hover) {
+                                                    TooltipState.show(Theme.is-maximized ? Tr.win-restore : Tr.win-maximize, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                                } else {
+                                                    TooltipState.hide-if(Theme.is-maximized ? Tr.win-restore : Tr.win-maximize);
+                                                }
+                                            }
+                                            clicked => { TooltipState.hide(); root.toggle-maximize(); }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 24px;
+                                        border-radius: 12px;
+                                        transform-scale: f-cls-ta.pressed ? 0.90 : 1.0;
+                                        background: f-cls-ta.pressed ? #be123c : (f-cls-ta.has-hover ? Theme.accent-rose : transparent);
+                                        animate background { duration: 100ms; }
+                                        animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                                        accessible-role: button;
+                                        accessible-label: Tr.win-close;
+                                        accessible-action-default => { root.close-window(); }
+                                        VectorIcon {
+                                            width: 11px;
+                                            height: 11px;
+                                            icon-color: (f-cls-ta.has-hover || f-cls-ta.pressed) ? #ffffff : Theme.text-secondary;
+                                            commands: "M18 6L6 18 M6 6l12 12";
+                                        }
+                                        f-cls-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            changed has-hover => {
+                                                if (self.has-hover) {
+                                                    TooltipState.show(Tr.win-close, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                                } else {
+                                                    TooltipState.hide-if(Tr.win-close);
+                                                }
+                                            }
+                                            clicked => { TooltipState.hide(); root.close-window(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Top breathing spacer
+        Rectangle { vertical-stretch: 1; min-height: 4px; }
+
+        // ── Centerpiece Stage: Raymarched Core + Velocity Readout + Waveform ──
+        VerticalLayout {
+            spacing: 10px;
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+                orb-focus := Rectangle {
+                    width: clamp(root.height * 0.33, 210px, 286px);
+                    height: self.width;
+                    Image {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        source: root.core-image;
+                        image-fit: contain;
+                        accessible-role: none;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                TooltipState.show(Tr.horizon-core-tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                            } else {
+                                TooltipState.hide-if(Tr.horizon-core-tooltip);
+                            }
+                        }
+                        double-clicked => {
+                            TooltipState.hide();
+                            if (root.active-count > 0) {
+                                root.pause-all();
+                            } else {
+                                root.start-all();
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                Text {
+                    text: root.speed-record-active ? ("⚡ " + Tr.focus-record-header) : Tr.focus-velocity-header;
+                    font-size: 11px;
+                    font-weight: 800;
+                    letter-spacing: 2.4px;
+                    color: root.speed-record-active ? Theme.accent-gold : Theme.accent-cyan;
+                }
+            }
+
+            Text {
+                text: root.speed-text;
+                font-family: Theme.font-display;
+                font-size: 64px;
+                font-weight: 700;
+                letter-spacing: -2.4px;
+                color: root.speed-record-active ? Theme.gold-record-grad : Theme.text-primary;
+                horizontal-alignment: center;
+            }
+
+            FlexboxLayout {
+                alignment: center;
+                spacing-horizontal: 10px;
+                spacing-vertical: 6px;
+                GlassChip {
+                    text: root.active-count + " " + Tr.focus-active-suffix;
+                    tone: "cyan";
+                    dot: true;
+                    pulse: root.active-count > 0;
+                    monospace: true;
+                }
+                if root.queued-count > 0: GlassChip {
+                    text: root.queued-count + " " + Tr.focus-queued-suffix;
+                    tone: "indigo";
+                    monospace: true;
+                }
+                if root.peak-text != "": GlassChip {
+                    text: root.peak-text;
+                    tone: root.speed-record-active ? "gold" : "neutral";
+                    monospace: true;
+                }
+                if root.queue-eta-text != "": GlassChip {
+                    text: root.queue-eta-text;
+                    tone: "neutral";
+                    monospace: true;
+                }
+            }
+
+            // Dedicated Velocity Waveform Strip (clean vertical rhythm, zero text overlap)
+            HorizontalLayout {
+                alignment: center;
+                padding-top: 4px;
+                Rectangle {
+                    width: min(860px, root.width - 96px);
+                    height: 68px;
+                    Image {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        source: root.sparkline-image;
+                        image-fit: fill;
+                        accessible-role: none;
+                    }
+                }
+            }
+
+            // Orbiting Satellite Legend (maps active downloads 1:1 to their satellite colors)
+            if root.active-downloads.length > 0: HorizontalLayout {
+                alignment: center;
+                padding-top: 2px;
+                Rectangle {
+                    width: min(920px, root.width - 72px);
+                    height: sat-flex.preferred-height;
+                    sat-flex := FlexboxLayout {
+                        width: parent.width;
+                        spacing-horizontal: 8px;
+                        spacing-vertical: 6px;
+                        alignment: center;
+
+                        for dl in root.active-downloads: Rectangle {
+                            property <string> sat-tip: dl.filename
+                                + " · " + (dl.speed-text != "" ? dl.speed-text : dl.percent-text)
+                                + (dl.eta-text != "" ? (" · " + dl.eta-text) : "");
+                            height: 28px;
+                            width: sat-row.preferred-width;
+                            border-radius: 14px;
+                            background: sat-ta.has-hover ? Theme.pill-hover : Theme.floating-pill-bg;
+                            border-width: 1px;
+                            border-color: Theme.high-contrast ? Theme.border-strong : Theme.category-color(dl.category).with-alpha(sat-ta.has-hover ? 0.72 : 0.42);
+                            drop-shadow-blur: Theme.dark-mode ? 0px : (Theme.high-contrast ? 0px : 10px);
+                            drop-shadow-offset-y: Theme.dark-mode ? 0px : 2px;
+                            drop-shadow-color: rgba(20, 22, 34, 0.06);
+
+                            animate background, border-color { duration: 110ms; }
+
+                            sat-row := HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                spacing: 6px;
+                                alignment: center;
+                                Text {
+                                    text: Theme.category-shape(dl.category);
+                                    font-size: 10px;
+                                    color: Theme.category-color(dl.category);
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: dl.filename;
+                                    max-width: 145px;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: dl.speed-text != "" ? dl.speed-text : dl.percent-text;
+                                    font-size: 10.5px;
+                                    font-family: Theme.font-mono;
+                                    font-weight: 700;
+                                    color: Theme.category-color(dl.category);
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            sat-ta := TouchArea {
+                                changed has-hover => {
+                                    if (self.has-hover) {
+                                        TooltipState.show(sat-tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                    } else {
+                                        TooltipState.hide-if(sat-tip);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom breathing spacer
+        Rectangle { vertical-stretch: 1; min-height: 6px; }
+
+        // ── Bottom Frosted Floating Playback Pill (strictly centered in X & Y) ─
+        HorizontalLayout {
+            alignment: center;
+            GlassSurface {
+                width: dock-row.preferred-width;
+                height: 44px;
+                corner-radius: 22px;
+                surface-bg: Theme.chrome-bg;
+                surface-border: Theme.border-strong;
+                blur-amount: Theme.blur-overlay;
+
+                dock-row := HorizontalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    alignment: center;
+
+                    if root.active-count > 0: VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        GlassButton {
+                            text: Tr.focus-freeze-all;
+                            compact: true;
+                            in-overlay: true;
+                            clicked => { root.pause-all(); }
+                        }
+                    }
+                    if root.active-count == 0: VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        GlowButton {
+                            text: Tr.focus-ignite-queue;
+                            compact: true;
+                            in-overlay: true;
+                            clicked => { root.start-all(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        GlassButton {
+                            text: Tr.focus-return-workspace;
+                            tone: "cyan";
+                            compact: true;
+                            in-overlay: true;
+                            clicked => { root.close-focus(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

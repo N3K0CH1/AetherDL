@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -56,19 +59,23 @@ jobs:
 
       - name: Run cargo clippy (workspace)
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run cargo nextest (workspace)
         env:
           AETHER_DISABLE_STARTUP_PROXY_SCAN: "1"
         run: |
-          cargo nextest run --workspace --no-fail-fast
+          cargo nextest run --locked --workspace --no-fail-fast
 
       - name: Verify CLI flags (--version & --help)
         run: |
-          cargo build -p aether-app
-          ./target/debug/aether-dl --version
-          ./target/debug/aether-dl --help
+          set -euo pipefail
+          VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          cargo build --locked -p aether-app
+          VER_OUT="$(./target/debug/aether-dl --version)"
+          echo "$VER_OUT"
+          [[ "$VER_OUT" == *"$VER"* ]]
+          ./target/debug/aether-dl --help >/dev/null
 
   test-windows:
     name: Build, Clippy & Tests (Windows)
@@ -128,7 +135,7 @@ jobs:
       - name: Run cargo clippy (workspace)
         shell: pwsh
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw "clippy failed" }
 
       - name: Run cargo nextest (workspace)
@@ -136,7 +143,7 @@ jobs:
         env:
           AETHER_DISABLE_STARTUP_PROXY_SCAN: "1"
         run: |
-          cargo nextest run --workspace --no-fail-fast
+          cargo nextest run --locked --workspace --no-fail-fast
           if ($LASTEXITCODE -ne 0) { throw "cargo nextest failed" }
 
       - name: Verify CLI flags (--version & --help)

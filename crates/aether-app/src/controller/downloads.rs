@@ -18,7 +18,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use super::{
     compute_sha_verify_state, compute_shift_range, resolve_sha256_completion_ui,
     sync_download_rows_in_place, ConfirmKey, CtxTarget, Sha256JobSnapshot, UiController,
-    DOWNLOADS_MODEL, GRABBER_MODEL, HISTORY_MODEL,
+    DOWNLOADS_MODEL, FOCUS_DOWNLOADS_MODEL, GRABBER_MODEL, HISTORY_MODEL,
 };
 use crate::models_bridge::{
     build_context_menu_for_download, download_item_to_row, format_bytes, format_duration_short,
@@ -246,7 +246,6 @@ impl UiController {
             confirm_cancel_id,
             expected_sha,
             inspected_sha_computing,
-            history_dirty,
             last_hist_comp_cnt,
         ) = {
             let mut st = self.state.lock();
@@ -277,7 +276,6 @@ impl UiController {
                 st.armed_target(ConfirmKey::ActiveCancel),
                 st.expected_sha256.clone(),
                 st.is_inspected_sha_computing(),
-                st.history_dirty,
                 st.last_history_completed_count,
             )
         };
@@ -450,8 +448,7 @@ impl UiController {
         // Lazy HISTORY_MODEL rebuild: only filter/sort when viewing History or completed count changed!
         let completed_usize = completed_cnt as usize;
         let should_sync_history = active_view == "history"
-            || last_hist_comp_cnt != Some(completed_usize)
-            || (history_dirty && active_view == "history");
+            || last_hist_comp_cnt != Some(completed_usize);
 
         let hist_filtered_opt: Option<Vec<&DownloadItem>> = if should_sync_history {
             let hist_q = hist_search.trim().to_ascii_lowercase();
@@ -538,6 +535,36 @@ impl UiController {
             window.set_history_multi_selected_label(SharedString::default());
         }
 
+        let focus_rows: Vec<_> = downloads_all
+            .iter()
+            .filter(|d| {
+                d.status == DownloadStatus::Downloading || d.status == DownloadStatus::Seeding
+            })
+            .take(4)
+            .map(|d| {
+                download_item_to_row(
+                    d,
+                    None,
+                    false,
+                    false,
+                    None,
+                    queue_ranks.get(d.id.as_str()).copied(),
+                    now,
+                    tr,
+                )
+            })
+            .collect();
+        let focus_model = FOCUS_DOWNLOADS_MODEL.with(|cell| cell.borrow().clone());
+        if let Some(model) = focus_model {
+            sync_download_rows_in_place(&model, focus_rows);
+        } else {
+            let model = Rc::new(VecModel::from(focus_rows));
+            window.set_focus_active_downloads(ModelRc::from(model.clone()));
+            FOCUS_DOWNLOADS_MODEL.with(|cell| {
+                *cell.borrow_mut() = Some(model);
+            });
+        }
+
         let dl_rows: Vec<_> = dl_filtered
             .iter()
             .map(|d| {
@@ -617,7 +644,6 @@ impl UiController {
 
             let mut st = self.state.lock();
             st.last_history_completed_count = Some(completed_usize);
-            st.history_dirty = false;
         }
 
         // Sync Transfer Inspector panel if an item is selected
@@ -708,12 +734,16 @@ impl UiController {
                 }
                 (ids, st.is_inspected_sha_computing())
             };
-            for id in ids {
-                ctrl.engine.retry_download(&id);
-            }
             if let Some(w) = weak.upgrade() {
                 w.set_inspector_sha_computing(inspected_computing);
                 w.invoke_restore_key_focus();
+            }
+            if !ids.is_empty() {
+                ctrl.run_bg_db(move |eng| {
+                    for id in ids {
+                        eng.retry_download(&id);
+                    }
+                });
             }
         });
 
@@ -793,34 +823,35 @@ impl UiController {
                 .collect();
             let ids: Vec<String> = {
                 let mut st = ctrl.state.lock();
-                let v: Vec<String> = st
-                    .multi_selected_dl_ids
+                st.multi_selected_dl_ids
                     .drain()
                     .filter(|id| visible.contains(id))
-                    .collect();
-                v
+                    .collect()
             };
-            if !ids.is_empty() {
-                let paused = ctrl.engine.pause_downloads(&ids);
-                if paused > 0 {
-                    let tr = ctrl.translator();
-                    ctrl.push_toast(
-                        "info",
-                        tr.t_or("dl.batch_pause", "Pause Selected"),
-                        tr.fmt_or(
-                            "toast.paused_transfers",
-                            "Paused {count} transfer(s).",
-                            &[("count", &paused.to_string())],
-                        ),
-                        false,
-                        "",
-                        "",
-                    );
-                }
-            }
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_downloads_and_history(&w);
                 w.invoke_restore_key_focus();
+            }
+            if !ids.is_empty() {
+                let c = Arc::clone(&ctrl);
+                ctrl.run_bg_db(move |eng| {
+                    let paused = eng.pause_downloads(&ids);
+                    if paused > 0 {
+                        let tr = c.translator();
+                        c.push_toast(
+                            "info",
+                            tr.t_or("dl.batch_pause", "Pause Selected"),
+                            tr.fmt_or(
+                                "toast.paused_transfers",
+                                "Paused {count} transfer(s).",
+                                &[("count", &paused.to_string())],
+                            ),
+                            false,
+                            "",
+                            "",
+                        );
+                    }
+                });
             }
         });
 
@@ -833,34 +864,35 @@ impl UiController {
                 .collect();
             let ids: Vec<String> = {
                 let mut st = ctrl.state.lock();
-                let v: Vec<String> = st
-                    .multi_selected_dl_ids
+                st.multi_selected_dl_ids
                     .drain()
                     .filter(|id| visible.contains(id))
-                    .collect();
-                v
+                    .collect()
             };
-            if !ids.is_empty() {
-                let resumed = ctrl.engine.resume_downloads(&ids);
-                if resumed > 0 {
-                    let tr = ctrl.translator();
-                    ctrl.push_toast(
-                        "info",
-                        tr.t_or("dl.batch_resume", "Resume Selected"),
-                        tr.fmt_or(
-                            "toast.queued_transfers",
-                            "Queued {count} transfer(s).",
-                            &[("count", &resumed.to_string())],
-                        ),
-                        false,
-                        "",
-                        "",
-                    );
-                }
-            }
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_downloads_and_history(&w);
                 w.invoke_restore_key_focus();
+            }
+            if !ids.is_empty() {
+                let c = Arc::clone(&ctrl);
+                ctrl.run_bg_db(move |eng| {
+                    let resumed = eng.resume_downloads(&ids);
+                    if resumed > 0 {
+                        let tr = c.translator();
+                        c.push_toast(
+                            "info",
+                            tr.t_or("dl.batch_resume", "Resume Selected"),
+                            tr.fmt_or(
+                                "toast.queued_transfers",
+                                "Queued {count} transfer(s).",
+                                &[("count", &resumed.to_string())],
+                            ),
+                            false,
+                            "",
+                            "",
+                        );
+                    }
+                });
             }
         });
 
@@ -932,7 +964,10 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_pause_download(move |id| {
-            ctrl.engine.pause_download(id.as_str());
+            let id_str = id.to_string();
+            ctrl.run_bg_db(move |eng| {
+                eng.pause_download(&id_str);
+            });
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
             }
@@ -941,7 +976,10 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_resume_download(move |id| {
-            ctrl.engine.resume_download(id.as_str());
+            let id_str = id.to_string();
+            ctrl.run_bg_db(move |eng| {
+                eng.resume_download(&id_str);
+            });
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
             }
@@ -956,7 +994,9 @@ impl UiController {
                 st.invalidate_sha_job(&id_str);
                 st.is_inspected_sha_computing()
             };
-            ctrl.engine.retry_download(&id_str);
+            ctrl.run_bg_db(move |eng| {
+                eng.retry_download(&id_str);
+            });
             if let Some(w) = weak.upgrade() {
                 w.set_inspector_sha_computing(inspected_computing);
                 w.invoke_restore_key_focus();
@@ -966,7 +1006,10 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_stop_seeding(move |id| {
-            ctrl.engine.stop_seeding(id.as_str());
+            let id_str = id.to_string();
+            ctrl.run_bg_db(move |eng| {
+                eng.stop_seeding(&id_str);
+            });
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
             }
@@ -1033,7 +1076,10 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_move_download_to_top(move |id| {
-            ctrl.engine.move_to_top(id.as_str());
+            let id_str = id.to_string();
+            ctrl.run_bg_db(move |eng| {
+                eng.move_to_top(&id_str);
+            });
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
             }
@@ -1042,7 +1088,10 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_move_download_up(move |id| {
-            ctrl.engine.move_download_up(id.as_str());
+            let id_str = id.to_string();
+            ctrl.run_bg_db(move |eng| {
+                eng.move_download_up(&id_str);
+            });
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
             }
@@ -1051,7 +1100,10 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_move_download_down(move |id| {
-            ctrl.engine.move_download_down(id.as_str());
+            let id_str = id.to_string();
+            ctrl.run_bg_db(move |eng| {
+                eng.move_download_down(&id_str);
+            });
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
             }
@@ -1060,7 +1112,10 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_force_start_download(move |id| {
-            ctrl.engine.force_start_download(id.as_str());
+            let id_str = id.to_string();
+            ctrl.run_bg_db(move |eng| {
+                eng.force_start_download(&id_str);
+            });
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
             }
@@ -1400,24 +1455,17 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_history_search_changed(move |q| {
-            {
-                let mut st = ctrl.state.lock();
-                st.hist_search = q.to_string();
-                st.history_dirty = true;
-            }
+            ctrl.state.lock().hist_search = q.to_string();
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_downloads_and_history(&w);
+                ctrl.refresh_universe_stars(&w);
             }
         });
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_set_history_sort_mode(move |m| {
-            {
-                let mut st = ctrl.state.lock();
-                st.hist_sort = m.to_string();
-                st.history_dirty = true;
-            }
+            ctrl.state.lock().hist_sort = m.to_string();
             if let Some(w) = weak.upgrade() {
                 w.set_history_sort_mode(m);
                 ctrl.refresh_downloads_and_history(&w);
@@ -1651,11 +1699,14 @@ impl UiController {
                     let has_multi = !self.state.lock().multi_selected_dl_ids.is_empty();
                     if has_multi {
                         window.invoke_batch_remove_selected();
-                    } else if let Some(id) = self.state.lock().dl_kb_focus_id.clone() {
-                        if active_view == "history" {
-                            window.invoke_remove_history_item(SharedString::from(id));
-                        } else {
-                            window.invoke_cancel_download(SharedString::from(id), false);
+                    } else {
+                        let focused_opt = self.state.lock().dl_kb_focus_id.clone();
+                        if let Some(id) = focused_opt {
+                            if active_view == "history" {
+                                window.invoke_remove_history_item(SharedString::from(id));
+                            } else {
+                                window.invoke_cancel_download(SharedString::from(id), false);
+                            }
                         }
                     }
                 }

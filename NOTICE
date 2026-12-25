@@ -54,6 +54,19 @@ Domain). Corresponding Source for every release is published at:
 https://github.com/N3K0CH1/AetherDL
 
 --------------------------------------------------------------------------------
+Bundled Typography — SIL Open Font License 1.1
+--------------------------------------------------------------------------------
+
+Starting with AetherDL v3.0.0, the following open-source typefaces are embedded
+directly into the application binaries under the SIL Open Font License, Version
+1.1 (full license texts distributed alongside AetherDL in `assets/fonts/OFL-*.txt`
+and `licenses/OFL-*.txt`):
+
+- Space Grotesk (Copyright 2018 The Space Grotesk Project Authors, Florian Karsten)
+- Inter (Copyright 2020 The Inter Project Authors, Rasmus Andersson)
+- JetBrains Mono (Copyright 2020 JetBrains s.r.o.)
+
+--------------------------------------------------------------------------------
 Prior Releases
 --------------------------------------------------------------------------------
 

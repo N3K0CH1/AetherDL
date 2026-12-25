@@ -9,7 +9,8 @@ import { SettingsState, ProxyRow } from "types.slint";
 import {
     GlassSurface, GlassCard, GlassButton, GlowButton, DangerButton, IconButton,
     GlassTextInput, GlassTextArea, GlassSwitch, GlassCheckbox, GlassSlider,
-    GlassChip, DropdownCycleButton, VectorIcon, GlassScrollView
+    GlassChip, DropdownCycleButton, VectorIcon, GlassScrollView, SegmentButton,
+    SegmentedTrack, ProgressTrack, UiFocusState
 } from "widgets.slint";
 
 component SettingCardHeader inherits HorizontalLayout {
@@ -110,61 +111,245 @@ component ThemeSwatchCard inherits Rectangle {
     in property <bool> selected: false;
     callback clicked;
 
+    property <color> dot-a: Theme.accent-variant == "aurora" ? (is-dark-swatch ? #34d399 : #059669)
+        : Theme.accent-variant == "ember"  ? (is-dark-swatch ? #fb7185 : #e11d48)
+        : Theme.accent-variant == "mint"   ? (is-dark-swatch ? #2dd4bf : #0d9488)
+        : Theme.accent-variant == "mono"   ? (is-dark-swatch ? #e2e8f0 : #334155)
+        : (is-dark-swatch ? #22d3ee : #0891b2);
+    property <color> dot-b: Theme.accent-variant == "aurora" ? (is-dark-swatch ? #22d3ee : #0891b2)
+        : Theme.accent-variant == "ember"  ? (is-dark-swatch ? #e879f9 : #a21caf)
+        : Theme.accent-variant == "mint"   ? (is-dark-swatch ? #38bdf8 : #0284c7)
+        : Theme.accent-variant == "mono"   ? (is-dark-swatch ? #94a3b8 : #475569)
+        : (is-dark-swatch ? #6366f1 : #4f46e5);
+    property <color> dot-c: Theme.accent-variant == "aurora" ? (is-dark-swatch ? #6366f1 : #4f46e5)
+        : Theme.accent-variant == "ember"  ? (is-dark-swatch ? #f97316 : #c2410c)
+        : Theme.accent-variant == "mint"   ? (is-dark-swatch ? #34d399 : #059669)
+        : Theme.accent-variant == "mono"   ? (is-dark-swatch ? #cbd5e1 : #64748b)
+        : (is-dark-swatch ? #e879f9 : #c026d3);
+
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
 
-    height: 76px;
+    height: 82px;
     horizontal-stretch: 1;
     border-radius: 12px;
+    transform-scale: sw-ta.pressed ? 0.97 : (sw-ta.has-hover ? 1.015 : 1.0);
     background: is-dark-swatch
-        ? @linear-gradient(135deg, #060b1a 0%, #101d3b 65%, #1c1b46 100%)
-        : @linear-gradient(135deg, #edf2fb 0%, #ffffff 65%, #dbeafe 100%);
+        ? (Theme.high-contrast
+            ? @linear-gradient(135deg, #040507 0%, #0b0d12 100%)
+            : @linear-gradient(135deg, #08090d 0%, #101420 65%, #171d2e 100%))
+        : (Theme.high-contrast
+            ? @linear-gradient(135deg, #ffffff 0%, #f1f5f9 100%)
+            : @linear-gradient(135deg, #f6f4ee 0%, #ffffff 62%, #ebe5d8 100%));
     border-width: selected ? 2px : 1px;
-    border-color: selected ? Theme.accent-cyan : Theme.border-card;
-    drop-shadow-blur: selected ? (12px * Theme.glow-strength) : 0px;
-    drop-shadow-color: Theme.glow-cyan;
+    border-color: selected ? Theme.accent-cyan : (sw-ta.has-hover ? Theme.border-strong : Theme.border-card);
+    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: is-dark-swatch ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.85);
+    drop-shadow-blur: Theme.high-contrast ? 0px
+        : (selected ? (12px * max(Theme.dark-mode ? 0.4 : 0.7, Theme.glow-strength)) : (sw-ta.has-hover ? 8px : 0px));
+    drop-shadow-color: selected ? Theme.glow-cyan : Theme.shadow-soft;
+
+    animate border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+    animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
     VerticalLayout {
         padding: 10px;
         spacing: 6px;
         alignment: space-between;
 
-        // Mini preview window chrome dots
-        HorizontalLayout {
-            spacing: 5px;
-            alignment: start;
-            Rectangle { width: 22px; height: 6px; border-radius: 3px; background: is-dark-swatch ? #38bdf8 : #0369a1; }
-            Rectangle { width: 14px; height: 6px; border-radius: 3px; background: is-dark-swatch ? #818cf8 : #4338ca; }
-            Rectangle { width: 10px; height: 6px; border-radius: 3px; background: is-dark-swatch ? #f472b6 : #be185d; }
+        // Miniature frosted UI chrome preview (sidebar dot + glass progress bars)
+        VerticalLayout {
+            spacing: 4px;
+
+            HorizontalLayout {
+                spacing: 5px;
+                alignment: start;
+                Rectangle { width: 22px; height: 5px; border-radius: 3px; background: root.dot-a; }
+                Rectangle { width: 14px; height: 5px; border-radius: 3px; background: root.dot-b; }
+                Rectangle { width: 10px; height: 5px; border-radius: 3px; background: root.dot-c; }
+            }
+
+            // Mini glass workspace preview bars
+            HorizontalLayout {
+                spacing: 5px;
+                Rectangle {
+                    width: 12px;
+                    height: 16px;
+                    border-radius: 4px;
+                    background: is-dark-swatch ? rgba(255, 255, 255, 0.08) : rgba(20, 22, 34, 0.08);
+                    border-width: 1px;
+                    border-color: is-dark-swatch ? rgba(255, 255, 255, 0.12) : rgba(20, 22, 34, 0.10);
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 16px;
+                    border-radius: 4px;
+                    background: is-dark-swatch ? rgba(255, 255, 255, 0.06) : rgba(255, 255, 255, 0.78);
+                    border-width: 1px;
+                    border-color: is-dark-swatch ? rgba(255, 255, 255, 0.10) : rgba(20, 22, 34, 0.09);
+                    Rectangle {
+                        x: 4px;
+                        y: 6px;
+                        width: max(8px, (parent.width - 8px) * 0.68);
+                        height: 4px;
+                        border-radius: 2px;
+                        background: @linear-gradient(90deg, root.dot-a 0%, root.dot-b 55%, root.dot-c 100%);
+                    }
+                }
+            }
         }
 
         HorizontalLayout {
             alignment: space-between;
+            spacing: 6px;
             Text {
                 text: root.label;
                 font-size: 12px;
                 font-weight: 700;
                 color: is-dark-swatch ? #f4f8ff : #0c1527;
                 vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
             }
-            if selected: Rectangle {
-                width: 18px;
-                height: 18px;
-                border-radius: 9px;
-                background: #0369a1;
-                VectorIcon {
-                    width: 11px;
-                    height: 11px;
-                    icon-color: #ffffff;
-                    icon-stroke: 2.5px;
-                    commands: "M20 6L9 17l-5-5";
+            HorizontalLayout {
+                spacing: 4px;
+                horizontal-stretch: 0;
+                if selected && Theme.high-contrast: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 18px;
+                        border-radius: 9px;
+                        background: is-dark-swatch ? #ffffff : #000000;
+                        HorizontalLayout {
+                            padding-left: 5px;
+                            padding-right: 5px;
+                            Text {
+                                text: "AAA";
+                                font-size: 9px;
+                                font-weight: 800;
+                                font-family: Theme.font-mono;
+                                color: is-dark-swatch ? #000000 : #ffffff;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                if selected: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 9px;
+                        background: Theme.cta-start;
+                        VectorIcon {
+                            width: 11px;
+                            height: 11px;
+                            icon-color: #ffffff;
+                            icon-stroke: 2.5px;
+                            commands: "M20 6L9 17l-5-5";
+                        }
+                    }
                 }
             }
         }
     }
 
-    TouchArea {
+    sw-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SpectrumOptionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <color> stop-a;
+    in property <color> stop-b;
+    in property <color> stop-c;
+    callback clicked;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    horizontal-stretch: 1;
+    height: 29px;
+    border-radius: 9px;
+    transform-scale: sp-ta.pressed ? 0.96 : (sp-ta.has-hover ? 1.02 : 1.0);
+    background: active
+        ? (sp-ta.pressed ? Theme.cta-pressed-grad : (sp-ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient))
+        : (sp-ta.pressed ? Theme.btn-glass-pressed-grad : (sp-ta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad));
+    border-width: sp-fs.has-focus ? 1.5px : 1px;
+    border-color: sp-fs.has-focus
+        ? Theme.accent-cyan
+        : (active
+            ? (sp-ta.has-hover ? rgba(255, 255, 255, 0.44) : Theme.accent-cyan.with-alpha(0.58))
+            : (sp-ta.has-hover ? Theme.border-strong : Theme.border-card));
+    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent : (active ? rgba(255, 255, 255, 0.32) : Theme.specular-top);
+    drop-shadow-blur: Theme.high-contrast ? 0px
+        : (active ? (Theme.dark-mode ? (10px * Theme.glow-strength) : 8px) : (Theme.dark-mode ? 0px : (sp-ta.has-hover ? 8px : 4px)));
+    drop-shadow-offset-y: Theme.high-contrast ? 0px : (sp-ta.pressed ? 1px : 2px);
+    drop-shadow-color: active ? Theme.glow-cyan : rgba(20, 22, 34, 0.08);
+
+    animate background, border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+    animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+    if active && !Theme.high-contrast: Rectangle {
+        width: 100%;
+        height: 55%;
+        y: 0px;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.0) 100%);
+    }
+
+    sp-fs := FocusScope {
+        enabled: !UiFocusState.overlay-active;
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        spacing: 5px;
+        alignment: center;
+
+        // Live miniature tri-color Spectrum orb swatch dot
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                width: 11px;
+                height: 11px;
+                border-radius: 6px;
+                background: @linear-gradient(135deg, root.stop-a 0%, root.stop-b 52%, root.stop-c 100%);
+                border-width: 1px;
+                border-color: active ? rgba(255, 255, 255, 0.72) : rgba(255, 255, 255, 0.28);
+                drop-shadow-blur: (!Theme.high-contrast && Theme.dark-mode) ? (5px * Theme.glow-strength) : 0px;
+                drop-shadow-color: root.stop-a.with-alpha(0.65);
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 11.5px;
+            font-weight: active ? 650 : 550;
+            color: active ? #ffffff : Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    sp-ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -173,6 +358,8 @@ component ThemeSwatchCard inherits Rectangle {
 // ── Left Column Settings Cards (Appearance, Speed, Proxies, Media, Debrid) ──
 component SettingsLeftColumn inherits VerticalLayout {
     in-out property <SettingsState> settings;
+    in property <image> core-image;
+    in property <length> window-height: 0px;
     in property <bool> show-appearance: true;
     in property <bool> show-speed: true;
     in property <bool> show-proxies: true;
@@ -243,6 +430,8 @@ component SettingsLeftColumn inherits VerticalLayout {
 
     callback set-language(string);
     callback set-theme(string);
+    callback set-accent-variant(string);
+    callback set-high-contrast(bool);
     callback set-glow-intensity(string);
     callback set-card-density(string);
     callback set-notifications(bool);
@@ -285,9 +474,10 @@ component SettingsLeftColumn inherits VerticalLayout {
     spacing: 12px;
     alignment: start;
 
-    // ── 1. Appearance & Interface ─────────────────────────────────────────
+    // ── 1. Appearance & Interface (clip-content: false preserves live GPU core-image!) ──
     if show-appearance: GlassCard {
         vertical-stretch: 0;
+        clip-content: false;
 
         VerticalLayout {
             padding: 15px;
@@ -313,8 +503,10 @@ component SettingsLeftColumn inherits VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
                     DropdownCycleButton {
-                        width: 170px;
-                        popup-min-width: 205px;
+                        width: 202px;
+                        popup-min-width: 224px;
+                        window-height: root.window-height;
+                        align-right: true;
                         current-value: root.settings.language;
                         display-label:
                             root.settings.language == "en" ? "English" :
@@ -341,21 +533,133 @@ component SettingsLeftColumn inherits VerticalLayout {
                 }
             }
 
-            // Visual Theme Swatches: Dark Obsidian & Light Pearl
+            // Live Interactive Appearance Preview Stage (updates live on Theme / Spectrum / HC / Glow)
+            Rectangle {
+                height: 66px;
+                border-radius: 12px;
+                background: Theme.inset-bg;
+                border-width: 1px;
+                border-color: Theme.aurora-edge;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 12px;
+                    spacing: 11px;
+                    alignment: stretch;
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Image {
+                            width: 48px;
+                            height: 48px;
+                            source: root.core-image;
+                            image-fit: contain;
+                            accessible-role: none;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 5px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: Tr.settings-appearance-live-preview;
+                                font-size: 9px;
+                                font-weight: 800;
+                                letter-spacing: 1.2px;
+                                color: Theme.accent-cyan;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: "142.6 MB/s";
+                                font-family: Theme.font-display;
+                                font-size: 14px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        ProgressTrack {
+                            progress: 0.72;
+                            active-glow: true;
+                            tone: "cyan";
+                            track-height: 5px;
+                        }
+                    }
+                }
+            }
+
+            // Visual Theme Swatches: Obsidian Studio & Porcelain Paper (seamless Dark AAA <-> Light AAA!)
             HorizontalLayout {
                 spacing: 10px;
                 ThemeSwatchCard {
                     label: Tr.settings-theme-dark;
                     is-dark-swatch: true;
                     selected: Theme.dark-mode;
-                    clicked => { root.set-theme("dark"); }
+                    clicked => {
+                        root.set-theme("dark");
+                    }
                 }
                 ThemeSwatchCard {
                     label: Tr.settings-theme-light;
                     is-dark-swatch: false;
                     selected: !Theme.dark-mode;
-                    clicked => { root.set-theme("light"); }
+                    clicked => {
+                        root.set-theme("light");
+                    }
                 }
+            }
+
+            // Curated Energy Spectrum Accents with live tri-color orb swatch dots
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: Tr.settings-spectrum-title; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                Text { text: Tr.settings-spectrum-desc; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    SpectrumOptionButton {
+                        label: Tr.settings-spectrum-prism;
+                        active: Theme.accent-variant == "prism";
+                        stop-a: #22d3ee; stop-b: #6366f1; stop-c: #e879f9;
+                        clicked => { Theme.accent-variant = "prism"; root.set-accent-variant("prism"); }
+                    }
+                    SpectrumOptionButton {
+                        label: Tr.settings-spectrum-aurora;
+                        active: Theme.accent-variant == "aurora";
+                        stop-a: #34d399; stop-b: #22d3ee; stop-c: #6366f1;
+                        clicked => { Theme.accent-variant = "aurora"; root.set-accent-variant("aurora"); }
+                    }
+                    SpectrumOptionButton {
+                        label: Tr.settings-spectrum-ember;
+                        active: Theme.accent-variant == "ember";
+                        stop-a: #fb7185; stop-b: #e879f9; stop-c: #f97316;
+                        clicked => { Theme.accent-variant = "ember"; root.set-accent-variant("ember"); }
+                    }
+                    SpectrumOptionButton {
+                        label: Tr.settings-spectrum-mint;
+                        active: Theme.accent-variant == "mint";
+                        stop-a: #2dd4bf; stop-b: #38bdf8; stop-c: #34d399;
+                        clicked => { Theme.accent-variant = "mint"; root.set-accent-variant("mint"); }
+                    }
+                    SpectrumOptionButton {
+                        label: Tr.settings-spectrum-mono;
+                        active: Theme.accent-variant == "mono";
+                        stop-a: #f1f5f9; stop-b: #94a3b8; stop-c: #475569;
+                        clicked => { Theme.accent-variant = "mono"; root.set-accent-variant("mono"); }
+                    }
+                }
+            }
+
+            SettingToggleRow {
+                title: Tr.settings-high-contrast-title;
+                subtitle: Tr.settings-high-contrast-desc;
+                checked: Theme.high-contrast;
+                toggled(v) => { Theme.high-contrast = v; root.set-high-contrast(v); }
             }
 
             // Glow Intensity pills
@@ -520,6 +824,7 @@ component SettingsLeftColumn inherits VerticalLayout {
                 Text { text: Tr.proxy-mode-title; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
                 Text { text: Tr.proxy-mode-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
                 DropdownCycleButton {
+                    window-height: root.window-height;
                     current-value: root.settings.proxy-mode;
                     display-label:
                         root.settings.proxy-mode == "always_proxy" ? Tr.proxy-mode-always-proxy :
@@ -745,12 +1050,19 @@ component SettingsLeftColumn inherits VerticalLayout {
                 toggled(v) => { root.set-auto-discover-proxies(v); }
             }
 
-            // Expandable Advanced Routing & Reconnect Fallback Accordion (full-header click area!)
+            // Expandable Advanced Routing & Reconnect Fallback Accordion (specular polish + keyboard FocusScope)
             Rectangle {
                 border-radius: 10px;
-                background: Theme.pill-bg;
-                border-width: 1px;
-                border-color: Theme.border-card;
+                background: Theme.high-contrast ? Theme.pill-bg : Theme.btn-glass-grad;
+                border-width: adv-proxy-fs.has-focus ? 1.5px : 1px;
+                border-color: adv-proxy-fs.has-focus
+                    ? Theme.accent-cyan
+                    : (adv-proxy-ta.has-hover ? Theme.border-strong : Theme.border-card);
+                inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                inner-shadow-color: Theme.specular-top;
+
+                animate border-color { duration: 120ms; easing: ease-out; }
 
                 VerticalLayout {
                     padding: 8px;
@@ -760,6 +1072,7 @@ component SettingsLeftColumn inherits VerticalLayout {
                         height: 26px;
                         border-radius: 7px;
                         background: adv-proxy-ta.has-hover ? Theme.pill-hover : transparent;
+                        animate background { duration: 100ms; easing: ease-out; }
                         accessible-role: button;
                         accessible-label: Tr.proxy-advanced-title;
                         accessible-expandable: true;
@@ -767,6 +1080,18 @@ component SettingsLeftColumn inherits VerticalLayout {
                         accessible-action-default => {
                             root.show-advanced-proxy = !root.show-advanced-proxy;
                             if (!root.show-advanced-proxy) { root.restore-key-focus(); }
+                        }
+
+                        adv-proxy-fs := FocusScope {
+                            enabled: !UiFocusState.overlay-active;
+                            key-pressed(ev) => {
+                                if (ev.text == Key.Return || ev.text == " ") {
+                                    root.show-advanced-proxy = !root.show-advanced-proxy;
+                                    if (!root.show-advanced-proxy) { root.restore-key-focus(); }
+                                    return accept;
+                                }
+                                return reject;
+                            }
                         }
 
                         HorizontalLayout {
@@ -777,7 +1102,7 @@ component SettingsLeftColumn inherits VerticalLayout {
                                 text: Tr.proxy-advanced-title;
                                 font-size: 12px;
                                 font-weight: 650;
-                                color: Theme.text-secondary;
+                                color: (adv-proxy-ta.has-hover || root.show-advanced-proxy) ? Theme.text-primary : Theme.text-secondary;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
                                 min-width: 0px;
@@ -789,7 +1114,7 @@ component SettingsLeftColumn inherits VerticalLayout {
                                 VectorIcon {
                                     width: 14px;
                                     height: 14px;
-                                    icon-color: Theme.text-muted;
+                                    icon-color: (adv-proxy-ta.has-hover || root.show-advanced-proxy) ? Theme.accent-cyan : Theme.text-muted;
                                     commands: root.show-advanced-proxy ? "M18 15l-6-6-6 6" : "M6 9l6 6 6-6";
                                 }
                             }
@@ -852,10 +1177,14 @@ component SettingsLeftColumn inherits VerticalLayout {
                                 edited(v) => { root.set-reconnect-command(v); }
                                 focus-changed(f) => { root.reconnect-cmd-focused = f; }
                             }
-                            GlassButton {
-                                compact: true;
-                                text: Tr.proxy-reconnect-test;
-                                clicked => { root.test-reconnect-command(); }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                GlassButton {
+                                    compact: true;
+                                    text: Tr.proxy-reconnect-test;
+                                    clicked => { root.test-reconnect-command(); }
+                                }
                             }
                         }
                     }
@@ -912,6 +1241,8 @@ component SettingsLeftColumn inherits VerticalLayout {
                     DropdownCycleButton {
                         width: 170px;
                         popup-min-width: 210px;
+                        window-height: root.window-height;
+                        align-right: true;
                         current-value: root.settings.default-quality;
                         display-label:
                             root.settings.default-quality == "2160p"      ? Tr.quality-2160p :
@@ -967,6 +1298,8 @@ component SettingsLeftColumn inherits VerticalLayout {
                     DropdownCycleButton {
                         width: 170px;
                         popup-min-width: 225px;
+                        window-height: root.window-height;
+                        align-right: true;
                         current-value: root.settings.debrid-provider;
                         display-label:
                             root.settings.debrid-provider == "alldebrid"  ? "AllDebrid" :
@@ -1005,17 +1338,25 @@ component SettingsLeftColumn inherits VerticalLayout {
                         accepted(v) => { root.set-debrid-api-key(v); }
                         focus-changed(f) => { root.debrid-key-focused = f; }
                     }
-                    GlassButton {
-                        compact: true;
-                        text: root.reveal-debrid-key ? Tr.common-hide : Tr.common-show;
-                        tooltip: Tr.settings-debrid-toggle-key-title;
-                        clicked => { root.reveal-debrid-key = !root.reveal-debrid-key; }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        GlassButton {
+                            compact: true;
+                            text: root.reveal-debrid-key ? Tr.common-hide : Tr.common-show;
+                            tooltip: Tr.settings-debrid-toggle-key-title;
+                            clicked => { root.reveal-debrid-key = !root.reveal-debrid-key; }
+                        }
                     }
-                    GlowButton {
-                        compact: true;
-                        text: root.debrid-testing ? Tr.settings-debrid-verifying : Tr.settings-debrid-test-key;
-                        enabled: !root.debrid-testing;
-                        clicked => { root.test-debrid-key(); }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        GlowButton {
+                            compact: true;
+                            text: root.debrid-testing ? Tr.settings-debrid-verifying : Tr.settings-debrid-test-key;
+                            enabled: !root.debrid-testing;
+                            clicked => { root.test-debrid-key(); }
+                        }
                     }
                 }
                 if root.debrid-status-text != "": Text {
@@ -1039,6 +1380,7 @@ component SettingsLeftColumn inherits VerticalLayout {
 // ── Right Column Settings Cards (Storage, Passwords, Browser, Torrent, Updater) ──
 component SettingsRightColumn inherits VerticalLayout {
     in-out property <SettingsState> settings;
+    in property <length> window-height: 0px;
     in property <bool> show-storage: true;
     in property <bool> show-passwords: true;
     in property <bool> show-browser: true;
@@ -1057,7 +1399,7 @@ component SettingsRightColumn inherits VerticalLayout {
     in property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
     in-out property <bool> show-advanced-torrent: false;
     in property <string> updater-summary-text: "";
-    in property <string> app-version: "2.1.1";
+    in property <string> app-version: "3.0.0";
     in-out property <string> torrent-upload-input: "0";
     in-out property <string> torrent-seed-time-input: "0";
     in-out property <string> torrent-max-peers-input: "200";
@@ -1194,9 +1536,13 @@ component SettingsRightColumn inherits VerticalLayout {
                         edited(v) => { root.set-download-dir(v); }
                         focus-changed(f) => { root.download-dir-focused = f; }
                     }
-                    GlassButton {
-                        text: Tr.common-browse;
-                        clicked => { root.browse-download-dir(); }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        GlassButton {
+                            text: Tr.common-browse;
+                            clicked => { root.browse-download-dir(); }
+                        }
                     }
                 }
             }
@@ -1270,21 +1616,29 @@ component SettingsRightColumn inherits VerticalLayout {
                         }
                     }
                 }
-                GlowButton {
-                    text: Tr.common-add;
-                    compact: true;
-                    clicked => {
-                        if (root.new-password-input != "") {
-                            root.add-archive-password(root.new-password-input);
-                            root.new-password-input = "";
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlowButton {
+                        text: Tr.common-add;
+                        compact: true;
+                        clicked => {
+                            if (root.new-password-input != "") {
+                                root.add-archive-password(root.new-password-input);
+                                root.new-password-input = "";
+                            }
                         }
                     }
                 }
-                if root.archive-passwords.length > 0: DangerButton {
-                    text: root.clear-passwords-armed ? Tr.settings-pw-clear-confirm : Tr.grabber-clear;
-                    armed: root.clear-passwords-armed;
-                    compact: true;
-                    clicked => { root.clear-archive-passwords(); }
+                if root.archive-passwords.length > 0: VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DangerButton {
+                        text: root.clear-passwords-armed ? Tr.settings-pw-clear-confirm : Tr.grabber-clear;
+                        armed: root.clear-passwords-armed;
+                        compact: true;
+                        clicked => { root.clear-archive-passwords(); }
+                    }
                 }
             }
 
@@ -1346,6 +1700,8 @@ component SettingsRightColumn inherits VerticalLayout {
                     DropdownCycleButton {
                         width: 162px;
                         popup-min-width: 196px;
+                        window-height: root.window-height;
+                        align-right: true;
                         current-value: root.settings.capture-browser;
                         display-label:
                             root.settings.capture-browser == "chrome"   ? "Google Chrome" :
@@ -1401,6 +1757,8 @@ component SettingsRightColumn inherits VerticalLayout {
                     DropdownCycleButton {
                         width: 162px;
                         popup-min-width: 196px;
+                        window-height: root.window-height;
+                        align-right: true;
                         current-value: root.settings.cookies-browser;
                         display-label:
                             root.settings.cookies-browser == "file"      ? Tr.settings-browser-cookies-file-opt :
@@ -1443,21 +1801,30 @@ component SettingsRightColumn inherits VerticalLayout {
                         edited(v) => { root.set-cookies-file(v); }
                         focus-changed(f) => { root.cookies-file-focused = f; }
                     }
-                    GlassButton {
-                        compact: true;
-                        text: Tr.common-browse;
-                        clicked => { root.browse-cookies-file(); }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        GlassButton {
+                            compact: true;
+                            text: Tr.common-browse;
+                            clicked => { root.browse-cookies-file(); }
+                        }
                     }
                 }
             }
 
-            if root.settings.cookies-browser != "none": HorizontalLayout {
+            if root.settings.cookies-browser != "none" && root.settings.cookies-browser != "": HorizontalLayout {
                 spacing: 8px;
-                GlassButton {
-                    compact: true;
-                    text: root.cookies-testing ? Tr.settings-browser-reading-cookies : Tr.settings-browser-test-cookies;
-                    enabled: !root.cookies-testing;
-                    clicked => { root.test-cookies(); }
+                alignment: start;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlassButton {
+                        compact: true;
+                        text: root.cookies-testing ? Tr.settings-browser-reading-cookies : Tr.settings-browser-test-cookies;
+                        enabled: !root.cookies-testing;
+                        clicked => { root.test-cookies(); }
+                    }
                 }
                 if root.cookies-status-text != "": Text {
                     text: root.cookies-status-text;
@@ -1502,6 +1869,8 @@ component SettingsRightColumn inherits VerticalLayout {
                     DropdownCycleButton {
                         width: 162px;
                         popup-min-width: 210px;
+                        window-height: root.window-height;
+                        align-right: true;
                         current-value: root.settings.torrent-engine;
                         display-label:
                             root.settings.torrent-engine == "native" || root.settings.torrent-engine == "librqbit" ? Tr.engine-torrent-native :
@@ -1565,6 +1934,8 @@ component SettingsRightColumn inherits VerticalLayout {
                     DropdownCycleButton {
                         width: 162px;
                         popup-min-width: 200px;
+                        window-height: root.window-height;
+                        align-right: true;
                         current-value: root.settings.torrent-seed-ratio;
                         display-label:
                             root.settings.torrent-seed-ratio == "0.0"       ? Tr.settings-torrent-seed-stop-imm :
@@ -1580,12 +1951,19 @@ component SettingsRightColumn inherits VerticalLayout {
                 }
             }
 
-            // Expandable Advanced Swarm Accordion (full-header click area!)
+            // Expandable Advanced Swarm Accordion (specular polish + keyboard FocusScope)
             Rectangle {
                 border-radius: 10px;
-                background: Theme.pill-bg;
-                border-width: 1px;
-                border-color: Theme.border-card;
+                background: Theme.high-contrast ? Theme.pill-bg : Theme.btn-glass-grad;
+                border-width: adv-tor-fs.has-focus ? 1.5px : 1px;
+                border-color: adv-tor-fs.has-focus
+                    ? Theme.accent-cyan
+                    : (adv-tor-ta.has-hover ? Theme.border-strong : Theme.border-card);
+                inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                inner-shadow-color: Theme.specular-top;
+
+                animate border-color { duration: 120ms; easing: ease-out; }
 
                 VerticalLayout {
                     padding: 8px;
@@ -1595,6 +1973,7 @@ component SettingsRightColumn inherits VerticalLayout {
                         height: 26px;
                         border-radius: 7px;
                         background: adv-tor-ta.has-hover ? Theme.pill-hover : transparent;
+                        animate background { duration: 100ms; easing: ease-out; }
                         accessible-role: button;
                         accessible-label: Tr.settings-torrent-advanced;
                         accessible-expandable: true;
@@ -1602,6 +1981,18 @@ component SettingsRightColumn inherits VerticalLayout {
                         accessible-action-default => {
                             root.show-advanced-torrent = !root.show-advanced-torrent;
                             if (!root.show-advanced-torrent) { root.restore-key-focus(); }
+                        }
+
+                        adv-tor-fs := FocusScope {
+                            enabled: !UiFocusState.overlay-active;
+                            key-pressed(ev) => {
+                                if (ev.text == Key.Return || ev.text == " ") {
+                                    root.show-advanced-torrent = !root.show-advanced-torrent;
+                                    if (!root.show-advanced-torrent) { root.restore-key-focus(); }
+                                    return accept;
+                                }
+                                return reject;
+                            }
                         }
 
                         HorizontalLayout {
@@ -1612,7 +2003,7 @@ component SettingsRightColumn inherits VerticalLayout {
                                 text: Tr.settings-torrent-advanced;
                                 font-size: 12px;
                                 font-weight: 650;
-                                color: Theme.text-secondary;
+                                color: (adv-tor-ta.has-hover || root.show-advanced-torrent) ? Theme.text-primary : Theme.text-secondary;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
                                 min-width: 0px;
@@ -1624,7 +2015,7 @@ component SettingsRightColumn inherits VerticalLayout {
                                 VectorIcon {
                                     width: 14px;
                                     height: 14px;
-                                    icon-color: Theme.text-muted;
+                                    icon-color: (adv-tor-ta.has-hover || root.show-advanced-torrent) ? Theme.accent-cyan : Theme.text-muted;
                                     commands: root.show-advanced-torrent ? "M18 15l-6-6-6 6" : "M6 9l6 6 6-6";
                                 }
                             }
@@ -1746,10 +2137,12 @@ component SettingsRightColumn inherits VerticalLayout {
 
 export component SettingsView inherits VerticalLayout {
     in-out property <SettingsState> settings;
+    in property <image> core-image;
     in-out property <string> active-category: "all"; // all|interface|downloads|network|media|integrations
     in-out property <string> search-query: "";
-    in property <string> app-version: "2.1.1";
+    in property <string> app-version: "3.0.0";
     in property <length> pane-width: 1000px;
+    in property <length> window-height: 0px;
     out property <bool> search-has-focus: set-search-wide.has-focus || set-search-narrow.has-focus;
     out property <bool> any-input-focused:
         self.search-has-focus || left-col.any-input-focused || right-col.any-input-focused;
@@ -1816,6 +2209,8 @@ export component SettingsView inherits VerticalLayout {
     // Appearance
     callback set-language(string);
     callback set-theme(string);
+    callback set-accent-variant(string);
+    callback set-high-contrast(bool);
     callback set-glow-intensity(string);
     callback set-card-density(string);
     callback set-notifications(bool);
@@ -1926,7 +2321,7 @@ export component SettingsView inherits VerticalLayout {
     property <bool> has-right-cards: show-storage || show-passwords || show-browser || show-torrent || show-updater;
     property <bool> any-card-visible: has-left-cards || has-right-cards;
     property <bool> use-two-cols: root.pane-width >= 820px && has-left-cards && has-right-cards;
-    property <bool> narrow-header: root.pane-width < 760px;
+    property <bool> narrow-header: root.pane-width < 920px;
 
     changed narrow-header => {
         if (root.narrow-header && set-search-wide.has-focus) {
@@ -1952,47 +2347,40 @@ export component SettingsView inherits VerticalLayout {
             spacing: root.narrow-header ? 0px : 8px;
             alignment: stretch;
 
-            FlexboxLayout {
+            HorizontalLayout {
                 horizontal-stretch: 1;
-                spacing-horizontal: 6px;
-                spacing-vertical: 6px;
                 alignment: start;
-
-                GlassButton {
-                    text: Tr.settings-cat-all;
-                    compact: true;
-                    active: root.active-category == "all";
-                    clicked => { root.active-category = "all"; root.category-changed("all"); }
-                }
-                GlassButton {
-                    text: Tr.settings-cat-interface;
-                    compact: true;
-                    active: root.active-category == "interface";
-                    clicked => { root.active-category = "interface"; root.category-changed("interface"); }
-                }
-                GlassButton {
-                    text: Tr.settings-cat-downloads;
-                    compact: true;
-                    active: root.active-category == "downloads";
-                    clicked => { root.active-category = "downloads"; root.category-changed("downloads"); }
-                }
-                GlassButton {
-                    text: Tr.settings-cat-network;
-                    compact: true;
-                    active: root.active-category == "network";
-                    clicked => { root.active-category = "network"; root.category-changed("network"); }
-                }
-                GlassButton {
-                    text: Tr.settings-cat-media;
-                    compact: true;
-                    active: root.active-category == "media";
-                    clicked => { root.active-category = "media"; root.category-changed("media"); }
-                }
-                GlassButton {
-                    text: Tr.settings-cat-integrations;
-                    compact: true;
-                    active: root.active-category == "integrations";
-                    clicked => { root.active-category = "integrations"; root.category-changed("integrations"); }
+                SegmentedTrack {
+                    SegmentButton {
+                        text: Tr.settings-cat-all;
+                        active: root.active-category == "all";
+                        clicked => { root.active-category = "all"; root.category-changed("all"); }
+                    }
+                    SegmentButton {
+                        text: Tr.settings-cat-interface;
+                        active: root.active-category == "interface";
+                        clicked => { root.active-category = "interface"; root.category-changed("interface"); }
+                    }
+                    SegmentButton {
+                        text: Tr.settings-cat-downloads;
+                        active: root.active-category == "downloads";
+                        clicked => { root.active-category = "downloads"; root.category-changed("downloads"); }
+                    }
+                    SegmentButton {
+                        text: Tr.settings-cat-network;
+                        active: root.active-category == "network";
+                        clicked => { root.active-category = "network"; root.category-changed("network"); }
+                    }
+                    SegmentButton {
+                        text: Tr.settings-cat-media;
+                        active: root.active-category == "media";
+                        clicked => { root.active-category = "media"; root.category-changed("media"); }
+                    }
+                    SegmentButton {
+                        text: Tr.settings-cat-integrations;
+                        active: root.active-category == "integrations";
+                        clicked => { root.active-category = "integrations"; root.category-changed("integrations"); }
+                    }
                 }
             }
 
@@ -2032,6 +2420,8 @@ export component SettingsView inherits VerticalLayout {
             content-height: cards-stage.height + 16px;
 
             cards-stage := Rectangle {
+            x: 0px;
+            y: 0px;
             width: max(0px, parent.width - 14px);
             height: root.use-two-cols
                 ? max(left-col.preferred-height, right-col.preferred-height)
@@ -2046,6 +2436,8 @@ export component SettingsView inherits VerticalLayout {
                 width: root.use-two-cols ? max(0px, (parent.width - 12px) / 2) : parent.width;
                 height: root.has-left-cards ? self.preferred-height : 0px;
                 settings <=> root.settings;
+                core-image: root.core-image;
+                window-height: root.window-height;
                 show-appearance: root.show-appearance;
                 show-speed: root.show-speed;
                 show-proxies: root.show-proxies;
@@ -2067,6 +2459,8 @@ export component SettingsView inherits VerticalLayout {
 
                 set-language(l)               => { root.set-language(l); }
                 set-theme(t)                  => { root.set-theme(t); }
+                set-accent-variant(a)         => { root.set-accent-variant(a); }
+                set-high-contrast(h)          => { root.set-high-contrast(h); }
                 set-glow-intensity(g)         => { root.set-glow-intensity(g); }
                 set-card-density(d)           => { root.set-card-density(d); }
                 set-notifications(v)          => { root.set-notifications(v); }
@@ -2114,6 +2508,7 @@ export component SettingsView inherits VerticalLayout {
                 width: root.use-two-cols ? max(0px, (parent.width - 12px) / 2) : parent.width;
                 height: root.has-right-cards ? self.preferred-height : 0px;
                 settings <=> root.settings;
+                window-height: root.window-height;
                 show-storage: root.show-storage;
                 show-passwords: root.show-passwords;
                 show-browser: root.show-browser;
@@ -2174,7 +2569,7 @@ export component SettingsView inherits VerticalLayout {
 
             GlassSurface {
                 width: min(440px, parent.width - 24px);
-                height: se-col.preferred-height + 40px;
+                height: se-col.preferred-height + 2px;
                 x: (parent.width - self.width) / 2;
                 y: max(16px, (parent.height - self.height) / 2 - 12px);
                 surface-bg: Theme.card-bg;

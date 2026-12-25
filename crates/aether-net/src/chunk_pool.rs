@@ -169,6 +169,13 @@ impl ChunkPoolCoordinator {
         self.inner.lock().chunks.clone()
     }
 
+    /// Snapshot all chunks and compute total downloaded bytes under a single mutex acquisition.
+    pub fn snapshot_chunks_and_downloaded(&self) -> (Vec<ChunkState>, u64) {
+        let g = self.inner.lock();
+        let done = g.chunks.iter().map(ChunkState::downloaded_bytes).sum();
+        (g.chunks.clone(), done)
+    }
+
     /// Total downloaded bytes across all chunks.
     pub fn total_downloaded(&self) -> u64 {
         self.inner
@@ -414,6 +421,7 @@ impl ChunkPoolCoordinator {
     /// Tokio's blocking pool with zero extra buffer allocation (moving `wbuf` in and returning
     /// its preserved capacity back to the caller), while maintaining `in_flight_end` across
     /// the blocking write so concurrent bisection can never overlap or create a gap.
+    #[optimize(speed)]
     pub async fn flush_coalesced_buffer_async<F>(
         self: &Arc<Self>,
         file: &Arc<File>,
@@ -571,6 +579,7 @@ impl ChunkPoolCoordinator {
         Some(new_id)
     }
 
+    #[optimize(speed)]
     fn bisect_largest_locked(g: &mut PoolInner, now: Instant) -> Option<usize> {
         if g.chunks.len() >= g.max_total_chunks {
             return None;
@@ -582,12 +591,61 @@ impl ChunkPoolCoordinator {
                 .max(g.in_flight_end.get(&idx).copied().unwrap_or(0))
         };
 
-        let mut observed_speeds: Vec<f64> = g
-            .worker_speed
-            .values()
-            .copied()
-            .filter(|&sp| sp > 0.0)
-            .collect();
+        let mut is_pending = [false; MAX_TOTAL_CHUNKS];
+        for &idx in &g.pending_queue {
+            if idx < MAX_TOTAL_CHUNKS {
+                is_pending[idx] = true;
+            }
+        }
+        let mut is_claimed = [false; MAX_TOTAL_CHUNKS];
+        for &idx in g.claimed.values() {
+            if idx < MAX_TOTAL_CHUNKS {
+                is_claimed[idx] = true;
+            }
+        }
+
+        // Compute decayed effective speed per chunk (decaying smoothly once idle > 0.5s) and
+        // build the median reference speed from active or recently active chunks only.
+        let decayed_speed_of = |g: &PoolInner, idx: usize| -> (f64, f64) {
+            let raw_sp = g.worker_speed.get(&idx).copied().unwrap_or(0.0);
+            if raw_sp <= 0.0 {
+                return (0.0, 0.0);
+            }
+            let idle_s = g
+                .last_byte_ts
+                .get(&idx)
+                .map(|lt| now.saturating_duration_since(*lt).as_secs_f64())
+                .unwrap_or(0.0);
+            let eff_sp = if idle_s > 0.5 {
+                raw_sp * (0.5 / idle_s)
+            } else {
+                raw_sp
+            };
+            (raw_sp, eff_sp)
+        };
+
+        let mut observed_speeds: Vec<f64> = Vec::with_capacity(g.worker_speed.len());
+        for (&idx, &raw_sp) in &g.worker_speed {
+            if raw_sp <= 0.0 {
+                continue;
+            }
+            let claimed_active = idx < MAX_TOTAL_CHUNKS && is_claimed[idx];
+            let idle_s = g
+                .last_byte_ts
+                .get(&idx)
+                .map(|lt| now.saturating_duration_since(*lt).as_secs_f64())
+                .unwrap_or(f64::INFINITY);
+            if claimed_active || idle_s <= 5.0 {
+                let eff_sp = if idle_s > 0.5 && idle_s.is_finite() {
+                    raw_sp * (0.5 / idle_s)
+                } else {
+                    raw_sp
+                };
+                if eff_sp > 0.0 {
+                    observed_speeds.push(eff_sp);
+                }
+            }
+        }
         observed_speeds.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let ref_sp = if observed_speeds.is_empty() {
             0.0
@@ -596,18 +654,20 @@ impl ChunkPoolCoordinator {
         };
         let has_speed_telemetry = !observed_speeds.is_empty();
 
-        // Priority 1: Stall rescue (post-first-byte >= min_stall_secs OR pre-first-byte >= 2*min_stall_secs)
+        // Priority 1: Stall rescue (post-first-byte >= min_stall_secs OR pre-first-byte >= 2*min_stall_secs).
+        // After >= 4s of stall (or pre-first-byte stall), lower minimum rescue floor to 16 KiB.
         let eff_stall_s = g.min_stall_secs;
-        let pre_first_stall_s = (eff_stall_s * 2.0).max(if eff_stall_s >= 2.0 { 4.0 } else { eff_stall_s * 2.0 });
-        let pending_set: HashSet<usize> = g.pending_queue.iter().copied().collect();
-        let active_claimed: HashSet<usize> = g.claimed.values().copied().collect();
-        let stalled_min = (64 * 1024u64).min(g.min_split_bytes.max(2));
+        let pre_first_stall_s =
+            (eff_stall_s * 2.0).max(if eff_stall_s >= 2.0 { 4.0 } else { eff_stall_s * 2.0 });
+        let stalled_min_normal = (64 * 1024u64).min(g.min_split_bytes.max(2));
+        let stalled_min_deep = (16 * 1024u64).min(g.min_split_bytes.max(2));
 
         let mut stalled_idx: Option<usize> = None;
         let mut stalled_rem: u64 = 0;
+        let mut stalled_deep = false;
 
         for idx in 0..g.chunks.len() {
-            if pending_set.contains(&idx) || !active_claimed.contains(&idx) {
+            if idx >= MAX_TOTAL_CHUNKS || is_pending[idx] || !is_claimed[idx] {
                 continue;
             }
             let cur = eff_cur_of(g, idx);
@@ -616,21 +676,32 @@ impl ChunkPoolCoordinator {
                 continue;
             }
             let rem = (end - cur).saturating_add(1);
-            if rem < stalled_min {
-                continue;
-            }
             let last_ts = g.last_byte_ts.get(&idx).copied();
             let claimed_ts = g.chunk_claimed_ts.get(&idx).copied();
-            let is_stalled = match (last_ts, claimed_ts) {
-                (Some(lt), _) => now.saturating_duration_since(lt).as_secs_f64() >= eff_stall_s,
-                (None, Some(ct)) => {
-                    now.saturating_duration_since(ct).as_secs_f64() >= pre_first_stall_s
+            let pre_first_byte = cur == g.chunks[idx].start && last_ts.is_none();
+            let (is_stalled, deep_stall) = match (last_ts, claimed_ts) {
+                (Some(lt), _) => {
+                    let idle = now.saturating_duration_since(lt).as_secs_f64();
+                    (idle >= eff_stall_s, idle >= 4.0)
                 }
-                (None, None) => false,
+                (None, Some(ct)) => {
+                    let idle = now.saturating_duration_since(ct).as_secs_f64();
+                    (
+                        idle >= pre_first_stall_s,
+                        pre_first_byte && idle >= pre_first_stall_s,
+                    )
+                }
+                (None, None) => (false, false),
             };
-            if is_stalled && rem > stalled_rem {
+            let min_rem = if deep_stall {
+                stalled_min_deep
+            } else {
+                stalled_min_normal
+            };
+            if is_stalled && rem >= min_rem && rem > stalled_rem {
                 stalled_rem = rem;
                 stalled_idx = Some(idx);
+                stalled_deep = deep_stall;
             }
         }
 
@@ -638,8 +709,9 @@ impl ChunkPoolCoordinator {
             let cur = eff_cur_of(g, v_idx);
             let old_end = g.chunks[v_idx].end;
             let rem = (old_end - cur).saturating_add(1);
-            // Steal 75% in one shot, leaving at least 32 KiB (bounded by rem/2) for the stalled victim.
-            let victim_share = (rem / 4).max(32 * 1024).min(rem / 2).max(1);
+            // Steal 75% in one shot, leaving >= 32 KiB (or >= 8 KiB on deep >=4s / pre-first-byte stalls).
+            let victim_floor = if stalled_deep { 8 * 1024 } else { 32 * 1024 };
+            let victim_share = (rem / 4).max(victim_floor).min(rem / 2).max(1);
             let mid = cur.saturating_add(victim_share);
             if mid > cur && mid <= old_end {
                 g.chunks[v_idx].end = mid - 1;
@@ -662,7 +734,7 @@ impl ChunkPoolCoordinator {
             let mut best_sp = 0.0f64;
 
             for idx in 0..g.chunks.len() {
-                if pending_set.contains(&idx) || !active_claimed.contains(&idx) {
+                if idx >= MAX_TOTAL_CHUNKS || is_pending[idx] || !is_claimed[idx] {
                     continue;
                 }
                 let cur = eff_cur_of(g, idx);
@@ -674,22 +746,23 @@ impl ChunkPoolCoordinator {
                 if rem < drip_min {
                     continue;
                 }
-                let sp = g.worker_speed.get(&idx).copied().unwrap_or(0.0);
+                let (raw_sp, decayed_sp) = decayed_speed_of(g, idx);
+                let eff_sp = if decayed_sp > 0.0 { decayed_sp } else { ref_sp };
+                let eta = rem as f64 / eff_sp.max(1.0);
                 let is_dripping =
-                    ref_sp > 0.0 && sp > 0.0 && sp < (0.25 * ref_sp) && (rem as f64 / sp) > 1.5;
-                if rem < g.min_split_bytes && !is_dripping {
+                    ref_sp > 0.0 && decayed_sp > 0.0 && decayed_sp < (0.25 * ref_sp) && eta > 1.0;
+                // Allow Priority 2 splits down to 256 KiB whenever ETA > 1.0s
+                if rem < g.min_split_bytes && eta <= 1.0 && !is_dripping {
                     continue;
                 }
-                let eff_sp = if sp > 0.0 { sp } else { ref_sp };
-                let eta = rem as f64 / eff_sp.max(1.0);
                 // Do not split a hot socket finishing in < 0.5s
-                if sp > 0.0 && observed_speeds.len() >= 2 && eta < 0.5 && !is_dripping {
+                if raw_sp > 0.0 && observed_speeds.len() >= 2 && eta < 0.5 && !is_dripping {
                     continue;
                 }
                 if eta > best_eta {
                     best_eta = eta;
                     best_idx = Some(idx);
-                    best_sp = sp;
+                    best_sp = decayed_sp;
                 }
             }
 
@@ -724,7 +797,7 @@ impl ChunkPoolCoordinator {
         let mut best_idx: Option<usize> = None;
         let mut best_rem: u64 = 0;
         for idx in 0..g.chunks.len() {
-            if pending_set.contains(&idx) || !active_claimed.contains(&idx) {
+            if idx >= MAX_TOTAL_CHUNKS || is_pending[idx] || !is_claimed[idx] {
                 continue;
             }
             let cur = eff_cur_of(g, idx);
@@ -894,6 +967,277 @@ impl ChunkPoolCoordinator {
         g.alive_workers.remove(&worker_id);
         drop(g);
         self.notify_all();
+    }
+}
+
+type InFlightWriteResult =
+    Result<(Vec<u8>, u64, u64, Instant, usize), (Vec<u8>, std::io::Error)>;
+
+struct InFlightChunkWrite {
+    handle: tokio::task::JoinHandle<InFlightWriteResult>,
+    write_start_pos: u64,
+}
+
+/// Double-buffered async `pwrite_all` pipeline for a single chunk worker.
+///
+/// Keeps up to one `spawn_blocking` `pwrite_all` executing concurrently while the caller keeps
+/// draining TCP bytes into its active `wbuf`, rotating a reusable `spare_buf` with zero per-flush
+/// allocations while maintaining `in_flight_end` invariants across concurrent straggler bisection.
+pub struct ChunkWritePipeline {
+    coord: Arc<ChunkPoolCoordinator>,
+    file: Arc<File>,
+    chunk_idx: usize,
+    logical_pos: u64,
+    committed_pos: u64,
+    cur_end: u64,
+    spare_buf: Vec<u8>,
+    in_flight: Option<InFlightChunkWrite>,
+    failed: bool,
+}
+
+impl ChunkWritePipeline {
+    pub fn new(
+        coord: Arc<ChunkPoolCoordinator>,
+        file: Arc<File>,
+        chunk_idx: usize,
+        start_pos: u64,
+        end: u64,
+        mut spare_buf: Vec<u8>,
+    ) -> Self {
+        spare_buf.clear();
+        Self {
+            coord,
+            file,
+            chunk_idx,
+            logical_pos: start_pos,
+            committed_pos: start_pos,
+            cur_end: end,
+            spare_buf,
+            in_flight: None,
+            failed: false,
+        }
+    }
+
+    #[inline]
+    pub fn logical_pos(&self) -> u64 {
+        self.logical_pos
+    }
+
+    #[inline]
+    pub fn committed_pos(&self) -> u64 {
+        self.committed_pos
+    }
+
+    #[inline]
+    pub fn cur_end(&self) -> u64 {
+        self.cur_end
+    }
+
+    #[inline]
+    pub fn set_cur_end(&mut self, end: u64) {
+        self.cur_end = end;
+    }
+
+    pub fn into_spare_buf(mut self) -> Vec<u8> {
+        self.spare_buf.clear();
+        self.spare_buf
+    }
+
+    async fn drain_in_flight<F>(
+        &mut self,
+        meter: Option<&Mutex<SpeedMeter>>,
+        on_written: &mut Option<F>,
+    ) -> NetResult<()>
+    where
+        F: FnMut(u64, &[u8]),
+    {
+        let Some(inf) = self.in_flight.take() else {
+            return Ok(());
+        };
+        match inf.handle.await {
+            Ok(Ok((mut returned_buf, new_pos, new_end, now, n_write))) => {
+                if let Some(cb) = on_written.as_mut() {
+                    let head_len = n_write.min(8192);
+                    cb(inf.write_start_pos, &returned_buf[..head_len]);
+                }
+                returned_buf.clear();
+                self.spare_buf = returned_buf;
+                self.committed_pos = new_pos;
+                self.cur_end = new_end;
+                if let Some(m) = meter {
+                    m.lock().record_at(n_write as u64, now);
+                }
+                Ok(())
+            }
+            Ok(Err((mut returned_buf, io_err))) => {
+                returned_buf.clear();
+                self.spare_buf = returned_buf;
+                self.logical_pos = self.committed_pos;
+                self.failed = true;
+                if is_enospc(&io_err) {
+                    return Err(NetError::InsufficientDiskSpace(
+                        "Disk became full while writing download — free up space and retry.".into(),
+                    ));
+                }
+                Err(NetError::Other(format!("Disk write error: {io_err}")))
+            }
+            Err(je) => {
+                self.coord.inner.lock().in_flight_end.remove(&self.chunk_idx);
+                self.logical_pos = self.committed_pos;
+                self.failed = true;
+                Err(NetError::Other(format!(
+                    "Disk write worker join error: {je}"
+                )))
+            }
+        }
+    }
+
+    /// Await any prior in-flight `pwrite_all`, then dispatch `wbuf` onto `spawn_blocking` and
+    /// immediately return an empty reusable buffer in `wbuf` so TCP reads overlap with disk I/O.
+    #[optimize(speed)]
+    pub async fn submit_and_drain<F>(
+        &mut self,
+        wbuf: &mut Vec<u8>,
+        meter: Option<&Mutex<SpeedMeter>>,
+        mut on_written: Option<F>,
+    ) -> NetResult<(u64, u64, bool)>
+    where
+        F: FnMut(u64, &[u8]),
+    {
+        if self.failed {
+            wbuf.clear();
+            return Err(NetError::Other(
+                "Chunk write pipeline aborted after prior disk write error".into(),
+            ));
+        }
+        if let Err(e) = self.drain_in_flight(meter, &mut on_written).await {
+            wbuf.clear();
+            return Err(e);
+        }
+        if wbuf.is_empty() {
+            let cur_end = self.coord.chunk_end(self.chunk_idx);
+            self.cur_end = cur_end;
+            return Ok((self.logical_pos, cur_end, self.logical_pos > cur_end));
+        }
+
+        let write_pos = self.logical_pos;
+        let (n_write, cur_end) = {
+            let mut g = self.coord.inner.lock();
+            let cur_end = g.chunks[self.chunk_idx].end;
+            self.cur_end = cur_end;
+            if write_pos > cur_end {
+                wbuf.clear();
+                return Ok((write_pos, cur_end, true));
+            }
+            let rem_now = (cur_end - write_pos).saturating_add(1);
+            let n = (wbuf.len() as u64).min(rem_now) as usize;
+            if n == 0 {
+                wbuf.clear();
+                return Ok((write_pos, cur_end, true));
+            }
+            g.in_flight_end.insert(self.chunk_idx, write_pos + n as u64);
+            (n, cur_end)
+        };
+
+        self.spare_buf.clear();
+        let owned_buf = std::mem::replace(wbuf, std::mem::take(&mut self.spare_buf));
+        let file_clone = Arc::clone(&self.file);
+        let coord_clone = Arc::clone(&self.coord);
+        let chunk_idx = self.chunk_idx;
+
+        let handle = tokio::task::spawn_blocking(move || {
+            let write_res = pwrite_all(&file_clone, write_pos, &owned_buf[..n_write]);
+            match write_res {
+                Ok(()) => {
+                    let new_pos = write_pos + n_write as u64;
+                    let now = Instant::now();
+                    let cur_end = {
+                        let mut g = coord_clone.inner.lock();
+                        g.chunks[chunk_idx].current = new_pos;
+                        g.in_flight_end.remove(&chunk_idx);
+                        if let Some(prev_ts) = g.last_byte_ts.insert(chunk_idx, now) {
+                            let dt = now.saturating_duration_since(prev_ts).as_secs_f64();
+                            if dt >= 0.005 {
+                                let inst = n_write as f64 / dt;
+                                let entry = g.worker_speed.entry(chunk_idx).or_insert(0.0);
+                                *entry = if *entry <= 0.0 {
+                                    inst
+                                } else {
+                                    0.35 * inst + 0.65 * (*entry)
+                                };
+                            }
+                        }
+                        g.chunks[chunk_idx].end
+                    };
+                    Ok((owned_buf, new_pos, cur_end, now, n_write))
+                }
+                Err(io_err) => {
+                    {
+                        let mut g = coord_clone.inner.lock();
+                        g.in_flight_end.remove(&chunk_idx);
+                    }
+                    Err((owned_buf, io_err))
+                }
+            }
+        });
+
+        let next_pos = write_pos + n_write as u64;
+        self.logical_pos = next_pos;
+        self.in_flight = Some(InFlightChunkWrite {
+            handle,
+            write_start_pos: write_pos,
+        });
+        Ok((next_pos, cur_end, next_pos > cur_end))
+    }
+
+    /// Await any in-flight `pwrite_all` AND synchronously flush any residual bytes in `wbuf`,
+    /// guaranteeing every byte is committed to disk before returning.
+    pub async fn flush_all<F>(
+        &mut self,
+        wbuf: &mut Vec<u8>,
+        meter: Option<&Mutex<SpeedMeter>>,
+        mut on_written: Option<F>,
+    ) -> NetResult<(u64, u64, bool)>
+    where
+        F: FnMut(u64, &[u8]),
+    {
+        if self.failed {
+            wbuf.clear();
+            return Ok((self.committed_pos, self.cur_end, false));
+        }
+        if let Err(e) = self.drain_in_flight(meter, &mut on_written).await {
+            wbuf.clear();
+            return Err(e);
+        }
+        if !wbuf.is_empty() {
+            match self
+                .coord
+                .flush_coalesced_buffer_async(
+                    &self.file,
+                    self.chunk_idx,
+                    self.logical_pos,
+                    wbuf,
+                    meter,
+                    on_written,
+                )
+                .await
+            {
+                Ok((new_pos, cur_end, fin)) => {
+                    self.logical_pos = new_pos;
+                    self.committed_pos = new_pos;
+                    self.cur_end = cur_end;
+                    return Ok((new_pos, cur_end, fin));
+                }
+                Err(e) => {
+                    self.failed = true;
+                    wbuf.clear();
+                    return Err(e);
+                }
+            }
+        }
+        let cur_end = self.coord.chunk_end(self.chunk_idx);
+        self.cur_end = cur_end;
+        Ok((self.committed_pos, cur_end, self.committed_pos > cur_end))
     }
 }
 
@@ -1169,5 +1513,252 @@ mod tests {
         );
         assert_eq!(observed, b"0123456789");
         assert_eq!(std::fs::read(&p).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn deep_stall_rescues_down_to_16kib_and_stale_speed_decays() {
+        // 1. Deep >= 4s stall rescues chunks down to 16 KiB (previously stuck below 64 KiB!)
+        let chunks = vec![ChunkState {
+            id: 0,
+            start: 0,
+            end: 24 * 1024 - 1, // 24 KiB (< 64 KiB old floor, >= 16 KiB new floor)
+            current: 0,
+        }];
+        let coord = ChunkPoolCoordinator::new(chunks, [0], []);
+        coord.set_claimed_ts_for_test(0, Instant::now() - Duration::from_secs(5));
+        let new_id = coord
+            .try_bisect()
+            .expect("deep >=4s pre-first-byte stall on 24 KiB chunk MUST be rescued");
+        assert_eq!(new_id, 1);
+        let (snap, done) = coord.snapshot_chunks_and_downloaded();
+        assert_eq!(done, 0);
+        assert_eq!(snap[0].end + 1, snap[1].start);
+        assert_eq!(snap[1].end, 24 * 1024 - 1);
+
+        // 2. Stale speed decays smoothly once idle > 0.5s so a previously fast worker that stalls
+        //    has its ETA rise and gets bisected cleanly even below 1 MiB (>= 256 KiB, ETA > 1.0s)!
+        let chunks2 = vec![
+            ChunkState {
+                id: 0,
+                start: 0,
+                end: 512 * 1024 - 1, // 512 KiB (< 1 MiB cold-start floor, >= 256 KiB P2 floor)
+                current: 0,
+            },
+            ChunkState {
+                id: 1,
+                start: 512 * 1024,
+                end: 1024 * 1024 - 1,
+                current: 1024 * 1024,
+            },
+        ];
+        let coord2 = ChunkPoolCoordinator::new(chunks2, [0], []);
+        let now = Instant::now();
+        // Chunk 0 was 1 MiB/s 1.5s ago -> decayed eff_sp = 1 MiB/s * (0.5 / 1.5) = 341 KiB/s -> ETA = 1.5s > 1.0s!
+        coord2.record_telemetry(0, 1024.0 * 1024.0, now - Duration::from_millis(1500));
+        coord2.record_telemetry(1, 5.0 * 1024.0 * 1024.0, now);
+        let split_id = coord2
+            .try_bisect()
+            .expect("stale speed decay must trigger Priority 2 split on 512 KiB chunk with ETA > 1s");
+        assert_eq!(split_id, 2);
+    }
+
+    #[tokio::test]
+    async fn chunk_write_pipeline_double_buffers_byte_exact_and_invokes_head_cb() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("double_buf.bin");
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+        let file = Arc::new(
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&p)
+                .unwrap(),
+        );
+        let chunks = vec![ChunkState {
+            id: 0,
+            start: 0,
+            end: payload.len() as u64 - 1,
+            current: 0,
+        }];
+        let coord = Arc::new(ChunkPoolCoordinator::new(chunks, [0], []));
+        let mut pipe = ChunkWritePipeline::new(
+            Arc::clone(&coord),
+            Arc::clone(&file),
+            0,
+            0,
+            payload.len() as u64 - 1,
+            Vec::with_capacity(64 * 1024),
+        );
+        let mut wbuf = Vec::with_capacity(64 * 1024);
+        let mut head_seen = Vec::new();
+        let mut cb = |pos: u64, data: &[u8]| {
+            if pos == 0 {
+                head_seen.extend_from_slice(data);
+            }
+        };
+        for part in payload.chunks(32 * 1024) {
+            wbuf.extend_from_slice(part);
+            pipe.submit_and_drain(&mut wbuf, None, Some(&mut cb))
+                .await
+                .unwrap();
+        }
+        let (final_pos, _, finished) = pipe.flush_all(&mut wbuf, None, Some(&mut cb)).await.unwrap();
+        assert!(finished);
+        assert_eq!(final_pos, payload.len() as u64);
+        assert_eq!(head_seen, &payload[..8192]);
+        assert_eq!(std::fs::read(&p).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn chunk_write_pipeline_after_in_flight_error_clears_wbuf_and_never_writes_batch2_at_zero() {
+        let dir = tempdir().unwrap();
+
+        // 1. Transient in-flight write failure on a WRITABLE file (e.g. ENOSPC on Batch 1 then
+        //    space freed before flush_all): Batch 2 MUST be discarded and NEVER written at offset 0!
+        let p_writable = dir.path().join("writable_after_err.bin");
+        let file_rw = Arc::new(
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&p_writable)
+                .unwrap(),
+        );
+        let coord = Arc::new(ChunkPoolCoordinator::new(
+            vec![ChunkState {
+                id: 0,
+                start: 0,
+                end: 16 * 1024 - 1,
+                current: 0,
+            }],
+            [0],
+            [],
+        ));
+        let mut pipe = ChunkWritePipeline::new(
+            Arc::clone(&coord),
+            Arc::clone(&file_rw),
+            0,
+            0,
+            16 * 1024 - 1,
+            Vec::with_capacity(4096),
+        );
+        // Simulate Batch 1 (4096 bytes at offset 0) failing in-flight on the blocking worker
+        pipe.logical_pos = 4096;
+        pipe.in_flight = Some(InFlightChunkWrite {
+            handle: tokio::task::spawn_blocking(|| {
+                Err((
+                    Vec::with_capacity(4096),
+                    std::io::Error::other("simulated transient disk write failure"),
+                ))
+            }),
+            write_start_pos: 0,
+        });
+
+        let mut wbuf = b"BATCH2_MUST_NEVER_LAND_AT_OFFSET_0".to_vec();
+        let mut cb_called = false;
+        let err = pipe
+            .submit_and_drain(
+                &mut wbuf,
+                None,
+                Some(|_: u64, _: &[u8]| {
+                    cb_called = true;
+                }),
+            )
+            .await
+            .expect_err("failed in-flight Batch 1 must return Err");
+        assert!(
+            err.to_string().contains("Disk write error"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            wbuf.is_empty(),
+            "submit_and_drain must clear Batch 2 from wbuf when drain_in_flight fails"
+        );
+        assert!(pipe.failed);
+        assert_eq!(pipe.committed_pos(), 0);
+        assert_eq!(pipe.logical_pos(), 0);
+        assert!(!cb_called);
+
+        // Even if caller passes non-empty residual wbuf into flush_all on the writable file,
+        // flush_all must clear wbuf and return Ok((0, end, false)) WITHOUT writing to offset 0!
+        wbuf.extend_from_slice(b"RESIDUAL_BATCH2_MUST_NOT_WRITE");
+        let (flush_pos, flush_end, flush_done) = pipe
+            .flush_all(
+                &mut wbuf,
+                None,
+                Some(|_: u64, _: &[u8]| {
+                    cb_called = true;
+                }),
+            )
+            .await
+            .expect("flush_all after failed pipeline must return Ok((committed_pos, cur_end, false))");
+        assert_eq!(flush_pos, 0);
+        assert_eq!(flush_end, 16 * 1024 - 1);
+        assert!(!flush_done);
+        assert!(wbuf.is_empty(), "flush_all must clear wbuf when failed");
+        assert!(!cb_called, "flush_all must not invoke on_written when failed");
+        assert_eq!(coord.total_downloaded(), 0);
+        assert!(
+            std::fs::read(&p_writable).unwrap().is_empty(),
+            "Batch 2 must NEVER be written at offset 0 after Batch 1 failed!"
+        );
+
+        // Subsequent submit_and_drain on a failed pipeline must also clear wbuf and error out.
+        wbuf.extend_from_slice(b"BATCH3_MUST_NOT_WRITE");
+        assert!(pipe
+            .submit_and_drain::<fn(u64, &[u8])>(&mut wbuf, None, None)
+            .await
+            .is_err());
+        assert!(wbuf.is_empty());
+        assert!(std::fs::read(&p_writable).unwrap().is_empty());
+
+        // 2. Real spawn_blocking pwrite_all failure via read-only file descriptor
+        let p_ro = dir.path().join("readonly_err.bin");
+        std::fs::write(&p_ro, b"").unwrap();
+        let file_ro = Arc::new(OpenOptions::new().read(true).open(&p_ro).unwrap());
+        let coord_ro = Arc::new(ChunkPoolCoordinator::new(
+            vec![ChunkState {
+                id: 0,
+                start: 0,
+                end: 16 * 1024 - 1,
+                current: 0,
+            }],
+            [0],
+            [],
+        ));
+        let mut pipe_ro = ChunkWritePipeline::new(
+            Arc::clone(&coord_ro),
+            Arc::clone(&file_ro),
+            0,
+            0,
+            16 * 1024 - 1,
+            Vec::with_capacity(4096),
+        );
+        let mut wbuf_ro = b"BATCH1_FAILS_ON_RO_FD".to_vec();
+        pipe_ro
+            .submit_and_drain::<fn(u64, &[u8])>(&mut wbuf_ro, None, None)
+            .await
+            .expect("first submit dispatches async pwrite_all");
+        wbuf_ro.extend_from_slice(b"BATCH2_QUEUED_WHILE_BATCH1_IN_FLIGHT");
+        assert!(
+            pipe_ro
+                .submit_and_drain::<fn(u64, &[u8])>(&mut wbuf_ro, None, None)
+                .await
+                .is_err(),
+            "second submit must surface read-only pwrite_all failure"
+        );
+        assert!(wbuf_ro.is_empty());
+        wbuf_ro.extend_from_slice(b"STALE_BATCH2");
+        let (ro_pos, _, ro_done) = pipe_ro
+            .flush_all::<fn(u64, &[u8])>(&mut wbuf_ro, None, None)
+            .await
+            .expect("flush_all after failed pwrite_all must short-circuit without attempting disk I/O");
+        assert_eq!(ro_pos, 0);
+        assert!(!ro_done);
+        assert!(wbuf_ro.is_empty());
+        assert!(std::fs::read(&p_ro).unwrap().is_empty());
     }
 }

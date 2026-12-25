@@ -794,6 +794,16 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Return true when the HTTP `Content-Disposition` disposition-type token (before `;`) is `attachment`.
+pub fn is_attachment_content_disposition(content_disposition: &str) -> bool {
+    content_disposition
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("attachment")
+}
+
 /// Classify whether an HTTP response represents a binary/attachment file download.
 /// Excludes HTML, JS, CSS, `*+json`, `*+xml`, protobuf, OCSP responses, fonts, and inline PDFs.
 pub fn is_binary_download_response(url: &str, mime: &str, content_disposition: &str) -> bool {
@@ -818,7 +828,6 @@ pub fn is_binary_download_response(url: &str, mime: &str, content_disposition: &
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let cdisp_low = content_disposition.trim().to_ascii_lowercase();
     let cd_name = parse_content_disposition(content_disposition);
 
     let is_non_dl_mime = NON_DOWNLOAD_MIMES.contains(&ctype.as_str())
@@ -827,7 +836,7 @@ pub fn is_binary_download_response(url: &str, mime: &str, content_disposition: &
         || ctype.starts_with("application/font-")
         || ctype.starts_with("application/x-font-")
         || ctype.starts_with("font/");
-    let is_attachment = cdisp_low.contains("attachment");
+    let is_attachment = is_attachment_content_disposition(content_disposition);
     let is_html = matches!(ctype.as_str(), "text/html" | "application/xhtml+xml");
     let is_inline_pdf = ctype == "application/pdf" && !is_attachment;
 
@@ -911,7 +920,7 @@ pub fn classify_cdp_response_download(
         .unwrap_or(false)
         || status_code == 206;
 
-    let is_attachment = raw_cdisp.to_ascii_lowercase().contains("attachment");
+    let is_attachment = is_attachment_content_disposition(raw_cdisp);
     let is_html = matches!(ctype.as_str(), "text/html" | "application/xhtml+xml");
     let binary_ok = is_binary_download_response(url, raw_ctype, raw_cdisp);
 
@@ -2293,16 +2302,90 @@ pub fn pick_capture_browser(preferred: &str) -> Option<CaptureBrowserSpec> {
 // CDP Launch Args, Fetch Params, UA Override & Header Builders
 // ---------------------------------------------------------------------------
 
-/// Build hardened Chromium/Edge CLI launch flags matching v1.8.14.
+/// Validate that no Chromium launch argument contains disallowed NUL/CR/LF control bytes.
+pub fn validate_chromium_launch_args(args: &[String]) -> Result<(), CaptureError> {
+    for arg in args {
+        if arg.contains(['\0', '\r', '\n']) {
+            return Err(CaptureError::Launch(
+                "Chromium launch argument contains disallowed NUL/CR/LF character".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn socks_host_resolver_rule(proxy_server_arg: &str, target_is_loopback: bool) -> Option<String> {
+    let trimmed = proxy_server_arg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(
+        scheme.as_str(),
+        "socks5" | "socks5h" | "socks4" | "socks4a" | "socks"
+    ) {
+        return None;
+    }
+    let raw_host = parsed.host_str()?;
+    let clean_host = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if clean_host.is_empty()
+        || clean_host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ',' | ';'))
+    {
+        return None;
+    }
+    let mut excludes = vec![clean_host.to_string()];
+    if target_is_loopback {
+        for lb in ["localhost", "127.0.0.1", "::1"] {
+            if !excludes.iter().any(|e| e.eq_ignore_ascii_case(lb)) {
+                excludes.push(lb.to_string());
+            }
+        }
+    }
+    let mut rule = String::from("MAP * ~NOTFOUND");
+    for ex in excludes {
+        rule.push_str(" , EXCLUDE ");
+        rule.push_str(&ex);
+    }
+    Some(rule)
+}
+
+fn normalize_chromium_proxy_arg(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("socks5h://")
+        .or_else(|| trimmed.strip_prefix("SOCKS5H://"))
+    {
+        return format!("socks5://{rest}");
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("socks4a://")
+        .or_else(|| trimmed.strip_prefix("SOCKS4A://"))
+    {
+        return format!("socks4://{rest}");
+    }
+    trimmed.to_string()
+}
+
+/// Build hardened Chromium/Edge CLI launch flags matching v1.8.14, gating loopback proxy bypass
+/// strictly on `target_is_loopback`, preventing SOCKS5/SOCKS4 real-IP DNS leaks via
+/// `--host-resolver-rules`, and rejecting NUL/CR/LF bytes in launch arguments.
+#[allow(clippy::too_many_arguments)]
 pub fn build_chromium_launch_args(
     launch_profile: &Path,
     cdp_port: u16,
     proxy_server_arg: &str,
+    target_is_loopback: bool,
     hidden: bool,
     headless: bool,
     offscreen_xy: Option<(i32, i32)>,
     extra_args: &[String],
-) -> Vec<String> {
+) -> Result<Vec<String>, CaptureError> {
     let mut args = vec![
         format!("--user-data-dir={}", launch_profile.to_string_lossy()),
         format!("--remote-debugging-port={cdp_port}"),
@@ -2319,9 +2402,16 @@ pub fn build_chromium_launch_args(
         "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,Translate,msEdgeSidebarV2,msEdgeWelcomePage,msImplicitSignin".into(),
         "--window-size=1040,760".into(),
     ];
-    if !proxy_server_arg.trim().is_empty() {
-        args.push(format!("--proxy-server={}", proxy_server_arg.trim()));
-        args.push("--proxy-bypass-list=localhost;127.0.0.1;[::1]".into());
+    let trimmed_proxy = proxy_server_arg.trim();
+    if !trimmed_proxy.is_empty() {
+        let norm_proxy = normalize_chromium_proxy_arg(trimmed_proxy);
+        args.push(format!("--proxy-server={norm_proxy}"));
+        if target_is_loopback {
+            args.push("--proxy-bypass-list=localhost;127.0.0.1;[::1]".into());
+        }
+        if let Some(resolver_rule) = socks_host_resolver_rule(trimmed_proxy, target_is_loopback) {
+            args.push(format!("--host-resolver-rules={resolver_rule}"));
+        }
     }
     args.extend(extra_args.iter().cloned());
     if headless {
@@ -2334,10 +2424,12 @@ pub fn build_chromium_launch_args(
         }
         args.push("--app=about:blank".into());
     }
-    args
+    validate_chromium_launch_args(&args)?;
+    Ok(args)
 }
 
-/// Build CDP `Fetch.enable` parameters for Document + Other Request/Response and Ping Request interception.
+/// Build CDP `Fetch.enable` parameters for Document + Other Request/Response, Ping Request,
+/// and resource-type-agnostic internal/metadata/non-HTTP subresource SSRF interception.
 pub fn build_cdp_fetch_enable_params(handle_auth: bool) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     map.insert(
@@ -2348,6 +2440,20 @@ pub fn build_cdp_fetch_enable_params(handle_auth: bool) -> serde_json::Value {
             {"urlPattern": "*", "resourceType": "Other", "requestStage": "Request"},
             {"urlPattern": "*", "resourceType": "Other", "requestStage": "Response"},
             {"urlPattern": "*", "resourceType": "Ping", "requestStage": "Request"},
+            {"urlPattern": "*://127.*/*", "requestStage": "Request"},
+            {"urlPattern": "*://localhost/*", "requestStage": "Request"},
+            {"urlPattern": "*://localhost:*/*", "requestStage": "Request"},
+            {"urlPattern": "*://*.localhost/*", "requestStage": "Request"},
+            {"urlPattern": "*://*.localhost:*/*", "requestStage": "Request"},
+            {"urlPattern": "*://[::1]/*", "requestStage": "Request"},
+            {"urlPattern": "*://[::1]:*/*", "requestStage": "Request"},
+            {"urlPattern": "*://169.254.*/*", "requestStage": "Request"},
+            {"urlPattern": "*://10.*/*", "requestStage": "Request"},
+            {"urlPattern": "*://192.168.*/*", "requestStage": "Request"},
+            {"urlPattern": "*://172.*/*", "requestStage": "Request"},
+            {"urlPattern": "*://0.*/*", "requestStage": "Request"},
+            {"urlPattern": "*://metadata.google.internal/*", "requestStage": "Request"},
+            {"urlPattern": "file://*", "requestStage": "Request"},
         ]),
     );
     if handle_auth {
@@ -3188,7 +3294,7 @@ mod tests {
             .get("patterns")
             .and_then(|v| v.as_array())
             .expect("patterns array");
-        assert_eq!(patterns.len(), 5);
+        assert_eq!(patterns.len(), 19);
         assert!(
             patterns.contains(&json!({
                 "urlPattern": "*",
@@ -3207,6 +3313,27 @@ mod tests {
             "resourceType": "Other",
             "requestStage": "Request"
         })));
+        for ssrf_pat in [
+            "*://127.*/*",
+            "*://localhost/*",
+            "*://localhost:*/*",
+            "*://[::1]/*",
+            "*://[::1]:*/*",
+            "*://169.254.*/*",
+            "*://10.*/*",
+            "*://192.168.*/*",
+            "*://172.*/*",
+            "*://0.*/*",
+            "file://*",
+        ] {
+            assert!(
+                patterns.contains(&json!({
+                    "urlPattern": ssrf_pat,
+                    "requestStage": "Request"
+                })),
+                "Fetch.enable patterns must include resource-type-agnostic SSRF pattern {ssrf_pat}"
+            );
+        }
 
         let with_auth = build_cdp_fetch_enable_params(true);
         assert_eq!(
@@ -3218,7 +3345,173 @@ mod tests {
                 .get("patterns")
                 .and_then(|v| v.as_array())
                 .map(Vec::len),
-            Some(5)
+            Some(19)
         );
+    }
+
+    #[test]
+    fn content_disposition_parses_disposition_type_token_not_filename_substring() {
+        assert!(is_attachment_content_disposition(
+            "attachment; filename=\"manual.pdf\""
+        ));
+        assert!(is_attachment_content_disposition("ATTACHMENT"));
+        assert!(is_attachment_content_disposition(
+            "  Attachment ; filename*=UTF-8''a.bin"
+        ));
+        assert!(!is_attachment_content_disposition(
+            "inline; filename=\"attachment.pdf\""
+        ));
+        assert!(!is_attachment_content_disposition(
+            "inline; filename=\"my_attachment_preview.html\""
+        ));
+        assert!(!is_attachment_content_disposition(""));
+
+        let u = "https://cdn.example.org/view/123";
+        assert!(!is_binary_download_response(
+            u,
+            "application/pdf",
+            "inline; filename=\"attachment.pdf\""
+        ));
+        assert!(!is_binary_download_response(
+            u,
+            "text/html; charset=utf-8",
+            "inline; filename=\"attachment.html\""
+        ));
+        assert!(is_binary_download_response(
+            u,
+            "application/pdf",
+            "attachment; filename=\"manual.pdf\""
+        ));
+    }
+
+    #[test]
+    fn chromium_launch_args_gate_loopback_bypass_add_socks_resolver_rules_and_reject_control_chars() {
+        let prof = Path::new("/tmp/aether-prof");
+
+        // Remote target + HTTP proxy: MUST NOT emit --proxy-bypass-list
+        let remote_http = build_chromium_launch_args(
+            prof,
+            9222,
+            "http://127.0.0.1:8888",
+            false,
+            true,
+            true,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(remote_http.contains(&"--proxy-server=http://127.0.0.1:8888".to_string()));
+        assert!(
+            !remote_http
+                .iter()
+                .any(|a| a.starts_with("--proxy-bypass-list=")),
+            "remote target must NOT bypass proxy for localhost/loopback: {remote_http:?}"
+        );
+        assert!(
+            !remote_http
+                .iter()
+                .any(|a| a.starts_with("--host-resolver-rules=")),
+            "HTTP proxy should not add SOCKS host-resolver-rules: {remote_http:?}"
+        );
+
+        // Loopback target + HTTP proxy: explicitly allows --proxy-bypass-list
+        let local_http = build_chromium_launch_args(
+            prof,
+            9222,
+            "http://127.0.0.1:8888",
+            true,
+            true,
+            true,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(local_http.contains(&"--proxy-bypass-list=localhost;127.0.0.1;[::1]".to_string()));
+
+        // Remote target + SOCKS5h proxy: normalizes scheme and adds --host-resolver-rules excluding proxy host
+        let socks5_remote = build_chromium_launch_args(
+            prof,
+            9222,
+            "socks5h://proxy.example.net:1080",
+            false,
+            true,
+            true,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(socks5_remote.contains(&"--proxy-server=socks5://proxy.example.net:1080".to_string()));
+        assert!(socks5_remote.contains(
+            &"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE proxy.example.net".to_string()
+        ));
+        assert!(
+            !socks5_remote
+                .iter()
+                .any(|a| a.starts_with("--proxy-bypass-list="))
+        );
+
+        // IPv6 bracketed SOCKS5 proxy host strips brackets in EXCLUDE rule
+        let socks5_v6 = build_chromium_launch_args(
+            prof,
+            9222,
+            "socks5://[2001:db8::1]:1080",
+            false,
+            true,
+            true,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(socks5_v6.contains(
+            &"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 2001:db8::1".to_string()
+        ));
+
+        // SOCKS4a proxy also adds --host-resolver-rules
+        let socks4_remote = build_chromium_launch_args(
+            prof,
+            9222,
+            "socks4a://10.0.0.5:1080",
+            false,
+            true,
+            true,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(socks4_remote.contains(&"--proxy-server=socks4://10.0.0.5:1080".to_string()));
+        assert!(socks4_remote.contains(
+            &"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 10.0.0.5".to_string()
+        ));
+
+        // NUL, CR, LF in extra args or proxy arg MUST fail with CaptureError::Launch
+        for bad_extra in ["--flag=bad\0arg", "--flag=bad\rarg", "--flag=bad\narg"] {
+            let err = build_chromium_launch_args(
+                prof,
+                9222,
+                "",
+                false,
+                true,
+                true,
+                None,
+                &[bad_extra.to_string()],
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, CaptureError::Launch(_)),
+                "expected CaptureError::Launch for {bad_extra:?}, got {err:?}"
+            );
+        }
+        let bad_proxy_err = build_chromium_launch_args(
+            prof,
+            9222,
+            "http://127.0.0.1:8080\r\n--disable-web-security",
+            false,
+            true,
+            true,
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(bad_proxy_err, CaptureError::Launch(_)));
     }
 }

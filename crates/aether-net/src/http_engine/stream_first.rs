@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
-    ensure_disk_space, fast_preallocate_async, is_enospc, unique_target_filename, win_long_fs_path,
+    ensure_disk_space, fast_preallocate_async, is_enospc, safe_unlink_async,
+    unique_target_filename, win_long_fs_path,
 };
 use aether_core::models::ChunkState;
 use aether_core::quotas::parse_retry_after_header;
@@ -27,10 +28,10 @@ use http::Method;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use crate::chunk_pool::{ChunkPoolCoordinator, DynamicSplitPlan};
+use crate::chunk_pool::{ChunkPoolCoordinator, ChunkWritePipeline, DynamicSplitPlan};
 use crate::client::{
-    is_chrome_tls_host, map_wreq_error, parse_content_disposition, parse_content_range,
-    parse_strong_etag, send_with_redirects_guarded, StreamDecompressor,
+    is_chrome_tls_host, map_wreq_error, parse_content_disposition, parse_content_encoding_chain,
+    parse_content_range, parse_strong_etag, send_with_redirects_guarded, StreamDecompressor,
 };
 use crate::limiter::SpeedMeter;
 use crate::{
@@ -40,11 +41,12 @@ use crate::{
 
 use super::{
     build_post_redirect_headers, build_request_headers, check_archive_encryption_and_notify,
-    collect_stream_first_errors, dynamic_stall_timeout, extract_user_agent, fire_verdict,
-    is_strict_single_conn_host, make_worker_http1_client, merge_stream_flush_error,
-    read_html_snippet, resolve_stream_first_fatal_or_stop, sleep_interruptible_notify, url_host,
-    validate_refreshed_http_url, wait_or_cancel, HttpDownloadOptions, ProgressUpdate,
-    RuntimeHostCapTable, SharedTransferState, StopOrTimeout,
+    check_file_tail_encryption_async, collect_stream_first_errors, dynamic_stall_timeout,
+    extract_user_agent, fire_verdict, is_strict_single_conn_host, make_worker_http1_client,
+    merge_stream_flush_error, read_html_snippet, resolve_stream_first_fatal_or_stop,
+    sleep_interruptible_notify, url_host, validate_refreshed_http_url, wait_for_stop_signal,
+    wait_or_cancel, HttpDownloadOptions, ProgressUpdate, RuntimeHostCapTable, SharedTransferState,
+    StopOrTimeout,
 };
 
 pub(super) enum StreamFirstHandoff {
@@ -259,6 +261,12 @@ pub(super) async fn run_stream_first_http(
                 guard(&nu).map_err(NetError::ProxyRequired)?;
             }
             let prev_url = std::mem::replace(&mut url, nu);
+            if prev_url != url {
+                let mut st = state.lock();
+                st.etag.clear();
+                st.last_modified.clear();
+                st.final_url = url.clone();
+            }
             if is_loopback_url(&prev_url) != is_loopback_url(&url) {
                 let use_chrome_next = opts.prefer_chrome_tls
                     || is_chrome_tls_host(&url)
@@ -450,6 +458,9 @@ pub(super) async fn run_stream_first_http(
         let probe_settled = Arc::new(Notify::new());
         let probe_settled_flag = Arc::new(AtomicBool::new(false));
         let abort_ev = Arc::new(AtomicBool::new(false));
+        let etag_mismatch_ev = Arc::new(AtomicBool::new(false));
+        let compressed_206_ev = Arc::new(AtomicBool::new(false));
+        let file_size_lock = Arc::new(tokio::sync::Mutex::new(()));
         let meter = Arc::new(Mutex::new(SpeedMeter::new()));
         let head_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let head_done = Arc::new(AtomicBool::new(false));
@@ -458,30 +469,45 @@ pub(super) async fn run_stream_first_http(
         let spawned_workers = Arc::new(Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
         let stream_dom = url_host(&stream_url);
 
+        // Preserve exact ManagedCookieJar (never widening host-only cookies!) for probe & dynamic workers,
+        // while keeping `stream_hdrs` (with resolved Cookie string) for Mode A/C handoff.
+        let stream_cookie_jar = rr.resolved_cookie_jar.clone();
+        let worker_hdrs = build_post_redirect_headers(&url, &stream_url, &extra_headers, "");
         let stream_hdrs = build_post_redirect_headers(
             &url,
             &stream_url,
             &extra_headers,
             &rr.resolved_cookie_header,
         );
-        let stream_ua = extract_user_agent(&stream_hdrs);
+        let stream_ua = extract_user_agent(&worker_hdrs);
         let stream_use_chrome = opts.prefer_chrome_tls
             || is_chrome_tls_host(&stream_url)
             || is_chrome_tls_host(&opts.orig_url);
 
-        // Spawn helper closure giving EVERY dynamic worker its own independent HTTP/1.1 `wreq::Client`
+        // Shared pooled HTTP/1.1 client for tail probe & dynamic range workers (PERF-1)
+        let shared_range_client = make_worker_http1_client(
+            &stream_url,
+            &opts.route,
+            Duration::from_secs(10),
+            stream_use_chrome,
+            stream_ua.clone(),
+        )?;
+
+        // Spawn helper closure sharing the pooled HTTP/1.1 client (independent TCP socket per request)
         let spawn_range_worker = {
             let file = file.clone();
             let coord = coord.clone();
             let state = state.clone();
             let meter = meter.clone();
             let abort_ev = abort_ev.clone();
+            let etag_mismatch_ev = etag_mismatch_ev.clone();
+            let compressed_206_ev = compressed_206_ev.clone();
             let probe_rejected = probe_rejected.clone();
             let worker_errors = worker_errors.clone();
             let stream_url = stream_url.clone();
-            let stream_hdrs = stream_hdrs.clone();
-            let stream_ua = stream_ua.clone();
-            let route = opts.route.clone();
+            let worker_hdrs = worker_hdrs.clone();
+            let stream_cookie_jar = stream_cookie_jar.clone();
+            let shared_range_client = shared_range_client.clone();
             let proxy_url = if is_loopback_url(&stream_url) {
                 None
             } else {
@@ -504,12 +530,14 @@ pub(super) async fn run_stream_first_http(
                 let state = state.clone();
                 let meter = meter.clone();
                 let abort_ev = abort_ev.clone();
+                let etag_mismatch_ev = etag_mismatch_ev.clone();
+                let compressed_206_ev = compressed_206_ev.clone();
                 let probe_rejected = probe_rejected.clone();
                 let worker_errors = worker_errors.clone();
                 let stream_url = stream_url.clone();
-                let stream_hdrs = stream_hdrs.clone();
-                let stream_ua = stream_ua.clone();
-                let route = route.clone();
+                let worker_hdrs = worker_hdrs.clone();
+                let stream_cookie_jar = stream_cookie_jar.clone();
+                let worker_client = shared_range_client.clone();
                 let proxy_url = proxy_url.clone();
                 let limiter = limiter.clone();
                 let pause_tok = pause_tok.clone();
@@ -525,22 +553,6 @@ pub(super) async fn run_stream_first_http(
                         pause_tok.load(Ordering::Relaxed)
                             || cancel_tok.load(Ordering::Relaxed)
                             || abort_ev.load(Ordering::Relaxed)
-                    };
-                    let worker_client = match make_worker_http1_client(
-                        &stream_url,
-                        &route,
-                        Duration::from_secs(10),
-                        stream_use_chrome,
-                        stream_ua,
-                    ) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            worker_errors.lock().push(e);
-                            abort_ev.store(true, Ordering::Release);
-                            coord.notify_all();
-                            coord.release_worker(wid);
-                            return;
-                        }
                     };
 
                     let mut c_idx = match initial_cid {
@@ -583,6 +595,7 @@ pub(super) async fn run_stream_first_http(
                     };
 
                     let mut wbuf = Vec::with_capacity(HTTP_SLICE_MAX);
+                    let mut spare_buf = Vec::with_capacity(HTTP_SLICE_MAX);
 
                     while let Some(chunk_idx) = c_idx {
                         if w_stop() {
@@ -596,8 +609,21 @@ pub(super) async fn run_stream_first_http(
                                 break;
                             }
                             let req_end = end;
-                            let mut hdrs_w = stream_hdrs.clone();
+                            let mut hdrs_w = worker_hdrs.clone();
                             hdrs_w.insert("Range".into(), format!("bytes={pos}-{req_end}"));
+                            let sent_if_range_val = {
+                                let st = state.lock();
+                                if !st.etag.is_empty() {
+                                    st.etag.clone()
+                                } else {
+                                    st.last_modified.clone()
+                                }
+                            };
+                            if !sent_if_range_val.is_empty() {
+                                hdrs_w.insert("If-Range".into(), sent_if_range_val.clone());
+                            }
+                            let hdr_timeout =
+                                dynamic_stall_timeout(coord.alive_worker_count().max(2));
                             let send_w = match wait_or_cancel(
                                 send_with_redirects_guarded(
                                     &worker_client,
@@ -606,10 +632,10 @@ pub(super) async fn run_stream_first_http(
                                     &hdrs_w,
                                     true,
                                     proxy_url.as_deref(),
-                                    None,
+                                    Some(stream_cookie_jar.clone()),
                                     redirect_hop_guard.as_deref(),
                                 ),
-                                None,
+                                Some(hdr_timeout),
                                 &pause_tok,
                                 &cancel_tok,
                                 pause_notify.as_ref(),
@@ -619,7 +645,11 @@ pub(super) async fn run_stream_first_http(
                             .await
                             {
                                 StopOrTimeout::Ready(r) => r,
-                                StopOrTimeout::Stopped | StopOrTimeout::TimedOut => break,
+                                StopOrTimeout::Stopped => break,
+                                StopOrTimeout::TimedOut => Err(NetError::Stalled(format!(
+                                    "Dynamic chunk {chunk_idx} header wait stalled ({}s timeout)",
+                                    hdr_timeout.as_secs()
+                                ))),
                             };
 
                             let rr_w = match send_w {
@@ -767,10 +797,66 @@ pub(super) async fn run_stream_first_http(
                                 break;
                             }
 
+                            if st_w == 200 && !sent_if_range_val.is_empty() {
+                                etag_mismatch_ev.store(true, Ordering::Release);
+                                abort_ev.store(true, Ordering::Release);
+                                coord.notify_all();
+                                break;
+                            }
                             if st_w != 206 {
                                 worker_errors.lock().push(NetError::Other(format!(
                                     "HTTP {st_w} on dynamic chunk {chunk_idx}"
                                 )));
+                                abort_ev.store(true, Ordering::Release);
+                                coord.notify_all();
+                                break;
+                            }
+                            // Reject force-compressed 206 responses (compressed wire offsets != file offsets!)
+                            match parse_content_encoding_chain(hdrs_w) {
+                                Ok(chain) if chain.is_empty() => {}
+                                Ok(_) => {
+                                    compressed_206_ev.store(true, Ordering::Release);
+                                    abort_ev.store(true, Ordering::Release);
+                                    coord.notify_all();
+                                    break;
+                                }
+                                Err(enc_err) => {
+                                    worker_errors.lock().push(enc_err);
+                                    abort_ev.store(true, Ordering::Release);
+                                    coord.notify_all();
+                                    break;
+                                }
+                            }
+                            // Validate strong ETag consistency on 206
+                            let resp_etag_w = hdrs_w
+                                .get(http::header::ETAG)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(parse_strong_etag)
+                                .unwrap_or_default();
+                            let resp_lm_w = hdrs_w
+                                .get(http::header::LAST_MODIFIED)
+                                .and_then(|v| v.to_str().ok())
+                                .map(|s| s.trim().to_string())
+                                .unwrap_or_default();
+                            let mismatch_w = {
+                                let mut st = state.lock();
+                                if !st.etag.is_empty()
+                                    && !resp_etag_w.is_empty()
+                                    && st.etag != resp_etag_w
+                                {
+                                    true
+                                } else {
+                                    if st.etag.is_empty() && !resp_etag_w.is_empty() {
+                                        st.etag = resp_etag_w;
+                                    }
+                                    if st.last_modified.is_empty() && !resp_lm_w.is_empty() {
+                                        st.last_modified = resp_lm_w;
+                                    }
+                                    false
+                                }
+                            };
+                            if mismatch_w {
+                                etag_mismatch_ev.store(true, Ordering::Release);
                                 abort_ev.store(true, Ordering::Release);
                                 coord.notify_all();
                                 break;
@@ -796,36 +882,76 @@ pub(super) async fn run_stream_first_http(
                             }
 
                             wbuf.clear();
+                            let mut pipe_w = ChunkWritePipeline::new(
+                                Arc::clone(&coord),
+                                Arc::clone(&file),
+                                chunk_idx,
+                                pos,
+                                end,
+                                std::mem::take(&mut spare_buf),
+                            );
                             let mut last_f = Instant::now();
                             let mut cached_bv = coord.bisect_version();
                             let mut stream_w = rr_w.response.bytes_stream();
                             let mut s_err: Option<NetError> = None;
 
+                            // Hoist stop_fut & reusable stall timer outside per-packet loop!
+                            let stop_fut_w = wait_for_stop_signal(
+                                &pause_tok,
+                                &cancel_tok,
+                                pause_notify.as_ref(),
+                                cancel_notify.as_ref(),
+                                Some(&abort_ev),
+                            );
+                            tokio::pin!(stop_fut_w);
+                            let mut last_data_w = tokio::time::Instant::now();
+                            let init_t_w = dynamic_stall_timeout(coord.alive_worker_count());
+                            let mut armed_dl_w = last_data_w + init_t_w;
+                            let stall_sleep_w = tokio::time::sleep_until(armed_dl_w);
+                            tokio::pin!(stall_sleep_w);
+
                             while !w_stop() {
-                                let stall_timeout =
-                                    dynamic_stall_timeout(coord.alive_worker_count());
-                                let next_item = match wait_or_cancel(
-                                    stream_w.next(),
-                                    Some(stall_timeout),
-                                    &pause_tok,
-                                    &cancel_tok,
-                                    pause_notify.as_ref(),
-                                    cancel_notify.as_ref(),
-                                    Some(&abort_ev),
-                                )
-                                .await
-                                {
-                                    StopOrTimeout::Ready(it) => it,
-                                    StopOrTimeout::Stopped => break,
-                                    StopOrTimeout::TimedOut => {
-                                        s_err = Some(NetError::Other(format!(
-                                            "Dynamic chunk {chunk_idx} stalled ({}s timeout)",
-                                            stall_timeout.as_secs()
-                                        )));
-                                        break;
+                                let next_item = loop {
+                                    let cur_t_w =
+                                        dynamic_stall_timeout(coord.alive_worker_count());
+                                    let desired_dl = last_data_w + cur_t_w;
+                                    if desired_dl < armed_dl_w {
+                                        armed_dl_w = desired_dl;
+                                        stall_sleep_w.as_mut().reset(armed_dl_w);
+                                    }
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut stop_fut_w => break None,
+                                        item = stream_w.next() => {
+                                            let now_t = tokio::time::Instant::now();
+                                            last_data_w = now_t;
+                                            let next_dl = now_t + cur_t_w;
+                                            if next_dl.saturating_duration_since(armed_dl_w)
+                                                >= Duration::from_millis(250)
+                                            {
+                                                armed_dl_w = next_dl;
+                                                stall_sleep_w.as_mut().reset(armed_dl_w);
+                                            }
+                                            break Some(item);
+                                        }
+                                        _ = &mut stall_sleep_w => {
+                                            let now_t = tokio::time::Instant::now();
+                                            let eff_t =
+                                                dynamic_stall_timeout(coord.alive_worker_count());
+                                            let actual_dl = last_data_w + eff_t;
+                                            if now_t >= actual_dl {
+                                                s_err = Some(NetError::Stalled(format!(
+                                                    "Dynamic chunk {chunk_idx} stalled ({}s timeout)",
+                                                    eff_t.as_secs()
+                                                )));
+                                                break None;
+                                            }
+                                            armed_dl_w = actual_dl;
+                                            stall_sleep_w.as_mut().reset(armed_dl_w);
+                                        }
                                     }
                                 };
-                                let Some(item) = next_item else {
+                                let Some(Some(item)) = next_item else {
                                     break;
                                 };
                                 if w_stop() {
@@ -844,9 +970,10 @@ pub(super) async fn run_stream_first_http(
                                 let bv = coord.bisect_version();
                                 if bv != cached_bv {
                                     end = coord.chunk_end(chunk_idx);
+                                    pipe_w.set_cur_end(end);
                                     cached_bv = bv;
                                 }
-                                let bpos = pos + wbuf.len() as u64;
+                                let bpos = pipe_w.logical_pos() + wbuf.len() as u64;
                                 if bpos > end {
                                     break;
                                 }
@@ -861,17 +988,20 @@ pub(super) async fn run_stream_first_http(
                                 }
                                 wbuf.extend_from_slice(&chunk[..take]);
                                 let thresh = limiter.effective_flush_bytes(
-                                    pos.saturating_sub(c_start) + wbuf.len() as u64,
+                                    pipe_w.logical_pos().saturating_sub(c_start)
+                                        + wbuf.len() as u64,
                                 );
+                                let flush_iv = if limiter.is_throttled() {
+                                    Duration::from_millis(100)
+                                } else {
+                                    Duration::from_millis(250)
+                                };
                                 if wbuf.len() >= thresh
-                                    || last_f.elapsed() >= Duration::from_millis(100)
-                                    || pos + wbuf.len() as u64 > end
+                                    || last_f.elapsed() >= flush_iv
+                                    || pipe_w.logical_pos() + wbuf.len() as u64 > end
                                 {
-                                    match coord
-                                        .flush_coalesced_buffer_async::<fn(u64, &[u8])>(
-                                            &file,
-                                            chunk_idx,
-                                            pos,
+                                    match pipe_w
+                                        .submit_and_drain::<fn(u64, &[u8])>(
                                             &mut wbuf,
                                             Some(&meter),
                                             None,
@@ -887,7 +1017,8 @@ pub(super) async fn run_stream_first_http(
                                                 *lr = Instant::now();
                                                 drop(lr);
                                                 if let Some(ref cb) = on_progress {
-                                                    let done = coord.total_downloaded();
+                                                    let (snap, done) =
+                                                        coord.snapshot_chunks_and_downloaded();
                                                     let bps = meter.lock().sample();
                                                     let eta = if total_bytes > done && bps > 1.0 {
                                                         ((total_bytes - done) as f64 / bps) as u64
@@ -899,7 +1030,7 @@ pub(super) async fn run_stream_first_http(
                                                         total_bytes,
                                                         speed_bps: bps,
                                                         eta_seconds: eta,
-                                                        chunks: coord.snapshot_chunks(),
+                                                        chunks: snap,
                                                     });
                                                 }
                                             }
@@ -914,26 +1045,18 @@ pub(super) async fn run_stream_first_http(
                                     }
                                 }
                             }
-                            if !wbuf.is_empty() {
-                                match coord
-                                    .flush_coalesced_buffer_async::<fn(u64, &[u8])>(
-                                        &file,
-                                        chunk_idx,
-                                        pos,
-                                        &mut wbuf,
-                                        Some(&meter),
-                                        None,
-                                    )
-                                    .await
-                                {
-                                    Ok((np, _, _)) => pos = np,
-                                    Err(e) => {
-                                        merge_stream_flush_error(&mut s_err, e);
-                                    }
+                            match pipe_w
+                                .flush_all::<fn(u64, &[u8])>(&mut wbuf, Some(&meter), None)
+                                .await
+                            {
+                                Ok((np, _, _)) => pos = np,
+                                Err(e) => {
+                                    merge_stream_flush_error(&mut s_err, e);
                                 }
                             }
+                            spare_buf = pipe_w.into_spare_buf();
                             if let Some(e) = s_err {
-                                if e.to_string().contains("stalled")
+                                if e.is_stalled()
                                     && coord.yield_chunk_to_peer(wid, chunk_idx, true)
                                 {
                                     yielded = true;
@@ -1000,7 +1123,7 @@ pub(super) async fn run_stream_first_http(
             }
         };
 
-        // Background tail Range probe (Connection 1) on its own independent HTTP/1.1 client
+        // Background tail Range probe (Connection 1) sharing the pooled HTTP/1.1 client
         let probe_handle = if can_probe {
             let file = file.clone();
             let coord = coord.clone();
@@ -1013,14 +1136,15 @@ pub(super) async fn run_stream_first_http(
             let probe_settled = probe_settled.clone();
             let probe_settled_flag = probe_settled_flag.clone();
             let abort_ev = abort_ev.clone();
+            let file_size_lock = file_size_lock.clone();
             let meter = meter.clone();
             let worker_errors = worker_errors.clone();
             let spawned_workers = spawned_workers.clone();
             let spawn_range_worker = spawn_range_worker.clone();
             let stream_url = stream_url.clone();
-            let stream_hdrs = stream_hdrs.clone();
-            let stream_ua = stream_ua.clone();
-            let route = opts.route.clone();
+            let worker_hdrs = worker_hdrs.clone();
+            let stream_cookie_jar = stream_cookie_jar.clone();
+            let probe_client = shared_range_client.clone();
             let proxy_url = if is_loopback_url(&stream_url) {
                 None
             } else {
@@ -1074,23 +1198,23 @@ pub(super) async fn run_stream_first_http(
                     return;
                 }
 
-                let Ok(probe_client) = make_worker_http1_client(
-                    &stream_url,
-                    &route,
-                    conn_timeout,
-                    stream_use_chrome,
-                    stream_ua,
-                ) else {
-                    probe_rejected.store(true, Ordering::Release);
-                    settled_guard.signal();
-                    return;
-                };
-
-                let mut hdrs_p = stream_hdrs.clone();
+                let mut hdrs_p = worker_hdrs.clone();
                 hdrs_p.insert(
                     "Range".into(),
                     format!("bytes={last_start}-{}", total_bytes - 1),
                 );
+                let sent_if_range_p = {
+                    let st = state.lock();
+                    if !st.etag.is_empty() {
+                        st.etag.clone()
+                    } else {
+                        st.last_modified.clone()
+                    }
+                };
+                if !sent_if_range_p.is_empty() {
+                    hdrs_p.insert("If-Range".into(), sent_if_range_p);
+                }
+                let probe_hdr_timeout = dynamic_stall_timeout(2);
                 let send_p = match wait_or_cancel(
                     send_with_redirects_guarded(
                         &probe_client,
@@ -1099,10 +1223,10 @@ pub(super) async fn run_stream_first_http(
                         &hdrs_p,
                         true,
                         proxy_url.as_deref(),
-                        None,
+                        Some(stream_cookie_jar.clone()),
                         redirect_hop_guard.as_deref(),
                     ),
-                    None,
+                    Some(probe_hdr_timeout),
                     &pause_tok,
                     &cancel_tok,
                     pause_notify.as_ref(),
@@ -1113,6 +1237,7 @@ pub(super) async fn run_stream_first_http(
                 {
                     StopOrTimeout::Ready(r) => r,
                     StopOrTimeout::Stopped | StopOrTimeout::TimedOut => {
+                        probe_rejected.store(true, Ordering::Release);
                         settled_guard.signal();
                         return;
                     }
@@ -1140,42 +1265,81 @@ pub(super) async fn run_stream_first_http(
                 };
 
                 let st_p = rr_p.response.status().as_u16();
+                let mut probe_compressed = false;
+                let mut probe_etag_mismatch = false;
                 let valid_206 = if st_p == 206 {
-                    let cr_p = rr_p
-                        .response
-                        .headers()
-                        .get(http::header::CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("");
-                    let ct_p = rr_p
-                        .response
-                        .headers()
-                        .get(http::header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let cd_p = rr_p
-                        .response
-                        .headers()
-                        .get(http::header::CONTENT_DISPOSITION)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let is_html_p =
-                        expect_file && ct_p.contains("text/html") && !cd_p.contains("attachment");
-                    !is_html_p
-                        && matches!(
-                            parse_content_range(cr_p),
-                            Some((s, _, tot))
-                                if s == last_start && tot.map(|t| t == total_bytes).unwrap_or(true)
-                        )
+                    let hdrs_resp_p = rr_p.response.headers();
+                    // Reject force-compressed 206 probe responses (BUG-4)
+                    let enc_ok = matches!(
+                        parse_content_encoding_chain(hdrs_resp_p),
+                        Ok(ref chain) if chain.is_empty()
+                    );
+                    if !enc_ok {
+                        probe_compressed = true;
+                        false
+                    } else {
+                        let cr_p = hdrs_resp_p
+                            .get(http::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let ct_p = hdrs_resp_p
+                            .get(http::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let cd_p = hdrs_resp_p
+                            .get(http::header::CONTENT_DISPOSITION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let is_html_p =
+                            expect_file && ct_p.contains("text/html") && !cd_p.contains("attachment");
+                        let resp_etag_p = hdrs_resp_p
+                            .get(http::header::ETAG)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_strong_etag)
+                            .unwrap_or_default();
+                        let resp_lm_p = hdrs_resp_p
+                            .get(http::header::LAST_MODIFIED)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default();
+                        let etag_ok = {
+                            let mut st = state.lock();
+                            if !st.etag.is_empty()
+                                && !resp_etag_p.is_empty()
+                                && st.etag != resp_etag_p
+                            {
+                                probe_etag_mismatch = true;
+                                false
+                            } else {
+                                if st.etag.is_empty() && !resp_etag_p.is_empty() {
+                                    st.etag = resp_etag_p;
+                                }
+                                if st.last_modified.is_empty() && !resp_lm_p.is_empty() {
+                                    st.last_modified = resp_lm_p;
+                                }
+                                true
+                            }
+                        };
+                        !is_html_p
+                            && etag_ok
+                            && matches!(
+                                parse_content_range(cr_p),
+                                Some((s, _, tot))
+                                    if s == last_start
+                                        && tot.map(|t| t == total_bytes).unwrap_or(true)
+                            )
+                    }
                 } else {
                     false
                 };
 
                 if !valid_206 {
                     probe_rejected.store(true, Ordering::Release);
-                    if matches!(st_p, 429 | 503 | 403 | 502 | 200)
+                    if !probe_compressed
+                        && !probe_etag_mismatch
+                        && matches!(st_p, 429 | 503 | 403 | 502 | 200)
                         && !p_stop()
                         && !conn0_done.load(Ordering::Acquire)
                     {
@@ -1186,39 +1350,53 @@ pub(super) async fn run_stream_first_http(
                     return;
                 }
 
-                // Preallocate asynchronously before atomically registering dynamic split!
-                let pos0_now = coord.effective_cursor(0);
-                if conn0_done.load(Ordering::Acquire)
-                    || p_stop()
-                    || pos0_now >= last_start.saturating_sub(65536)
-                {
+                // Quick pre-lock check before acquiring `file_size_lock`
+                if conn0_done.load(Ordering::Acquire) || p_stop() {
                     settled_guard.signal();
                     return;
                 }
-                if let Err(e) = fast_preallocate_async(&file, total_bytes, false).await {
-                    if is_enospc(&e) {
-                        worker_errors.lock().push(NetError::InsufficientDiskSpace(
-                            "Insufficient disk space preallocating dynamic split".into(),
-                        ));
-                        abort_ev.store(true, Ordering::Release);
+                // Serialize fast_preallocate_async + dynamic split registration against Conn 0's
+                // final `file.set_len(final_done)` behind `file_size_lock` (BUG-2)!
+                let split_plan = {
+                    let _fguard = file_size_lock.lock().await;
+                    let pos0_now = coord.effective_cursor(0);
+                    if conn0_done.load(Ordering::Acquire)
+                        || p_stop()
+                        || pos0_now >= last_start.saturating_sub(65536)
+                    {
+                        settled_guard.signal();
+                        return;
                     }
-                    settled_guard.signal();
-                    return;
-                }
-
-                if p_stop() {
-                    settled_guard.signal();
-                    return;
-                }
-                let Some(DynamicSplitPlan {
+                    if let Err(e) = fast_preallocate_async(&file, total_bytes, false).await {
+                        if is_enospc(&e) {
+                            worker_errors.lock().push(NetError::InsufficientDiskSpace(
+                                "Insufficient disk space preallocating dynamic split".into(),
+                            ));
+                            abort_ev.store(true, Ordering::Release);
+                        }
+                        settled_guard.signal();
+                        return;
+                    }
+                    if p_stop() || conn0_done.load(Ordering::Acquire) {
+                        settled_guard.signal();
+                        return;
+                    }
+                    let Some(plan) = coord.try_register_dynamic_split(
+                        last_start,
+                        total_bytes,
+                        max_chunks,
+                        65536,
+                    ) else {
+                        settled_guard.signal();
+                        return;
+                    };
+                    plan
+                };
+                let DynamicSplitPlan {
                     snapshot: snap,
                     middle_ids,
                     tail_id,
-                }) = coord.try_register_dynamic_split(last_start, total_bytes, max_chunks, 65536)
-                else {
-                    settled_guard.signal();
-                    return;
-                };
+                } = split_plan;
                 multi_active.store(true, Ordering::Release);
                 {
                     let mut st = state.lock();
@@ -1240,27 +1418,68 @@ pub(super) async fn run_stream_first_http(
                 let mut end_p = total_bytes - 1;
                 let req_end_p = total_bytes - 1;
                 let mut wbuf_p = Vec::with_capacity(HTTP_SLICE_MAX);
+                let mut pipe_p = ChunkWritePipeline::new(
+                    Arc::clone(&coord),
+                    Arc::clone(&file),
+                    tail_id,
+                    pos_p,
+                    end_p,
+                    Vec::with_capacity(HTTP_SLICE_MAX),
+                );
                 let mut last_fp = Instant::now();
                 let mut cached_bvp = coord.bisect_version();
                 let mut stream_p = rr_p.response.bytes_stream();
 
+                let stop_fut_p = wait_for_stop_signal(
+                    &pause_tok,
+                    &cancel_tok,
+                    pause_notify.as_ref(),
+                    cancel_notify.as_ref(),
+                    Some(&abort_ev),
+                );
+                tokio::pin!(stop_fut_p);
+                let mut last_data_p = tokio::time::Instant::now();
+                let init_t_p = dynamic_stall_timeout(coord.alive_worker_count());
+                let mut armed_dl_p = last_data_p + init_t_p;
+                let stall_sleep_p = tokio::time::sleep_until(armed_dl_p);
+                tokio::pin!(stall_sleep_p);
+
                 while !p_stop() {
-                    let stall_timeout = dynamic_stall_timeout(coord.alive_worker_count());
-                    let next_item = match wait_or_cancel(
-                        stream_p.next(),
-                        Some(stall_timeout),
-                        &pause_tok,
-                        &cancel_tok,
-                        pause_notify.as_ref(),
-                        cancel_notify.as_ref(),
-                        Some(&abort_ev),
-                    )
-                    .await
-                    {
-                        StopOrTimeout::Ready(it) => it,
-                        StopOrTimeout::Stopped | StopOrTimeout::TimedOut => break,
+                    let next_item = loop {
+                        let cur_t_p = dynamic_stall_timeout(coord.alive_worker_count());
+                        let desired_dl = last_data_p + cur_t_p;
+                        if desired_dl < armed_dl_p {
+                            armed_dl_p = desired_dl;
+                            stall_sleep_p.as_mut().reset(armed_dl_p);
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = &mut stop_fut_p => break None,
+                            item = stream_p.next() => {
+                                let now_t = tokio::time::Instant::now();
+                                last_data_p = now_t;
+                                let next_dl = now_t + cur_t_p;
+                                if next_dl.saturating_duration_since(armed_dl_p)
+                                    >= Duration::from_millis(250)
+                                {
+                                    armed_dl_p = next_dl;
+                                    stall_sleep_p.as_mut().reset(armed_dl_p);
+                                }
+                                break Some(item);
+                            }
+                            _ = &mut stall_sleep_p => {
+                                let now_t = tokio::time::Instant::now();
+                                let eff_t = dynamic_stall_timeout(coord.alive_worker_count());
+                                let actual_dl = last_data_p + eff_t;
+                                if now_t >= actual_dl {
+                                    break None;
+                                }
+                                armed_dl_p = actual_dl;
+                                stall_sleep_p.as_mut().reset(armed_dl_p);
+                            }
+                        }
                     };
-                    let Some(item) = next_item else {
+                    let Some(Some(item)) = next_item else {
                         break;
                     };
                     if p_stop() {
@@ -1276,9 +1495,10 @@ pub(super) async fn run_stream_first_http(
                     let bv = coord.bisect_version();
                     if bv != cached_bvp {
                         end_p = coord.chunk_end(tail_id);
+                        pipe_p.set_cur_end(end_p);
                         cached_bvp = bv;
                     }
-                    let bpos = pos_p + wbuf_p.len() as u64;
+                    let bpos = pipe_p.logical_pos() + wbuf_p.len() as u64;
                     if bpos > end_p {
                         break;
                     }
@@ -1293,17 +1513,19 @@ pub(super) async fn run_stream_first_http(
                     }
                     wbuf_p.extend_from_slice(&chunk[..take]);
                     let thresh = limiter.effective_flush_bytes(
-                        pos_p.saturating_sub(last_start) + wbuf_p.len() as u64,
+                        pipe_p.logical_pos().saturating_sub(last_start) + wbuf_p.len() as u64,
                     );
+                    let flush_iv_p = if limiter.is_throttled() {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_millis(250)
+                    };
                     if wbuf_p.len() >= thresh
-                        || last_fp.elapsed() >= Duration::from_millis(100)
-                        || pos_p + wbuf_p.len() as u64 > end_p
+                        || last_fp.elapsed() >= flush_iv_p
+                        || pipe_p.logical_pos() + wbuf_p.len() as u64 > end_p
                     {
-                        match coord
-                            .flush_coalesced_buffer_async::<fn(u64, &[u8])>(
-                                &file,
-                                tail_id,
-                                pos_p,
+                        match pipe_p
+                            .submit_and_drain::<fn(u64, &[u8])>(
                                 &mut wbuf_p,
                                 Some(&meter),
                                 None,
@@ -1326,27 +1548,18 @@ pub(super) async fn run_stream_first_http(
                         }
                     }
                 }
-                if !wbuf_p.is_empty() {
-                    match coord
-                        .flush_coalesced_buffer_async::<fn(u64, &[u8])>(
-                            &file,
-                            tail_id,
-                            pos_p,
-                            &mut wbuf_p,
-                            Some(&meter),
-                            None,
-                        )
-                        .await
-                    {
-                        Ok((np, ne, _)) => {
-                            pos_p = np;
-                            end_p = ne;
-                        }
-                        Err(e) => {
-                            worker_errors.lock().push(e);
-                            abort_ev.store(true, Ordering::Release);
-                            coord.notify_all();
-                        }
+                match pipe_p
+                    .flush_all::<fn(u64, &[u8])>(&mut wbuf_p, Some(&meter), None)
+                    .await
+                {
+                    Ok((np, ne, _)) => {
+                        pos_p = np;
+                        end_p = ne;
+                    }
+                    Err(e) => {
+                        worker_errors.lock().push(e);
+                        abort_ev.store(true, Ordering::Release);
+                        coord.notify_all();
                     }
                 }
 
@@ -1367,7 +1580,7 @@ pub(super) async fn run_stream_first_http(
             None
         };
 
-        // Connection 0 streaming loop
+        // Connection 0 streaming loop (double-buffered + hoisted stop/stall timers!)
         let worker_stop = || should_stop() || abort_ev.load(Ordering::Relaxed);
         let mut pos0 = 0u64;
         let mut next_encoded_disk_check: u64 = 8 * 1024 * 1024;
@@ -1377,38 +1590,98 @@ pub(super) async fn run_stream_first_http(
         let mut last_flush0 = Instant::now();
         let mut cached_bv0 = coord.bisect_version();
         let mut end0 = coord.chunk_end(0);
+        let mut pipe0 = ChunkWritePipeline::new(
+            Arc::clone(&coord),
+            Arc::clone(&file),
+            0,
+            pos0,
+            end0,
+            Vec::with_capacity(HTTP_SLICE_MAX),
+        );
         let mut stream0 = rr.response.bytes_stream();
         let mut conn0_err: Option<NetError> = None;
         let mut conn0_flush_err: Option<NetError> = None;
+
+        let stop_fut0 = wait_for_stop_signal(
+            &opts.pause_token,
+            &opts.cancel_token,
+            opts.pause_notify.as_ref(),
+            opts.cancel_notify.as_ref(),
+            Some(&abort_ev),
+        );
+        tokio::pin!(stop_fut0);
+        let mut last_data0 = tokio::time::Instant::now();
+        let init_t0 = dynamic_stall_timeout(coord.alive_worker_count());
+        let mut armed_dl0 = last_data0 + init_t0;
+        let stall_sleep0 = tokio::time::sleep_until(armed_dl0);
+        tokio::pin!(stall_sleep0);
+
+        let mut head0_cb = |prev_pos0: u64, written0: &[u8]| {
+            if !head_done.load(Ordering::Relaxed) && prev_pos0 < 8192 {
+                let mut hb = head_buf.lock();
+                let need = 8192usize.saturating_sub(hb.len());
+                hb.extend_from_slice(&written0[..written0.len().min(need)]);
+                if hb.len() >= 64 {
+                    let det = check_archive_encryption_and_notify(
+                        state,
+                        &opts.on_encryption_detected,
+                        &hb,
+                        &[],
+                        total_bytes,
+                    );
+                    if det.is_some() || hb.len() >= 8192 {
+                        head_done.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        };
 
         while !opts.cancel_token.load(Ordering::Relaxed)
             && !opts.pause_token.load(Ordering::Relaxed)
             && !worker_stop()
         {
-            let stall_timeout = dynamic_stall_timeout(coord.alive_worker_count());
-            let next_item = match wait_or_cancel(
-                stream0.next(),
-                Some(stall_timeout),
-                &opts.pause_token,
-                &opts.cancel_token,
-                opts.pause_notify.as_ref(),
-                opts.cancel_notify.as_ref(),
-                Some(&abort_ev),
-            )
-            .await
-            {
-                StopOrTimeout::Ready(it) => it,
-                StopOrTimeout::Stopped => break,
-                StopOrTimeout::TimedOut => {
-                    conn0_err = Some(NetError::Other(format!(
-                        "Stream-First connection stalled ({}s timeout)",
-                        stall_timeout.as_secs()
-                    )));
-                    break;
+            let next_item = loop {
+                let cur_t0 = dynamic_stall_timeout(coord.alive_worker_count());
+                let desired_dl = last_data0 + cur_t0;
+                if desired_dl < armed_dl0 {
+                    armed_dl0 = desired_dl;
+                    stall_sleep0.as_mut().reset(armed_dl0);
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_fut0 => break None,
+                    item = stream0.next() => {
+                        let now_t = tokio::time::Instant::now();
+                        last_data0 = now_t;
+                        let next_dl = now_t + cur_t0;
+                        if next_dl.saturating_duration_since(armed_dl0)
+                            >= Duration::from_millis(250)
+                        {
+                            armed_dl0 = next_dl;
+                            stall_sleep0.as_mut().reset(armed_dl0);
+                        }
+                        break Some(item);
+                    }
+                    _ = &mut stall_sleep0 => {
+                        let now_t = tokio::time::Instant::now();
+                        let eff_t = dynamic_stall_timeout(coord.alive_worker_count());
+                        let actual_dl = last_data0 + eff_t;
+                        if now_t >= actual_dl {
+                            conn0_err = Some(NetError::Stalled(format!(
+                                "Stream-First connection stalled ({}s timeout)",
+                                eff_t.as_secs()
+                            )));
+                            break None;
+                        }
+                        armed_dl0 = actual_dl;
+                        stall_sleep0.as_mut().reset(armed_dl0);
+                    }
                 }
             };
-            let Some(item) = next_item else {
-                if is_encoded_stream
+            let Some(Some(item)) = next_item else {
+                if conn0_err.is_none()
+                    && !worker_stop()
+                    && is_encoded_stream
                     && let Err(e) = decompressor.finish(&mut wbuf0)
                 {
                     conn0_err = Some(e);
@@ -1450,9 +1723,10 @@ pub(super) async fn run_stream_first_http(
             let bv = coord.bisect_version();
             if bv != cached_bv0 {
                 end0 = coord.chunk_end(0);
+                pipe0.set_cur_end(end0);
                 cached_bv0 = bv;
             }
-            let bpos = pos0 + wbuf0.len() as u64;
+            let bpos = pipe0.logical_pos() + wbuf0.len() as u64;
             if bpos > end0 {
                 break;
             }
@@ -1468,11 +1742,16 @@ pub(super) async fn run_stream_first_http(
             }
 
             wbuf0.extend_from_slice(&data_slice[..take]);
-            if is_encoded_stream && pos0.saturating_add(wbuf0.len() as u64) >= next_encoded_disk_check {
-                next_encoded_disk_check = pos0
-                    .saturating_add(wbuf0.len() as u64)
-                    .saturating_add(8 * 1024 * 1024);
-                if let Err(space_err) = ensure_disk_space(&opts.save_dir, 64 * 1024 * 1024, None) {
+            let live_pos0 = pipe0.logical_pos().saturating_add(wbuf0.len() as u64);
+            if is_encoded_stream && live_pos0 >= next_encoded_disk_check {
+                next_encoded_disk_check = live_pos0.saturating_add(8 * 1024 * 1024);
+                let dir_chk = opts.save_dir.clone();
+                let sp_res = tokio::task::spawn_blocking(move || {
+                    ensure_disk_space(&dir_chk, 64 * 1024 * 1024, None)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Disk space check join error: {e}")));
+                if let Err(space_err) = sp_res {
                     conn0_err = Some(NetError::InsufficientDiskSpace(space_err));
                     break;
                 }
@@ -1480,40 +1759,20 @@ pub(super) async fn run_stream_first_http(
             let need_probe_wait = can_probe
                 && !waited_probe
                 && total_bytes < 8 * 1024 * 1024
-                && pos0 + wbuf0.len() as u64 >= 65536;
-            let thresh = opts.limiter.effective_flush_bytes(pos0 + wbuf0.len() as u64);
+                && live_pos0 >= 65536;
+            let thresh = opts.limiter.effective_flush_bytes(live_pos0);
+            let flush_iv0 = if opts.limiter.is_throttled() {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(250)
+            };
             if need_probe_wait
                 || wbuf0.len() >= thresh
-                || last_flush0.elapsed() >= Duration::from_millis(100)
-                || pos0 + wbuf0.len() as u64 > end0
+                || last_flush0.elapsed() >= flush_iv0
+                || live_pos0 > end0
             {
-                let flush_res = coord
-                    .flush_coalesced_buffer_async(
-                        &file,
-                        0,
-                        pos0,
-                        &mut wbuf0,
-                        Some(&meter),
-                        Some(|prev_pos0: u64, written0: &[u8]| {
-                            if !head_done.load(Ordering::Relaxed) && prev_pos0 < 8192 {
-                                let mut hb = head_buf.lock();
-                                let need = 8192usize.saturating_sub(hb.len());
-                                hb.extend_from_slice(&written0[..written0.len().min(need)]);
-                                if hb.len() >= 64 {
-                                    let det = check_archive_encryption_and_notify(
-                                        state,
-                                        &opts.on_encryption_detected,
-                                        &hb,
-                                        &[],
-                                        total_bytes,
-                                    );
-                                    if det.is_some() || hb.len() >= 8192 {
-                                        head_done.store(true, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                        }),
-                    )
+                let flush_res = pipe0
+                    .submit_and_drain(&mut wbuf0, Some(&meter), Some(&mut head0_cb))
                     .await;
                 match flush_res {
                     Ok((np, ne, fin)) => {
@@ -1525,7 +1784,7 @@ pub(super) async fn run_stream_first_http(
                             if lr.elapsed() >= Duration::from_millis(120) || fin {
                                 *lr = Instant::now();
                                 drop(lr);
-                                let done = coord.total_downloaded();
+                                let (snap, done) = coord.snapshot_chunks_and_downloaded();
                                 let bps = meter.lock().sample();
                                 let eta = if total_bytes > done && bps > 1.0 {
                                     ((total_bytes - done) as f64 / bps) as u64
@@ -1538,7 +1797,7 @@ pub(super) async fn run_stream_first_http(
                                     speed_bps: bps,
                                     eta_seconds: eta,
                                     chunks: if multi_active.load(Ordering::Relaxed) {
-                                        coord.snapshot_chunks()
+                                        snap
                                     } else {
                                         Vec::new()
                                     },
@@ -1576,16 +1835,10 @@ pub(super) async fn run_stream_first_http(
                 }
             }
         }
-        if conn0_flush_err.is_none() && !wbuf0.is_empty() {
-            match coord
-                .flush_coalesced_buffer_async::<fn(u64, &[u8])>(
-                    &file,
-                    0,
-                    pos0,
-                    &mut wbuf0,
-                    Some(&meter),
-                    None,
-                )
+        // Always drain in-flight write + flush residual wbuf0 WITH head inspection callback (BUG-5)!
+        if conn0_flush_err.is_none() {
+            match pipe0
+                .flush_all(&mut wbuf0, Some(&meter), Some(&mut head0_cb))
                 .await
             {
                 Ok((np, ne, _)) => {
@@ -1624,7 +1877,10 @@ pub(super) async fn run_stream_first_http(
                 .await
                 .is_err()
             {
-                // Abort and await probe task to full termination BEFORE truncating/renaming .aetherpart!
+                // Acquire `file_size_lock` BEFORE aborting `ph` so any in-progress
+                // `fast_preallocate_async` finishes cleanly (preventing orphaned preallocations
+                // or leaked blocking FDs on Windows, BUG-2)!
+                let _fguard = file_size_lock.lock().await;
                 ph.abort();
                 let _ = ph.await;
             }
@@ -1644,17 +1900,13 @@ pub(super) async fn run_stream_first_http(
         }
 
         let is_mc = split_active;
-        let final_done = coord.total_downloaded();
-        let final_chunks = if is_mc {
-            coord.snapshot_chunks()
-        } else {
-            Vec::new()
-        };
+        let (final_chunks_raw, final_done) = coord.snapshot_chunks_and_downloaded();
+        let final_chunks = if is_mc { final_chunks_raw } else { Vec::new() };
 
         if !is_mc {
+            let _fguard = file_size_lock.lock().await;
             let _ = file.set_len(final_done);
         }
-        drop(file);
 
         {
             let mut st = state.lock();
@@ -1672,9 +1924,37 @@ pub(super) async fn run_stream_first_http(
             opts.cancel_token.load(Ordering::Relaxed),
             opts.pause_token.load(Ordering::Relaxed),
         ) {
+            drop(file);
             return Err(err);
         }
+
+        // Clean restart from byte 0 if a dynamic worker saw a strong ETag mutation (BUG-3)
+        // or force-compressed 206 response (BUG-4)!
+        let had_etag_mismatch = etag_mismatch_ev.load(Ordering::Acquire);
+        let had_compressed_206 = compressed_206_ev.load(Ordering::Acquire);
+        if had_etag_mismatch || had_compressed_206 {
+            drop(file);
+            let _ = safe_unlink_async(&part_path).await;
+            {
+                let mut st = state.lock();
+                st.chunks.clear();
+                st.downloaded_bytes = 0;
+                st.etag.clear();
+                st.last_modified.clear();
+                if had_compressed_206 {
+                    st.supports_range = false;
+                }
+            }
+            return Ok(StreamFirstHandoff::SingleStream {
+                url: stream_url,
+                headers: stream_hdrs,
+                part_path,
+                supports_range: !had_compressed_206,
+            });
+        }
+
         if !errs.is_empty() {
+            drop(file);
             if is_mc && total_bytes > 0 {
                 return Ok(StreamFirstHandoff::MultiChunk {
                     url: stream_url,
@@ -1687,6 +1967,7 @@ pub(super) async fn run_stream_first_http(
             return Err(errs.remove(0));
         }
         if !is_mc && (conn0_err.is_some() || (total_bytes > 0 && final_done < total_bytes)) {
+            drop(file);
             if probe_server_cap.load(Ordering::Relaxed) {
                 host_caps.record_cap(&[&opts.host_key, &stream_dom], 1, HOST_CAP_TTL_SECONDS);
             }
@@ -1698,6 +1979,7 @@ pub(super) async fn run_stream_first_http(
             });
         }
         if is_mc && total_bytes > 0 && final_done < total_bytes {
+            drop(file);
             return Ok(StreamFirstHandoff::MultiChunk {
                 url: stream_url,
                 headers: stream_hdrs,
@@ -1706,6 +1988,19 @@ pub(super) async fn run_stream_first_http(
                 chunks: max_chunks.min(final_chunks.len().max(2)),
             });
         }
+
+        // Tail-64 KiB archive encryption check before completion (BUG-5)!
+        if final_done >= 64 {
+            check_file_tail_encryption_async(
+                Arc::clone(&file),
+                final_done,
+                state,
+                &opts.on_encryption_detected,
+            )
+            .await;
+        }
+        drop(file);
+
         if is_mc {
             host_caps.record_clean(&[&opts.host_key, &stream_dom]);
         }

@@ -17,7 +17,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
-    safe_replace_async, safe_unlink_async, win_long_fs_path,
+    enforce_private_permissions, ensure_disk_space, is_enospc, safe_replace_async,
+    safe_unlink_async, win_long_fs_path,
 };
 use aether_core::models::{
     unix_now_f64, AppSettings, EngineStatusRow, RouteSpec, UpdateItemRow,
@@ -56,6 +57,8 @@ const GITHUB_RELEASE_DOWNLOAD_BASE: &str =
     "https://github.com/N3K0CH1/AetherDL/releases/download";
 const YTDLP_RELEASES_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases";
 const MAX_SHA256SUMS_BYTES: usize = 256 * 1024;
+const MAX_RELEASE_JSON_BYTES: usize = 1024 * 1024;
+const UPDATER_WRITE_BUF_BYTES: usize = 256 * 1024;
 const YTDLP_UPDATE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Progress callback `(downloaded_bytes, total_bytes)` for verified app update downloads.
@@ -182,10 +185,18 @@ async fn fetch_github_latest_release(
     if status >= 400 {
         return Err(format!("GitHub Releases API returned HTTP {status}"));
     }
-    let payload: serde_json::Value = rr
-        .response
-        .json()
-        .await
+    let mut json_buf = Vec::with_capacity(8192);
+    let mut json_stream = rr.response.bytes_stream();
+    while let Some(item) = json_stream.next().await {
+        let chunk = item.map_err(|e| format!("Failed reading GitHub Release JSON: {e}"))?;
+        if json_buf.len().saturating_add(chunk.len()) > MAX_RELEASE_JSON_BYTES {
+            return Err(format!(
+                "GitHub Release JSON exceeded maximum size ({MAX_RELEASE_JSON_BYTES} bytes)"
+            ));
+        }
+        json_buf.extend_from_slice(&chunk);
+    }
+    let payload: serde_json::Value = serde_json::from_slice(&json_buf)
         .map_err(|e| format!("Invalid GitHub Release JSON: {e}"))?;
     let tag = payload
         .get("tag_name")
@@ -1183,12 +1194,39 @@ async fn download_and_verify_app_update_with_base(
         asset_rr.response.content_length().unwrap_or(0)
     };
 
+    if total_bytes > 0 {
+        ensure_disk_space(dest_dir, total_bytes, None)
+            .map_err(NetError::InsufficientDiskSpace)?;
+    } else if is_encoded_stream {
+        ensure_disk_space(dest_dir, 16 * 1024 * 1024, None)
+            .map_err(NetError::InsufficientDiskSpace)?;
+    }
+
     let part_open = part_file.clone();
     let mut file_opt = Some(
-        tokio::task::spawn_blocking(move || std::fs::File::create(win_long_fs_path(&part_open)))
-            .await
-            .map_err(|e| NetError::Other(format!("Update file task failed: {e}")))?
-            .map_err(|e| NetError::Other(format!("Failed creating temporary update file: {e}")))?,
+        tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+            let mut oo = std::fs::OpenOptions::new();
+            oo.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                oo.mode(0o600);
+            }
+            let f = oo.open(win_long_fs_path(&part_open))?;
+            enforce_private_permissions(&part_open, false);
+            Ok(f)
+        })
+        .await
+        .map_err(|e| NetError::Other(format!("Update file task failed: {e}")))?
+        .map_err(|e| {
+            if is_enospc(&e) {
+                NetError::InsufficientDiskSpace(
+                    "Insufficient disk space creating update file".into(),
+                )
+            } else {
+                NetError::Other(format!("Failed creating temporary update file: {e}"))
+            }
+        })?,
     );
 
     let mut hasher = Sha256::new();
@@ -1196,6 +1234,41 @@ async fn download_and_verify_app_update_with_base(
     let mut last_progress = Instant::now();
     let mut stream = asset_rr.response.bytes_stream();
     let mut decoded_scratch = Vec::new();
+    let mut write_buf = Vec::with_capacity(UPDATER_WRITE_BUF_BYTES);
+
+    async fn flush_updater_buf(
+        file_opt: &mut Option<std::fs::File>,
+        write_buf: &mut Vec<u8>,
+    ) -> NetResult<()> {
+        if write_buf.is_empty() {
+            return Ok(());
+        }
+        let mut f = file_opt
+            .take()
+            .ok_or_else(|| NetError::Other("Internal update file handle missing".into()))?;
+        let mut owned_buf = std::mem::take(write_buf);
+        let (f_back, mut buf_back, io_res) = tokio::task::spawn_blocking(move || {
+            let r = f.write_all(&owned_buf);
+            owned_buf.clear();
+            (f, owned_buf, r)
+        })
+        .await
+        .map_err(|e| NetError::Other(format!("Update disk write task panicked: {e}")))?;
+        *file_opt = Some(f_back);
+        buf_back.clear();
+        *write_buf = buf_back;
+        if let Err(io_e) = io_res {
+            if is_enospc(&io_e) {
+                return Err(NetError::InsufficientDiskSpace(
+                    "Disk became full while writing app update installer".into(),
+                ));
+            }
+            return Err(NetError::Other(format!(
+                "Failed writing update installer: {io_e}"
+            )));
+        }
+        Ok(())
+    }
 
     while let Some(item) = match wait_or_cancel(
         stream.next(),
@@ -1223,30 +1296,23 @@ async fn download_and_verify_app_update_with_base(
         if chunk.is_empty() {
             continue;
         }
-        let chunk_bytes: Vec<u8> = if is_encoded_stream {
+        let data_slice: &[u8] = if is_encoded_stream {
             decoded_scratch.clear();
             decompressor.push(&chunk, &mut decoded_scratch)?;
             if decoded_scratch.is_empty() {
                 continue;
             }
-            decoded_scratch.clone()
+            &decoded_scratch
         } else {
-            chunk.to_vec()
+            &chunk
         };
-        hasher.update(&chunk_bytes);
-        downloaded = downloaded.saturating_add(chunk_bytes.len() as u64);
+        hasher.update(data_slice);
+        downloaded = downloaded.saturating_add(data_slice.len() as u64);
+        write_buf.extend_from_slice(data_slice);
 
-        let mut f = file_opt
-            .take()
-            .ok_or_else(|| NetError::Other("Internal update file handle missing".into()))?;
-        let f_back = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
-            f.write_all(&chunk_bytes)?;
-            Ok(f)
-        })
-        .await
-        .map_err(|e| NetError::Other(format!("Update disk write task panicked: {e}")))?
-        .map_err(|e| NetError::Other(format!("Failed writing update installer: {e}")))?;
-        file_opt = Some(f_back);
+        if write_buf.len() >= UPDATER_WRITE_BUF_BYTES {
+            flush_updater_buf(&mut file_opt, &mut write_buf).await?;
+        }
 
         if let Some(ref cb) = on_progress
             && last_progress.elapsed() >= Duration::from_millis(80)
@@ -1262,20 +1328,11 @@ async fn download_and_verify_app_update_with_base(
         if !decoded_scratch.is_empty() {
             hasher.update(&decoded_scratch);
             downloaded = downloaded.saturating_add(decoded_scratch.len() as u64);
-            let tail_bytes = std::mem::take(&mut decoded_scratch);
-            let mut f = file_opt
-                .take()
-                .ok_or_else(|| NetError::Other("Internal update file handle missing".into()))?;
-            let f_back = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
-                f.write_all(&tail_bytes)?;
-                Ok(f)
-            })
-            .await
-            .map_err(|e| NetError::Other(format!("Update disk write task panicked: {e}")))?
-            .map_err(|e| NetError::Other(format!("Failed writing update installer: {e}")))?;
-            file_opt = Some(f_back);
+            write_buf.extend_from_slice(&decoded_scratch);
         }
     }
+
+    flush_updater_buf(&mut file_opt, &mut write_buf).await?;
 
     if let Some(mut f) = file_opt.take() {
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -1285,7 +1342,15 @@ async fn download_and_verify_app_update_with_base(
         })
         .await
         .map_err(|e| NetError::Other(format!("Update file flush task failed: {e}")))?
-        .map_err(|e| NetError::Other(format!("Failed flushing update installer: {e}")))?;
+        .map_err(|e| {
+            if is_enospc(&e) {
+                NetError::InsufficientDiskSpace(
+                    "Disk became full while flushing app update installer".into(),
+                )
+            } else {
+                NetError::Other(format!("Failed flushing update installer: {e}"))
+            }
+        })?;
     }
 
     if downloaded == 0 {
@@ -1391,7 +1456,7 @@ mod tests {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf = [0u8; 1024];
                 let _ = sock.read(&mut buf).await;
-                let body = r#"{"tag_name":"v2.5.0","html_url":"https://github.com/N3K0CH1/AetherDL/releases/tag/v2.5.0"}"#;
+                let body = r#"{"tag_name":"v99.5.0","html_url":"https://github.com/N3K0CH1/AetherDL/releases/tag/v99.5.0"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -1410,7 +1475,7 @@ mod tests {
         )
         .await;
         assert!(report.app_update_available);
-        assert_eq!(report.latest_app_version, "2.5.0");
+        assert_eq!(report.latest_app_version, "99.5.0");
         assert!(!report.engines.is_empty());
         assert_eq!(report.items[0].name, "AetherDL");
         assert_eq!(report.items[0].status, "update_available");
@@ -1592,9 +1657,9 @@ mod tests {
 
     #[tokio::test]
     async fn download_and_verify_app_update_valid_passes_and_tampered_fails_closed() {
-        let version = "2.5.0";
+        let version = "99.5.0";
         let (asset_name, sums_name) = platform_update_asset_names(version);
-        let payload = b"#!/bin/sh\necho AetherDL installer payload 2.5.0\n".to_vec();
+        let payload = b"#!/bin/sh\necho AetherDL installer payload 99.5.0\n".to_vec();
         let good_sha256 = hex::encode(Sha256::digest(&payload));
         let good_manifest = format!("{good_sha256}  {asset_name}\n");
         let bad_manifest = format!("{}  {asset_name}\n", "0".repeat(64));
@@ -1657,7 +1722,7 @@ mod tests {
             }
         });
         let verified_path = download_and_verify_app_update_with_base(
-            "v2.5.0",
+            "v99.5.0",
             &route,
             dir_ok.path(),
             &cancel,
@@ -1680,7 +1745,7 @@ mod tests {
         tampered_mode.store(true, Ordering::SeqCst);
         let dir_bad = tempdir().unwrap();
         let err = download_and_verify_app_update_with_base(
-            "2.5.0",
+            "99.5.0",
             &route,
             dir_bad.path(),
             &cancel,
@@ -1776,7 +1841,7 @@ mod tests {
                             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         )
                     } else {
-                        let body = r#"{"tag_name":"v2.9.0","html_url":"https://github.com/N3K0CH1/AetherDL/releases/tag/v2.9.0"}"#;
+                        let body = r#"{"tag_name":"v99.9.0","html_url":"https://github.com/N3K0CH1/AetherDL/releases/tag/v99.9.0"}"#;
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
@@ -1816,7 +1881,7 @@ mod tests {
         )
         .await
         .expect("loopback -> loopback redirect should remain allowed");
-        assert_eq!(tag, "2.9.0");
+        assert_eq!(tag, "99.9.0");
         assert!(newer);
     }
 
@@ -1836,7 +1901,7 @@ mod tests {
             digest
         );
 
-        let (asset_name, sums_name) = platform_update_asset_names("2.6.0");
+        let (asset_name, sums_name) = platform_update_asset_names("99.6.0");
         let payload = b"#!/bin/sh\necho bom-and-identity-installer\n".repeat(128);
         let expected_sha = hex::encode(Sha256::digest(&payload));
         let manifest_body = format!("\u{FEFF}{expected_sha}  {asset_name}\n");
@@ -1899,7 +1964,7 @@ mod tests {
         let route = RouteSpec::direct();
         let base = format!("http://127.0.0.1:{port}/releases/download");
         let verified = download_and_verify_app_update_with_base(
-            "v2.6.0",
+            "v99.6.0",
             &route,
             dir.path(),
             &cancel,

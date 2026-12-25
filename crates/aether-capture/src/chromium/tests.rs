@@ -178,12 +178,19 @@ mod core_tests {
                         reason: "HTTP 503 Parallel downloads are not allowed".into(),
                     });
                 }
-                CaptureEvent::PreInterceptRetry { filename, .. } => {
+                CaptureEvent::PreInterceptRetry {
+                    filename,
+                    verdict_tx,
+                    ..
+                } => {
                     assert_eq!(filename, "archive.zip");
                     assert!(
                         started.elapsed() >= Duration::from_millis(400),
                         "must wait ~450ms after aborting Chrome before native retry"
                     );
+                    if let Some(vtx) = verdict_tx {
+                        let _ = vtx.send(PreInterceptVerdict::Claimed);
+                    }
                     saw_retry = true;
                 }
                 CaptureEvent::Completed(res) => {
@@ -469,11 +476,13 @@ mod extra_chromium_tests {
             prof,
             9222,
             "http://127.0.0.1:8888",
+            false,
             true,
             true,
             None,
             &[],
-        );
+        )
+        .unwrap();
         assert!(headless_args.contains(&"--remote-debugging-port=9222".to_string()));
         assert!(headless_args.contains(&"--remote-debugging-address=127.0.0.1".to_string()));
         assert!(headless_args.contains(&"--password-store=basic".to_string()));
@@ -481,18 +490,38 @@ mod extra_chromium_tests {
         assert!(headless_args.contains(&"--disable-background-timer-throttling".to_string()));
         assert!(headless_args.contains(&"--window-size=1040,760".to_string()));
         assert!(headless_args.contains(&"--proxy-server=http://127.0.0.1:8888".to_string()));
-        assert!(headless_args.contains(&"--proxy-bypass-list=localhost;127.0.0.1;[::1]".to_string()));
+        assert!(
+            !headless_args
+                .iter()
+                .any(|a| a.starts_with("--proxy-bypass-list=")),
+            "remote session must not bypass proxy for loopback"
+        );
         assert!(headless_args.contains(&"--headless=new".to_string()));
+
+        let loopback_args = build_chromium_launch_args(
+            prof,
+            9222,
+            "http://127.0.0.1:8888",
+            true,
+            true,
+            true,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(loopback_args.contains(&"--proxy-bypass-list=localhost;127.0.0.1;[::1]".to_string()));
 
         let win_hidden_args = build_chromium_launch_args(
             prof,
             9223,
             "",
+            false,
             true,
             false,
             Some((-3000, -2500)),
             &[],
-        );
+        )
+        .unwrap();
         assert!(win_hidden_args.contains(&"--window-position=-3000,-2500".to_string()));
         assert!(win_hidden_args.contains(&"--app=about:blank".to_string()));
         assert!(!win_hidden_args.contains(&"--headless=new".to_string()));
@@ -2650,6 +2679,7 @@ mod extra_chromium_tests {
                     browser_spec: empty_cmd_spec.clone(),
                     capture_root_override: Some(dir.path().to_path_buf()),
                     navigate_url_override: None,
+                    seed_cookies: Vec::new(),
                 },
             )
             .await;
@@ -2703,6 +2733,7 @@ mod extra_chromium_tests {
                     browser_spec: empty_cmd_spec,
                     capture_root_override: Some(dir.path().to_path_buf()),
                     navigate_url_override: None,
+                    seed_cookies: Vec::new(),
                 },
             )
             .await;
@@ -2905,6 +2936,7 @@ mod extra_chromium_tests {
                 browser_spec: dummy_spec.clone(),
                 capture_root_override: Some(dir.path().to_path_buf()),
                 navigate_url_override: Some(challenge.into()),
+                seed_cookies: Vec::new(),
             },
         )
         .await
@@ -2948,6 +2980,7 @@ mod extra_chromium_tests {
                 browser_spec: dummy_spec,
                 capture_root_override: Some(dir.path().to_path_buf()),
                 navigate_url_override: Some("chrome-error://chromewebdata/".into()),
+                seed_cookies: Vec::new(),
             },
         )
         .await
@@ -3899,6 +3932,7 @@ mod phase2c_tests {
                     browser_spec: spec,
                     capture_root_override: Some(dir.path().to_path_buf()),
                     navigate_url_override: None,
+                    seed_cookies: Vec::new(),
                 },
             )
             .await
@@ -4309,5 +4343,352 @@ mod phase2c_tests {
             !saw_captcha,
             "\"https://host.example\" must match canonicalized \"https://host.example/\" and suppress duplicate toast"
         );
+    }
+
+    #[tokio::test]
+    async fn subresource_ssrf_blocks_internal_fetch_xhr_image_script_ws_and_allows_public_and_loopback_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let actions = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let actions_srv = actions.clone();
+        let continued_notify = Arc::new(Notify::new());
+        let cont_srv = continued_notify.clone();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap().to_string();
+                let req_id = req
+                    .pointer("/params/requestId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let is_cont = method == "Fetch.continueRequest";
+                actions_srv.lock().push((method, req_id));
+                if is_cont {
+                    cont_srv.notify_waiters();
+                }
+                let resp = json!({ "id": id, "result": {} });
+                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/ssrf-subres");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.session_seq = 50;
+            inner.context.orig_url = "https://filehost.example/dl/1".into();
+        }
+
+        // All subresource types targeting internal/metadata/file URLs MUST be failed on remote sessions
+        for (idx, (rtype, url)) in [
+            ("Fetch", "http://127.0.0.1:9222/json/list"),
+            ("XHR", "http://169.254.169.254/latest/meta-data/"),
+            ("Image", "http://10.0.0.1/secret.png"),
+            ("Script", "http://192.168.1.1/router.js"),
+            ("WebSocket", "ws://[::1]:8080/ws"),
+            ("Fetch", "file:///etc/passwd"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let rid = format!("SSRF-{idx}");
+            mgr.on_fetch_request_paused(
+                &json!({
+                    "requestId": rid,
+                    "resourceType": rtype,
+                    "request": { "url": url, "method": "GET", "headers": {} }
+                }),
+                None,
+            )
+            .await;
+        }
+        // Public 172.67.* IP matched by broad `*://172.*/*` pattern MUST be continued cleanly
+        let wait_pub = continued_notify.notified();
+        tokio::pin!(wait_pub);
+        wait_pub.as_mut().enable();
+        mgr.on_fetch_request_paused(
+            &json!({
+                "requestId": "PUB-172",
+                "resourceType": "Fetch",
+                "request": { "url": "https://172.67.150.10/api", "method": "GET", "headers": {} }
+            }),
+            None,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(1), wait_pub)
+            .await
+            .expect("PUB-172 Fetch.continueRequest must arrive at CDP server");
+
+        {
+            let acts = actions.lock();
+            for idx in 0..6 {
+                let rid = format!("SSRF-{idx}");
+                assert!(
+                    acts.contains(&("Fetch.failRequest".into(), rid.clone())),
+                    "internal subresource {rid} must be blocked with Fetch.failRequest: {acts:?}"
+                );
+            }
+            assert!(
+                acts.contains(&("Fetch.continueRequest".into(), "PUB-172".into())),
+                "public 172.67.* subresource must be continued: {acts:?}"
+            );
+        }
+
+        // On an explicitly loopback target session, loopback subresources MUST be allowed!
+        actions.lock().clear();
+        mgr.shared.inner.lock().context.orig_url = "http://127.0.0.1:8080/index.html".into();
+        let wait_local = continued_notify.notified();
+        tokio::pin!(wait_local);
+        wait_local.as_mut().enable();
+        mgr.on_fetch_request_paused(
+            &json!({
+                "requestId": "LOCAL-OK",
+                "resourceType": "XHR",
+                "request": { "url": "http://127.0.0.1:8080/api/status", "method": "GET", "headers": {} }
+            }),
+            None,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(1), wait_local)
+            .await
+            .expect("LOCAL-OK Fetch.continueRequest must arrive at CDP server");
+        assert!(
+            actions
+                .lock()
+                .contains(&("Fetch.continueRequest".into(), "LOCAL-OK".into())),
+            "loopback subresource on loopback target session must be allowed"
+        );
+
+        cdp.close().await;
+    }
+
+    #[test]
+    fn recent_req_headers_fifo_eviction_preserves_recent_headers_past_64_and_256_entries() {
+        let mut map = BoundedFifoMap::<HashMap<String, String>>::new(128);
+        for i in 0..160usize {
+            let mut hdrs = HashMap::new();
+            hdrs.insert("Referer".into(), format!("https://host.example/step/{i}"));
+            map.insert(format!("https://cdn.example/asset-{i}"), hdrs);
+        }
+        assert_eq!(map.len(), 128);
+        // Oldest 32 entries evicted (0..32), newest 128 entries (32..160) preserved!
+        assert!(map.get("https://cdn.example/asset-0").is_none());
+        assert!(map.get("https://cdn.example/asset-31").is_none());
+        assert_eq!(
+            map.get("https://cdn.example/asset-32")
+                .and_then(|h| h.get("Referer"))
+                .map(String::as_str),
+            Some("https://host.example/step/32")
+        );
+        assert_eq!(
+            map.get("https://cdn.example/asset-159")
+                .and_then(|h| h.get("Referer"))
+                .map(String::as_str),
+            Some("https://host.example/step/159")
+        );
+
+        // Re-inserting an existing key updates its value without growing length or duplicating FIFO entries
+        let mut updated = HashMap::new();
+        updated.insert("Referer".into(), "https://host.example/updated".into());
+        map.insert("https://cdn.example/asset-100".into(), updated);
+        assert_eq!(map.len(), 128);
+        assert_eq!(
+            map.get("https://cdn.example/asset-100")
+                .and_then(|h| h.get("Referer"))
+                .map(String::as_str),
+            Some("https://host.example/updated")
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_human_gate_resets_after_two_non_gate_ticks_or_url_change() {
+        let mgr = CaptureSessionManager::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.event_tx = Some(tx);
+            inner.session_seq = 40;
+            inner.context.orig_url = "https://host.example/step1".into();
+            inner.current_url = "https://host.example/step1".into();
+        }
+
+        let gate1 = json!({
+            "state": "human_gate",
+            "url": "https://host.example/step1",
+            "reason": "turnstile_1"
+        })
+        .to_string();
+        let countdown = json!({
+            "state": "countdown",
+            "url": "https://host.example/step1",
+            "seconds": 5
+        })
+        .to_string();
+        let gate2 = json!({
+            "state": "human_gate",
+            "url": "https://host.example/step2",
+            "reason": "turnstile_2"
+        })
+        .to_string();
+
+        // 1. First HumanGate emits CaptchaRequired
+        mgr.handle_flow_probe_result(&gate1, 40, "S40", false).await;
+        let mut captchas = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, CaptureEvent::CaptchaRequired { .. }) {
+                captchas += 1;
+            }
+        }
+        assert_eq!(captchas, 1, "first HumanGate must emit CaptchaRequired");
+
+        // 2. Duplicate tick on same HumanGate does NOT re-emit
+        mgr.handle_flow_probe_result(&gate1, 40, "S40", false).await;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, CaptureEvent::CaptchaRequired { .. }) {
+                captchas += 1;
+            }
+        }
+        assert_eq!(captchas, 1, "consecutive HumanGate ticks must stay deduplicated");
+
+        // 3. Single transient non-gate tick on same URL does NOT prematurely reset
+        mgr.handle_flow_probe_result(&countdown, 40, "S40", false)
+            .await;
+        assert_eq!(mgr.shared.inner.lock().human_gate_notified_seq, 40);
+
+        // 4. Second consecutive non-gate tick cleanly resets human_gate_notified_seq to 0
+        mgr.handle_flow_probe_result(&countdown, 40, "S40", false)
+            .await;
+        assert_eq!(mgr.shared.inner.lock().human_gate_notified_seq, 0);
+
+        // 5. Second distinct CAPTCHA re-emits CaptchaRequired!
+        mgr.shared.inner.lock().current_url = "https://host.example/step2".into();
+        mgr.handle_flow_probe_result(&gate2, 40, "S40", false).await;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, CaptureEvent::CaptchaRequired { .. }) {
+                captchas += 1;
+            }
+        }
+        assert_eq!(
+            captchas, 2,
+            "second distinct HumanGate after clean exit must re-emit CaptchaRequired"
+        );
+
+        // 6. URL change during non-gate tick resets immediately in 1 tick
+        mgr.shared.inner.lock().current_url = "https://host.example/step3".into();
+        let countdown_step3 = json!({
+            "state": "countdown",
+            "url": "https://host.example/step3",
+            "seconds": 3
+        })
+        .to_string();
+        mgr.handle_flow_probe_result(&countdown_step3, 40, "S40", false)
+            .await;
+        assert_eq!(
+            mgr.shared.inner.lock().human_gate_notified_seq,
+            0,
+            "URL change after HumanGate must reset human_gate_notified_seq immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn handoff_cancelled_download_does_not_emit_browser_stream_started() {
+        let dir = tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(tcp).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0);
+                let resp = json!({ "id": id, "result": {} });
+                let _ = ws.send(Message::Text(resp.to_string().into())).await;
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/handoff-cancel");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.event_tx = Some(tx);
+            inner.staging_dir = staging.clone();
+            inner.session_seq = 77;
+            inner.primary_target_id = "MAIN-77".into();
+            inner.context.orig_url = "https://host.example/file/77".into();
+        }
+
+        // Handoff callback simulates cancelling the browser download during probe, then declining handoff (`false`)
+        let mgr_cb = mgr.clone();
+        mgr.set_download_handoff_callback(Some(Arc::new(move |info: PreInterceptInfo| {
+            let m = mgr_cb.clone();
+            Box::pin(async move {
+                m.cancel_browser_download_for_handoff(&info.guid, info.session_seq)
+                    .await;
+                false
+            })
+        })));
+
+        mgr.on_download_will_begin(&json!({
+            "guid": "G-CANCEL-HANDOFF",
+            "frameId": "MAIN-77",
+            "url": "https://cdn.host.example/77.zip",
+            "suggestedFilename": "77.zip"
+        }))
+        .await;
+
+        let mut saw_started = false;
+        let mut saw_failed = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                CaptureEvent::BrowserStreamStarted { .. } => saw_started = true,
+                CaptureEvent::BrowserStreamFailed { guid, .. } if guid == "G-CANCEL-HANDOFF" => {
+                    saw_failed = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !saw_started,
+            "handoff-cancelled download must NEVER emit BrowserStreamStarted"
+        );
+        assert!(
+            saw_failed,
+            "handoff-cancelled download must emit BrowserStreamFailed"
+        );
+        assert!(
+            !mgr.shared
+                .inner
+                .lock()
+                .live_downloads
+                .contains_key("G-CANCEL-HANDOFF"),
+            "handoff-cancelled download must not be inserted into live_downloads"
+        );
+
+        cdp.close().await;
     }
 }

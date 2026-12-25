@@ -8,18 +8,29 @@ import { Tr } from "i18n.slint";
 import { DownloadRow } from "types.slint";
 import {
     GlassSurface, GlassButton, GlowButton, DangerButton, IconButton,
-    GlassTextInput, GlassChip, ProgressTrack, GlassScrollView, VectorIcon, UiFocusState
+    GlassTextInput, GlassChip, ProgressTrack, GlassScrollView, VectorIcon, UiFocusState, ProgressRing
 } from "widgets.slint";
 
 component InspectorBlock inherits Rectangle {
     in property <string> label;
 
-    border-radius: 12px;
-    background: Theme.card-bg;
+    vertical-stretch: 0;
+    height: blk-col.preferred-height;
+    border-radius: Theme.radius-md;
+    background: Theme.inset-bg;
     border-width: 1px;
     border-color: Theme.border-card;
+    clip: true;
 
-    VerticalLayout {
+    // Soft top-lit glass sheen
+    if !Theme.high-contrast: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 50%);
+    }
+
+    blk-col := VerticalLayout {
+        width: parent.width;
         padding: 11px;
         spacing: 6px;
 
@@ -112,29 +123,31 @@ export component TransferInspector inherits GlassSurface {
             spacing: 8px;
             alignment: stretch;
 
-            VerticalLayout {
+            HorizontalLayout {
                 horizontal-stretch: 1;
-                spacing: 3px;
-                Text {
-                    text: Tr.inspector-kicker.to-uppercase();
-                    font-size: 10px;
-                    font-weight: 750;
-                    letter-spacing: 0.9px;
-                    color: Theme.accent-cyan;
+                spacing: 7px;
+                alignment: start;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 3px;
+                        height: 14px;
+                        border-radius: 2px;
+                        background: @linear-gradient(180deg, Theme.accent-cyan 0%, Theme.accent-indigo 100%);
+                    }
                 }
                 Text {
-                    text: item.filename;
-                    font-size: 13.5px;
-                    font-weight: 700;
-                    color: Theme.text-primary;
-                    wrap: word-wrap;
-                    max-height: 38px;
-                    overflow: elide;
+                    text: Tr.inspector-kicker.to-uppercase();
+                    font-size: 10.5px;
+                    font-weight: 800;
+                    letter-spacing: 1.3px;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
                 }
             }
 
             VerticalLayout {
-                alignment: start;
+                alignment: center;
                 IconButton {
                     btn-size: 28px;
                     tooltip: Tr.win-close;
@@ -147,13 +160,99 @@ export component TransferInspector inherits GlassSurface {
         // ── Scrollable Body Blocks ────────────────────────────────────────
         GlassScrollView {
             vertical-stretch: 1;
-            content-height: insp-body.preferred-height + 8px;
+            content-height: insp-body.preferred-height + 16px;
 
             insp-body := VerticalLayout {
-                width: parent.width - 8px;
-                spacing: 9px;
+                x: 0px;
+                y: 0px;
+                width: parent.width - 14px;
+                height: self.preferred-height;
+                spacing: 7px;
+                alignment: start;
 
-                // 1. Hero Block: Status & Engine + Progress
+                // 0. Gauge Hero: concentric radius (14px inside 20px panel)
+                Rectangle {
+                    vertical-stretch: 0;
+                    height: hero-col.preferred-height;
+                    border-radius: Theme.radius-md;
+                    background: Theme.inset-bg;
+                    border-width: 1px;
+                    border-color: item.status == "downloading" ? Theme.aurora-edge : Theme.border-card;
+                    clip: true;
+
+                    if Theme.dark-mode && !Theme.high-contrast: Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: -40px;
+                        width: 260px;
+                        height: 230px;
+                        background: @radial-gradient(circle,
+                            Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.26 : 0.10) 0%,
+                            transparent 70%);
+                    }
+
+                    hero-col := VerticalLayout {
+                        width: parent.width;
+                        padding: 10px;
+                        padding-top: 12px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            alignment: center;
+                            ProgressRing {
+                                ring-size: 98px;
+                                progress: item.progress;
+                                center-text: item.status == "seeding" ? "∞" : item.percent-text;
+                                active-glow: item.status == "downloading" || item.status == "seeding";
+                                tone:
+                                    item.status == "completed" || item.status == "seeding" ? "emerald" :
+                                    item.status == "failed"     ? "rose" :
+                                    item.status == "extracting" ? "purple" :
+                                    item.status == "paused"     ? "amber" :
+                                                                  "cyan";
+                            }
+                        }
+
+                        Text {
+                            text: item.filename;
+                            font-family: Theme.font-display;
+                            font-size: 14.5px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                            max-height: 40px;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: item.size-summary != "" ? item.size-summary : (item.downloaded-text + " / " + item.total-text);
+                            font-size: 12px;
+                            font-weight: 600;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-secondary;
+                            horizontal-alignment: center;
+                        }
+
+                        if item.speed-text != "" || item.eta-text != "": HorizontalLayout {
+                            alignment: center;
+                            spacing: 6px;
+                            if item.speed-text != "": GlassChip {
+                                text: item.speed-text;
+                                tone: item.status == "seeding" ? "emerald" : "cyan";
+                                monospace: true;
+                                dot: true;
+                                pulse: item.status == "downloading" || item.status == "seeding";
+                            }
+                            if item.eta-text != "": GlassChip {
+                                text: item.eta-text;
+                                tone: "indigo";
+                                monospace: true;
+                            }
+                        }
+                    }
+                }
+
+                // 1. Status & Engine
                 InspectorBlock {
                     label: Tr.inspector-status-engine;
 
@@ -179,6 +278,77 @@ export component TransferInspector inherits GlassSurface {
                     }
                 }
 
+                // 1b. Live Multi-Connection Chunk Lanes (when segmented transfer active)
+                if item.chunks.length > 1: InspectorBlock {
+                    label: Tr.inspector-chunks-title + " (" + item.chunks.length + "×)";
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        for ch[idx] in item.chunks: VerticalLayout {
+                            spacing: 2px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: Tr.inspector-chunk-prefix + " " + (idx + 1);
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    color: Theme.text-secondary;
+                                }
+                                Text {
+                                    text: ch.percent + "%";
+                                    font-size: 10.5px;
+                                    font-family: Theme.font-mono;
+                                    font-weight: 700;
+                                    color: Theme.accent-cyan;
+                                }
+                            }
+                            ProgressTrack {
+                                progress: clamp(ch.fill-ratio, 0.0, 1.0);
+                                active-glow: item.status == "downloading";
+                                tone: item.status == "paused" ? "amber" : "cyan";
+                                track-height: 4px;
+                            }
+                        }
+                    }
+                }
+
+                // 1c. Torrent Swarm & Piece Availability Block
+                if item.torrent-meta != "": InspectorBlock {
+                    label: Tr.inspector-swarm;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        GlassChip {
+                            text: item.status == "seeding" ? Tr.inspector-seeding-outward : Tr.inspector-swarm-active;
+                            tone: item.status == "seeding" ? "emerald" : "cyan";
+                            dot: true;
+                            pulse: true;
+                        }
+                    }
+
+                    Text {
+                        text: item.torrent-meta;
+                        font-size: 11px;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    // Piece availability heatmap strip (16 quantized piece bands)
+                    HorizontalLayout {
+                        spacing: 2px;
+                        height: 8px;
+                        for idx in 16: Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 2px;
+                            background: (idx / 16.0) <= item.progress
+                                ? (item.status == "seeding" ? Theme.accent-emerald : Theme.accent-cyan)
+                                : Theme.track-bg;
+                        }
+                    }
+                }
+
                 // 2. Conditional Host Quota Cooldown
                 if item.quota-countdown-text != "": InspectorBlock {
                     label: Tr.inspector-quota-cooldown;
@@ -200,76 +370,52 @@ export component TransferInspector inherits GlassSurface {
                     }
                 }
 
-                // 3. Conditional Assigned Route
+                // 3. Visual Privacy Route Pipeline (never clips Host)
                 if item.route-label != "": InspectorBlock {
                     label: Tr.inspector-route;
-                    HorizontalLayout {
+                    FlexboxLayout {
+                        spacing-horizontal: 5px;
+                        spacing-vertical: 5px;
                         alignment: start;
+                        GlassChip { text: Tr.inspector-route-you; tone: "neutral"; }
+                        Text { text: "→"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
                         GlassChip {
-                            text: Tr.via-prefix + item.route-label;
-                            tone: "cyan";
+                            text: item.route-label;
+                            icon-commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
+                            tone: "emerald";
                             elide-text: true;
-                            max-width: 268px;
+                            max-width: 120px;
                         }
-                    }
-                }
-
-                // 4. Transferred Progress Block
-                InspectorBlock {
-                    label: Tr.inspector-transferred;
-
-                    HorizontalLayout {
-                        Text {
-                            text: item.size-summary != "" ? item.size-summary : (item.downloaded-text + " / " + item.total-text);
-                            font-size: 12px;
-                            font-weight: 600;
-                            font-family: Theme.font-mono;
-                            color: Theme.text-primary;
-                            horizontal-stretch: 1;
-                        }
-                        Text {
-                            text: item.percent-text;
-                            font-size: 12px;
-                            font-weight: 750;
-                            font-family: Theme.font-mono;
-                            color: Theme.accent-cyan;
-                        }
-                    }
-
-                    if item.speed-text != "" || item.eta-text != "": Text {
-                        text: item.speed-text + (item.eta-text != "" ? (" • " + item.eta-text) : "");
-                        font-size: 11.5px;
-                        font-weight: 600;
-                        font-family: Theme.font-mono;
-                        color: item.status == "seeding" ? Theme.accent-emerald : Theme.accent-cyan;
-                    }
-
-                    ProgressTrack {
-                        progress: item.progress;
-                        indeterminate: item.status == "extracting";
-                        active-glow: item.status == "downloading";
-                        tone:
-                            item.status == "completed" || item.status == "seeding" ? "emerald" :
-                            item.status == "failed"     ? "rose" :
-                            item.status == "extracting" ? "purple" :
-                                                          "cyan";
-                        track-height: 6px;
+                        Text { text: "→"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                        GlassChip { text: Tr.inspector-route-host; tone: "cyan"; }
                     }
                 }
 
                 // 5. Conditional Error Details
                 if item.error != "": InspectorBlock {
                     label: Tr.inspector-error;
-                    error-input := TextInput {
-                        enabled: !UiFocusState.overlay-active;
-                        text: item.error;
-                        read-only: true;
-                        single-line: false;
-                        wrap: word-wrap;
-                        font-size: 11.5px;
-                        color: Theme.accent-rose;
-                        selection-background-color: Theme.accent-rose.with-alpha(0.30);
-                        changed has-focus => { root.error-input-focused = self.has-focus; }
+                    Rectangle {
+                        vertical-stretch: 0;
+                        height: max(28px, err-well.preferred-height);
+                        border-radius: 7px;
+                        background: Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.10 : 0.06);
+                        border-width: 1px;
+                        border-color: Theme.accent-rose.with-alpha(0.28);
+                        err-well := VerticalLayout {
+                            padding: 7px;
+                            error-input := TextInput {
+                                height: max(16px, self.preferred-height);
+                                enabled: !UiFocusState.overlay-active;
+                                text: item.error;
+                                read-only: true;
+                                single-line: false;
+                                wrap: word-wrap;
+                                font-size: 11.5px;
+                                color: Theme.accent-rose;
+                                selection-background-color: Theme.accent-rose.with-alpha(0.30);
+                                changed has-focus => { root.error-input-focused = self.has-focus; }
+                            }
+                        }
                     }
                 }
 
@@ -305,18 +451,6 @@ export component TransferInspector inherits GlassSurface {
                     }
                 }
 
-                // 7. Conditional BitTorrent Swarm Stats
-                if item.torrent-meta != "": InspectorBlock {
-                    label: Tr.inspector-swarm;
-                    Text {
-                        text: item.torrent-meta;
-                        font-size: 11.5px;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-secondary;
-                        wrap: word-wrap;
-                    }
-                }
-
                 // 8. Conditional Media Stream Profile
                 if item.media-profile != "" || item.bitrate-text != "": InspectorBlock {
                     label: Tr.inspector-media;
@@ -329,45 +463,112 @@ export component TransferInspector inherits GlassSurface {
                     }
                 }
 
-                // 9. Source URL + Copy URL (read-only selectable)
-                InspectorBlock {
-                    label: Tr.inspector-source-url;
-                    url-input := TextInput {
-                        enabled: !UiFocusState.overlay-active;
-                        text: item.url;
-                        read-only: true;
-                        single-line: false;
-                        wrap: word-wrap;
-                        font-size: 11px;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-secondary;
-                        selection-background-color: Theme.accent-cyan.with-alpha(0.35);
-                        selection-foreground-color: Theme.text-primary;
+                // 9. Source URL + inline Copy URL on header row (sits cleanly above the fold)
+                Rectangle {
+                    vertical-stretch: 0;
+                    height: src-url-col.preferred-height;
+                    border-radius: Theme.radius-md;
+                    background: Theme.inset-bg;
+                    border-width: 1px;
+                    border-color: Theme.border-card;
+                    clip: true;
+
+                    if !Theme.high-contrast: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 50%);
                     }
-                    GlassButton {
-                        text: Tr.inspector-copy-url;
-                        compact: true;
-                        clicked => { root.copy-url(item.id); }
+
+                    src-url-col := VerticalLayout {
+                        width: parent.width;
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        padding-top: 8px;
+                        padding-bottom: 10px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: space-between;
+
+                            Text {
+                                text: Tr.inspector-source-url.to-uppercase();
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            GlassButton {
+                                height: 22px;
+                                border-radius: 7px;
+                                text: Tr.inspector-copy-url;
+                                icon-commands: "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2 M9 2h6v4H9z";
+                                compact: true;
+                                clicked => { root.copy-url(item.id); }
+                            }
+                        }
+
+                        Rectangle {
+                            vertical-stretch: 0;
+                            height: max(30px, url-well.preferred-height);
+                            border-radius: 7px;
+                            background: Theme.input-bg;
+                            border-width: 1px;
+                            border-color: Theme.border-card;
+                            url-well := VerticalLayout {
+                                padding: 7px;
+                                url-input := TextInput {
+                                    height: max(16px, self.preferred-height);
+                                    enabled: !UiFocusState.overlay-active;
+                                    text: item.url;
+                                    read-only: true;
+                                    single-line: false;
+                                    wrap: word-wrap;
+                                    font-size: 11px;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.text-secondary;
+                                    selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                                    selection-foreground-color: Theme.text-primary;
+                                }
+                            }
+                        }
                     }
                 }
 
-                // 10. Destination + Copy Path (read-only selectable)
+                // 10. Destination + Copy Path (explicit recessed well — never clips vertically!)
                 InspectorBlock {
                     label: Tr.inspector-destination;
-                    dest-input := TextInput {
-                        enabled: !UiFocusState.overlay-active;
-                        text: item.dest-path != "" ? item.dest-path : (item.save-dir + "/" + item.filename);
-                        read-only: true;
-                        single-line: false;
-                        wrap: word-wrap;
-                        font-size: 11px;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-secondary;
-                        selection-background-color: Theme.accent-cyan.with-alpha(0.35);
-                        selection-foreground-color: Theme.text-primary;
+                    Rectangle {
+                        vertical-stretch: 0;
+                        height: max(30px, dest-well.preferred-height);
+                        border-radius: 7px;
+                        background: Theme.input-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-card;
+                        dest-well := VerticalLayout {
+                            padding: 7px;
+                            dest-input := TextInput {
+                                height: max(16px, self.preferred-height);
+                                enabled: !UiFocusState.overlay-active;
+                                text: item.dest-path != "" ? item.dest-path : (item.save-dir + "/" + item.filename);
+                                read-only: true;
+                                single-line: false;
+                                wrap: word-wrap;
+                                font-size: 11px;
+                                font-family: Theme.font-mono;
+                                color: Theme.text-secondary;
+                                selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                                selection-foreground-color: Theme.text-primary;
+                            }
+                        }
                     }
                     GlassButton {
                         text: Tr.inspector-copy-path;
+                        icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
                         compact: true;
                         clicked => { root.copy-path(item.id); }
                     }
@@ -429,60 +630,17 @@ export component TransferInspector inherits GlassSurface {
                         }
                     }
                 }
-
-                // 12. Parallel Chunk Connections List
-                if item.chunks.length > 0: InspectorBlock {
-                    label: Tr.inspector-chunks-title + " (" + item.chunks.length + ")";
-
-                    VerticalLayout {
-                        spacing: 6px;
-                        for chunk in item.chunks: HorizontalLayout {
-                            spacing: 8px;
-                            alignment: stretch;
-
-                            Text {
-                                text: Tr.inspector-chunk-prefix + " " + (chunk.id + 1);
-                                font-size: 11px;
-                                font-family: Theme.font-mono;
-                                color: Theme.text-secondary;
-                                width: 64px;
-                                vertical-alignment: center;
-                            }
-
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                alignment: center;
-                                ProgressTrack {
-                                    progress: clamp(chunk.fill-ratio, 0.0, 1.0);
-                                    active-glow: false;
-                                    tone: chunk.percent >= 100 ? "emerald" : "cyan";
-                                    track-height: 5px;
-                                }
-                            }
-
-                            Text {
-                                text: chunk.percent + "%";
-                                font-size: 11px;
-                                font-weight: 650;
-                                font-family: Theme.font-mono;
-                                color: Theme.text-secondary;
-                                width: 34px;
-                                horizontal-alignment: right;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
             }
         }
 
-        // ── Pinned Footer Transfer Controls ───────────────────────────────
+        // ── Pinned Footer Transfer Controls (Balanced 2×2 Tactile Grid) ──
         Rectangle {
             height: 1px;
             background: Theme.divider;
         }
 
         VerticalLayout {
+            vertical-stretch: 0;
             spacing: 7px;
 
             Text {
@@ -493,75 +651,106 @@ export component TransferInspector inherits GlassSurface {
                 color: Theme.text-muted;
             }
 
-            FlexboxLayout {
+            // Optional contextual action bar (Open Extracted / Verify in App)
+            if item.has-extracted-dir || item.can-verify: HorizontalLayout {
                 spacing: 6px;
-                alignment: start;
-
-                if item.status == "completed": GlowButton {
-                    text: Tr.inspector-open-file;
-                    compact: true;
-                    clicked => { root.open-file(item.id); }
-                }
-
                 if item.has-extracted-dir: GlassButton {
+                    horizontal-stretch: 1;
                     text: Tr.inspector-open-extracted;
+                    icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
                     tone: "cyan";
                     compact: true;
                     clicked => { root.open-extracted(item.id); }
                 }
+                if item.can-verify: GlassButton {
+                    horizontal-stretch: 1;
+                    text: Tr.dl-card-verify-in-app;
+                    icon-commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
+                    tone: "amber";
+                    compact: true;
+                    clicked => { root.verify-in-app(item.id); }
+                }
+            }
+
+            // Row 1: Primary Status Action + Show in Folder
+            HorizontalLayout {
+                spacing: 6px;
+
+                if item.status == "completed": GlowButton {
+                    horizontal-stretch: 1;
+                    text: Tr.inspector-open-file;
+                    icon-commands: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6 M15 3h6v6 M10 14L21 3";
+                    compact: true;
+                    clicked => { root.open-file(item.id); }
+                }
 
                 if item.status == "downloading": GlassButton {
+                    horizontal-stretch: 1;
                     text: Tr.inspector-pause;
+                    icon-commands: "M6 4h4v16H6z M14 4h4v16h-4z";
                     compact: true;
                     clicked => { root.pause-item(item.id); }
                 }
 
                 if item.status == "seeding": GlassButton {
+                    horizontal-stretch: 1;
                     text: Tr.dl-card-stop-seeding;
+                    icon-commands: "M6 6h12v12H6z";
+                    tone: "emerald";
                     compact: true;
                     clicked => { root.stop-seeding(item.id); }
                 }
 
                 if item.status == "paused": GlowButton {
+                    horizontal-stretch: 1;
                     text: Tr.inspector-resume;
+                    icon-commands: "M5 3l14 9-14 9V3z";
                     compact: true;
                     clicked => { root.resume-item(item.id); }
                 }
 
                 if item.status == "failed": GlowButton {
+                    horizontal-stretch: 1;
                     text: Tr.inspector-retry;
+                    icon-commands: "M1 4v6h6 M23 20v-6h-6 M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15";
                     compact: true;
                     clicked => { root.retry-item(item.id); }
                 }
 
                 if item.status == "queued": GlassButton {
+                    horizontal-stretch: 1;
                     text: Tr.inspector-force-start;
+                    icon-commands: "M13 2L3 14h9l-1 8 10-12h-9l1-8z";
                     tone: "cyan";
                     compact: true;
                     clicked => { root.force-start(item.id); }
                 }
 
-                if item.can-verify: GlassButton {
-                    text: Tr.dl-card-verify-in-app;
-                    tone: "amber";
-                    compact: true;
-                    clicked => { root.verify-in-app(item.id); }
-                }
-
                 GlassButton {
+                    horizontal-stretch: 1;
                     text: Tr.inspector-show-folder;
+                    icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
                     compact: true;
                     clicked => { root.open-folder(item.id); }
                 }
+            }
+
+            // Row 2: Re-download + Delete File
+            HorizontalLayout {
+                spacing: 6px;
 
                 GlassButton {
+                    horizontal-stretch: 1;
                     text: Tr.inspector-redownload;
+                    icon-commands: "M1 4v6h6 M23 20v-6h-6 M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15";
                     compact: true;
                     clicked => { root.redownload(item.id); }
                 }
 
                 DangerButton {
+                    horizontal-stretch: 1;
                     text: root.delete-file-armed ? Tr.inspector-confirm-delete : Tr.inspector-delete-file;
+                    icon-commands: "M3 6h18 M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2";
                     armed: root.delete-file-armed;
                     compact: true;
                     clicked => { root.delete-file(item.id); }

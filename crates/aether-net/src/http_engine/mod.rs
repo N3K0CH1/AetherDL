@@ -25,13 +25,14 @@ mod tests;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
-    ensure_disk_space, part_path, pread_at, safe_replace_async, safe_unlink_async,
+    ensure_disk_space, is_enospc, part_path, pread_at, safe_replace_async, safe_unlink_async,
     unique_target_filename, win_long_fs_path,
 };
 use aether_core::models::{ChunkState, RouteSpec};
@@ -45,9 +46,8 @@ use url::Url;
 
 use crate::archives::detect_archive_encryption;
 use crate::client::{
-    build_http_client, decompress_bytes_bounded_chain, detect_captcha_or_challenge,
-    get_or_build_http_client, origin_referer, parse_content_encoding_chain_lossy,
-    same_normalized_origin, HttpClientConfig,
+    decompress_bytes_bounded_chain, detect_captcha_or_challenge, get_or_build_http_client,
+    origin_referer, parse_content_encoding_chain_lossy, same_normalized_origin, HttpClientConfig,
 };
 use crate::limiter::TokenBucketLimiter;
 use crate::{
@@ -581,7 +581,13 @@ pub(crate) fn build_post_redirect_headers(
     resolved_cookie_header: &str,
 ) -> HashMap<String, String> {
     let same_safe_origin = same_normalized_origin(orig_url, final_url);
-    let filtered_extra: HashMap<String, String> = extra_headers
+    let orig_is_https = Url::parse(orig_url)
+        .map(|u| u.scheme().eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+    let final_is_http = Url::parse(final_url)
+        .map(|u| u.scheme().eq_ignore_ascii_case("http"))
+        .unwrap_or(false);
+    let mut filtered_extra: HashMap<String, String> = extra_headers
         .iter()
         .filter(|(k, _)| {
             if k.eq_ignore_ascii_case("cookie") {
@@ -590,6 +596,8 @@ pub(crate) fn build_post_redirect_headers(
             if !same_safe_origin
                 && (k.eq_ignore_ascii_case("authorization")
                     || k.eq_ignore_ascii_case("proxy-authorization")
+                    || k.eq_ignore_ascii_case("x-api-key")
+                    || k.eq_ignore_ascii_case("x-auth-token")
                     || k.eq_ignore_ascii_case("sec-fetch-site"))
             {
                 return false;
@@ -598,7 +606,30 @@ pub(crate) fn build_post_redirect_headers(
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    // Apply strict-origin-when-cross-origin to any caller-supplied Referer across redirects
+    if let Some(ref_val) = filtered_extra
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        .map(|(_, v)| v.clone())
+    {
+        let ref_is_https = Url::parse(&ref_val)
+            .map(|u| u.scheme().eq_ignore_ascii_case("https"))
+            .unwrap_or(false);
+        if final_is_http && (orig_is_https || ref_is_https) {
+            filtered_extra.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+        } else if !same_safe_origin {
+            let orig_ref = origin_referer(&ref_val);
+            filtered_extra.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+            if !orig_ref.is_empty() {
+                filtered_extra.insert("Referer".into(), orig_ref);
+            }
+        }
+    }
     let mut hdrs = build_request_headers(final_url, &filtered_extra);
+    // If HTTPS -> HTTP downgrade occurred, ensure we don't leak Referer from HTTPS
+    if final_is_http && orig_is_https {
+        hdrs.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+    }
     hdrs.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
     if !resolved_cookie_header.is_empty() {
         hdrs.insert("Cookie".into(), resolved_cookie_header.to_string());
@@ -748,6 +779,162 @@ fn strip_html_tags(input: &str) -> String {
     out.trim().to_string()
 }
 
+/// Double-buffered sequential async file writer for single-stream HTTP and MEGA downloads.
+///
+/// Keeps up to one `spawn_blocking` `write_all` in flight while the async stream keeps reading
+/// TCP packets into the active `wbuf`, rotating a reusable `spare_buf` with zero allocations.
+type SeqWriteJoinResult = (File, Vec<u8>, std::io::Result<()>, u64);
+
+pub(crate) struct SequentialWritePipeline {
+    fp: Option<File>,
+    spare_buf: Vec<u8>,
+    in_flight: Option<tokio::task::JoinHandle<SeqWriteJoinResult>>,
+    in_flight_bytes: u64,
+    failed: bool,
+}
+
+impl SequentialWritePipeline {
+    pub(crate) fn new(fp: File, mut spare_buf: Vec<u8>) -> Self {
+        spare_buf.clear();
+        Self {
+            fp: Some(fp),
+            spare_buf,
+            in_flight: None,
+            in_flight_bytes: 0,
+            failed: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pending_bytes(&self) -> u64 {
+        self.in_flight_bytes
+    }
+
+    async fn drain_in_flight(&mut self) -> NetResult<u64> {
+        let Some(handle) = self.in_flight.take() else {
+            return Ok(0);
+        };
+        let (ret_fp, mut ret_buf, io_res, n) = match handle.await {
+            Ok(res) => res,
+            Err(e) => {
+                self.in_flight_bytes = 0;
+                self.failed = true;
+                return Err(NetError::Other(format!("Disk write join error: {e}")));
+            }
+        };
+        self.fp = Some(ret_fp);
+        ret_buf.clear();
+        self.spare_buf = ret_buf;
+        self.in_flight_bytes = 0;
+        if let Err(io_e) = io_res {
+            self.failed = true;
+            if is_enospc(&io_e) {
+                return Err(NetError::InsufficientDiskSpace(
+                    "Disk became full while writing download".into(),
+                ));
+            }
+            return Err(NetError::Other(format!("Disk write failed: {io_e}")));
+        }
+        Ok(n)
+    }
+
+    /// Await any prior in-flight write, dispatch `wbuf` onto `spawn_blocking`, and return the
+    /// number of bytes committed by the prior write while immediately handing back an empty `wbuf`.
+    #[optimize(speed)]
+    pub(crate) async fn submit_and_drain(&mut self, wbuf: &mut Vec<u8>) -> NetResult<u64> {
+        if self.failed {
+            wbuf.clear();
+            return Err(NetError::Other(
+                "Sequential write pipeline aborted after prior disk write error".into(),
+            ));
+        }
+        let committed_prev = match self.drain_in_flight().await {
+            Ok(n) => n,
+            Err(e) => {
+                wbuf.clear();
+                return Err(e);
+            }
+        };
+        if wbuf.is_empty() {
+            return Ok(committed_prev);
+        }
+        let Some(mut fp) = self.fp.take() else {
+            self.failed = true;
+            wbuf.clear();
+            return Err(NetError::Other("Part file handle unavailable".into()));
+        };
+        self.spare_buf.clear();
+        let mut owned_buf = std::mem::replace(wbuf, std::mem::take(&mut self.spare_buf));
+        let n = owned_buf.len() as u64;
+        self.in_flight_bytes = n;
+        self.in_flight = Some(tokio::task::spawn_blocking(move || {
+            let io_res = fp.write_all(&owned_buf);
+            owned_buf.clear();
+            (fp, owned_buf, io_res, n)
+        }));
+        Ok(committed_prev)
+    }
+
+    /// Await any in-flight write, synchronously write any residual bytes in `wbuf`, and call
+    /// `fp.flush()`. Returns total bytes committed across both stages.
+    pub(crate) async fn flush_all(&mut self, wbuf: &mut Vec<u8>) -> NetResult<u64> {
+        if self.failed {
+            wbuf.clear();
+            return Ok(0);
+        }
+        let mut total_committed = match self.drain_in_flight().await {
+            Ok(n) => n,
+            Err(e) => {
+                wbuf.clear();
+                return Err(e);
+            }
+        };
+        let Some(mut fp) = self.fp.take() else {
+            self.failed = true;
+            wbuf.clear();
+            return Err(NetError::Other("Part file handle unavailable".into()));
+        };
+        let mut owned_buf = std::mem::take(wbuf);
+        let n = owned_buf.len() as u64;
+        let (ret_fp, mut ret_buf, io_res) = match tokio::task::spawn_blocking(move || {
+            let r = if !owned_buf.is_empty() {
+                fp.write_all(&owned_buf).and_then(|()| fp.flush())
+            } else {
+                fp.flush()
+            };
+            owned_buf.clear();
+            (fp, owned_buf, r)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                self.failed = true;
+                return Err(NetError::Other(format!("Disk write join error: {e}")));
+            }
+        };
+        self.fp = Some(ret_fp);
+        ret_buf.clear();
+        *wbuf = ret_buf;
+        if let Err(io_e) = io_res {
+            self.failed = true;
+            if is_enospc(&io_e) {
+                return Err(NetError::InsufficientDiskSpace(
+                    "Disk became full while writing download".into(),
+                ));
+            }
+            return Err(NetError::Other(format!("Disk write failed: {io_e}")));
+        }
+        total_committed = total_committed.saturating_add(n);
+        Ok(total_committed)
+    }
+
+    pub(crate) fn into_spare_buf(mut self) -> Vec<u8> {
+        self.spare_buf.clear();
+        self.spare_buf
+    }
+}
+
 /// Build or reuse a pooled `wreq::Client` for single-stream HTTP transfers (HTTP/2 enabled).
 pub(crate) fn make_pooled_client_for_url(
     url: &str,
@@ -772,8 +959,12 @@ pub(crate) fn make_pooled_client_for_url(
     get_or_build_http_client(&cfg)
 }
 
-/// Build a dedicated per-worker `wreq::Client` with `force_http1: true` so parallel multi-chunk
-/// workers open genuinely independent TCP sockets backed by the shared `SsrfSafeResolver` DNS cache.
+/// Build or reuse a shared pooled `wreq::Client` with `force_http1: true`.
+///
+/// In `wreq 0.16.5`, HTTP/1.1 uses `Reservation::Unique`, so N concurrent requests on a single
+/// pooled `force_http1: true` client genuinely open N independent TCP sockets while eliminating
+/// per-worker BoringSSL `SSL_CTX`/CA store construction and reusing keep-alive sockets across
+/// bisections and retries.
 pub(crate) fn make_worker_http1_client(
     url: &str,
     route: &RouteSpec,
@@ -790,10 +981,10 @@ pub(crate) fn make_worker_http1_client(
     cfg.read_timeout = Some(Duration::from_secs(30));
     cfg.chrome_tls = chrome_tls;
     cfg.identity_encoding = true;
-    cfg.pool_max_idle_per_host = 2;
+    cfg.pool_max_idle_per_host = MAX_CHUNKS.max(32);
     cfg.force_http1 = true;
     cfg.user_agent = user_agent;
-    build_http_client(&cfg)
+    get_or_build_http_client(&cfg)
 }
 
 pub(crate) fn validate_http_target_against_origin(origin_url: &str, target_url: &str) -> NetResult<()> {
@@ -826,6 +1017,7 @@ pub(crate) fn is_http_fatal_or_policy_error(e: &NetError) -> bool {
         e,
         NetError::QuotaCooldown { .. }
             | NetError::InsufficientDiskSpace(_)
+            | NetError::DecompressionBomb(_)
             | NetError::ProxyRequired(_)
             | NetError::PermanentHttp { .. }
             | NetError::HtmlResponse { .. }
@@ -843,6 +1035,7 @@ pub(crate) fn take_highest_priority_http_error(errs: &mut Vec<NetError>) -> Opti
     for pred in [
         (|e: &NetError| matches!(e, NetError::QuotaCooldown { .. })) as fn(&NetError) -> bool,
         |e: &NetError| matches!(e, NetError::InsufficientDiskSpace(_)),
+        |e: &NetError| matches!(e, NetError::DecompressionBomb(_)),
         |e: &NetError| matches!(e, NetError::ProxyRequired(_)),
         |e: &NetError| matches!(e, NetError::PermanentHttp { .. }),
         |e: &NetError| matches!(e, NetError::HtmlResponse { .. }),
@@ -989,7 +1182,7 @@ pub async fn download_http(opts: HttpDownloadOptions) -> NetResult<HttpDownloadO
     let desired_clamped = opts.desired_chunks.clamp(1, MAX_CHUNKS);
     let orig_dom = url_host(&opts.orig_url);
     let cur_dom = url_host(&opts.url);
-    let eff_chunks = if opts.is_debrid || is_debrid_cdn_url(&opts.url) || desired_clamped <= 1 {
+    let mut eff_chunks = if opts.is_debrid || is_debrid_cdn_url(&opts.url) || desired_clamped <= 1 {
         desired_clamped
     } else {
         match host_caps.get_cap(&[&opts.host_key, &orig_dom, &cur_dom]) {
@@ -1001,6 +1194,17 @@ pub async fn download_http(opts: HttpDownloadOptions) -> NetResult<HttpDownloadO
     let strict_host = is_strict_single_conn_host(&opts, &opts.url);
     let mut has_saved_chunks =
         !state.lock().chunks.is_empty() && win_long_fs_path(&initial_part_path).exists();
+
+    // Cap Mode A initial chunks on small files so we don't fire 32 TCP/TLS handshakes for tiny slices
+    if !has_saved_chunks && opts.total_bytes >= CHUNK_THRESHOLD_BYTES && eff_chunks > 1 {
+        let min_init_chunk = if opts.total_bytes < 4 * 1024 * 1024 {
+            256 * 1024u64
+        } else {
+            512 * 1024u64
+        };
+        let size_cap = (opts.total_bytes / min_init_chunk).clamp(1, MAX_CHUNKS as u64) as usize;
+        eff_chunks = eff_chunks.min(size_cap);
+    }
 
     // Upgrade a resumed single-stream Range file to multi-chunk if >= 1 MiB remains
     if resuming

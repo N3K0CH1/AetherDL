@@ -20,7 +20,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
@@ -30,7 +30,7 @@ use aether_core::fs_io::{
 };
 use aether_core::models::RouteSpec;
 use aether_core::platform::{
-    configure_async_background_command, find_binary, kill_process_tree_async,
+    configure_async_background_command, find_binary, kill_process_tree, kill_process_tree_async,
     spawn_async_command_retry_busy,
 };
 use aether_core::proxy::{normalize_proxy_url, LocalSocksHttpRelay};
@@ -238,15 +238,21 @@ fn validate_ftp_peer_ip(host: &str, peer_ip: IpAddr) -> NetResult<()> {
 
 #[allow(deprecated)]
 fn build_webpki_tls_connector() -> NetResult<TlsConnector> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| NetError::Other(format!("Failed to configure FTPS TLS: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(cfg)))
+    static FTPS_CLIENT_CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    let cfg = FTPS_CLIENT_CONFIG
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("Failed to configure FTPS TLS: {e}"))
+                .map(|b| Arc::new(b.with_root_certificates(roots).with_no_client_auth()))
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|e| NetError::Other(e.clone()))?;
+    Ok(TlsConnector::from(cfg))
 }
 
 fn validate_no_crlf(val: &str, label: &str) -> NetResult<()> {
@@ -502,7 +508,9 @@ impl FtpControl {
                 )
                 .await?
                 else {
-                    break;
+                    return Err(NetError::Other(
+                        "FTP control connection closed mid-multiline response".into(),
+                    ));
                 };
                 full.push('\n');
                 full.push_str(line.trim_end_matches(['\r', '\n']));
@@ -523,7 +531,10 @@ impl FtpControl {
         .await
         .map_err(|_| NetError::Other("FTP control write timed out".into()))?
         .map_err(|e| NetError::Other(format!("FTP control write error: {e}")))?;
-        let _ = self.reader.get_mut().flush().await;
+        tokio::time::timeout(Duration::from_secs(15), self.reader.get_mut().flush())
+            .await
+            .map_err(|_| NetError::Other("FTP control flush timed out".into()))?
+            .map_err(|e| NetError::Other(format!("FTP control flush error: {e}")))?;
         self.read_response().await
     }
 
@@ -627,6 +638,7 @@ fn classify_ftp_retr_error(code: u16, msg: &str) -> NetError {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn flush_ftp_wbuf_checking_enospc<W: Write>(fp: &mut W, wbuf: &[u8]) -> NetResult<()> {
     if !wbuf.is_empty()
         && let Err(io_e) = fp.write_all(wbuf)
@@ -1052,8 +1064,20 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
     let mut password_protected = false;
     let mut last_flush = Instant::now();
     let mut last_ui = Instant::now();
-    let mut last_data = Instant::now();
     let stall_limit = Duration::from_secs(25);
+
+    let stop_fut = wait_for_stop_signal(
+        &opts.pause_token,
+        &opts.cancel_token,
+        opts.pause_notify.as_ref(),
+        opts.cancel_notify.as_ref(),
+        None,
+    );
+    tokio::pin!(stop_fut);
+    let mut last_data_at = tokio::time::Instant::now();
+    let mut armed_deadline = last_data_at + stall_limit;
+    let stall_sleep = tokio::time::sleep_until(armed_deadline);
+    tokio::pin!(stall_sleep);
 
     while !should_stop() {
         let read_cap = if opts.limiter.is_throttled() {
@@ -1062,45 +1086,57 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
             recv_buf.len()
         };
 
-        let n = match wait_or_cancel(
-            data_stream.read(&mut recv_buf[..read_cap]),
-            Some(Duration::from_secs(2)),
-            &opts.pause_token,
-            &opts.cancel_token,
-            opts.pause_notify.as_ref(),
-            opts.cancel_notify.as_ref(),
-            None,
-        )
-        .await
-        {
-            StopOrTimeout::Ready(Ok(0)) => break,
-            StopOrTimeout::Ready(Ok(n)) => n,
-            StopOrTimeout::Ready(Err(e)) => {
+        let read_res = loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop_fut => break None,
+                r = data_stream.read(&mut recv_buf[..read_cap]) => {
+                    let now_t = tokio::time::Instant::now();
+                    last_data_at = now_t;
+                    let next_dl = now_t + stall_limit;
+                    if next_dl.saturating_duration_since(armed_deadline) >= Duration::from_millis(250) {
+                        armed_deadline = next_dl;
+                        stall_sleep.as_mut().reset(armed_deadline);
+                    }
+                    break Some(Ok(r));
+                }
+                _ = &mut stall_sleep => {
+                    let now_t = tokio::time::Instant::now();
+                    let actual_dl = last_data_at + stall_limit;
+                    if now_t >= actual_dl {
+                        break Some(Err(()));
+                    }
+                    armed_deadline = actual_dl;
+                    stall_sleep.as_mut().reset(armed_deadline);
+                }
+            }
+        };
+
+        let n = match read_res {
+            None => break,
+            Some(Ok(Ok(0))) => break,
+            Some(Ok(Ok(n))) => n,
+            Some(Ok(Err(e))) => {
                 if should_stop() {
                     break;
                 }
-                if let Some(ref mut fp_ref) = fp_slot {
-                    flush_ftp_wbuf_checking_enospc(fp_ref, &wbuf)?;
+                if !wbuf.is_empty() {
+                    write_ftp_buf_blocking(&mut fp_slot, &mut wbuf, true).await?;
                 }
                 return Err(NetError::Other(format!("FTP data read error: {e}")));
             }
-            StopOrTimeout::Stopped => break,
-            StopOrTimeout::TimedOut => {
+            Some(Err(())) => {
                 if should_stop() {
                     break;
                 }
-                if last_data.elapsed() >= stall_limit {
-                    if let Some(ref mut fp_ref) = fp_slot {
-                        flush_ftp_wbuf_checking_enospc(fp_ref, &wbuf)?;
-                    }
-                    return Err(NetError::Other(
-                        "FTP transfer timed out while waiting for data (25s stall)".into(),
-                    ));
+                if !wbuf.is_empty() {
+                    write_ftp_buf_blocking(&mut fp_slot, &mut wbuf, true).await?;
                 }
-                continue;
+                return Err(NetError::Stalled(
+                    "FTP transfer timed out while waiting for data (25s stall)".into(),
+                ));
             }
         };
-        last_data = Instant::now();
 
         opts.limiter.consume_async(n as u64, should_stop).await;
         if should_stop() {
@@ -1127,7 +1163,12 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
         let thresh = opts
             .limiter
             .effective_flush_bytes(written + wbuf.len() as u64);
-        if wbuf.len() >= thresh || last_flush.elapsed() >= Duration::from_millis(100) {
+        let flush_interval = if opts.limiter.is_throttled() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(250)
+        };
+        if wbuf.len() >= thresh || last_flush.elapsed() >= flush_interval {
             let flushed = write_ftp_buf_blocking(&mut fp_slot, &mut wbuf, false).await?;
             written += flushed;
             last_flush = Instant::now();
@@ -1984,10 +2025,24 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
             #[cfg(unix)]
             cmd.process_group(0);
 
+            struct ChildPidGuard {
+                pid: Option<u32>,
+            }
+            impl Drop for ChildPidGuard {
+                fn drop(&mut self) {
+                    if let Some(p) = self.pid.take() {
+                        kill_process_tree(p);
+                    }
+                }
+            }
+
             let mut child = spawn_async_command_retry_busy(&mut cmd)
                 .await
                 .map_err(|e| NetError::Other(format!("Failed to start yt-dlp: {e}")))?;
             let pid = child.id().unwrap_or(0);
+            let mut pid_guard = ChildPidGuard {
+                pid: (pid != 0).then_some(pid),
+            };
 
             let stdout = child.stdout.take().unwrap();
             let stderr = child.stderr.take().unwrap();
@@ -2040,12 +2095,16 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
 
             while !out_done || !err_done {
                 if opts.cancel_token.load(Ordering::Relaxed) {
-                    kill_process_tree_async(pid).await;
+                    if let Some(p) = pid_guard.pid.take() {
+                        kill_process_tree_async(p).await;
+                    }
                     let _ = child.wait().await;
                     return Err(NetError::Cancelled);
                 }
                 if opts.pause_token.load(Ordering::Relaxed) {
-                    kill_process_tree_async(pid).await;
+                    if let Some(p) = pid_guard.pid.take() {
+                        kill_process_tree_async(p).await;
+                    }
                     let _ = child.wait().await;
                     return Err(NetError::Paused);
                 }
@@ -2053,7 +2112,9 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                 tokio::select! {
                     biased;
                     _ = &mut stop_fut => {
-                        kill_process_tree_async(pid).await;
+                        if let Some(p) = pid_guard.pid.take() {
+                            kill_process_tree_async(p).await;
+                        }
                         let _ = child.wait().await;
                         return Err(if opts.cancel_token.load(Ordering::Relaxed) {
                             NetError::Cancelled
@@ -2104,6 +2165,7 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                 .wait()
                 .await
                 .map_err(|e| NetError::Other(format!("Failed waiting for yt-dlp: {e}")))?;
+            pid_guard.pid = None;
 
             if opts.cancel_token.load(Ordering::Relaxed) {
                 return Err(NetError::Cancelled);

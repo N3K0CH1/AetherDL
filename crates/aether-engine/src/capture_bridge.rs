@@ -23,7 +23,7 @@ use aether_capture::{
     CaptureActivity, CaptureEvent, CaptureSessionRequest, DownloadHandoffCallback,
     PreInterceptInfo, PreInterceptVerdict as CapturePreInterceptVerdict,
 };
-use aether_core::fs_io::{safe_replace, safe_unlink, win_long_fs_path};
+use aether_core::fs_io::{part_path, safe_replace, safe_unlink, win_long_fs_path};
 use aether_core::models::{
     infer_category, unix_now_f64, DownloadItem, DownloadStatus, RouteSpec,
 };
@@ -43,8 +43,8 @@ use tracing::{debug, info, warn};
 use crate::archives_ctrl::{ExtractOutcome, PostExtractDecision};
 use crate::manager::{
     clean_route_label, normalized_filename_key, normalized_save_dir_key,
-    normalized_save_dir_key_cached, scrub_url_for_log, unique_filename_avoiding_set,
-    ActiveTaskGuard, AetherEngine, CaptureSessionMeta, ExitSignal,
+    normalized_save_dir_key_cached, safe_delete_contained_path, scrub_url_for_log,
+    unique_filename_avoiding_set, ActiveTaskGuard, AetherEngine, CaptureSessionMeta, ExitSignal,
 };
 use crate::{CaptureOpenOutcome, EngineEvent};
 
@@ -60,7 +60,7 @@ pub(crate) struct ClaimedBrowserStreamFinish {
     run_id: u64,
     cancel_tok: CancelToken,
     prior_exits: Vec<ExitSignal>,
-    _task_guard: ActiveTaskGuard,
+    task_guard: ActiveTaskGuard,
 }
 
 impl AetherEngine {
@@ -658,6 +658,7 @@ impl AetherEngine {
                         headers,
                         host_key,
                         route_id,
+                        verdict_tx,
                     } => {
                         let safe_url = scrub_url_for_log(&url);
                         info!(url = %safe_url, "Re-enqueueing native captured download after slot release");
@@ -677,7 +678,7 @@ impl AetherEngine {
                                 headers,
                                 host_key,
                                 route_id,
-                                None,
+                                verdict_tx,
                             )
                             .await
                         {
@@ -848,7 +849,8 @@ impl AetherEngine {
             for (_, dl_id) in drained {
                 if let Some(it) = map.get_mut(&dl_id) {
                     if it.status == DownloadStatus::Downloading {
-                        if let Some(rid) = self.worker_run_ids.lock().get(&dl_id).copied() {
+                        let cur_rid = self.worker_run_ids.lock().get(&dl_id).copied();
+                        if let Some(rid) = cur_rid {
                             tokens_to_clean.push((dl_id.clone(), rid));
                         }
                         it.status = if as_paused {
@@ -862,8 +864,11 @@ impl AetherEngine {
                         self.persist_download(it, false);
                         changed = true;
                     }
-                } else if let Some(rid) = self.worker_run_ids.lock().get(&dl_id).copied() {
-                    tokens_to_clean.push((dl_id, rid));
+                } else {
+                    let cur_rid = self.worker_run_ids.lock().get(&dl_id).copied();
+                    if let Some(rid) = cur_rid {
+                        tokens_to_clean.push((dl_id, rid));
+                    }
                 }
             }
         }
@@ -1024,16 +1029,55 @@ impl AetherEngine {
                 };
                 let mut old_torrent_gid = String::new();
                 let mut old_resolved_url = String::new();
+                let other_owns_old_path = {
+                    let existing_ref = &map[replace_id];
+                    let old_dir_key =
+                        normalized_save_dir_key_cached(&mut dir_cache, &existing_ref.save_dir);
+                    let old_name_key = normalized_filename_key(&existing_ref.filename);
+                    map.values().any(|other| {
+                        other.id != *replace_id
+                            && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
+                                == old_dir_key
+                            && normalized_filename_key(&other.filename) == old_name_key
+                    })
+                };
                 if let Some(existing) = map.get_mut(replace_id) {
+                    let probe_conflicts = probe_hint.is_some_and(|p| {
+                        let etag_conflict = !p.etag.is_empty()
+                            && !existing.etag.is_empty()
+                            && p.etag != existing.etag;
+                        let lm_conflict = !p.last_modified.is_empty()
+                            && !existing.last_modified.is_empty()
+                            && p.last_modified != existing.last_modified;
+                        let len_conflict = p.content_length > 0
+                            && ((existing.total_bytes > 0
+                                && p.content_length != existing.total_bytes)
+                                || (existing.downloaded_bytes > 0
+                                    && p.content_length < existing.downloaded_bytes));
+                        let range_lost = existing.downloaded_bytes > 0 && !p.supports_range;
+                        etag_conflict || lm_conflict || len_conflict || range_lost
+                    });
                     let reset_transfer_state = !existing.engine.eq_ignore_ascii_case("http")
                         || replace_name.as_ref().is_some_and(|new_name| {
                             normalized_filename_key(new_name)
                                 != normalized_filename_key(&existing.filename)
-                        });
+                        })
+                        || probe_conflicts;
                     old_torrent_gid = std::mem::take(&mut existing.torrent_gid);
                     old_resolved_url =
                         std::mem::replace(&mut existing.resolved_url, resolved_url.clone());
                     if reset_transfer_state {
+                        // Unlink stale `.aetherpart` BEFORE transitioning to `Queued` so no
+                        // newly launched worker can resume against conflicting/stale partial bytes.
+                        if !other_owns_old_path {
+                            let save_root = PathBuf::from(&existing.save_dir);
+                            let old_target =
+                                save_root.join(sanitize_filename(&existing.filename));
+                            let old_part = part_path(&old_target);
+                            if let Ok(canon_root) = fs::canonicalize(win_long_fs_path(&save_root)) {
+                                safe_delete_contained_path(&old_part, &canon_root, false);
+                            }
+                        }
                         existing.downloaded_bytes = 0;
                         existing.total_bytes = 0;
                         existing.chunks.clear();
@@ -1163,7 +1207,8 @@ impl AetherEngine {
         // handle), immediately reject any pre-intercept channel and report None so handoff
         // callers return `false` and keep Chromium's stream alive.
         if !self.force_start_download(&dl_id) {
-            if let Some(tx) = self.preintercept_txs.lock().remove(&dl_id) {
+            let pending_tx = self.preintercept_txs.lock().remove(&dl_id);
+            if let Some(tx) = pending_tx {
                 let _ = tx.send(CapturePreInterceptVerdict::Rejected {
                     reason: "engine shutting down".into(),
                 });
@@ -1437,7 +1482,7 @@ impl AetherEngine {
                 run_id,
                 cancel_tok,
                 prior_exits,
-                _task_guard: task_guard,
+                task_guard,
             }
         };
 
@@ -1471,9 +1516,41 @@ impl AetherEngine {
             run_id,
             cancel_tok,
             prior_exits,
-            _task_guard,
+            mut task_guard,
         } = claimed;
 
+        self.finish_claimed_browser_stream_inner(
+            dl_id,
+            save_dir,
+            desired_name,
+            staging_path,
+            total_bytes,
+            run_id,
+            cancel_tok,
+            prior_exits,
+        )
+        .await;
+
+        // Mark normal completion BEFORE dropping guard so Drop only treats panics/aborts as abnormal.
+        task_guard.mark_finished();
+        // Release worker maps & exit barrier BEFORE refreshing sleep inhibitor / notifying scheduler.
+        drop(task_guard);
+        self.refresh_sleep_inhibitor();
+        self.scheduler_notify.notify_one();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_claimed_browser_stream_inner(
+        self: &Arc<Self>,
+        dl_id: String,
+        save_dir: PathBuf,
+        desired_name: String,
+        staging_path: PathBuf,
+        total_bytes: u64,
+        run_id: u64,
+        cancel_tok: CancelToken,
+        prior_exits: Vec<ExitSignal>,
+    ) {
         let unlink_staging = || {
             if fs::symlink_metadata(win_long_fs_path(&staging_path)).is_ok() {
                 let _ = safe_unlink(&staging_path);
@@ -1496,19 +1573,30 @@ impl AetherEngine {
         }
 
         let _ = fs::create_dir_all(win_long_fs_path(&save_dir));
-        let final_name = {
+        let mut dir_cache: HashMap<String, String> = {
+            let distinct: HashSet<String> = {
+                let map = self.downloads.read();
+                map.values().map(|d| d.save_dir.clone()).collect()
+            };
+            let mut c = HashMap::with_capacity(distinct.len() + 1);
+            for sd in distinct {
+                c.insert(sd.clone(), normalized_save_dir_key(Path::new(&sd)));
+            }
+            c
+        };
+        let dir_key = normalized_save_dir_key(&save_dir);
+        let occupied: HashSet<String> = {
             let map = self.downloads.read();
-            let dir_key = normalized_save_dir_key(&save_dir);
-            let occupied: HashSet<String> = map
-                .values()
+            map.values()
                 .filter(|other| {
                     other.id != dl_id
-                        && normalized_save_dir_key(Path::new(&other.save_dir)) == dir_key
+                        && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
+                            == dir_key
                 })
                 .map(|other| normalized_filename_key(&other.filename))
-                .collect();
-            unique_filename_avoiding_set(&save_dir, &desired_name, &occupied)
+                .collect()
         };
+        let final_name = unique_filename_avoiding_set(&save_dir, &desired_name, &occupied);
         let final_dest = save_dir.join(&final_name);
 
         let src_move = staging_path.clone();
@@ -1703,7 +1791,7 @@ impl AetherEngine {
         final_dest: &Path,
         final_sz: u64,
     ) -> bool {
-        let abort_unlink: Option<bool> = {
+        let (abort_unlink, completed_record_bytes): (Option<bool>, Option<u64>) = {
             let mut map = self.downloads.write();
             // Load `cancel_tok` BEFORE `shutting_down` so `shutdown()`'s
             // `shutting_down=true -> cancel_tok=true` ordering never misclassifies shutdown as cancel.
@@ -1714,6 +1802,7 @@ impl AetherEngine {
             if shutting_down && is_current && let Some(it) = map.get_mut(dl_id) {
                 // Graceful shutdown after moving the finished file to `final_dest`:
                 // preserve the file on disk and persist final state to SQLite.
+                let was_never_completed = it.completed_at.is_none();
                 it.filename = final_name.to_string();
                 it.total_bytes = final_sz.max(it.total_bytes);
                 it.downloaded_bytes = final_sz;
@@ -1722,14 +1811,16 @@ impl AetherEngine {
                 it.eta_seconds = 0;
                 it.sha256.clear();
                 it.error.clear();
-                if it.auto_extract && is_extractable_archive_name(final_name) {
+                let record_bytes = if it.auto_extract && is_extractable_archive_name(final_name) {
                     it.status = DownloadStatus::Extracting;
+                    None
                 } else {
                     it.completed_at = Some(unix_now_f64());
                     it.status = DownloadStatus::Completed;
-                }
+                    was_never_completed.then(|| it.total_bytes.max(it.downloaded_bytes))
+                };
                 self.persist_download(it, false);
-                Some(false)
+                (Some(false), record_bytes)
             } else if !shutting_down
                 && !cancelled
                 && is_current
@@ -1740,7 +1831,7 @@ impl AetherEngine {
                 it.downloaded_bytes = final_sz;
                 it.strip_sensitive_headers();
                 self.persist_download(it, false);
-                None
+                (None, None)
             } else {
                 // Removed, non-shutdown cancel, or superseded worker: unlink `final_dest` only if
                 // no other live item (and not a Completed/Extracting `dl_id`) owns `(save_dir, final_name)`.
@@ -1756,10 +1847,13 @@ impl AetherEngine {
                                 DownloadStatus::Completed | DownloadStatus::Extracting
                             ))
                 });
-                Some(!other_owns_final)
+                (Some(!other_owns_final), None)
             }
         };
 
+        if let Some(bytes) = completed_record_bytes {
+            self.record_completed_transfer_stats(bytes);
+        }
         if let Some(should_unlink) = abort_unlink {
             if should_unlink && fs::symlink_metadata(win_long_fs_path(final_dest)).is_ok() {
                 let _ = safe_unlink(final_dest);
@@ -1787,14 +1881,14 @@ impl AetherEngine {
 
     fn handle_browser_stream_failed(&self, guid: &str, error: &str) {
         let clean = self.redact_error(error, None);
-        let (dl_id, cur_run, updated, shutting_down) = {
+        let (dl_id, cur_run, updated, shutting_down, failed_name, err_body) = {
             let mut map = self.downloads.write();
             let shutting_down = self.shutting_down.load(Ordering::Acquire);
             let Some(dl_id) = self.browser_stream_ids.lock().remove(guid) else {
                 return;
             };
             self.download_stream_guids.lock().remove(&dl_id);
-            let (cur_run, updated) = if let Some(it) = map.get_mut(&dl_id) {
+            let (cur_run, updated, fname, err_body) = if let Some(it) = map.get_mut(&dl_id) {
                 if it.status == DownloadStatus::Downloading {
                     let rid = self.worker_run_ids.lock().get(&dl_id).copied();
                     it.status = if shutting_down {
@@ -1804,33 +1898,41 @@ impl AetherEngine {
                     };
                     it.speed_bps = 0.0;
                     it.eta_seconds = 0;
+                    let err_copy = clean.clone();
                     it.error = if shutting_down {
                         "Browser capture interrupted by shutdown.".into()
                     } else {
                         clean
                     };
+                    let fname = it.filename.clone();
                     self.persist_download(it, false);
-                    (rid, true)
+                    (rid, true, fname, err_copy)
                 } else {
-                    (None, false)
+                    (None, false, String::new(), String::new())
                 }
             } else {
                 let rid = self.worker_run_ids.lock().get(&dl_id).copied();
-                (rid, false)
+                (rid, false, String::new(), String::new())
             };
-            (dl_id, cur_run, updated, shutting_down)
+            (dl_id, cur_run, updated, shutting_down, fname, err_body)
         };
         if let Some(rid) = cur_run {
             self.cleanup_worker_tokens(&dl_id, rid);
         }
         if updated && !shutting_down {
             self.emit_downloads_updated(true);
+            let body = if err_body.is_empty() {
+                failed_name
+            } else {
+                format!("{failed_name}: {err_body}")
+            };
+            self.emit_notification("Download Failed", body);
         }
     }
 
     fn handle_browser_stream_failed_by_id(&self, dl_id: &str, error: &str) {
         let clean = self.redact_error(error, None);
-        let (updated, shutting_down) = {
+        let (updated, shutting_down, failed_name, err_body) = {
             let mut map = self.downloads.write();
             let shutting_down = self.shutting_down.load(Ordering::Acquire);
             if let Some(it) = map.get_mut(dl_id)
@@ -1843,19 +1945,27 @@ impl AetherEngine {
                 };
                 it.speed_bps = 0.0;
                 it.eta_seconds = 0;
+                let err_copy = clean.clone();
                 it.error = if shutting_down {
                     "Browser capture interrupted by shutdown.".into()
                 } else {
                     clean
                 };
+                let fname = it.filename.clone();
                 self.persist_download(it, false);
-                (true, shutting_down)
+                (true, shutting_down, fname, err_copy)
             } else {
-                (false, shutting_down)
+                (false, shutting_down, String::new(), String::new())
             }
         };
         if updated && !shutting_down {
             self.emit_downloads_updated(true);
+            let body = if err_body.is_empty() {
+                failed_name
+            } else {
+                format!("{failed_name}: {err_body}")
+            };
+            self.emit_notification("Download Failed", body);
         }
     }
 
@@ -4912,6 +5022,7 @@ mod tests {
         );
 
         // Attempt 3: `PreInterceptRetry` succeeds -> replaces same card in place with no `(1)`!
+        let (vtx3, vrx3) = oneshot::channel();
         tx.send(CaptureEvent::PreInterceptRetry {
             url: format!("http://127.0.0.1:{ok_port}/slot_file.bin"),
             filename: "slot_file.bin".into(),
@@ -4921,8 +5032,14 @@ mod tests {
             headers: HashMap::new(),
             host_key: "example".into(),
             route_id: "direct".into(),
+            verdict_tx: Some(vtx3),
         })
         .unwrap();
+        let v3 = tokio::time::timeout(Duration::from_secs(5), vrx3)
+            .await
+            .expect("attempt 3 retry verdict must settle")
+            .expect("retry verdict channel must not drop");
+        assert_eq!(v3, aether_capture::PreInterceptVerdict::Claimed);
 
         assert!(
             wait_cond(Duration::from_secs(5), || {
@@ -5319,6 +5436,394 @@ mod tests {
         assert!(engine.remove_download(&dl_b, false).await);
         assert!(engine.browser_stream_ids.lock().is_empty());
         assert!(engine.download_stream_guids.lock().is_empty());
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn finish_claimed_browser_stream_marks_guard_finished_so_extracting_survives_shutdown() {
+        use std::io::{Cursor, Write as _};
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        let stage_dir = dir.path().join("staging");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("c2_shutdown.db")).unwrap();
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.auto_extract = true;
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+        let meta = test_meta(dl_dir.clone());
+
+        // Build a compact deflated ZIP with many entries so extraction spans enough disk ops
+        // for shutdown triggered on `Extracting` to interrupt `maybe_extract_completed`.
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let payload = vec![0u8; 64 * 1024];
+            for i in 0..400 {
+                zw.start_file(format!("chunk_{i:04}.bin"), opts).unwrap();
+                zw.write_all(&payload).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+        let staged_zip = stage_dir.join("browser_archive.part");
+        fs::write(&staged_zip, &zip_bytes).unwrap();
+
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-c2-zip".into(),
+            "https://cdn.example.com/browser_archive.zip".into(),
+            "browser_archive.zip".into(),
+            zip_bytes.len() as u64,
+            HashMap::new(),
+            "example".into(),
+            "direct".into(),
+        );
+        let claimed = engine
+            .claim_browser_stream_finish(
+                "guid-c2-zip",
+                staged_zip,
+                "browser_archive.zip".into(),
+                zip_bytes.len() as u64,
+            )
+            .expect("should claim live browser archive stream");
+        let dl_id = claimed.dl_id.clone();
+
+        let mut ev_rx = engine.subscribe();
+        let eng_worker = Arc::clone(&engine);
+        let finish_handle = tokio::spawn(async move {
+            eng_worker.finish_claimed_browser_stream(claimed).await;
+        });
+
+        let saw_extracting = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match ev_rx.recv().await {
+                    Ok(EngineEvent::DownloadsUpdated(snap)) => {
+                        if snap
+                            .downloads
+                            .iter()
+                            .any(|d| d.id == dl_id && d.status == DownloadStatus::Extracting)
+                        {
+                            return true;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if engine
+                            .downloads
+                            .read()
+                            .get(&dl_id)
+                            .map(|d| d.status == DownloadStatus::Extracting)
+                            .unwrap_or(false)
+                        {
+                            return true;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for Extracting on browser archive stream");
+        assert!(saw_extracting);
+
+        engine.shutdown().await;
+        finish_handle.await.unwrap();
+
+        // C2: Because `finish_claimed_browser_stream` calls `task_guard.mark_finished()` on
+        // every non-panicking exit, `ActiveTaskGuard::drop` MUST NOT overwrite `Extracting` -> `Failed`!
+        let mem_item = engine.downloads.read().get(&dl_id).unwrap().clone();
+        assert_eq!(
+            mem_item.status,
+            DownloadStatus::Extracting,
+            "browser archive stream must remain Extracting after graceful shutdown (not Failed)"
+        );
+        assert!(mem_item.error.is_empty());
+        let db_item = engine
+            .db
+            .load_downloads()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == dl_id)
+            .unwrap();
+        assert_eq!(db_item.status, DownloadStatus::Extracting);
+        assert!(engine.active_tasks.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn enqueue_captured_http_download_resets_part_and_chunks_on_conflicting_probe_validators() {
+        use aether_core::models::ChunkState;
+
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("c5_probe.db")).unwrap();
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+        let dl_dir_str = dl_dir.to_string_lossy().into_owned();
+        let dead_url = |name: &str| format!("http://127.0.0.1:1/{name}");
+
+        // 1. Conflicting ETag -> resets downloaded_bytes/chunks AND unlinks stale `.aetherpart`
+        let mut item_etag = DownloadItem::new(
+            "https://host.example/etag_conflict.bin".into(),
+            "etag_conflict.bin".into(),
+            dl_dir_str.clone(),
+        );
+        item_etag.engine = "http".into();
+        item_etag.status = DownloadStatus::Paused;
+        item_etag.downloaded_bytes = 2048;
+        item_etag.total_bytes = 4096;
+        item_etag.etag = "\"etag-v1\"".into();
+        item_etag.last_modified = "Mon, 01 Jan 2026 00:00:00 GMT".into();
+        item_etag.supports_range = true;
+        item_etag.chunks = vec![ChunkState {
+            id: 0,
+            start: 0,
+            end: 4095,
+            current: 2048,
+        }];
+        let etag_id = item_etag.id.clone();
+        let etag_part = part_path(&dl_dir.join("etag_conflict.bin"));
+        fs::write(&etag_part, vec![0xAAu8; 2048]).unwrap();
+        engine.db.upsert_download(&item_etag, true).unwrap();
+        engine.downloads.write().insert(etag_id.clone(), item_etag);
+
+        let mut meta_etag = test_meta(dl_dir.clone());
+        meta_etag.replace_download_id = Some(etag_id.clone());
+        let mk_probe = |url: String,
+                        filename: &str,
+                        content_length: u64,
+                        etag: &str,
+                        last_modified: &str| ProbeResult {
+            status_code: 206,
+            final_url: url,
+            filename: filename.into(),
+            has_content_disposition: false,
+            is_attachment: true,
+            content_length,
+            supports_range: true,
+            etag: etag.into(),
+            last_modified: last_modified.into(),
+            content_type: "application/octet-stream".into(),
+            is_html: false,
+            challenge_detected: None,
+            resolved_cookie_header: String::new(),
+            used_chrome_tls: false,
+        };
+        let probe_etag_conflict = mk_probe(
+            dead_url("etag_conflict.bin"),
+            "etag_conflict.bin",
+            4096,
+            "\"etag-v2\"",
+            "Mon, 01 Jan 2026 00:00:00 GMT",
+        );
+        let (vtx1, vrx1) = oneshot::channel();
+        let res1 = engine
+            .enqueue_captured_http_download(
+                &meta_etag,
+                dead_url("etag_conflict.bin"),
+                "etag_conflict.bin".into(),
+                HashMap::new(),
+                "example".into(),
+                "direct".into(),
+                Some(&probe_etag_conflict),
+                Some(vtx1),
+            )
+            .await;
+        assert_eq!(res1.as_deref(), Some(etag_id.as_str()));
+        let _ = tokio::time::timeout(Duration::from_secs(5), vrx1).await;
+        assert!(wait_cond(Duration::from_secs(3), || engine.active_tasks.lock().is_empty()).await);
+        assert!(
+            !etag_part.exists(),
+            "stale .aetherpart must be unlinked when probe_hint ETag conflicts"
+        );
+        {
+            let it = engine.downloads.read().get(&etag_id).unwrap().clone();
+            assert_eq!(it.downloaded_bytes, 0);
+            assert!(it.chunks.is_empty());
+            assert_eq!(it.etag, "\"etag-v2\"");
+            assert_eq!(it.total_bytes, 4096);
+        }
+
+        // 2. Conflicting content_length -> resets transfer state & unlinks stale `.aetherpart`
+        let mut item_len = DownloadItem::new(
+            "https://host.example/len_conflict.bin".into(),
+            "len_conflict.bin".into(),
+            dl_dir_str.clone(),
+        );
+        item_len.engine = "http".into();
+        item_len.status = DownloadStatus::Paused;
+        item_len.downloaded_bytes = 1024;
+        item_len.total_bytes = 4096;
+        item_len.supports_range = true;
+        item_len.chunks = vec![ChunkState {
+            id: 0,
+            start: 0,
+            end: 4095,
+            current: 1024,
+        }];
+        let len_id = item_len.id.clone();
+        let len_part = part_path(&dl_dir.join("len_conflict.bin"));
+        fs::write(&len_part, vec![0xBBu8; 1024]).unwrap();
+        engine.db.upsert_download(&item_len, true).unwrap();
+        engine.downloads.write().insert(len_id.clone(), item_len);
+
+        let mut meta_len = test_meta(dl_dir.clone());
+        meta_len.replace_download_id = Some(len_id.clone());
+        let probe_len_conflict = mk_probe(
+            dead_url("len_conflict.bin"),
+            "len_conflict.bin",
+            8192,
+            "",
+            "",
+        );
+        let (vtx2, vrx2) = oneshot::channel();
+        let res2 = engine
+            .enqueue_captured_http_download(
+                &meta_len,
+                dead_url("len_conflict.bin"),
+                "len_conflict.bin".into(),
+                HashMap::new(),
+                "example".into(),
+                "direct".into(),
+                Some(&probe_len_conflict),
+                Some(vtx2),
+            )
+            .await;
+        assert_eq!(res2.as_deref(), Some(len_id.as_str()));
+        let _ = tokio::time::timeout(Duration::from_secs(5), vrx2).await;
+        assert!(wait_cond(Duration::from_secs(3), || engine.active_tasks.lock().is_empty()).await);
+        assert!(
+            !len_part.exists(),
+            "stale .aetherpart must be unlinked when probe_hint content_length conflicts"
+        );
+        {
+            let it = engine.downloads.read().get(&len_id).unwrap().clone();
+            assert_eq!(it.downloaded_bytes, 0);
+            assert!(it.chunks.is_empty());
+            assert_eq!(it.total_bytes, 8192);
+        }
+
+        // 3. Matching validators -> preserves resume state & `.aetherpart`!
+        let mut item_match = DownloadItem::new(
+            "https://host.example/match_ok.bin".into(),
+            "match_ok.bin".into(),
+            dl_dir_str,
+        );
+        item_match.engine = "http".into();
+        item_match.status = DownloadStatus::Paused;
+        item_match.downloaded_bytes = 1500;
+        item_match.total_bytes = 4096;
+        item_match.etag = "\"same-etag\"".into();
+        item_match.last_modified = "Wed, 03 Jan 2026 00:00:00 GMT".into();
+        item_match.supports_range = true;
+        item_match.chunks = vec![ChunkState {
+            id: 0,
+            start: 0,
+            end: 4095,
+            current: 1500,
+        }];
+        let match_id = item_match.id.clone();
+        let match_part = part_path(&dl_dir.join("match_ok.bin"));
+        fs::write(&match_part, vec![0xCCu8; 1500]).unwrap();
+        engine.db.upsert_download(&item_match, true).unwrap();
+        engine.downloads.write().insert(match_id.clone(), item_match);
+
+        let mut meta_match = test_meta(dl_dir);
+        meta_match.replace_download_id = Some(match_id.clone());
+        let probe_matching = mk_probe(
+            dead_url("match_ok.bin"),
+            "match_ok.bin",
+            4096,
+            "\"same-etag\"",
+            "Wed, 03 Jan 2026 00:00:00 GMT",
+        );
+        let (vtx3, vrx3) = oneshot::channel();
+        let res3 = engine
+            .enqueue_captured_http_download(
+                &meta_match,
+                dead_url("match_ok.bin"),
+                "match_ok.bin".into(),
+                HashMap::new(),
+                "example".into(),
+                "direct".into(),
+                Some(&probe_matching),
+                Some(vtx3),
+            )
+            .await;
+        assert_eq!(res3.as_deref(), Some(match_id.as_str()));
+        let _ = tokio::time::timeout(Duration::from_secs(5), vrx3).await;
+        assert!(wait_cond(Duration::from_secs(3), || engine.active_tasks.lock().is_empty()).await);
+        assert!(
+            match_part.exists(),
+            "matching validators must preserve valid .aetherpart for HTTP resume"
+        );
+        {
+            let it = engine.downloads.read().get(&match_id).unwrap().clone();
+            assert_eq!(it.downloaded_bytes, 1500);
+            assert_eq!(it.chunks.len(), 1);
+            assert_eq!(it.etag, "\"same-etag\"");
+        }
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn browser_stream_failed_emits_download_failed_notification() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("m11_browser_fail.db")).unwrap();
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.notifications = false; // prevent OS popup while still emitting EngineEvent::Notification
+            })
+            .unwrap();
+        let meta = test_meta(dl_dir);
+        let mut imp_rx = engine.subscribe_imperative();
+
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-fail-notif".into(),
+            "https://cdn.example.com/broken.bin".into(),
+            "broken.bin".into(),
+            1000,
+            HashMap::new(),
+            "example".into(),
+            "direct".into(),
+        );
+        engine.handle_browser_stream_failed("guid-fail-notif", "connection reset");
+
+        let mut saw_failed_notif = false;
+        while let Ok(ev) = imp_rx.try_recv() {
+            if let EngineEvent::Notification { title, body } = ev
+                && title == "Download Failed"
+                && body.contains("broken.bin")
+                && body.contains("connection reset")
+            {
+                saw_failed_notif = true;
+            }
+        }
+        assert!(
+            saw_failed_notif,
+            "handle_browser_stream_failed must emit a Download Failed notification when not shutting down"
+        );
 
         engine.shutdown().await;
     }

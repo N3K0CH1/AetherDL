@@ -339,26 +339,35 @@ impl AetherEngine {
                 .map(path_has_extractable_archive)
                 .unwrap_or(false);
 
-        let mut map = self.downloads.write();
-        if !self.is_current_worker(download_id, run_id) {
-            return;
-        }
-        let Some(it) = map.get_mut(download_id) else {
-            return;
+        let completed_record_bytes = {
+            let mut map = self.downloads.write();
+            if !self.is_current_worker(download_id, run_id) {
+                return;
+            }
+            let Some(it) = map.get_mut(download_id) else {
+                return;
+            };
+            let was_never_completed = it.completed_at.is_none();
+            it.strip_sensitive_headers();
+            it.speed_bps = 0.0;
+            it.upload_bps = 0.0;
+            it.eta_seconds = 0;
+            it.sha256.clear();
+            it.error.clear();
+            let record_bytes = if it.auto_extract && has_extractable {
+                it.status = DownloadStatus::Extracting;
+                None
+            } else {
+                it.status = DownloadStatus::Completed;
+                it.completed_at = Some(unix_now_f64());
+                was_never_completed.then(|| it.total_bytes.max(it.downloaded_bytes))
+            };
+            self.persist_download(it, false);
+            record_bytes
         };
-        it.strip_sensitive_headers();
-        it.speed_bps = 0.0;
-        it.upload_bps = 0.0;
-        it.eta_seconds = 0;
-        it.sha256.clear();
-        it.error.clear();
-        if it.auto_extract && has_extractable {
-            it.status = DownloadStatus::Extracting;
-        } else {
-            it.status = DownloadStatus::Completed;
-            it.completed_at = Some(unix_now_f64());
+        if let Some(bytes) = completed_record_bytes {
+            self.record_completed_transfer_stats(bytes);
         }
-        self.persist_download(it, false);
     }
 
     /// Atomically finalize post-extraction state in memory & SQLite with `set_guard.release()`,
@@ -381,36 +390,66 @@ impl AetherEngine {
             return PostExtractDecision::Cancelled;
         }
 
-        let mut map = self.downloads.write();
-        let cancelled = cancel_token.load(Ordering::Acquire);
-        let shutting_down = self.shutting_down.load(Ordering::Acquire);
-        if cancelled && !shutting_down {
-            extract_outcome.release_locked(self);
-            return PostExtractDecision::Cancelled;
-        }
-        let Some(it) = map.get_mut(download_id) else {
-            extract_outcome.release_locked(self);
-            return PostExtractDecision::DoneSilent;
-        };
-        if !self.is_current_worker(download_id, run_id) {
-            extract_outcome.release_locked(self);
-            return PostExtractDecision::DoneSilent;
-        }
-        if shutting_down {
-            extract_outcome.release_locked(self);
-            it.strip_sensitive_headers();
-            it.speed_bps = 0.0;
-            it.upload_bps = 0.0;
-            it.eta_seconds = 0;
-            it.sha256.clear();
-            if extract_outcome.skipped_for_shutdown
-                || (extract_outcome.skipped_disabled && it.auto_extract)
-            {
-                it.status = DownloadStatus::Extracting;
-                it.error.clear();
+        let (decision, completed_record_bytes) = {
+            let mut map = self.downloads.write();
+            let cancelled = cancel_token.load(Ordering::Acquire);
+            let shutting_down = self.shutting_down.load(Ordering::Acquire);
+            if cancelled && !shutting_down {
+                extract_outcome.release_locked(self);
+                return PostExtractDecision::Cancelled;
+            }
+            let Some(it) = map.get_mut(download_id) else {
+                extract_outcome.release_locked(self);
+                return PostExtractDecision::DoneSilent;
+            };
+            if !self.is_current_worker(download_id, run_id) {
+                extract_outcome.release_locked(self);
+                return PostExtractDecision::DoneSilent;
+            }
+            if shutting_down {
+                extract_outcome.release_locked(self);
+                let was_never_completed = it.completed_at.is_none();
+                it.strip_sensitive_headers();
+                it.speed_bps = 0.0;
+                it.upload_bps = 0.0;
+                it.eta_seconds = 0;
+                it.sha256.clear();
+                let record_bytes = if extract_outcome.skipped_for_shutdown
+                    || (extract_outcome.skipped_disabled && it.auto_extract)
+                {
+                    it.status = DownloadStatus::Extracting;
+                    it.error.clear();
+                    None
+                } else {
+                    it.status = DownloadStatus::Completed;
+                    it.completed_at = Some(unix_now_f64());
+                    if !extract_outcome.extracted_dir.is_empty() {
+                        it.extracted_dir = extract_outcome.extracted_dir.clone();
+                    }
+                    if !extract_outcome.warning.is_empty() {
+                        it.error = extract_outcome.warning.clone();
+                    } else {
+                        it.error.clear();
+                    }
+                    was_never_completed.then(|| it.total_bytes.max(it.downloaded_bytes))
+                };
+                self.persist_download(it, false);
+                (PostExtractDecision::DoneSilent, record_bytes)
+            } else if extract_outcome.skipped_disabled && it.auto_extract {
+                extract_outcome.release_locked(self);
+                (PostExtractDecision::RunExtract, None)
+            } else if self.has_untried_auto_extract_password_locked(download_id, extract_outcome) {
+                (PostExtractDecision::RetryPassword, None)
             } else {
+                extract_outcome.release_locked(self);
+                let was_never_completed = it.completed_at.is_none();
                 it.status = DownloadStatus::Completed;
+                it.speed_bps = 0.0;
+                it.upload_bps = 0.0;
+                it.eta_seconds = 0;
                 it.completed_at = Some(unix_now_f64());
+                it.sha256.clear();
+                it.strip_sensitive_headers();
                 if !extract_outcome.extracted_dir.is_empty() {
                     it.extracted_dir = extract_outcome.extracted_dir.clone();
                 }
@@ -419,36 +458,16 @@ impl AetherEngine {
                 } else {
                     it.error.clear();
                 }
+                let record_bytes =
+                    was_never_completed.then(|| it.total_bytes.max(it.downloaded_bytes));
+                self.persist_download(it, false);
+                (PostExtractDecision::Completed(it.filename.clone()), record_bytes)
             }
-            self.persist_download(it, false);
-            return PostExtractDecision::DoneSilent;
+        };
+        if let Some(bytes) = completed_record_bytes {
+            self.record_completed_transfer_stats(bytes);
         }
-        if extract_outcome.skipped_disabled && it.auto_extract {
-            extract_outcome.release_locked(self);
-            return PostExtractDecision::RunExtract;
-        }
-        if self.has_untried_auto_extract_password_locked(download_id, extract_outcome) {
-            return PostExtractDecision::RetryPassword;
-        }
-
-        extract_outcome.release_locked(self);
-        it.status = DownloadStatus::Completed;
-        it.speed_bps = 0.0;
-        it.upload_bps = 0.0;
-        it.eta_seconds = 0;
-        it.completed_at = Some(unix_now_f64());
-        it.sha256.clear();
-        it.strip_sensitive_headers();
-        if !extract_outcome.extracted_dir.is_empty() {
-            it.extracted_dir = extract_outcome.extracted_dir.clone();
-        }
-        if !extract_outcome.warning.is_empty() {
-            it.error = extract_outcome.warning.clone();
-        } else {
-            it.error.clear();
-        }
-        self.persist_download(it, false);
-        PostExtractDecision::Completed(it.filename.clone())
+        decision
     }
 
     /// Gather deduplicated password candidates in priority order:
@@ -1596,16 +1615,24 @@ impl AetherEngine {
             let to_save = {
                 let mut s = self.settings.write();
                 if !s.archive_passwords.contains(&clean_pw) {
+                    let prev = s.clone();
                     s.archive_passwords.push(clean_pw.clone());
                     s.sanitize();
-                    Some(s.clone())
+                    Some((prev, s.clone()))
                 } else {
                     None
                 }
             };
-            if let Some(new_s) = to_save {
-                let _ = self.persist_settings(&new_s);
-                settings_updated = true;
+            if let Some((prev_s, new_s)) = to_save {
+                match self.persist_settings(&new_s) {
+                    Ok(()) => {
+                        settings_updated = true;
+                    }
+                    Err(_) => {
+                        *self.settings.write() = prev_s;
+                        settings_updated = false;
+                    }
+                }
             }
         }
 
@@ -1832,7 +1859,7 @@ impl AetherEngine {
         tried_pwds: &HashSet<String>,
         can_retry: bool,
     ) -> ManualFinalizeOutcome {
-        let (outcome, fname_opt, is_error, was_shutting_down) = {
+        let (outcome, fname_opt, is_error, was_shutting_down, completed_record_bytes) = {
             let mut map = self.downloads.write();
             // Load `cancel_tok` BEFORE `shutting_down` so `shutdown()`'s
             // `shutting_down=true -> cancel_tok=true` ordering never misclassifies shutdown as cancel.
@@ -1849,7 +1876,7 @@ impl AetherEngine {
                         None
                     },
                 );
-                (ManualFinalizeOutcome::Skipped, None, false, false)
+                (ManualFinalizeOutcome::Skipped, None, false, false, None)
             } else if let Some(it) = map.get_mut(did)
                 && it.status == DownloadStatus::Extracting
             {
@@ -1879,9 +1906,12 @@ impl AetherEngine {
                     },
                 );
 
-                if it.completed_at.is_none() {
+                let was_never_completed = it.completed_at.is_none();
+                if was_never_completed {
                     it.completed_at = Some(unix_now_f64());
                 }
+                let record_bytes =
+                    was_never_completed.then(|| it.total_bytes.max(it.downloaded_bytes));
 
                 if let Some(ref err_msg) = err_out {
                     it.status = DownloadStatus::Completed;
@@ -1896,6 +1926,7 @@ impl AetherEngine {
                         Some(it.filename.clone()),
                         true,
                         shutting_down,
+                        record_bytes,
                     )
                 } else {
                     it.status = DownloadStatus::Completed;
@@ -1910,6 +1941,7 @@ impl AetherEngine {
                         Some(it.filename.clone()),
                         false,
                         shutting_down,
+                        record_bytes,
                     )
                 }
             } else {
@@ -1923,9 +1955,19 @@ impl AetherEngine {
                         None
                     },
                 );
-                (ManualFinalizeOutcome::Skipped, None, false, shutting_down)
+                (
+                    ManualFinalizeOutcome::Skipped,
+                    None,
+                    false,
+                    shutting_down,
+                    None,
+                )
             }
         };
+
+        if let Some(bytes) = completed_record_bytes {
+            self.record_completed_transfer_stats(bytes);
+        }
 
         // Update sibling archive flags on success (including graceful shutdown); suppress UI
         // toasts & `DownloadsUpdated` emissions while shutting down.

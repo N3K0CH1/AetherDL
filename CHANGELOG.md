@@ -2,6 +2,44 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.0.0] — 2026-12-25
+
+### Optical Kinetic Glass Redesign, 3-Layer OpenGL GPU Pipeline, Maximum-Throughput Engine & Full-Codebase Hardening
+
+#### Optical Kinetic Glass UI/UX & 3-Layer GPU Pipeline (`aether-app`, `aether-i18n`)
+- **3-Layer OpenGL GPU Renderer + Automatic `tiny-skia` Software Fallback (`gpu_renderer.rs`, `software_canvas.rs`, `motion.rs`):**
+  - **Layer 1 (`ATMOSPHERE_FS`):** Living optical caustic atmosphere in Obsidian Studio and sunlit watercolor veil in Porcelain Paper with live cursor parallax.
+  - **Layer 2 (`CORE_FS`, `WAVEFORM_FS`, `STARMAP_FS`):** Zero-copy `BorrowedOpenGLTextureBuilder` FBOs powering the volumetric ACES-filmic raymarched **Aether Core Orb** (with 3D orbiting category satellites, live Capture Assistant amber progress arc, and crisp WCAG AAA High Contrast bezel), smooth Catmull-Rom **Velocity Waveform**, and **1:1 native physical-pixel Universe Constellation Star Map** (true-circle pinpoint stars, observatory reticle, folded aurora silk, sweeping radar beam, zipping filament data packets, shooting stars, and reactive capture/record/error effects).
+  - **Layer 3 (`OVERLAY_FS`):** Dead-center Champagne Gold dual refraction shockwaves & 32 star sparks on new speed records, Omnibar paste portal ripples, warp-in streaks, and category-colored Supernova completion comets soaring directly onto the Universe rail icon.
+  - **Zero-Freeze FemtoVG Compositing & `0 FPS` Idle Budget:** Bypassed Slint 1.19 FemtoVG's rounded-clip `layer_cache` on live GPU FBO containers (using 1px-antialiased SDF corner masking inside `STARMAP_FS`), added `gl_epoch` context-recreation tracking and safe retired-FBO lifetime guards, and paused the 60 Hz motion loop automatically when idle, minimized, hidden to tray, or when the Universe sky is collapsed.
+- **Focus Mode (`F`), Failure Alert Mood, 5 Energy Spectra & Tactile Craftsmanship:**
+  - Added full-window **Focus Mode (`F`)** Bandwidth Aquarium with frameless drag/window controls, live satellite pills, and proper z-order below toasts/command palette/modals/drag-drop.
+  - Added spring-driven **Failure Alert** crimson mood wash and bounded hectic Orb agitation (gliding smoothly back to center before idle-freeze) plus failed-download desktop notifications.
+  - Added 5 live **Energy Spectra** (**Prism**, **Aurora**, **Ember**, **Mint**, **Mono**) with miniature gradient orb swatches, **WCAG AAA High Contrast Mode** (coexisting cleanly with Obsidian/Porcelain theme switching), colorblind category shapes, embedded **SIL OFL 1.1** typography (`Space Grotesk`, `Inter`, `JetBrains Mono`), and a **68 px Optical Icon Rail** with gliding laser indicator, contrast-safe badges, and 1-click `Ctrl+K` Command Palette trigger.
+  - Upgraded every button, dropdown, checkbox, switch, slider, keycap, tooltip, menu, modal, KPI medallion, and row control with top-lit optical glass gradients, specular bevels, Porcelain Light lift shadows, hover/press spring physics, inline `SOURCE URL` `Copy URL`, smart upward-flipping dropdowns, responsive narrow-width toolbars, Universe category spotlight & multi-select batch bar, and persistent lifetime Personal Records in SQLite.
+  - Expanded all **12 locales** to **783 verified keys (9,396 strings)** with unified Obsidian Studio / Porcelain Paper naming and zero untranslated v3 controls.
+- **Desktop Shell, Taskbar Progress & Responsiveness:**
+  - Fixed Linux `com.canonical.Unity.LauncherEntry` dock progress (serialized through an ordered D-Bus emitter on the Tokio runtime) and wired native Windows **`ITaskbarList3`** taskbar progress with proper COM lifecycle cleanup and visible Error/Paused floors.
+  - Offloaded multi-item SQLite mutations and `.torrent` writes off the Slint UI thread into single-transaction batch upserts (`upsert_downloads_batch`).
+  - Fixed a main-thread `Delete`-key mutex deadlock (enforcing `#![deny(clippy::significant_drop_in_scrutinee)]` across `aether-app` and `aether-engine`), bounded LinkGrabber thumbnail fetching for 65+ item playlists, fixed Wayland tray-restore focus and un-minimize wake, and added multi-monitor off-screen geometry validation with DWM top-overhang tolerance.
+
+#### Maximum-Throughput Download Engine & Integrity (`aether-net`, `aether-core`, `aether-engine`)
+- **Shared Pooled HTTP/1.1 Sockets & Global TLS 1.3 Session Cache:** Eliminated 32× per-transfer BoringSSL `SSL_CTX` rebuilds by sharing a pooled `force_http1` client (`Reservation::Unique`) + process-wide `LruTlsSessionCache` across workers, unlocking 1-RTT TLS resumption and warm keep-alive reuse.
+- **Zero-Churn Hot Loops & Double-Buffered Async Disk I/O:** Hoisted stop/stall timers outside 16 KiB streaming loops, replaced `healthy_workers` mutex reads with `AtomicUsize`, configured `256 KiB` HTTP/1 read buffers, enabled **adaptive HTTP/2 receive windows**, tuned Happy Eyeballs (`150 ms`) & Linux `TCP_USER_TIMEOUT` (`20 s`), implemented poison-safe double-buffered `ChunkWritePipeline` / `SequentialWritePipeline` async `pwrite` with `2 MiB` peak coalescing, scaled `TokenBucketLimiter` burst windows up to `8 MiB`, and compiled `ctr`, `cipher`, and `brotli` at `opt-level = 3`.
+- **Straggler Bisection & MEGA Parallel Tail Rescue:** Added header-wait straggler timeouts, idle-decayed speed tracking, `16 KiB` deep-stall stealing, MEGA `can_wait_for_peers = true` with peer chunk yielding, and crash-safe `.megasrc` (`state=prealloc` / `state=contiguous`) recovery + cleanup.
+- **End-to-End Integrity:** Enforced strong `ETag`/`Last-Modified` capture & validation across Modes A, B, and C, Mode B `Content-Encoding` and tail-64 KiB encryption checks, serialized Mode B preallocation against final `set_len`, emitted final `on_progress` after Mode C flush, fixed `finish_claimed_browser_stream` `ActiveTaskGuard::mark_finished()`, reset stale `.aetherpart` on conflicting capture `probe_hint`, and fixed `MegaQuotaExceeded` rotating-proxy base cooldowns.
+
+#### Security, Resolvers, Browser Capture & Packaging (`aether-core`, `aether-net`, `aether-resolvers`, `aether-capture`)
+- **Security Hardening:**
+  - Enforced actual-bytes extraction limits in ZIP/7z/TAR extractors against lying-header & overlapping-entry archive bombs, and added typed non-retried `NetError::DecompressionBomb`.
+  - Stripped Unicode Bidi RLO/isolate spoofing controls in `sanitize_filename` and `parse_content_disposition`.
+  - Enforced `strict-origin-when-cross-origin` `Referer` policy (dropping on HTTPS→HTTP downgrade) and preserved host-only `ManagedCookieJar` scopes across redirects; removed 1Fichier's `dl_no_ssl=on` plaintext HTTP downgrade.
+  - Added resource-type-agnostic internal/metadata SSRF patterns to Browser Capture `Fetch.enable`, gated `--proxy-bypass-list` on loopback targets, added `--host-resolver-rules` for Chromium SOCKS5/SOCKS4 proxies, capped Debrid/IP-probe/SCGI/updater responses, enforced strict `0o600` POSIX permissions on `aether.db` + `-wal` + `-shm`, fixed `#` inside `host:port:user:pass` passwords, redacted proxy/cooldown secrets and `set-cookie`/`x-api-key`/`x-auth-token` headers, prevented dangling-symlink writes in `unique_target_filename`, and allowlisted `yt-dlp` `--cookies-from-browser`.
+- **Browser Capture, Resolvers & Proxy Reliability:**
+  - Fixed `LocalSocksHttpRelay` killing >120 s HTTPS `CONNECT` downloads by tracking shared bidirectional activity; added concurrent Clash `mixed-port: 7890` discovery with real HTTP probe validation.
+  - Added CDP `Storage.setCookies` session preservation on Linux headless→visible promotion, multi-CAPTCHA reset & Step-2 tab activation, confirmed `PreInterceptRetry` verdict gating, `BoundedFifoMap` header tracking (>64 requests), reader task shutdown on `CdpClient::close()`, visibility-aware JS `hasHumanGate()`, Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + Unix `process_group(0)` orphan prevention, `yt-dlp` float `duration` parsing, case-normalized `TorrentSession` GIDs with selective `only_files`, and `Retry-After: 0` handling.
+- **Rust 1.101, CI & Packaging:** Rebased onto Rust `1.101.0`, switched Linux release builds to `ubuntu-22.04` (glibc 2.35+), added CI tag-version guards and `--locked` checks, fixed Linux `.desktop` `-- %U` quoting, bundled Windows AUMID toast icon & SIL OFL 1.1 font licenses (`NOTICE` updated), and enforced strict `winres` verification in release builds.
+
 ## [2.1.1] — 2026-12-24
 
 ### Audit Hardening, Worker Resilience & `v1.8.14` Visual Parity

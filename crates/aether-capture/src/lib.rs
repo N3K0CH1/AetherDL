@@ -47,6 +47,8 @@ pub enum CaptureError {
     ShutDown,
     #[error("no supported Chromium-based capture browser found")]
     NoBrowserAvailable,
+    #[error("capture browser launch error: {0}")]
+    Launch(String),
     #[error("active Chromium download stream in progress on another route: {0}")]
     ProxyRouteBusy(String),
     #[error("blocked or invalid capture URL: {0}")]
@@ -231,6 +233,8 @@ pub enum CaptureEvent {
         headers: HashMap<String, String>,
         host_key: String,
         route_id: String,
+        /// Optional confirmation channel so Chromium stays open until the retry actually claims the stream.
+        verdict_tx: Option<oneshot::Sender<PreInterceptVerdict>>,
     },
     /// Fallback browser-managed stream started (`Browser.downloadWillBegin`).
     BrowserStreamStarted {
@@ -317,6 +321,7 @@ impl fmt::Debug for CaptureEvent {
                 headers,
                 host_key,
                 route_id,
+                verdict_tx: _,
             } => f
                 .debug_struct("PreInterceptRetry")
                 .field("url", url)
@@ -327,6 +332,7 @@ impl fmt::Debug for CaptureEvent {
                 .field("headers", &redact_headers_for_debug(headers))
                 .field("host_key", host_key)
                 .field("route_id", route_id)
+                .field("verdict_tx", &"<Option<oneshot::Sender>>")
                 .finish(),
             Self::BrowserStreamStarted {
                 guid,
@@ -897,6 +903,7 @@ mod tests {
                 headers: headers.clone(),
                 host_key: "host".into(),
                 route_id: "direct".into(),
+                verdict_tx: None,
             },
             CaptureEvent::BrowserStreamStarted {
                 guid: "G-2".into(),

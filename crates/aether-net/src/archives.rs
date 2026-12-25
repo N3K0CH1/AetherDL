@@ -981,6 +981,10 @@ fn check_cancelled(cancel: &Option<CancelToken>) -> Result<(), ArchiveError> {
 
 // ── Native Rust Extractors (ZIP, 7z, TAR + gz/zst/xz/bz2) ──────────────────────────────────
 
+const MAX_ARCHIVE_ENTRIES: usize = 200_000;
+const ARCHIVE_BOMB_RATIO_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ARCHIVE_EXPANSION_RATIO: u64 = 200;
+
 fn safe_extract_zip(
     archive_path: &Path,
     dest_dir: &Path,
@@ -993,27 +997,30 @@ fn safe_extract_zip(
 }
 
 fn safe_extract_zip_reader<R: Read + Seek>(
-    reader: R,
+    mut reader: R,
     dest_dir: &Path,
     password: &str,
     cancel: &Option<CancelToken>,
 ) -> Result<(), ArchiveError> {
+    let archive_disk_size = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| ArchiveError::Failed(format!("Failed to measure ZIP size: {e}")))?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| ArchiveError::Failed(format!("Failed to rewind ZIP reader: {e}")))?;
+
     let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| ArchiveError::Failed(format!("Invalid ZIP archive: {e}")))?;
 
-    const MAX_ZIP_ENTRIES: usize = 200_000;
-    const ZIP_BOMB_RATIO_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
-    const MAX_ZIP_EXPANSION_RATIO: u64 = 200;
-
-    if archive.len() > MAX_ZIP_ENTRIES {
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(ArchiveError::Failed(format!(
-            "ZIP archive exceeds maximum entry limit ({MAX_ZIP_ENTRIES})"
+            "ZIP archive exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
         )));
     }
 
     let mut total_uncompressed = 0u64;
     let mut total_compressed = 0u64;
-    let mut validated: Vec<(usize, PathBuf, bool)> = Vec::with_capacity(archive.len());
+    let mut validated: Vec<(usize, PathBuf, bool, u64)> = Vec::with_capacity(archive.len());
     for idx in 0..archive.len() {
         let entry = archive
             .by_index_data(idx)
@@ -1031,17 +1038,24 @@ fn safe_extract_zip_reader<R: Read + Seek>(
             continue;
         }
         let is_dir = entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
-        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        let declared_size = entry.size();
+        total_uncompressed = total_uncompressed.saturating_add(declared_size);
         total_compressed = total_compressed.saturating_add(entry.compressed_size());
-        validated.push((idx, dest_dir.join(rel), is_dir));
+        validated.push((idx, dest_dir.join(rel), is_dir, declared_size));
     }
 
-    if total_uncompressed >= ZIP_BOMB_RATIO_FLOOR_BYTES
-        && total_uncompressed > total_compressed.max(1).saturating_mul(MAX_ZIP_EXPANSION_RATIO)
+    let comp_limit = total_compressed
+        .max(1)
+        .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO);
+    let disk_limit = archive_disk_size
+        .max(1)
+        .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO);
+    if total_uncompressed >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES
+        && (total_uncompressed > comp_limit || total_uncompressed > disk_limit)
     {
         return Err(ArchiveError::Failed(format!(
-            "ZIP archive exceeded safe decompression ratio limit ({} bytes from {} compressed bytes, max {}x)",
-            total_uncompressed, total_compressed, MAX_ZIP_EXPANSION_RATIO
+            "ZIP archive exceeded safe decompression ratio limit ({} bytes from {} compressed / {} archive bytes, max {}x)",
+            total_uncompressed, total_compressed, archive_disk_size, MAX_ARCHIVE_EXPANSION_RATIO
         )));
     }
 
@@ -1054,8 +1068,12 @@ fn safe_extract_zip_reader<R: Read + Seek>(
         Some(password.as_bytes())
     };
     let mut copy_buf = vec![0u8; 256 * 1024];
+    let mut total_written: u64 = 0;
+    let bomb_max_total = archive_disk_size
+        .max(1)
+        .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO);
 
-    for (idx, target, is_dir) in validated {
+    for (idx, target, is_dir, declared_size) in validated {
         check_cancelled(cancel)?;
         if is_dir {
             fs::create_dir_all(win_long_fs_path(&target))
@@ -1089,6 +1107,7 @@ fn safe_extract_zip_reader<R: Read + Seek>(
             .truncate(true)
             .open(win_long_fs_path(&target))
             .map_err(|e| map_io_err(e, "Failed to create extracted file"))?;
+        let mut entry_written: u64 = 0;
         loop {
             check_cancelled(cancel)?;
             let n = zf.read(&mut copy_buf).map_err(|e| {
@@ -1111,6 +1130,18 @@ fn safe_extract_zip_reader<R: Read + Seek>(
             })?;
             if n == 0 {
                 break;
+            }
+            entry_written = entry_written.saturating_add(n as u64);
+            if entry_written > declared_size {
+                return Err(ArchiveError::Failed(format!(
+                    "ZIP entry exceeded declared uncompressed size ({entry_written} > {declared_size} bytes; possible lying-header ZIP bomb)"
+                )));
+            }
+            total_written = total_written.saturating_add(n as u64);
+            if total_written >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES && total_written > bomb_max_total {
+                return Err(ArchiveError::Failed(format!(
+                    "ZIP extraction exceeded safe expansion limit ({total_written} bytes written from {archive_disk_size}-byte archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)"
+                )));
             }
             out.write_all(&copy_buf[..n])
                 .map_err(|e| map_io_err(e, "ZIP write error"))?;
@@ -1182,18 +1213,25 @@ fn map_7z_extract_error(e: SevenZError, is_encrypted: bool) -> ArchiveError {
 }
 
 fn safe_extract_7z_reader<R: Read + Seek>(
-    source: R,
+    mut source: R,
     dest_dir: &Path,
     password: &str,
     cancel: &Option<CancelToken>,
 ) -> Result<(), ArchiveError> {
+    let archive_disk_size = source
+        .seek(SeekFrom::End(0))
+        .map_err(|e| ArchiveError::Failed(format!("Failed to measure 7z size: {e}")))?;
+    source
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| ArchiveError::Failed(format!("Failed to rewind 7z reader: {e}")))?;
+
     let pw = if password.is_empty() {
         Password::empty()
     } else {
         Password::from(password)
     };
 
-    // Inspect entries upfront for path safety, symlinks/special nodes & disk space before writing!
+    // Inspect entries upfront for path safety, symlinks/special nodes, bomb limits & disk space!
     let mut reader = sevenz_rust2::ArchiveReader::new(source, pw.clone()).map_err(|e| match e {
         SevenZError::PasswordRequired => {
             ArchiveError::PasswordRequired("7z archive requires a password".into())
@@ -1211,6 +1249,11 @@ fn safe_extract_7z_reader<R: Read + Seek>(
     let mut encrypted_entry_names: HashSet<String> = HashSet::new();
     let archive_has_encrypted = {
         let arc = reader.archive();
+        if arc.files.len() > MAX_ARCHIVE_ENTRIES {
+            return Err(ArchiveError::Failed(format!(
+                "7z archive exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
+            )));
+        }
         let mut any_enc = false;
         for (idx, entry) in arc.files.iter().enumerate() {
             if is_7z_entry_unsafe_link_or_special(entry) {
@@ -1228,6 +1271,14 @@ fn safe_extract_7z_reader<R: Read + Seek>(
         }
         any_enc
     };
+    let bomb_max_total = archive_disk_size
+        .max(1)
+        .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO);
+    if total_uncompressed >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES && total_uncompressed > bomb_max_total {
+        return Err(ArchiveError::Failed(format!(
+            "7z archive exceeded safe expansion limit ({total_uncompressed} bytes declared from {archive_disk_size}-byte archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)"
+        )));
+    }
     ensure_disk_space(dest_dir, total_uncompressed, None)
         .map_err(ArchiveError::InsufficientDiskSpace)?;
 
@@ -1235,8 +1286,12 @@ fn safe_extract_7z_reader<R: Read + Seek>(
     let cancel_err_cb = cancel_err.clone();
     let unsafe_err: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
     let unsafe_err_cb = Arc::clone(&unsafe_err);
+    let bomb_err: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
+    let bomb_err_cb = Arc::clone(&bomb_err);
     let saw_any_entry = AtomicBool::new(false);
     let cur_entry_encrypted = AtomicBool::new(archive_has_encrypted);
+    let mut entry_count: usize = 0;
+    let mut total_written: u64 = 0;
     let mut copy_buf = vec![0u8; 256 * 1024];
 
     let res = reader.for_each_entries(|entry: &ArchiveEntry, data: &mut dyn Read| {
@@ -1245,6 +1300,13 @@ fn safe_extract_7z_reader<R: Read + Seek>(
             encrypted_entry_names.contains(entry.name()),
             Ordering::Relaxed,
         );
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            *bomb_err_cb.lock() = Some(format!(
+                "7z extraction exceeded maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
+            ));
+            return Ok(false);
+        }
         if cancel
             .as_ref()
             .map(|c| c.load(Ordering::Relaxed))
@@ -1284,6 +1346,8 @@ fn safe_extract_7z_reader<R: Read + Seek>(
             .truncate(true)
             .open(win_long_fs_path(&target))?;
         if entry.has_stream() {
+            let declared_size = entry.size();
+            let mut entry_written: u64 = 0;
             loop {
                 if cancel
                     .as_ref()
@@ -1297,6 +1361,22 @@ fn safe_extract_7z_reader<R: Read + Seek>(
                 if n == 0 {
                     break;
                 }
+                entry_written = entry_written.saturating_add(n as u64);
+                if entry_written > declared_size {
+                    *bomb_err_cb.lock() = Some(format!(
+                        "7z entry exceeded declared uncompressed size ({entry_written} > {declared_size} bytes; possible lying-header 7z bomb)"
+                    ));
+                    return Ok(false);
+                }
+                total_written = total_written.saturating_add(n as u64);
+                if total_written >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES
+                    && total_written > bomb_max_total
+                {
+                    *bomb_err_cb.lock() = Some(format!(
+                        "7z extraction exceeded safe expansion limit ({total_written} bytes written from {archive_disk_size}-byte archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)"
+                    ));
+                    return Ok(false);
+                }
                 out.write_all(&copy_buf[..n])?;
             }
         }
@@ -1309,6 +1389,9 @@ fn safe_extract_7z_reader<R: Read + Seek>(
     if let Some(msg) = unsafe_err.lock().take() {
         return Err(ArchiveError::UnsafePath(msg));
     }
+    if let Some(msg) = bomb_err.lock().take() {
+        return Err(ArchiveError::Failed(msg));
+    }
 
     let active_entry_encrypted = if saw_any_entry.load(Ordering::Relaxed) {
         cur_entry_encrypted.load(Ordering::Relaxed)
@@ -1320,6 +1403,7 @@ fn safe_extract_7z_reader<R: Read + Seek>(
 
 fn safe_extract_tar_reader<R: Read>(
     reader: R,
+    archive_disk_size: u64,
     dest_dir: &Path,
     cancel: &Option<CancelToken>,
 ) -> Result<(), ArchiveError> {
@@ -1328,9 +1412,20 @@ fn safe_extract_tar_reader<R: Read>(
         .entries()
         .map_err(|e| ArchiveError::Failed(format!("Failed to read TAR entries: {e}")))?;
     let mut copy_buf = vec![0u8; 256 * 1024];
+    let mut entry_count: usize = 0;
+    let mut total_written: u64 = 0;
+    let bomb_max_total = archive_disk_size
+        .max(1)
+        .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO);
 
     for entry_res in entries {
         check_cancelled(cancel)?;
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(ArchiveError::Failed(format!(
+                "TAR archive exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
+            )));
+        }
         let mut entry =
             entry_res.map_err(|e| ArchiveError::Failed(format!("Corrupt TAR entry: {e}")))?;
         let etype = entry.header().entry_type();
@@ -1366,6 +1461,15 @@ fn safe_extract_tar_reader<R: Read>(
             continue;
         }
         let size = entry.header().size().unwrap_or(0);
+        if archive_disk_size > 0
+            && total_written.saturating_add(size) >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES
+            && total_written.saturating_add(size) > bomb_max_total
+        {
+            return Err(ArchiveError::Failed(format!(
+                "TAR archive exceeded safe expansion limit ({} bytes from {archive_disk_size}-byte archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+                total_written.saturating_add(size)
+            )));
+        }
         ensure_disk_space(dest_dir, size, None).map_err(ArchiveError::InsufficientDiskSpace)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(win_long_fs_path(parent))
@@ -1384,6 +1488,15 @@ fn safe_extract_tar_reader<R: Read>(
                 .map_err(|e| map_io_err(e, "TAR read error"))?;
             if n == 0 {
                 break;
+            }
+            total_written = total_written.saturating_add(n as u64);
+            if archive_disk_size > 0
+                && total_written >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES
+                && total_written > bomb_max_total
+            {
+                return Err(ArchiveError::Failed(format!(
+                    "TAR extraction exceeded safe expansion limit ({total_written} bytes written from {archive_disk_size}-byte archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)"
+                )));
             }
             out.write_all(&copy_buf[..n])
                 .map_err(|e| map_io_err(e, "TAR write error"))?;
@@ -1415,6 +1528,7 @@ fn is_tar_archive_name(lower_name: &str) -> bool {
 fn safe_extract_tar_from_reader<R: Read>(
     reader: R,
     archive_name: &str,
+    archive_disk_size: u64,
     dest_dir: &Path,
     cancel: &Option<CancelToken>,
 ) -> Result<(), ArchiveError> {
@@ -1422,20 +1536,20 @@ fn safe_extract_tar_from_reader<R: Read>(
     if low.ends_with(".tar.gz") || low.ends_with(".tgz") {
         // MultiGzDecoder handles concatenated multi-stream pigz/bgzip archives without truncating!
         let dec = flate2::read::MultiGzDecoder::new(reader);
-        safe_extract_tar_reader(dec, dest_dir, cancel)
+        safe_extract_tar_reader(dec, archive_disk_size, dest_dir, cancel)
     } else if low.ends_with(".tar.zst") || low.ends_with(".tzst") {
         let dec = zstd::stream::read::Decoder::new(reader)
             .map_err(|e| ArchiveError::Failed(format!("Zstd init failed: {e}")))?;
-        safe_extract_tar_reader(dec, dest_dir, cancel)
+        safe_extract_tar_reader(dec, archive_disk_size, dest_dir, cancel)
     } else if low.ends_with(".tar.xz") || low.ends_with(".txz") {
         let dec = lzma_rust2::XzReader::new(reader, true);
-        safe_extract_tar_reader(dec, dest_dir, cancel)
+        safe_extract_tar_reader(dec, archive_disk_size, dest_dir, cancel)
     } else if low.ends_with(".tar.bz2") || low.ends_with(".tbz2") {
         // MultiBzDecoder handles concatenated multi-stream pbzip2/lbzip2 archives!
         let dec = bzip2::read::MultiBzDecoder::new(reader);
-        safe_extract_tar_reader(dec, dest_dir, cancel)
+        safe_extract_tar_reader(dec, archive_disk_size, dest_dir, cancel)
     } else {
-        safe_extract_tar_reader(reader, dest_dir, cancel)
+        safe_extract_tar_reader(reader, archive_disk_size, dest_dir, cancel)
     }
 }
 
@@ -1448,9 +1562,11 @@ fn safe_extract_tar(
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let file = File::open(win_long_fs_path(archive_path))
+    let long_p = win_long_fs_path(archive_path);
+    let archive_disk_size = fs::metadata(&long_p).map(|m| m.len()).unwrap_or(0);
+    let file = File::open(&long_p)
         .map_err(|e| ArchiveError::Failed(format!("Failed to open TAR: {e}")))?;
-    safe_extract_tar_from_reader(file, &name, dest_dir, cancel)
+    safe_extract_tar_from_reader(file, &name, archive_disk_size, dest_dir, cancel)
 }
 
 // ── Zero-Copy `.001/.002/...` Multi-Volume Reader (`Read + Seek`) & Legacy Joiner ──────────
@@ -1470,7 +1586,8 @@ pub struct MultiVolumeReader {
     volumes: Vec<VolumeSlice>,
     total_len: u64,
     pos: u64,
-    current: Option<(usize, File)>,
+    /// `(volume_idx, file, current_local_offset)` — avoids redundant `lseek` on sequential reads.
+    current: Option<(usize, File, u64)>,
 }
 
 impl MultiVolumeReader {
@@ -1514,18 +1631,21 @@ impl MultiVolumeReader {
         idx.checked_sub(1)
     }
 
-    fn ensure_open(&mut self, idx: usize, local_offset: u64) -> io::Result<&mut File> {
+    fn ensure_open(&mut self, idx: usize, local_offset: u64) -> io::Result<(&mut File, &mut u64)> {
         let need_open = match self.current {
-            Some((cur_idx, _)) => cur_idx != idx,
+            Some((cur_idx, _, _)) => cur_idx != idx,
             None => true,
         };
         if need_open {
             let file = File::open(win_long_fs_path(&self.volumes[idx].path))?;
-            self.current = Some((idx, file));
+            self.current = Some((idx, file, 0));
         }
-        let (_, f) = self.current.as_mut().unwrap();
-        f.seek(SeekFrom::Start(local_offset))?;
-        Ok(f)
+        let (_, f, cur_local_pos) = self.current.as_mut().unwrap();
+        if *cur_local_pos != local_offset {
+            f.seek(SeekFrom::Start(local_offset))?;
+            *cur_local_pos = local_offset;
+        }
+        Ok((f, cur_local_pos))
     }
 }
 
@@ -1544,8 +1664,9 @@ impl Read for MultiVolumeReader {
         if avail == 0 {
             return Ok(0);
         }
-        let file = self.ensure_open(idx, local_off)?;
+        let (file, cur_local_pos) = self.ensure_open(idx, local_off)?;
         let n = file.read(&mut buf[..avail])?;
+        *cur_local_pos = cur_local_pos.saturating_add(n as u64);
         self.pos = self.pos.saturating_add(n as u64);
         Ok(n)
     }
@@ -1629,6 +1750,44 @@ fn detect_multivolume_encryption(vols: &[PathBuf]) -> Option<bool> {
             return Some(false);
         }
         return detect_archive_encryption(&head, &[], size);
+    }
+
+    // 7z: seek directly to `32 + next_offset` across volumes (matching single-file 7z detection!)
+    if head.starts_with(b"7z\xbc\xaf\x27\x1c") && head.len() >= 32 {
+        let next_offset = read_u64_le(&head, 12)?;
+        let next_size = read_u64_le(&head, 20)?;
+        if let Some(hdr_start) = 32u64.checked_add(next_offset)
+            && let Some(hdr_end) = hdr_start.checked_add(next_size)
+            && next_size > 0
+            && next_size <= 16 * 1024 * 1024
+            && hdr_end <= size
+            && reader.seek(SeekFrom::Start(hdr_start)).is_ok()
+        {
+            let mut nh = vec![0u8; next_size as usize];
+            if reader.read_exact(&mut nh).is_ok() {
+                if nh.first() == Some(&0x01) {
+                    return Some(has_7z_aes_coder(&nh));
+                }
+                if nh.first() == Some(&0x17) {
+                    if has_7z_aes_coder(&nh) {
+                        return Some(true);
+                    }
+                    if reader.seek(SeekFrom::Start(0)).is_ok() {
+                        match SevenZArchive::read(&mut reader, &Password::empty()) {
+                            Ok(arc) => {
+                                let enc = (0..arc.files.len()).any(|i| arc.is_file_encrypted(i));
+                                return Some(enc);
+                            }
+                            Err(SevenZError::PasswordRequired)
+                            | Err(SevenZError::MaybeBadPassword(_)) => {
+                                return Some(true);
+                            }
+                            Err(_) => return None,
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let tail = if size > 8192 {
@@ -3409,7 +3568,8 @@ fn extract_byte_split_zero_copy(
         reset_staging_dir(stage_dir)?;
         let mv = MultiVolumeReader::open(vols)
             .map_err(|e| ArchiveError::Failed(format!("Failed opening split TAR volumes: {e}")))?;
-        match safe_extract_tar_from_reader(mv, base_inner, stage_dir, &opts.cancel_token) {
+        let mv_len = mv.total_len();
+        match safe_extract_tar_from_reader(mv, base_inner, mv_len, stage_dir, &opts.cancel_token) {
             Ok(()) => return Ok(()),
             Err(e @ ArchiveError::Cancelled)
             | Err(e @ ArchiveError::InsufficientDiskSpace(_))
@@ -5995,6 +6155,126 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
                 || bomb_err.to_string().to_ascii_lowercase().contains("limit")
                 || bomb_err.to_string().to_ascii_lowercase().contains("exceed"),
             "unexpected zip-bomb error: {bomb_err}"
+        );
+    }
+
+    #[test]
+    fn lying_header_zip_bomb_and_compressed_tar_bomb_abort_on_actual_bytes() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempdir().unwrap();
+
+        // 1. Lying-header ZIP: real payload is 64 KiB, but we forge LFH & CD uncompressed_size = 16!
+        let lying_zip_path = dir.path().join("lying.zip");
+        {
+            let mut raw_buf = std::io::Cursor::new(Vec::<u8>::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut raw_buf);
+                let fopts = SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .compression_level(Some(9));
+                zw.start_file("payload.bin", fopts).unwrap();
+                zw.write_all(&vec![0x41u8; 64 * 1024]).unwrap();
+                zw.finish().unwrap();
+            }
+            let mut zip_bytes = raw_buf.into_inner();
+            // Patch LFH uncompressed_size at offset 22..26 -> 16 bytes
+            assert_eq!(&zip_bytes[0..4], b"PK\x03\x04");
+            zip_bytes[22..26].copy_from_slice(&16u32.to_le_bytes());
+            // Patch Central Directory uncompressed_size at `cd_pos + 24..cd_pos + 28` -> 16 bytes
+            let cd_pos = find_subslice(&zip_bytes, b"PK\x01\x02").expect("CD header");
+            zip_bytes[cd_pos + 24..cd_pos + 28].copy_from_slice(&16u32.to_le_bytes());
+            fs::write(&lying_zip_path, &zip_bytes).unwrap();
+        }
+        let dest_zip = dir.path().join("out_zip");
+        fs::create_dir_all(&dest_zip).unwrap();
+        let err_zip = safe_extract_zip(&lying_zip_path, &dest_zip, "", &None)
+            .expect_err("lying-header ZIP exceeding declared uncompressed size MUST abort");
+        assert!(
+            err_zip.to_string().to_ascii_lowercase().contains("declared")
+                || err_zip.to_string().to_ascii_lowercase().contains("bomb")
+                || err_zip.to_string().to_ascii_lowercase().contains("exceed"),
+            "unexpected lying-header ZIP error: {err_zip}"
+        );
+
+        // 2. Compressed `.tar.gz` bomb: 20 MiB zeros compresses to ~25 KiB (>200x expansion!)
+        let bomb_targz = dir.path().join("bomb.tar.gz");
+        {
+            let f = File::create(&bomb_targz).unwrap();
+            let gz = GzEncoder::new(f, Compression::best());
+            let mut tar_b = tar::Builder::new(gz);
+            let mut hdr = tar::Header::new_gnu();
+            let payload_len = 20 * 1024 * 1024u64;
+            hdr.set_size(payload_len);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tar_b
+                .append_data(
+                    &mut hdr,
+                    "zeros.bin",
+                    std::io::repeat(0u8).take(payload_len),
+                )
+                .unwrap();
+            let gz = tar_b.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+        let dest_tar = dir.path().join("out_tar");
+        fs::create_dir_all(&dest_tar).unwrap();
+        let err_tar = safe_extract_tar(&bomb_targz, &dest_tar, &None)
+            .expect_err("compressed TAR bomb exceeding 200x expansion MUST abort");
+        assert!(
+            err_tar.to_string().to_ascii_lowercase().contains("expansion")
+                || err_tar.to_string().to_ascii_lowercase().contains("limit")
+                || err_tar.to_string().to_ascii_lowercase().contains("exceed"),
+            "unexpected TAR bomb error: {err_tar}"
+        );
+    }
+
+    #[test]
+    fn zip_bomb_ratio_checks_disk_size_independently_of_inflated_compressed_sum() {
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempdir().unwrap();
+
+        // Build a 20 MiB zeros ZIP (~20 KiB on disk -> disk_limit ~4 MiB), then inflate the
+        // Central Directory compressed_size field to 1 MiB (simulating overlapping entries where
+        // total_compressed * 200 = 200 MiB > 20 MiB, while archive_disk_size * 200 = ~4 MiB < 20 MiB).
+        let mut raw_buf = std::io::Cursor::new(Vec::<u8>::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut raw_buf);
+            let fopts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(9));
+            zw.start_file("zeros.bin", fopts).unwrap();
+            let chunk = vec![0u8; 64 * 1024];
+            for _ in 0..320 {
+                zw.write_all(&chunk).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let mut zip_bytes = raw_buf.into_inner();
+        let disk_size = zip_bytes.len() as u64;
+        assert!(
+            disk_size * MAX_ARCHIVE_EXPANSION_RATIO < 20 * 1024 * 1024,
+            "test zip should be small enough to exceed disk_limit (disk_size={disk_size})"
+        );
+        // Patch Central Directory compressed_size at `cd_pos + 20..cd_pos + 24` to 1 MiB
+        let cd_pos = find_subslice(&zip_bytes, b"PK\x01\x02").expect("CD header");
+        zip_bytes[cd_pos + 20..cd_pos + 24].copy_from_slice(&(1024 * 1024u32).to_le_bytes());
+
+        let dest = dir.path().join("out_overlap");
+        fs::create_dir_all(&dest).unwrap();
+        let err = safe_extract_zip_reader(std::io::Cursor::new(zip_bytes), &dest, "", &None)
+            .expect_err("ZIP exceeding archive_disk_size * 200 MUST be rejected upfront");
+        assert!(
+            err.to_string().contains("ratio limit"),
+            "expected upfront ratio limit rejection (not mid-extraction), got: {err}"
+        );
+        assert!(
+            fs::read_dir(&dest).unwrap().next().is_none(),
+            "upfront disk_limit check must reject before creating any extracted file"
         );
     }
 }

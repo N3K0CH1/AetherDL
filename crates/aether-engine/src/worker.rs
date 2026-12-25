@@ -130,12 +130,14 @@ impl Drop for QuotaBatcher {
     }
 }
 
-#[derive(Clone)]
-struct LastQuotaState {
-    host_key: String,
-    reset_ts: f64,
-    reason: String,
+#[derive(Clone, Debug)]
+pub(crate) struct LastQuotaState {
+    pub(crate) host_key: String,
+    pub(crate) reset_ts: f64,
+    pub(crate) reason: String,
 }
+
+pub(crate) type RotatingEarliestMap = HashMap<(String, String), (f64, f64, bool, String)>;
 
 impl AetherEngine {
     /// Execute a single download worker from start to completion, pause, cancellation, or error.
@@ -217,7 +219,8 @@ impl AetherEngine {
                 }
                 NetError::Paused | NetError::Cancelled => {
                     if self.is_current_worker(&download_id, run_id) {
-                        if let Some(tx) = self.preintercept_txs.lock().remove(&download_id) {
+                        let pending_tx = self.preintercept_txs.lock().remove(&download_id);
+                        if let Some(tx) = pending_tx {
                             let _ = tx.send(CapturePreInterceptVerdict::Rejected {
                                 reason: "Download paused".into(),
                             });
@@ -243,7 +246,8 @@ impl AetherEngine {
                 other => {
                     let msg = self.redact_error(&other.to_string(), None);
                     if self.is_current_worker(&download_id, run_id) {
-                        if let Some(tx) = self.preintercept_txs.lock().remove(&download_id) {
+                        let pending_tx = self.preintercept_txs.lock().remove(&download_id);
+                        if let Some(tx) = pending_tx {
                             let verdict = if is_slot_contention_reason(&msg) {
                                 CapturePreInterceptVerdict::SlotContention {
                                     reason: msg.clone(),
@@ -298,8 +302,7 @@ impl AetherEngine {
         let mut route_hops: usize = 0;
         let mut reconnect_attempts: usize = 0;
         let mut last_quota_state: Option<LastQuotaState> = None;
-        let mut rotating_earliest: HashMap<(String, String), (f64, f64, bool, String)> =
-            HashMap::new();
+        let mut rotating_earliest: RotatingEarliestMap = HashMap::new();
         let final_path: Option<PathBuf>;
 
         loop {
@@ -618,61 +621,20 @@ impl AetherEngine {
                         }
                     };
                     let clean_reason = self.redact_error(&reason, Some(&route.password));
-                    let mut reset_ts = self.quotas.set_cooldown(
-                        &q_hk,
-                        wait_seconds,
-                        &clean_reason,
-                        exact,
-                        &route.route_id,
-                    );
-                    last_quota_state = Some(LastQuotaState {
-                        host_key: q_hk.clone(),
-                        reset_ts,
-                        reason: clean_reason.clone(),
-                    });
-                    tried_routes.insert(route.route_id.clone());
-                    route_hops += 1;
-
-                    let base_pid = base_proxy_id(&route.route_id).to_string();
-                    let is_rot_circuit = !route.is_direct && route.route_id.contains('#');
-                    if !route.is_direct && !is_rot_circuit {
-                        tried_routes.insert(base_pid.clone());
-                    } else if is_rot_circuit {
-                        let key = (q_hk.clone(), base_pid.clone());
-                        let entry = rotating_earliest.entry(key.clone()).or_insert((
-                            reset_ts,
+                    let non_ip_locked =
+                        matches!(q_hk.as_str(), "mega" | "pixeldrain") || engine == "mega";
+                    let (mut reset_ts, base_pid, is_rot_circuit) = self
+                        .record_quota_cooldown_for_route(
+                            &q_hk,
                             wait_seconds,
                             exact,
-                            clean_reason.clone(),
-                        ));
-                        if reset_ts < entry.0 {
-                            *entry = (reset_ts, wait_seconds, exact, clean_reason.clone());
-                        }
-                        let rot_attempts = tried_routes
-                            .iter()
-                            .filter(|r| **r == base_pid || r.starts_with(&format!("{base_pid}#")))
-                            .count();
-                        if rot_attempts >= MAX_ROTATING_PROXY_CIRCUITS
-                            || route_hops > MAX_ROUTE_FAILOVER_HOPS
-                        {
-                            tried_routes.insert(base_pid.clone());
-                            let (min_reset, min_wait, min_exact, min_msg) =
-                                rotating_earliest[&key].clone();
-                            let rem = (min_reset - unix_now_f64()).max(5.0).min(min_wait.max(5.0));
-                            reset_ts = self.quotas.set_cooldown(
-                                &q_hk,
-                                rem,
-                                &min_msg,
-                                min_exact,
-                                &base_pid,
-                            );
-                            last_quota_state = Some(LastQuotaState {
-                                host_key: q_hk.clone(),
-                                reset_ts,
-                                reason: min_msg,
-                            });
-                        }
-                    }
+                            &clean_reason,
+                            &route,
+                            &mut tried_routes,
+                            &mut route_hops,
+                            &mut rotating_earliest,
+                            &mut last_quota_state,
+                        );
 
                     if should_stop() {
                         let cancelled = cancel_token.load(Ordering::Acquire);
@@ -684,37 +646,19 @@ impl AetherEngine {
                         });
                     }
 
-                    let non_ip_locked =
-                        matches!(q_hk.as_str(), "mega" | "pixeldrain") || engine == "mega";
-                    let can_hop = route_hops <= MAX_ROUTE_FAILOVER_HOPS
-                        && self.has_alternate_route(
-                            &settings,
-                            &q_hk,
-                            &orig_url,
-                            &cur_item.quality_label,
-                            &tried_routes,
-                        );
-                    if !can_hop && is_rot_circuit && !tried_routes.contains(&base_pid) {
-                        tried_routes.insert(base_pid.clone());
-                        let key = (q_hk.clone(), base_pid.clone());
-                        if let Some((min_reset, min_wait, min_exact, min_msg)) =
-                            rotating_earliest.get(&key).cloned()
-                        {
-                            let rem = (min_reset - unix_now_f64()).max(5.0).min(min_wait.max(5.0));
-                            reset_ts = self.quotas.set_cooldown(
-                                &q_hk,
-                                rem,
-                                &min_msg,
-                                min_exact,
-                                &base_pid,
-                            );
-                            last_quota_state = Some(LastQuotaState {
-                                host_key: q_hk.clone(),
-                                reset_ts,
-                                reason: min_msg,
-                            });
-                        }
-                    }
+                    let can_hop = self.finalize_quota_route_hop(
+                        &settings,
+                        &q_hk,
+                        &orig_url,
+                        &cur_item.quality_label,
+                        &base_pid,
+                        is_rot_circuit,
+                        route_hops,
+                        &mut tried_routes,
+                        &rotating_earliest,
+                        &mut reset_ts,
+                        &mut last_quota_state,
+                    );
 
                     if can_hop {
                         if !non_ip_locked {
@@ -779,52 +723,18 @@ impl AetherEngine {
                         "MEGA bandwidth quota exceeded (resets in {:.0}s)",
                         wait_seconds
                     );
-                    let mut reset_ts =
-                        self.quotas
-                            .set_cooldown(&q_hk, wait_seconds, &reason, exact, &route.route_id);
-                    last_quota_state = Some(LastQuotaState {
-                        host_key: q_hk.clone(),
-                        reset_ts,
-                        reason: reason.clone(),
-                    });
-                    tried_routes.insert(route.route_id.clone());
-                    route_hops += 1;
-
-                    let base_pid = base_proxy_id(&route.route_id).to_string();
-                    let is_rot_circuit = !route.is_direct && route.route_id.contains('#');
-                    if !route.is_direct && !is_rot_circuit {
-                        tried_routes.insert(base_pid.clone());
-                    } else if is_rot_circuit {
-                        let key = (q_hk.clone(), base_pid.clone());
-                        let entry = rotating_earliest.entry(key.clone()).or_insert((
-                            reset_ts,
+                    let (mut reset_ts, base_pid, is_rot_circuit) = self
+                        .record_quota_cooldown_for_route(
+                            &q_hk,
                             wait_seconds,
                             exact,
-                            reason.clone(),
-                        ));
-                        if reset_ts < entry.0 {
-                            *entry = (reset_ts, wait_seconds, exact, reason.clone());
-                        }
-                        let rot_attempts = tried_routes
-                            .iter()
-                            .filter(|r| **r == base_pid || r.starts_with(&format!("{base_pid}#")))
-                            .count();
-                        if rot_attempts >= MAX_ROTATING_PROXY_CIRCUITS
-                            || route_hops > MAX_ROUTE_FAILOVER_HOPS
-                        {
-                            tried_routes.insert(base_pid.clone());
-                            let (min_reset, min_wait, min_exact, min_msg) =
-                                rotating_earliest[&key].clone();
-                            let rem = (min_reset - unix_now_f64()).max(5.0).min(min_wait.max(5.0));
-                            reset_ts = self.quotas.set_cooldown(
-                                &q_hk,
-                                rem,
-                                &min_msg,
-                                min_exact,
-                                &base_pid,
-                            );
-                        }
-                    }
+                            &reason,
+                            &route,
+                            &mut tried_routes,
+                            &mut route_hops,
+                            &mut rotating_earliest,
+                            &mut last_quota_state,
+                        );
 
                     if should_stop() {
                         let cancelled = cancel_token.load(Ordering::Acquire);
@@ -836,15 +746,21 @@ impl AetherEngine {
                         });
                     }
 
-                    if route_hops <= MAX_ROUTE_FAILOVER_HOPS
-                        && self.has_alternate_route(
-                            &settings,
-                            &q_hk,
-                            &orig_url,
-                            &cur_item.quality_label,
-                            &tried_routes,
-                        )
-                    {
+                    let can_hop = self.finalize_quota_route_hop(
+                        &settings,
+                        &q_hk,
+                        &orig_url,
+                        &cur_item.quality_label,
+                        &base_pid,
+                        is_rot_circuit,
+                        route_hops,
+                        &mut tried_routes,
+                        &rotating_earliest,
+                        &mut reset_ts,
+                        &mut last_quota_state,
+                    );
+
+                    if can_hop {
                         info!(id = %download_id, hop = route_hops, "MEGA 509 quota hit; rotating route");
                         continue;
                     }
@@ -1309,9 +1225,13 @@ impl AetherEngine {
             let prev = Arc::clone(&prev_dl_bytes);
             let db_flush = Arc::clone(&last_db_flush);
             Arc::new(move |upd: ProgressUpdate| {
-                let old = prev.swap(upd.downloaded_bytes, Ordering::Relaxed);
-                if upd.downloaded_bytes > old {
-                    qb.record(upd.downloaded_bytes - old);
+                if upd.downloaded_bytes == 0 {
+                    prev.store(0, Ordering::Relaxed);
+                } else {
+                    let old = prev.fetch_max(upd.downloaded_bytes, Ordering::Relaxed);
+                    if upd.downloaded_bytes > old {
+                        qb.record(upd.downloaded_bytes - old);
+                    }
                 }
                 eng.last_progress_at
                     .lock()
@@ -1355,7 +1275,8 @@ impl AetherEngine {
             let eng = Arc::clone(self);
             let did = download_id.to_string();
             Some(Arc::new(move |ok: bool, reason: &str| {
-                if let Some(tx) = eng.preintercept_txs.lock().remove(&did) {
+                let pending_tx = eng.preintercept_txs.lock().remove(&did);
+                if let Some(tx) = pending_tx {
                     let verdict = if ok {
                         CapturePreInterceptVerdict::Claimed
                     } else if is_slot_contention_reason(reason) {
@@ -1485,6 +1406,7 @@ impl AetherEngine {
                     unique_filename_avoiding_set(&save_dir_path, &filename, &occupied);
                 filename = unique_name.clone();
                 saved_chunks.clear();
+                prev_dl_bytes.store(0, Ordering::Relaxed);
                 if self.is_io_owner(download_id, run_id)
                     && let Some(it) = map.get_mut(download_id)
                 {
@@ -1515,6 +1437,7 @@ impl AetherEngine {
                         && item.downloaded_bytes < total_bytes);
                 if orphan_preallocated {
                     let _ = safe_unlink(&cand_part);
+                    prev_dl_bytes.store(0, Ordering::Relaxed);
                     if item.downloaded_bytes > 0 {
                         let mut map = self.downloads.write();
                         if self.is_io_owner(download_id, run_id)
@@ -1655,9 +1578,13 @@ impl AetherEngine {
             let prev = Arc::clone(&prev_dl_bytes);
             let db_flush = Arc::clone(&last_db_flush);
             Arc::new(move |upd: ProgressUpdate| {
-                let old = prev.swap(upd.downloaded_bytes, Ordering::Relaxed);
-                if upd.downloaded_bytes > old {
-                    qb.record(upd.downloaded_bytes - old);
+                if upd.downloaded_bytes == 0 {
+                    prev.store(0, Ordering::Relaxed);
+                } else {
+                    let old = prev.fetch_max(upd.downloaded_bytes, Ordering::Relaxed);
+                    if upd.downloaded_bytes > old {
+                        qb.record(upd.downloaded_bytes - old);
+                    }
                 }
                 eng.last_progress_at
                     .lock()
@@ -1741,6 +1668,7 @@ impl AetherEngine {
             on_progress: Some(on_progress),
             on_encryption_detected: Some(on_encryption_detected),
             api_url_override: None,
+            persisted_downloaded_bytes: Some(item.downloaded_bytes),
         })
         .await
         {
@@ -2405,6 +2333,8 @@ impl AetherEngine {
                 if !was_seeding {
                     was_seeding = true;
                     self.emit_downloads_updated(false);
+                    // Free download slot immediately for queued downloads on transition to seeding!
+                    self.scheduler_notify.notify_one();
                 }
                 let cur_settings = self.settings.read().clone();
                 let target_ratio = cur_settings.torrent_seed_ratio.max(0.0);
@@ -2435,8 +2365,6 @@ impl AetherEngine {
                     completed_cleanly = true;
                     break;
                 }
-                // Free download slot immediately for queued downloads while seeding!
-                self.scheduler_notify.notify_one();
             } else {
                 was_seeding = false;
             }
@@ -2489,6 +2417,126 @@ impl AetherEngine {
     }
 
     // ── Route Failover, Reconnect & Cookie Helpers ─────────────────────────
+
+    /// Record a host/route quota cooldown (shared across HTTP `QuotaCooldown` and
+    /// `MegaQuotaExceeded`), cooling the base proxy ID once rotating circuit attempts
+    /// or total route hops exceed their caps and keeping `last_quota_state` synchronized.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_quota_cooldown_for_route(
+        &self,
+        q_hk: &str,
+        wait_seconds: f64,
+        exact: bool,
+        reason: &str,
+        route: &RouteSpec,
+        tried_routes: &mut HashSet<String>,
+        route_hops: &mut usize,
+        rotating_earliest: &mut RotatingEarliestMap,
+        last_quota_state: &mut Option<LastQuotaState>,
+    ) -> (f64, String, bool) {
+        let mut reset_ts =
+            self.quotas
+                .set_cooldown(q_hk, wait_seconds, reason, exact, &route.route_id);
+        *last_quota_state = Some(LastQuotaState {
+            host_key: q_hk.to_string(),
+            reset_ts,
+            reason: reason.to_string(),
+        });
+        tried_routes.insert(route.route_id.clone());
+        *route_hops += 1;
+
+        let base_pid = base_proxy_id(&route.route_id).to_string();
+        let is_rot_circuit = !route.is_direct && route.route_id.contains('#');
+        if !route.is_direct && !is_rot_circuit {
+            tried_routes.insert(base_pid.clone());
+        } else if is_rot_circuit {
+            let key = (q_hk.to_string(), base_pid.clone());
+            let entry = rotating_earliest.entry(key.clone()).or_insert((
+                reset_ts,
+                wait_seconds,
+                exact,
+                reason.to_string(),
+            ));
+            if reset_ts < entry.0 {
+                *entry = (reset_ts, wait_seconds, exact, reason.to_string());
+            }
+            let rot_attempts = tried_routes
+                .iter()
+                .filter(|r| **r == base_pid || r.starts_with(&format!("{base_pid}#")))
+                .count();
+            if rot_attempts >= MAX_ROTATING_PROXY_CIRCUITS || *route_hops > MAX_ROUTE_FAILOVER_HOPS
+            {
+                self.cool_rotating_base_proxy(
+                    q_hk,
+                    &base_pid,
+                    tried_routes,
+                    rotating_earliest,
+                    &mut reset_ts,
+                    last_quota_state,
+                );
+            }
+        }
+        (reset_ts, base_pid, is_rot_circuit)
+    }
+
+    /// Check if an alternate route exists after a quota hit; if `!can_hop` on a rotating
+    /// proxy circuit whose `base_pid` has not been cooled yet, cool `base_pid` and update
+    /// `last_quota_state` consistently so the 500ms quota auto-resume loop cannot spin.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finalize_quota_route_hop(
+        &self,
+        settings: &AppSettings,
+        q_hk: &str,
+        orig_url: &str,
+        quality_label: &str,
+        base_pid: &str,
+        is_rot_circuit: bool,
+        route_hops: usize,
+        tried_routes: &mut HashSet<String>,
+        rotating_earliest: &RotatingEarliestMap,
+        reset_ts: &mut f64,
+        last_quota_state: &mut Option<LastQuotaState>,
+    ) -> bool {
+        let can_hop = route_hops <= MAX_ROUTE_FAILOVER_HOPS
+            && self.has_alternate_route(settings, q_hk, orig_url, quality_label, tried_routes);
+        if !can_hop && is_rot_circuit && !tried_routes.contains(base_pid) {
+            self.cool_rotating_base_proxy(
+                q_hk,
+                base_pid,
+                tried_routes,
+                rotating_earliest,
+                reset_ts,
+                last_quota_state,
+            );
+        }
+        can_hop
+    }
+
+    fn cool_rotating_base_proxy(
+        &self,
+        q_hk: &str,
+        base_pid: &str,
+        tried_routes: &mut HashSet<String>,
+        rotating_earliest: &RotatingEarliestMap,
+        reset_ts: &mut f64,
+        last_quota_state: &mut Option<LastQuotaState>,
+    ) {
+        tried_routes.insert(base_pid.to_string());
+        let key = (q_hk.to_string(), base_pid.to_string());
+        if let Some((min_reset, min_wait, min_exact, min_msg)) =
+            rotating_earliest.get(&key).cloned()
+        {
+            let rem = (min_reset - unix_now_f64()).max(5.0).min(min_wait.max(5.0));
+            *reset_ts = self
+                .quotas
+                .set_cooldown(q_hk, rem, &min_msg, min_exact, base_pid);
+            *last_quota_state = Some(LastQuotaState {
+                host_key: q_hk.to_string(),
+                reset_ts: *reset_ts,
+                reason: min_msg,
+            });
+        }
+    }
 
     pub(crate) fn has_alternate_route(
         &self,
@@ -2783,7 +2831,7 @@ impl AetherEngine {
     }
 
     fn mark_item_failed_if_current(&self, download_id: &str, run_id: u64, err_msg: &str) {
-        let (updated, shutting_down) = {
+        let (updated, shutting_down, failed_filename) = {
             let mut map = self.downloads.write();
             let shutting_down = self.shutting_down.load(Ordering::Acquire);
             if let Some(it) = map.get_mut(download_id) {
@@ -2810,14 +2858,21 @@ impl AetherEngine {
                     it.eta_seconds = 0;
                     it.error = err_msg.to_string();
                 }
+                let fname = it.filename.clone();
                 self.persist_download(it, false);
-                (true, shutting_down)
+                (true, shutting_down, fname)
             } else {
-                (false, shutting_down)
+                (false, shutting_down, String::new())
             }
         };
         if updated && !shutting_down {
             self.emit_downloads_updated(true);
+            let body = if err_msg.is_empty() {
+                failed_filename
+            } else {
+                format!("{failed_filename}: {err_msg}")
+            };
+            self.emit_notification("Download Failed", body);
         }
     }
 
@@ -5715,6 +5770,221 @@ mod tests {
         );
 
         proxy_srv.abort();
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mega_quota_exceeded_cools_rotating_base_proxy_when_cannot_hop() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("h2_mega_rot.db")).unwrap();
+
+        // Configure a single rotating proxy under `always_proxy` so direct fallback is disabled.
+        let added = engine
+            .add_proxies_from_text("http://user-session-{session}:pass@127.0.0.1:18080")
+            .unwrap();
+        assert_eq!(added.len(), 1);
+        let base_pid = added[0].id.clone();
+
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.proxy_mode = "always_proxy".into();
+                s.quota_auto_resume = true;
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+        let settings = engine.get_settings();
+
+        let mut mega_item = DownloadItem::new(
+            "https://mega.nz/file/AbCdEfGh#key123".into(),
+            "mega_rot.bin".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        mega_item.engine = "mega".into();
+        mega_item.host_key = "mega".into();
+        mega_item.status = DownloadStatus::Downloading;
+        let dl_id = mega_item.id.clone();
+        engine.db.upsert_download(&mega_item, true).unwrap();
+        engine.downloads.write().insert(dl_id.clone(), mega_item.clone());
+        let reg = engine.register_worker_task(&dl_id);
+        let mut guard = ActiveTaskGuard::worker(
+            Arc::clone(&engine),
+            dl_id.clone(),
+            reg.run_id,
+            reg.exit_guard,
+        );
+
+        // Simulate `route_hops` already at `MAX_ROUTE_FAILOVER_HOPS - 1` (e.g., after earlier
+        // hops on other routes) so ONE rotating circuit hit makes `route_hops == MAX_ROUTE_FAILOVER_HOPS`
+        // while `rot_attempts == 1 < MAX_ROTATING_PROXY_CIRCUITS`, and suppose `!can_hop` because
+        // `route_hops` hits the cap or no alternate route exists:
+        let circuit_route = RouteSpec {
+            route_id: format!("{base_pid}#circ01"),
+            label: "Rotating Proxy".into(),
+            proxy_url: Some("http://user-session-circ01:pass@127.0.0.1:18080".into()),
+            local_address: None,
+            is_direct: false,
+            password: "pass".into(),
+            ..RouteSpec::direct()
+        };
+        let mut tried_routes = HashSet::new();
+        let mut route_hops = 1usize;
+        let mut rotating_earliest: RotatingEarliestMap = HashMap::new();
+        let mut last_quota_state: Option<LastQuotaState> = None;
+
+        // Exercise the `!can_hop` fallback path while `rot_attempts < MAX_ROTATING_PROXY_CIRCUITS`
+        // and `route_hops <= MAX_ROUTE_FAILOVER_HOPS`!
+        let reason = "MEGA bandwidth quota exceeded (resets in 600s)";
+        let (mut reset_ts, resolved_base, is_rot) = engine.record_quota_cooldown_for_route(
+            "mega",
+            600.0,
+            true,
+            reason,
+            &circuit_route,
+            &mut tried_routes,
+            &mut route_hops,
+            &mut rotating_earliest,
+            &mut last_quota_state,
+        );
+        assert!(is_rot);
+        assert_eq!(resolved_base, base_pid);
+        assert!(
+            engine.quotas.is_route_cooling("mega", &base_pid).is_none(),
+            "base_pid should not be cooled yet after a single circuit attempt while hops remain"
+        );
+
+        // Simulate `!can_hop` (e.g. proxy becomes unavailable for further hopping via host filter)
+        let mut blocked_settings = settings.clone();
+        blocked_settings.proxy_mode = "off".into();
+        // Cool direct so `has_alternate_route` returns false, forcing the `!can_hop` fallback path
+        engine
+            .quotas
+            .set_cooldown("mega", 600.0, reason, true, "direct");
+        let can_hop = engine.finalize_quota_route_hop(
+            &blocked_settings,
+            "mega",
+            &mega_item.url,
+            &mega_item.quality_label,
+            &resolved_base,
+            is_rot,
+            route_hops,
+            &mut tried_routes,
+            &rotating_earliest,
+            &mut reset_ts,
+            &mut last_quota_state,
+        );
+        assert!(!can_hop, "no alternate route should remain");
+        assert!(
+            engine.quotas.is_route_cooling("mega", &base_pid).is_some(),
+            "H2: MegaQuotaExceeded !can_hop fallback MUST cool base_pid so scheduler cannot loop"
+        );
+        let lq = last_quota_state
+            .as_ref()
+            .expect("last_quota_state must be updated consistently");
+        assert_eq!(lq.host_key, "mega");
+        assert!(
+            (lq.reset_ts - reset_ts).abs() < 1.0,
+            "last_quota_state.reset_ts must match cooled base_pid reset_ts"
+        );
+
+        // Pause item on quota and verify `reconcile_quota_auto_resume` keeps it paused (no 500ms spin!)
+        engine.pause_item_on_quota(&dl_id, reg.run_id, "mega", reset_ts, reason);
+        guard.mark_finished();
+        drop(guard);
+
+        assert!(
+            !engine.reconcile_quota_auto_resume(),
+            "reconcile_quota_auto_resume must NOT immediately wake MEGA item when base_pid is cooled"
+        );
+        assert_eq!(
+            engine.downloads.read().get(&dl_id).unwrap().status,
+            DownloadStatus::Paused
+        );
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mark_item_failed_if_current_emits_notification_and_quota_batcher_fetch_max_avoids_double_count() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("m11_l8.db")).unwrap();
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+
+        // 1. M11: mark_item_failed_if_current emits Notification("Download Failed", ...)
+        let mut item = DownloadItem::new(
+            "https://example.com/fail_me.bin".into(),
+            "fail_me.bin".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        item.status = DownloadStatus::Downloading;
+        let dl_id = item.id.clone();
+        engine.db.upsert_download(&item, true).unwrap();
+        engine.downloads.write().insert(dl_id.clone(), item);
+        let reg = engine.register_worker_task(&dl_id);
+        let mut guard = ActiveTaskGuard::worker(
+            Arc::clone(&engine),
+            dl_id.clone(),
+            reg.run_id,
+            reg.exit_guard,
+        );
+        let mut imp_rx = engine.subscribe_imperative();
+
+        engine.mark_item_failed_if_current(&dl_id, reg.run_id, "HTTP 500 Server Error");
+        guard.mark_finished();
+        drop(guard);
+
+        let mut saw_notif = false;
+        while let Ok(ev) = imp_rx.try_recv() {
+            if let EngineEvent::Notification { title, body } = ev
+                && title == "Download Failed"
+                && body.contains("fail_me.bin")
+                && body.contains("HTTP 500 Server Error")
+            {
+                saw_notif = true;
+            }
+        }
+        assert!(
+            saw_notif,
+            "mark_item_failed_if_current must emit a Download Failed notification when not shutting down"
+        );
+
+        // 2. L8: fetch_max prevents out-of-order progress updates from double-counting bytes
+        let qb = QuotaBatcher::new("mega".into(), Arc::clone(&engine.quotas));
+        let prev = AtomicU64::new(0);
+        for &reported in &[1000u64, 800, 1200, 1100, 1500] {
+            if reported == 0 {
+                prev.store(0, Ordering::Relaxed);
+            } else {
+                let old = prev.fetch_max(reported, Ordering::Relaxed);
+                if reported > old {
+                    qb.record(reported - old);
+                }
+            }
+        }
+        qb.flush();
+        let snap = engine.quotas.get_snapshot();
+        let mega_used = snap
+            .hosts
+            .iter()
+            .find(|h| h.host == "mega")
+            .map(|h| h.used_bytes)
+            .unwrap_or(0);
+        assert_eq!(
+            mega_used, 1500,
+            "out-of-order progress callbacks must never double-count quota bytes"
+        );
+
         engine.shutdown().await;
     }
 }

@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use crate::{HTTP_SLICE_BASE, HTTP_SLICE_MAX, HTTP_SLICE_MID, HTTP_SLICE_THROTTLED};
+use crate::{
+    HTTP_SLICE_BASE, HTTP_SLICE_MAX, HTTP_SLICE_MID, HTTP_SLICE_PEAK, HTTP_SLICE_THROTTLED,
+};
 
 /// O(1) 50ms-bucketed sliding-window + time-aware EWMA transfer speed meter.
 ///
@@ -109,6 +111,7 @@ impl SpeedMeter {
     }
 
     /// Deterministic timestamped speed calculation.
+    #[optimize(speed)]
     pub fn sample_at(&mut self, now: Instant) -> f64 {
         let window_dur = Duration::from_secs_f64(self.window_s);
         while let Some(&(ts, bytes)) = self.samples.front() {
@@ -184,7 +187,7 @@ impl Default for TokenBucketLimiter {
 
 impl TokenBucketLimiter {
     pub const MIN_BURST_BYTES: f64 = 16.0 * 1024.0;
-    pub const MAX_BURST_BYTES: f64 = 512.0 * 1024.0;
+    pub const MAX_BURST_BYTES: f64 = 8.0 * 1024.0 * 1024.0;
     pub const SLEEP_SLICE: Duration = Duration::from_millis(50);
 
     pub fn new(kbps: u64) -> Self {
@@ -226,7 +229,7 @@ impl TokenBucketLimiter {
 
     #[inline]
     pub fn rate_bps(&self) -> u64 {
-        self.rate_bps_fast.load(Ordering::Acquire)
+        self.rate_bps_fast.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -240,11 +243,13 @@ impl TokenBucketLimiter {
     }
 
     /// Adaptive coalesced write flush threshold:
-    /// - Unlimited: `256 KiB` -> `512 KiB` (`>= 2 MiB`) -> `1 MiB` (`>= 16 MiB`).
+    /// - Unlimited: `256 KiB` -> `512 KiB` (`>= 2 MiB`) -> `1 MiB` (`>= 16 MiB`) -> `2 MiB` (`>= 64 MiB`).
     /// - Throttled (`<= 1 MiB/s`): `clamp(16 KiB, 64 KiB, rate / 4)`.
     /// - Throttled (`> 1 MiB/s`): `clamp(64 KiB, base, rate / 16)`.
     pub fn effective_flush_bytes(&self, transferred_bytes: u64) -> usize {
-        let base = if transferred_bytes >= 16 * 1024 * 1024 {
+        let base = if transferred_bytes >= 64 * 1024 * 1024 {
+            HTTP_SLICE_PEAK
+        } else if transferred_bytes >= 16 * 1024 * 1024 {
             HTTP_SLICE_MAX
         } else if transferred_bytes >= 2 * 1024 * 1024 {
             HTTP_SLICE_MID
@@ -265,7 +270,7 @@ impl TokenBucketLimiter {
     /// Reserve bandwidth for `num_bytes`, returning `(epoch, target_secs, my_dur, generation)`
     /// or `None` if unlimited.
     fn reserve(&self, num_bytes: u64) -> Option<(Instant, f64, f64, u64)> {
-        if num_bytes == 0 || self.rate_bps_fast.load(Ordering::Acquire) == 0 {
+        if num_bytes == 0 || self.rate_bps_fast.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let mut st = self.state.lock();
@@ -383,6 +388,7 @@ mod tests {
         assert_eq!(lim.effective_flush_bytes(0), 256 * 1024);
         assert_eq!(lim.effective_flush_bytes(2 * 1024 * 1024), 512 * 1024);
         assert_eq!(lim.effective_flush_bytes(16 * 1024 * 1024), 1024 * 1024);
+        assert_eq!(lim.effective_flush_bytes(64 * 1024 * 1024), 2 * 1024 * 1024);
 
         lim.set_limit_kbps(512); // 512 KiB/s -> <= 1 MiB/s -> <= 64 KiB
         assert_eq!(lim.effective_flush_bytes(0), 64 * 1024);
@@ -394,8 +400,20 @@ mod tests {
         assert_eq!(lim.effective_flush_bytes(0), 256 * 1024);
         assert_eq!(lim.effective_flush_bytes(2 * 1024 * 1024), 512 * 1024);
         assert_eq!(lim.effective_flush_bytes(16 * 1024 * 1024), 1024 * 1024);
+        assert_eq!(lim.effective_flush_bytes(64 * 1024 * 1024), 2 * 1024 * 1024);
         lim.set_limit_kbps(u64::MAX);
         assert_eq!(lim.effective_flush_bytes(16 * 1024 * 1024), 1024 * 1024);
+        assert_eq!(lim.effective_flush_bytes(64 * 1024 * 1024), 2 * 1024 * 1024);
+
+        // High-rate burst scales smoothly up to 8 MiB (0.25s of 32 MiB/s)
+        assert_eq!(
+            TokenBucketLimiter::calc_burst(16 * 1024 * 1024),
+            4.0 * 1024.0 * 1024.0
+        );
+        assert_eq!(
+            TokenBucketLimiter::calc_burst(100 * 1024 * 1024),
+            8.0 * 1024.0 * 1024.0
+        );
     }
 
     #[tokio::test]
@@ -441,6 +459,37 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(500),
             "waiter did not unblock on live rate removal: {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn limiter_high_rate_burst_and_steady_accuracy() {
+        // 4 MiB/s limit -> burst = 0.25s * 4 MiB/s = 1 MiB (well above the old 512 KiB cap!)
+        let lim = Arc::new(TokenBucketLimiter::new(4096));
+        assert_eq!(
+            TokenBucketLimiter::calc_burst(lim.rate_bps()),
+            1024.0 * 1024.0
+        );
+        // 32 MiB/s -> 8 MiB burst; 128 MiB/s -> clamped at 8 MiB
+        assert_eq!(
+            TokenBucketLimiter::calc_burst(32 * 1024 * 1024),
+            8.0 * 1024.0 * 1024.0
+        );
+        assert_eq!(
+            TokenBucketLimiter::calc_burst(128 * 1024 * 1024),
+            8.0 * 1024.0 * 1024.0
+        );
+
+        // Consume 2 MiB in 64 KiB slices at 4 MiB/s: first 1 MiB uses burst, next 1 MiB takes ~250ms.
+        let t0 = Instant::now();
+        for _ in 0..32 {
+            lim.consume_async(64 * 1024, || false).await;
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(180) && elapsed < Duration::from_millis(700),
+            "expected ~250ms pacing for 2 MiB at 4 MiB/s with 1 MiB burst, got {:?}",
             elapsed
         );
     }

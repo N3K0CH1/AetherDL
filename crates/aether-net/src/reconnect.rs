@@ -22,6 +22,7 @@ use aether_core::platform::{
 };
 use aether_core::quotas::QuotaTracker;
 use aether_core::security::redact_proxy_secrets;
+use futures::StreamExt;
 use http::Method;
 use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,7 @@ struct ReconnectState {
 }
 
 const RECONNECT_PIPE_CAP_BYTES: usize = 64 * 1024;
+const MAX_IP_PROBE_BODY_BYTES: usize = 4 * 1024;
 
 struct WaiterGuard<'a> {
     state: &'a SyncMutex<ReconnectState>,
@@ -309,8 +311,19 @@ impl ReconnectCoordinator {
             if ctype.contains("text/html") || ctype.contains("xhtml") {
                 continue;
             }
-            let Some(body_res) = race_with_stop_or_always_proxy(
-                rr.response.text(),
+            let Some(body_opt) = race_with_stop_or_always_proxy(
+                async move {
+                    let mut buf = Vec::with_capacity(256);
+                    let mut stream = rr.response.bytes_stream();
+                    while let Some(item) = stream.next().await {
+                        let chunk = item.ok()?;
+                        if buf.len().saturating_add(chunk.len()) > MAX_IP_PROBE_BODY_BYTES {
+                            return None;
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    String::from_utf8(buf).ok()
+                },
                 cancel_token,
                 shutdown_token,
                 is_always_proxy_fn,
@@ -319,7 +332,7 @@ impl ReconnectCoordinator {
             else {
                 return String::new();
             };
-            let Ok(body) = body_res else {
+            let Some(body) = body_opt else {
                 continue;
             };
             if aborted_now() {
@@ -592,9 +605,6 @@ impl ReconnectCoordinator {
             Some(shutdown_token),
         )
         .await;
-        if !manual_test {
-            self.state.lock().last_auto_mono = Some(Instant::now());
-        }
         if is_always_proxy_now() {
             return ReconnectResult {
                 ok: false,
@@ -610,6 +620,9 @@ impl ReconnectCoordinator {
                 new_ip: String::new(),
                 message: "Reconnect cancelled".into(),
             };
+        }
+        if !manual_test {
+            self.state.lock().last_auto_mono = Some(Instant::now());
         }
 
         let (poll_attempts, poll_interval, cmd_timeout) = {
@@ -1337,6 +1350,69 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "live always_proxy flip must kill reconnect child quickly instead of waiting 30s, took {:?}",
             started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_direct_ip_caps_oversized_body_and_aborted_pre_exec_does_not_poison_cooldown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Oversized (> 4 KiB) IP probe response is rejected cleanly without OOM
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let big = " ".repeat(8192) + "1.2.3.4";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        big.len(),
+                        big
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let settings = AppSettings {
+            proxy_mode: "off".into(),
+            reconnect_enabled: true,
+            reconnect_command: "echo ok".into(),
+            ..Default::default()
+        };
+        let ip = ReconnectCoordinator::probe_direct_ip(
+            &settings,
+            Some(&format!("http://127.0.0.1:{port}/big")),
+        )
+        .await;
+        assert!(ip.is_empty(), "oversized >4 KiB IP probe must be rejected");
+
+        // 2. Pre-exec abort (cancel during IP probe) MUST NOT stamp `last_auto_mono`
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("r_pre.db")).unwrap());
+        let coord = ReconnectCoordinator::new();
+        let quotas = QuotaTracker::new(db);
+        let cancel = Arc::new(AtomicBool::new(true));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let res = coord
+            .try_reconnect(
+                &settings,
+                &quotas,
+                &ReconnectHooks::default(),
+                "dl_abort_pre",
+                &cancel,
+                &shutdown,
+                false,
+                Some(&format!("http://127.0.0.1:{port}/big")),
+            )
+            .await;
+        assert!(!res.ok);
+        assert!(
+            coord.state.lock().last_auto_mono.is_none(),
+            "aborted pre-exec reconnect must not poison 60s cooldown timestamp"
         );
     }
 }

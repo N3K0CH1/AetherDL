@@ -5,7 +5,7 @@
 //! Overlays, Command Palette, Modals (Batch, Capture, Updater, Engines, Archive Password,
 //! About/Legal), Context Menu dispatch, and Toast click/dismiss handlers.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use aether_capture::validate_capture_target_url;
 use aether_core::RELEASES_URL;
@@ -609,34 +609,68 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         window.on_pw_modal_pause(move |id| {
-            ctrl.engine.pause_download(id.as_str());
+            let id_str = id.to_string();
+            ctrl.run_bg_db(move |eng| {
+                eng.pause_download(&id_str);
+            });
         });
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_about_open_legal(move |doc| {
+            static LICENSE_CACHE: OnceLock<String> = OnceLock::new();
+            static NOTICE_CACHE: OnceLock<String> = OnceLock::new();
+
             let tr = ctrl.translator();
-            let (doc_name, title) = match doc.as_str() {
+            let doc_mode = doc.to_string();
+            let (doc_name, title, cache) = match doc.as_str() {
                 "notice" => (
                     "NOTICE",
                     tr.t_or(
                         "legal.notice_title",
                         "Legal Notice & Additional Terms (GPL-3.0 §7)",
                     ),
+                    &NOTICE_CACHE,
                 ),
                 _ => (
                     "LICENSE",
                     tr.t_or("legal.gpl_title", "GNU General Public License v3.0"),
+                    &LICENSE_CACHE,
                 ),
             };
-            let text = ctrl
-                .engine
-                .get_legal_doc(doc_name)
-                .unwrap_or_else(|e| format!("Unable to load {doc_name}: {e}"));
-            if let Some(w) = weak.upgrade() {
-                w.set_legal_doc_title(SharedString::from(title));
-                w.set_legal_doc_text(SharedString::from(text));
+            if let Some(cached) = cache.get() {
+                if let Some(w) = weak.upgrade() {
+                    w.set_legal_doc_title(SharedString::from(&title));
+                    w.set_legal_doc_text(SharedString::from(cached.as_str()));
+                }
+                return;
             }
+            if let Some(w) = weak.upgrade() {
+                w.set_legal_doc_title(SharedString::from(&title));
+                w.set_legal_doc_text(SharedString::from("Loading…"));
+            }
+            let eng = Arc::clone(&ctrl.engine);
+            let w_weak = weak.clone();
+            ctrl.rt.spawn(async move {
+                let text = tokio::task::spawn_blocking(move || eng.get_legal_doc(doc_name))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Failed to load {doc_name}: {e}")));
+                let display = match text {
+                    Ok(body) => {
+                        let _ = cache.set(body.clone());
+                        body
+                    }
+                    Err(e) => format!("Unable to load {doc_name}: {e}"),
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_weak.upgrade()
+                        && w.get_legal_doc_mode().as_str() == doc_mode
+                    {
+                        w.set_legal_doc_title(SharedString::from(&title));
+                        w.set_legal_doc_text(SharedString::from(&display));
+                    }
+                });
+            });
         });
 
         let ctrl = Arc::clone(self);

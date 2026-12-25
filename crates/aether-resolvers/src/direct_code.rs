@@ -40,9 +40,9 @@ use crate::{
     browser_headers, build_initial_jar, build_resolver_client, fetch_html_or_direct,
     guard_resolved_items, host_matches_domain, is_bunkr_or_cyberdrop, is_remote_to_internal,
     is_viking_mirror, looks_like_nextcloud_url, make_direct_item, make_error_item,
-    probe_resolved_direct, read_bounded_text, redact_err_for_ctx, resolve_generic_direct,
-    resolve_relative_url, send_get_single, ResolverContext, ResolverError, DIRECT_EPHEMERAL_HOSTS,
-    MAX_RESOLVER_HTML_BYTES,
+    probe_resolved_direct, redact_err_for_ctx, resolve_generic_direct, resolve_relative_url,
+    scoped_cookie_header, send_get_single, try_read_bounded_text, ResolverContext, ResolverError,
+    DIRECT_EPHEMERAL_HOSTS, MAX_RESOLVER_HTML_BYTES,
 };
 
 fn json_u64(v: Option<&Value>) -> u64 {
@@ -145,8 +145,9 @@ pub async fn resolve_github(
 
         match send_get_single(&client, url, &api_url, &hdrs, ctx, &mut jar).await {
             Ok(r) if r.status().as_u16() == 200 => {
-                let txt = read_bounded_text(r, MAX_RESOLVER_HTML_BYTES).await;
-                if let Ok(rel) = serde_json::from_str::<Value>(&txt) {
+                if let Ok(txt) = try_read_bounded_text(r, MAX_RESOLVER_HTML_BYTES).await
+                    && let Ok(rel) = serde_json::from_str::<Value>(&txt)
+                {
                     let tag = rel
                         .get("tag_name")
                         .and_then(Value::as_str)
@@ -282,7 +283,11 @@ pub async fn resolve_sourceforge(
     url: &str,
     ctx: &ResolverContext,
 ) -> Result<Vec<GrabbedItem>, ResolverError> {
-    if !url.contains("/files/") && !url.ends_with("/download") {
+    let Ok(parsed) = Url::parse(url) else {
+        return Ok(Vec::new());
+    };
+    let path = parsed.path();
+    if !path.contains("/files/") && !path.ends_with("/download") {
         return Ok(Vec::new());
     }
     let mut hdrs = HashMap::new();
@@ -398,7 +403,7 @@ pub async fn resolve_archive_org(
 
     match send_get_single(&client, url, &meta_url, &hdrs, ctx, &mut jar).await {
         Ok(r) if r.status().as_u16() == 200 => {
-            let txt = read_bounded_text(r, MAX_RESOLVER_HTML_BYTES).await;
+            let txt = try_read_bounded_text(r, MAX_RESOLVER_HTML_BYTES).await?;
             if let Ok(payload) = serde_json::from_str::<Value>(&txt) {
                 let items = parse_archive_org_metadata(identifier, &payload);
                 if !items.is_empty() {
@@ -496,11 +501,11 @@ pub async fn resolve_filebin(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if ct.contains("json") {
-                let txt = read_bounded_text(r, MAX_RESOLVER_HTML_BYTES).await;
-                if let Ok(payload) = serde_json::from_str::<Value>(&txt) {
-                    return Ok(parse_filebin_response(&payload, bin_id));
-                }
+            if ct.contains("json")
+                && let Ok(txt) = try_read_bounded_text(r, MAX_RESOLVER_HTML_BYTES).await
+                && let Ok(payload) = serde_json::from_str::<Value>(&txt)
+            {
+                return Ok(parse_filebin_response(&payload, bin_id));
             }
             Ok(Vec::new())
         }
@@ -622,8 +627,9 @@ async fn resolve_modrinth_with_api_base(
         let mut ver_val: Option<Value> = None;
         match send_get_single(&client, url, &ep1, &hdrs, ctx, &mut jar).await {
             Ok(r) if r.status().as_u16() == 200 => {
-                let txt = read_bounded_text(r, 1024 * 1024).await;
-                ver_val = serde_json::from_str::<Value>(&txt).ok();
+                if let Ok(txt) = try_read_bounded_text(r, 1024 * 1024).await {
+                    ver_val = serde_json::from_str::<Value>(&txt).ok();
+                }
             }
             Err(e @ ResolverError::ProxyRequired(_)) => return Err(e),
             Err(ResolverError::BlockedInternal(_)) => {
@@ -636,8 +642,9 @@ async fn resolve_modrinth_with_api_base(
             let ep2 = format!("{api_base}/v2/project/{enc_slug}/version/{enc_ver}");
             match send_get_single(&client, url, &ep2, &hdrs, ctx, &mut jar).await {
                 Ok(r) if r.status().as_u16() == 200 => {
-                    let txt = read_bounded_text(r, 1024 * 1024).await;
-                    ver_val = serde_json::from_str::<Value>(&txt).ok();
+                    if let Ok(txt) = try_read_bounded_text(r, 1024 * 1024).await {
+                        ver_val = serde_json::from_str::<Value>(&txt).ok();
+                    }
                 }
                 Err(e @ ResolverError::ProxyRequired(_)) => return Err(e),
                 Err(ResolverError::BlockedInternal(_)) => {
@@ -664,8 +671,9 @@ async fn resolve_modrinth_with_api_base(
     let ep = format!("{api_base}/v2/project/{enc_slug}/version");
     match send_get_single(&client, url, &ep, &hdrs, ctx, &mut jar).await {
         Ok(r) if r.status().as_u16() == 200 => {
-            let txt = read_bounded_text(r, MAX_RESOLVER_HTML_BYTES).await;
-            if let Ok(Value::Array(vers)) = serde_json::from_str::<Value>(&txt) {
+            if let Ok(txt) = try_read_bounded_text(r, MAX_RESOLVER_HTML_BYTES).await
+                && let Ok(Value::Array(vers)) = serde_json::from_str::<Value>(&txt)
+            {
                 return Ok(parse_modrinth_versions(&vers, slug, url));
             }
             Ok(Vec::new())
@@ -806,13 +814,17 @@ pub async fn resolve_bunkr_cyberdrop(
 
     let direct_links = extract_bunkr_direct_media(&res.html, &res.final_url);
     if !direct_links.is_empty() {
-        let mut hdrs = HashMap::new();
-        hdrs.insert("Referer".into(), res.final_url.clone());
         let single = direct_links.len() == 1;
         return Ok(direct_links
             .into_iter()
             .take(50)
             .map(|link| {
+                let mut hdrs = HashMap::new();
+                hdrs.insert("Referer".into(), res.final_url.clone());
+                let ck = scoped_cookie_header(&jar, &link, &res.final_url);
+                if !ck.is_empty() {
+                    hdrs.insert("Cookie".into(), ck);
+                }
                 let item_url = if single { url } else { &link };
                 make_direct_item(
                     item_url,
@@ -822,7 +834,7 @@ pub async fn resolve_bunkr_cyberdrop(
                     0,
                     true,
                     "",
-                    hdrs.clone(),
+                    hdrs,
                     "",
                 )
             })
@@ -834,19 +846,21 @@ pub async fn resolve_bunkr_cyberdrop(
     if !item_pages.is_empty() {
         let batch: Vec<String> = item_pages.into_iter().take(20).collect();
         let client_arc = Arc::new(client);
+        let album_jar = Arc::new(jar);
         let eff_ref = res.final_url.clone();
         let pkg_ref = album_pkg.clone();
 
         let sub_results: Vec<(Option<GrabbedItem>, bool, Option<String>)> = stream::iter(batch)
             .map(|page_u| {
                 let cli = Arc::clone(&client_arc);
+                let base_jar = Arc::clone(&album_jar);
                 let referer = eff_ref.clone();
                 let pkg = pkg_ref.clone();
                 async move {
                     if is_remote_to_internal(url, &page_u) {
                         return (None, true, None);
                     }
-                    let mut sub_jar = build_initial_jar(ctx, url);
+                    let mut sub_jar = (*base_jar).clone();
                     match fetch_html_or_direct(
                         &cli,
                         url,
@@ -873,7 +887,11 @@ pub async fn resolve_bunkr_cyberdrop(
                                     return (None, true, None);
                                 }
                                 let mut h = HashMap::new();
-                                h.insert("Referer".into(), sub_res.final_url);
+                                h.insert("Referer".into(), sub_res.final_url.clone());
+                                let ck = scoped_cookie_header(&sub_jar, &dl, &sub_res.final_url);
+                                if !ck.is_empty() {
+                                    h.insert("Cookie".into(), ck);
+                                }
                                 return (
                                     Some(make_direct_item(
                                         &page_u,
@@ -1167,7 +1185,7 @@ async fn resolve_file_host_inner(
             && (parsed.path().contains("/s/") || parsed.path().contains("/scl/fi/"))
         {
             Ok(non_empty(resolve_dropbox(url, ctx).await?))
-        } else if host == "huggingface.co" && parsed.path().contains("/blob/") {
+        } else if host_matches_domain(&host, "huggingface.co") && parsed.path().contains("/blob/") {
             Ok(non_empty(resolve_huggingface(url, ctx).await?))
         } else if matches!(host.as_str(), "onedrive.live.com" | "1drv.ms") {
             Ok(non_empty(resolve_onedrive(url, ctx).await?))

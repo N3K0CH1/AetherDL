@@ -37,10 +37,10 @@ use aether_net::{NetError, DEFAULT_USER_AGENT};
 use futures::StreamExt;
 use http::header::{HeaderValue, CONTENT_TYPE};
 use http::{Method, StatusCode};
-use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::percent_decode_str;
 use regex::Regex;
 use thiserror::Error;
-use url::Url;
+use url::{form_urlencoded, Url};
 
 pub use analyzer::{
     analyze_url, analyze_with_ytdlp, classify_host_speed, decode_adfly_ysmm, expand_url_pattern,
@@ -479,14 +479,6 @@ impl ResolverContext {
         Ok(r)
     }
 
-    pub fn route_spec(&self) -> RouteSpec {
-        self.checked_route_spec().unwrap_or_else(|_| {
-            let mut r = RouteSpec::direct();
-            r.local_address = self.local_address.clone();
-            r
-        })
-    }
-
     pub fn check_proxy_required(&self, target_url: &str) -> bool {
         let has_valid_proxy = self
             .proxy_url
@@ -856,7 +848,13 @@ pub(crate) fn finalize_probed_headers(
     mut extra: HashMap<String, String>,
     direct_url: &str,
     resolved_url: &str,
+    probed_cookie_header: &str,
 ) -> HashMap<String, String> {
+    let probed_ck = probed_cookie_header.trim();
+    if !probed_ck.is_empty() {
+        extra.insert("Cookie".into(), probed_ck.to_string());
+        return extra;
+    }
     if extra.is_empty() || resolved_url.is_empty() {
         return extra;
     }
@@ -1117,6 +1115,15 @@ pub(crate) fn guard_resolved_items(
         .collect()
 }
 
+pub(crate) fn is_attachment_disposition(cdisp: &str) -> bool {
+    cdisp
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("attachment")
+}
+
 pub(crate) fn extract_direct_meta(resp: &wreq::Response, final_url: &str) -> (bool, bool, String, String, u64, bool) {
     let hdrs = resp.headers();
     let ctype = hdrs
@@ -1154,20 +1161,23 @@ pub(crate) fn extract_direct_meta(resp: &wreq::Response, final_url: &str) -> (bo
     }
     let supports_range =
         status < 400 && (accept_ranges.contains("bytes") || (status == 206 && !content_range.is_empty()));
-    let is_attachment = cdisp.to_ascii_lowercase().contains("attachment");
+    let is_attachment = is_attachment_disposition(cdisp);
     let is_html = ctype == "text/html" || ctype == "application/xhtml+xml";
     let filename = parse_content_disposition(cdisp)
         .unwrap_or_else(|| filename_from_url(final_url, &ctype));
     (is_html, is_attachment, ctype, filename, clen, supports_range)
 }
 
-pub(crate) async fn read_bounded_bytes(resp: wreq::Response, max_bytes: usize) -> Vec<u8> {
+pub(crate) async fn try_read_bounded_bytes(
+    resp: wreq::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ResolverError> {
     let mut out = Vec::with_capacity(max_bytes.min(16384));
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
-        let Ok(chunk) = chunk_res else {
-            break;
-        };
+        let chunk = chunk_res.map_err(|e| {
+            ResolverError::Other(format!("HTTP response body stream error: {e}"))
+        })?;
         let remaining = max_bytes.saturating_sub(out.len());
         if remaining == 0 {
             break;
@@ -1178,12 +1188,21 @@ pub(crate) async fn read_bounded_bytes(resp: wreq::Response, max_bytes: usize) -
             break;
         }
     }
-    out
+    Ok(out)
 }
 
-pub(crate) async fn read_bounded_text(resp: wreq::Response, max_bytes: usize) -> String {
-    let raw = read_bounded_bytes(resp, max_bytes).await;
-    String::from_utf8_lossy(&raw).into_owned()
+pub(crate) async fn try_read_bounded_text(
+    resp: wreq::Response,
+    max_bytes: usize,
+) -> Result<String, ResolverError> {
+    let raw = try_read_bounded_bytes(resp, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+pub(crate) fn encode_form_urlencoded(form_fields: &[(String, String)]) -> String {
+    form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(form_fields.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .finish()
 }
 
 pub(crate) struct HtmlOrDirect {
@@ -1276,7 +1295,7 @@ pub(crate) async fn fetch_html_or_direct(
         });
     }
 
-    let html = read_bounded_text(rr.response, max_html_bytes).await;
+    let html = try_read_bounded_text(rr.response, max_html_bytes).await?;
     Ok(HtmlOrDirect {
         direct_item: None,
         status_code,
@@ -1368,17 +1387,7 @@ pub(crate) async fn send_post_form(
     if !is_internal_url(origin_url) && !has_valid_proxy {
         verify_dns_not_internal(&parsed).await?;
     }
-    let encoded_body = form_fields
-        .iter()
-        .map(|(k, v)| {
-            format!(
-                "{}={}",
-                utf8_percent_encode(k, NON_ALPHANUMERIC),
-                utf8_percent_encode(v, NON_ALPHANUMERIC)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("&");
+    let encoded_body = encode_form_urlencoded(form_fields);
 
     let mut hdr_map = prepare_request_headers(&Method::POST, target_url, headers, false, jar);
     hdr_map.insert(
@@ -2009,6 +2018,84 @@ mod tests {
         assert!(
             matches!(err_loop_leak, ResolverError::ProxyRequired(_)),
             "loopback client redirecting to remote host must fail closed even when ctx.proxy_url is set, got {err_loop_leak:?}"
+        );
+    }
+
+    #[test]
+    fn encode_form_urlencoded_preserves_unreserved_keys_and_encodes_values() {
+        let fields = vec![
+            ("method_free".to_string(), "Free Download".to_string()),
+            ("dl.id".to_string(), "a&b=c%20d".to_string()),
+            ("form-key_1".to_string(), "val-1_2.3".to_string()),
+        ];
+        let encoded = encode_form_urlencoded(&fields);
+        assert_eq!(
+            encoded,
+            "method_free=Free+Download&dl.id=a%26b%3Dc%2520d&form-key_1=val-1_2.3"
+        );
+        assert!(
+            !encoded.contains("method%5Ffree"),
+            "underscore in XFS/1Fichier form key must not be percent-encoded"
+        );
+    }
+
+    #[test]
+    fn is_attachment_disposition_checks_disposition_type_token_only() {
+        assert!(is_attachment_disposition("attachment; filename=\"a.zip\""));
+        assert!(is_attachment_disposition("ATTACHMENT"));
+        assert!(is_attachment_disposition(
+            "  Attachment ; filename*=UTF-8''file.bin"
+        ));
+        assert!(!is_attachment_disposition(
+            "inline; filename=\"attachment.html\""
+        ));
+        assert!(!is_attachment_disposition(
+            "inline; filename=\"my-attachment.pdf\""
+        ));
+        assert!(!is_attachment_disposition(""));
+    }
+
+    #[test]
+    fn finalize_probed_headers_prefers_probed_cookie_header_when_non_empty() {
+        let mut jar = ManagedCookieJar::new();
+        jar.absorb_cookie_header("jar_cookie=1", "https://cdn2.other.org/file.bin");
+
+        let mut extra = HashMap::new();
+        extra.insert("Cookie".into(), "stale=1".into());
+        let hdrs = finalize_probed_headers(
+            &jar,
+            extra.clone(),
+            "https://cdn.example.com/file.bin",
+            "https://cdn.example.com/file.bin",
+            "fresh=2; token=xyz",
+        );
+        assert_eq!(
+            hdrs.get("Cookie").map(String::as_str),
+            Some("fresh=2; token=xyz")
+        );
+
+        let hdrs_same_site = finalize_probed_headers(
+            &jar,
+            extra.clone(),
+            "https://cdn.example.com/file.bin",
+            "https://cdn.example.com/file.bin",
+            "",
+        );
+        assert_eq!(
+            hdrs_same_site.get("Cookie").map(String::as_str),
+            Some("stale=1")
+        );
+
+        let hdrs_cross_site = finalize_probed_headers(
+            &jar,
+            extra,
+            "https://cdn.example.com/file.bin",
+            "https://cdn2.other.org/file.bin",
+            "",
+        );
+        assert_eq!(
+            hdrs_cross_site.get("Cookie").map(String::as_str),
+            Some("jar_cookie=1")
         );
     }
 }

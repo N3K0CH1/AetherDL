@@ -880,7 +880,8 @@ mod tests {
         impl ClipboardBackend for OccupiedMock {
             fn get_text(&mut self) -> Result<String, ClipboardReadError> {
                 self.reads.fetch_add(1, Ordering::AcqRel);
-                if let Some(err) = self.next_err.lock().take() {
+                let next_err = self.next_err.lock().take();
+                if let Some(err) = next_err {
                     return Err(err);
                 }
                 Ok(self.contents.lock().clone())

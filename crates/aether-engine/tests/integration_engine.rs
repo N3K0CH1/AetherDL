@@ -1100,7 +1100,7 @@ async fn proxy_crud_wreq_probe_engines_and_update_check() {
             let mut line = String::new();
             let _ = reader.read_line(&mut line).await;
             drop(reader);
-            let body = r#"{"tag_name":"v2.4.0","html_url":"https://github.com/N3K0CH1/AetherDL/releases/tag/v2.4.0"}"#;
+            let body = r#"{"tag_name":"v99.4.0","html_url":"https://github.com/N3K0CH1/AetherDL/releases/tag/v99.4.0"}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -1149,7 +1149,7 @@ async fn proxy_crud_wreq_probe_engines_and_update_check() {
         .check_updates_with_url(Some(&format!("http://127.0.0.1:{gh_port}/releases/latest")))
         .await;
     assert!(report.app_update_available);
-    assert_eq!(report.latest_app_version, "2.4.0");
+    assert_eq!(report.latest_app_version, "99.4.0");
 
     engine.shutdown().await;
 }

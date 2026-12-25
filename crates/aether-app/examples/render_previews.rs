@@ -3,7 +3,7 @@
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
 //! Headless Slint software-renderer screenshot generator for visual UI/UX verification
-//! and `docs/screenshots/*.png` generation of AetherDL 2.1.1 across Dark Obsidian,
+//! and `docs/screenshots/*.png` generation of AetherDL 3.0.0 across Obsidian Studio,
 //! Light Pearl, LinkGrabber (with video thumbnail), Host Quotas, Proxies Settings,
 //! Command Palette, and German Localization.
 
@@ -355,7 +355,7 @@ fn main() {
         })
         .collect();
 
-    app.set_app_version(s("2.1.1"));
+    app.set_app_version(s("3.0.0"));
     app.set_speed_text(s("129.4 MB/s"));
     app.set_active_status_text(s("4 active"));
     app.set_has_active_downloads(true);
@@ -772,6 +772,31 @@ fn main() {
     app.set_inspector_open(true);
     app.set_inspected_item(inspected_de);
     save_frame(&sw, 1280, 820, &out_dir.join("i18n-deutsch-dark.png"));
+
+    // Optional extra Light Pearl frames for design reviews (not part of docs/screenshots)
+    if std::env::var_os("AETHER_EXTRA_LIGHT_PREVIEWS").is_some() {
+        i18n_sync::apply_translations(&app, aether_i18n::Translator::new("en"));
+        app.set_downloads(ModelRc::new(VecModel::from(sample_downloads())));
+        app.set_active_status_text(s("4 active"));
+        app.set_active_queued_text(s("4 active • 0 queued"));
+        app.set_peak_speed_text(s("Peak: 141 MB/s"));
+        app.set_telemetry_disk_text(s("Free: 384 GB"));
+        app.set_telemetry_slots_text(s("Slots: 2 / 4"));
+        app.set_telemetry_limit_text(s("Limit: Unlimited"));
+        app.set_telemetry_proxy_text(s("Proxy: Auto (3 ready)"));
+        app.set_telemetry_cooldown_text(s("2 host cooldown(s)"));
+        app.global::<Theme>().set_dark_mode(false);
+        app.set_sparkline_image(render_sparkline(&spark_samples, false, 1.0));
+        app.set_inspector_open(false);
+        app.set_active_view(s("quotas"));
+        save_frame(&sw, 1280, 820, &out_dir.join("quotas-light.png"));
+        app.set_active_view(s("grabber"));
+        save_frame(&sw, 1280, 820, &out_dir.join("linkgrabber-light.png"));
+        app.set_active_view(s("settings"));
+        save_frame(&sw, 1280, 820, &out_dir.join("proxies-light.png"));
+        app.set_active_view(s("downloads"));
+        save_frame(&sw, 1280, 820, &out_dir.join("downloads-light-wide.png"));
+    }
 
     println!("PREVIEWS_SAVED_OK {}", out_dir.display());
 }

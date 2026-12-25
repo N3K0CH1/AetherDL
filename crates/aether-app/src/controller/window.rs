@@ -70,7 +70,45 @@ pub fn clamp_restored_geometry(
     })
 }
 
+/// Physical monitor origin `(x, y)` and size `(width, height)`.
+pub type MonitorRect = ((i32, i32), (u32, u32));
+
+/// Verify that the restored window's top titlebar strip (`phys_width × 48` physical px)
+/// overlaps at least one active monitor rectangle by at least `100×24` physical pixels
+/// (allowing up to 24px Windows DWM top border overhang such as `-7`/`-8`, while rejecting
+/// off-screen titles pushed `-25`px or further above the display).
+/// Returns `true` when no valid non-zero monitor rectangles are reported (headless / Wayland).
+pub fn position_visible_on_monitors(
+    pos: (i32, i32),
+    phys_width: u32,
+    monitors: &[MonitorRect],
+) -> bool {
+    let valid_monitors: Vec<MonitorRect> = monitors
+        .iter()
+        .copied()
+        .filter(|&((_, _), (mw, mh))| mw > 0 && mh > 0)
+        .collect();
+    if valid_monitors.is_empty() {
+        return true;
+    }
+    let win_x0 = pos.0 as i64;
+    let win_y0 = pos.1 as i64;
+    let win_x1 = win_x0.saturating_add(phys_width.max(100) as i64);
+    let win_y1 = win_y0.saturating_add(48);
+    valid_monitors.iter().any(|&((mx, my), (mw, mh))| {
+        let mon_x0 = mx as i64;
+        let mon_y0 = my as i64;
+        let mon_x1 = mon_x0.saturating_add(mw as i64);
+        let mon_y1 = mon_y0.saturating_add(mh as i64);
+        let overlap_w = (win_x1.min(mon_x1) - win_x0.max(mon_x0)).max(0);
+        let overlap_h = (win_y1.min(mon_y1) - win_y0.max(mon_y0)).max(0);
+        overlap_w >= 100 && overlap_h >= 24
+    })
+}
+
 /// Apply persisted window geometry to `AppWindow` before entering the event loop.
+/// Size and maximized state are applied synchronously; persisted coordinates are validated
+/// against live monitor bounds asynchronously once the native winit window is realized.
 pub fn restore_window_geometry(window: &AppWindow, settings: &AppSettings) {
     let Some(geom) = clamp_restored_geometry(
         settings.window_width,
@@ -86,14 +124,68 @@ pub fn restore_window_geometry(window: &AppWindow, settings: &AppSettings) {
         .window()
         .set_size(LogicalSize::new(geom.width as f32, geom.height as f32));
 
-    if let Some((px, py)) = geom.position {
-        window.window().set_position(PhysicalPosition::new(px, py));
-    }
-
     if geom.maximized {
         window.window().set_maximized(true);
         window.global::<Theme>().set_is_maximized(true);
     }
+
+    if let Some((px, py)) = geom.position {
+        let weak = window.as_weak();
+        let geom_w = geom.width;
+        let _ = slint::spawn_local(async move {
+            let Some(w) = weak.upgrade() else {
+                return;
+            };
+            let Ok(ww) = w.window().winit_window().await else {
+                return;
+            };
+            let should_position = if ww.outer_position().is_err() {
+                // Wayland does not expose or allow absolute window positioning.
+                false
+            } else {
+                let scale = ww.scale_factor().max(0.5);
+                let phys_w = (geom_w as f64 * scale).round() as u32;
+                let monitors: Vec<MonitorRect> = ww
+                    .available_monitors()
+                    .map(|m| {
+                        let mp = m.position();
+                        let ms = m.size();
+                        ((mp.x, mp.y), (ms.width, ms.height))
+                    })
+                    .collect();
+                position_visible_on_monitors((px, py), phys_w, &monitors)
+            };
+            // Drop Arc<winit::window::Window> immediately so native window teardown is never pinned.
+            drop(ww);
+            if should_position {
+                w.window().set_position(PhysicalPosition::new(px, py));
+            }
+        });
+    }
+}
+
+fn focus_winit_window(ww: &slint::winit_030::winit::window::Window) {
+    ww.set_minimized(false);
+    ww.focus_window();
+    #[cfg(windows)]
+    {
+        use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = ww.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            aether_core::platform::bring_hwnd_to_foreground(win32.hwnd.get());
+        }
+    }
+}
+
+/// Explicitly hide and drop any active `AppTray` on the UI thread (prevents lingering ghost
+/// tray icons on Windows after event loop exit).
+pub fn cleanup_tray() {
+    ACTIVE_TRAY.with(|cell| {
+        if let Some(t) = cell.borrow_mut().take() {
+            let _ = t.hide();
+        }
+    });
 }
 
 impl UiController {
@@ -187,29 +279,48 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = ctrl.window_weak.upgrade() {
+                crate::taskbar::reset_taskbar_dedup();
                 w.window().with_winit_window(|ww| {
                     ww.set_minimized(false);
                 });
                 let _ = w.show();
-                w.window().with_winit_window(|ww| {
-                    ww.set_minimized(false);
-                    ww.focus_window();
-                    #[cfg(windows)]
-                    {
-                        use slint::winit_030::winit::raw_window_handle::{
-                            HasWindowHandle, RawWindowHandle,
-                        };
-                        if let Ok(handle) = ww.window_handle()
-                            && let RawWindowHandle::Win32(win32) = handle.as_raw()
-                        {
-                            aether_core::platform::bring_hwnd_to_foreground(win32.hwnd.get());
-                        }
-                    }
-                });
-                ctrl.window_minimized.store(false, Ordering::Release);
+                let realized = w.window().with_winit_window(focus_winit_window);
+                let was_minimized = ctrl.window_minimized.swap(false, Ordering::AcqRel);
                 let was_hidden = !ctrl.window_visible.swap(true, Ordering::AcqRel);
                 if was_hidden {
                     ctrl.refresh_all_views(&w);
+                } else if realized.is_some() {
+                    ctrl.refresh_telemetry_and_sparkline(&w);
+                }
+                if was_hidden || was_minimized {
+                    ctrl.motion.lock().wake();
+                    w.window().request_redraw();
+                }
+                if realized.is_none() {
+                    // On Wayland after hide_to_tray(), the native winit window is realized
+                    // asynchronously; wait for it, then unminimize, focus, refresh title &
+                    // taskbar, and immediately drop the Arc<winit::window::Window>.
+                    let weak = w.as_weak();
+                    let ctrl_deferred = Arc::clone(&ctrl);
+                    let _ = slint::spawn_local(async move {
+                        let Some(w_live) = weak.upgrade() else {
+                            return;
+                        };
+                        let Ok(ww) = w_live.window().winit_window().await else {
+                            return;
+                        };
+                        let still_visible = ctrl_deferred.window_visible.load(Ordering::Acquire);
+                        if still_visible {
+                            focus_winit_window(&ww);
+                        }
+                        drop(ww);
+                        if still_visible {
+                            crate::taskbar::reset_taskbar_dedup();
+                            ctrl_deferred.refresh_telemetry_and_sparkline(&w_live);
+                            ctrl_deferred.motion.lock().wake();
+                            w_live.window().request_redraw();
+                        }
+                    });
                 }
             }
         });
@@ -236,11 +347,8 @@ impl UiController {
 
         let weak = self.window_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            ACTIVE_TRAY.with(|cell| {
-                if let Some(t) = cell.borrow_mut().take() {
-                    let _ = t.hide();
-                }
-            });
+            cleanup_tray();
+            crate::taskbar::cleanup_taskbar();
             if let Some(w) = weak.upgrade() {
                 let _ = w.hide();
             }
@@ -371,12 +479,16 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         tray.on_start_all(move || {
-            ctrl.engine.start_all();
+            ctrl.run_bg_db(|eng| {
+                let _ = eng.start_all();
+            });
         });
 
         let ctrl = Arc::clone(self);
         tray.on_pause_all(move || {
-            ctrl.engine.pause_all();
+            ctrl.run_bg_db(|eng| {
+                let _ = eng.pause_all();
+            });
         });
 
         let ctrl = Arc::clone(self);

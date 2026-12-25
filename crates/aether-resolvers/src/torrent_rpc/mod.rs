@@ -18,8 +18,8 @@ pub mod transmission;
 pub use rtorrent as rtorrent_unix;
 
 pub use aria2::{
-    aria2_public_dht_file_path, build_aria2_add_options, build_aria2_conf,
-    build_aria2_launch_args, Aria2Rpc,
+    aria2_public_dht_file_path, build_aria2_add_options, build_aria2_add_options_with_files,
+    build_aria2_conf, build_aria2_launch_args, Aria2Rpc,
 };
 pub use qbittorrent::{
     build_qbittorrent_conf, build_qbittorrent_prefs_update, qbittorrent_pbkdf2_hash,
@@ -28,8 +28,8 @@ pub use qbittorrent::{
 #[cfg(unix)]
 pub use rtorrent::RtorrentScgi;
 pub use transmission::{
-    build_transmission_add_args, build_transmission_launch_args, build_transmission_settings,
-    TransmissionRpc,
+    build_transmission_add_args, build_transmission_add_args_with_files,
+    build_transmission_launch_args, build_transmission_settings, TransmissionRpc,
 };
 
 use std::collections::HashMap;
@@ -42,8 +42,8 @@ use std::time::Duration;
 use aether_core::fs_io::{enforce_private_permissions, safe_rmtree, safe_unlink, win_long_fs_path};
 use aether_core::models::{AppSettings, EngineStatusRow};
 use aether_core::platform::{
-    bind_exclusive_loopback, configure_background_command, find_binary, kill_process_tree,
-    kill_process_tree_async, read_windows_pe_file_version,
+    attach_child_to_kill_on_close_job, bind_exclusive_loopback, configure_background_command,
+    find_binary, kill_process_tree, kill_process_tree_async, read_windows_pe_file_version,
 };
 use aether_net::client::{build_http_client, HttpClientConfig};
 use parking_lot::Mutex as SyncMutex;
@@ -90,13 +90,67 @@ fn probe_binary_version(path: &Path, args: &[&str]) -> String {
     }
     let mut cmd = Command::new(path);
     configure_background_command(&mut cmd);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let Ok(output) = cmd.output() else {
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else {
         return "Installed".into();
     };
-    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    let pid = child.id();
+    let _ = attach_child_to_kill_on_close_job(pid);
+
+    let stdout_handle = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = out.take(64 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = err.take(64 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+    let mut exited = false;
+    while std::time::Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                exited = true;
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => break,
+        }
+    }
+    if !exited {
+        kill_process_tree(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+        return "Installed".into();
+    }
+
+    let out_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let err_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
     combined.push('\n');
-    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    combined.push_str(&String::from_utf8_lossy(&err_bytes));
     let re = VER_RE.get_or_init(|| Regex::new(r"(\d+\.\d+(?:\.\d+)*)").unwrap());
     if let Some(caps) = re.captures(&combined) {
         return caps[1].to_string();
@@ -106,6 +160,16 @@ fn probe_binary_version(path: &Path, args: &[&str]) -> String {
         .find(|l| !l.trim().is_empty())
         .map(|l| l.trim().chars().take(40).collect())
         .unwrap_or_else(|| "Installed".into())
+}
+
+pub(super) fn is_rpc_not_found_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("not found")
+        || low.contains("could not find")
+        || low.contains("no such")
+        || low.contains("already removed")
+        || low.contains("unknown download")
+        || low.contains("invalid gid")
 }
 
 /// Detect all supported BitTorrent engines in priority order:
@@ -653,8 +717,11 @@ impl TorrentSession {
             .await
     }
 
-    /// Add a `magnet:?` URI with optional selective file indices (`only_files`, applied directly
-    /// on the embedded `librqbit` backend).
+    fn normalize_session_gid(gid: &str) -> String {
+        gid.trim().to_ascii_lowercase()
+    }
+
+    /// Add a `magnet:?` URI with optional selective file indices (`only_files`).
     pub async fn add_magnet_with_files(
         &self,
         magnet_url: &str,
@@ -671,15 +738,40 @@ impl TorrentSession {
                     .add_magnet_with_files(magnet_url, save_dir, &cfg, only_files)
                     .await?
             }
-            TorrentEngineKind::QBittorrent => self.qb.add_magnet(magnet_url, save_dir, &cfg).await?,
+            TorrentEngineKind::Aria2c => {
+                self.aria2
+                    .add_magnet_with_files(magnet_url, save_dir, &cfg, only_files.as_deref())
+                    .await?
+            }
+            TorrentEngineKind::QBittorrent => {
+                if only_files.is_some() {
+                    return Err(
+                        "qBittorrent RPC cannot apply selective file downloads before metadata starts — use Native (librqbit) or aria2c for selective magnet downloads.".into(),
+                    );
+                }
+                self.qb.add_magnet(magnet_url, save_dir, &cfg).await?
+            }
             TorrentEngineKind::Transmission => {
+                if only_files.is_some() {
+                    return Err(
+                        "Transmission RPC cannot apply selective file downloads to magnet links before metadata is fetched — use a .torrent file or the Native (librqbit) / aria2c engine.".into(),
+                    );
+                }
                 self.tr.add_magnet(magnet_url, save_dir, &cfg).await?
             }
             #[cfg(unix)]
-            TorrentEngineKind::Rtorrent => self.rt.add_magnet(magnet_url, save_dir, &cfg).await?,
-            TorrentEngineKind::Aria2c => self.aria2.add_magnet(magnet_url, save_dir, &cfg).await?,
+            TorrentEngineKind::Rtorrent => {
+                if only_files.is_some() {
+                    return Err(
+                        "rTorrent SCGI does not support selective file downloads on magnet links — use Native (librqbit) or aria2c.".into(),
+                    );
+                }
+                self.rt.add_magnet(magnet_url, save_dir, &cfg).await?
+            }
         };
-        self.active_engines.lock().insert(gid.clone(), kind);
+        self.active_engines
+            .lock()
+            .insert(Self::normalize_session_gid(&gid), kind);
         Ok((gid, kind))
     }
 
@@ -693,8 +785,7 @@ impl TorrentSession {
             .await
     }
 
-    /// Add raw `.torrent` bytes with optional selective file indices (`only_files`, applied
-    /// directly on the embedded `librqbit` backend).
+    /// Add raw `.torrent` bytes with optional selective file indices (`only_files`).
     pub async fn add_torrent_bytes_with_files(
         &self,
         raw: &[u8],
@@ -711,17 +802,37 @@ impl TorrentSession {
                     .add_torrent_bytes_with_files(raw, save_dir, &cfg, only_files)
                     .await?
             }
-            TorrentEngineKind::QBittorrent => {
-                self.qb.add_torrent_bytes(raw, save_dir, &cfg).await?
+            TorrentEngineKind::Aria2c => {
+                self.aria2
+                    .add_torrent_bytes_with_files(raw, save_dir, &cfg, only_files.as_deref())
+                    .await?
             }
             TorrentEngineKind::Transmission => {
-                self.tr.add_torrent_bytes(raw, save_dir, &cfg).await?
+                self.tr
+                    .add_torrent_bytes_with_files(raw, save_dir, &cfg, only_files.as_deref())
+                    .await?
+            }
+            TorrentEngineKind::QBittorrent => {
+                if only_files.is_some() {
+                    return Err(
+                        "qBittorrent RPC does not support pre-start selective file filtering — switch to Native (librqbit), Transmission, or aria2c for selective file downloads.".into(),
+                    );
+                }
+                self.qb.add_torrent_bytes(raw, save_dir, &cfg).await?
             }
             #[cfg(unix)]
-            TorrentEngineKind::Rtorrent => self.rt.add_torrent_bytes(raw, save_dir, &cfg).await?,
-            TorrentEngineKind::Aria2c => self.aria2.add_torrent_bytes(raw, save_dir, &cfg).await?,
+            TorrentEngineKind::Rtorrent => {
+                if only_files.is_some() {
+                    return Err(
+                        "rTorrent SCGI does not support pre-start selective file filtering — switch to Native (librqbit), Transmission, or aria2c for selective file downloads.".into(),
+                    );
+                }
+                self.rt.add_torrent_bytes(raw, save_dir, &cfg).await?
+            }
         };
-        self.active_engines.lock().insert(gid.clone(), kind);
+        self.active_engines
+            .lock()
+            .insert(Self::normalize_session_gid(&gid), kind);
         Ok((gid, kind))
     }
 
@@ -739,7 +850,7 @@ impl TorrentSession {
     fn engine_for_gid(&self, gid: &str) -> TorrentEngineKind {
         self.active_engines
             .lock()
-            .get(gid)
+            .get(&Self::normalize_session_gid(gid))
             .copied()
             .unwrap_or(TorrentEngineKind::Native)
     }
@@ -778,19 +889,25 @@ impl TorrentSession {
     }
 
     pub async fn remove(&self, gid: &str, delete_files: bool) -> Result<(), String> {
+        let key = Self::normalize_session_gid(gid);
         let kind = self
             .active_engines
             .lock()
-            .remove(gid)
+            .get(&key)
+            .copied()
             .unwrap_or(TorrentEngineKind::Native);
-        match kind {
+        let res = match kind {
             TorrentEngineKind::Native => self.native.remove(gid, delete_files).await,
             TorrentEngineKind::QBittorrent => self.qb.remove(gid, delete_files).await,
             TorrentEngineKind::Transmission => self.tr.remove(gid, delete_files).await,
             #[cfg(unix)]
             TorrentEngineKind::Rtorrent => self.rt.remove(gid, delete_files).await,
             TorrentEngineKind::Aria2c => self.aria2.remove(gid, delete_files).await,
+        };
+        if res.is_ok() {
+            self.active_engines.lock().remove(&key);
         }
+        res
     }
 
     /// Propagate download/upload speed caps, peer limits, and sequential mode live to embedded
@@ -2659,5 +2776,182 @@ mod tests {
             assert!(!rt_file.exists(), "rtorrent delete_files=true must unlink verified base_path");
             assert!(outside_file.is_file());
         }
+    }
+
+    #[tokio::test]
+    async fn torrent_session_normalizes_uppercase_gid_keys_and_handles_only_files_and_rpc_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. GID key normalization handles uppercase rTorrent hashes vs lowercase lookups
+        assert_eq!(
+            TorrentSession::normalize_session_gid("  AABBCCDD0123456789ABCDEF0123456789ABCDEF  "),
+            "aabbccdd0123456789abcdef0123456789abcdef"
+        );
+        let session = TorrentSession::new();
+        let upper_gid = "AABBCCDD0123456789ABCDEF0123456789ABCDEF";
+        let lower_gid = "aabbccdd0123456789abcdef0123456789abcdef";
+        session.active_engines.lock().insert(
+            TorrentSession::normalize_session_gid(upper_gid),
+            TorrentEngineKind::Aria2c,
+        );
+        assert_eq!(
+            session
+                .active_engines
+                .lock()
+                .get(&TorrentSession::normalize_session_gid(lower_gid))
+                .copied(),
+            Some(TorrentEngineKind::Aria2c)
+        );
+        assert_eq!(
+            session
+                .active_engines
+                .lock()
+                .remove(&TorrentSession::normalize_session_gid(&format!("  {upper_gid} "))),
+            Some(TorrentEngineKind::Aria2c)
+        );
+
+        // 2. only_files wiring for aria2c (1-based select-file) and Transmission (files-wanted/unwanted)
+        let cfg = NativeTorrentConfig::default();
+        let aria_opts = build_aria2_add_options_with_files(
+            Path::new("/tmp/dl"),
+            &cfg,
+            false,
+            false,
+            Some(&[2, 0, 2]),
+        )
+        .unwrap();
+        assert_eq!(
+            aria_opts.get("select-file").and_then(Value::as_str),
+            Some("1,3")
+        );
+
+        let tr_args = build_transmission_add_args_with_files(
+            "metainfo",
+            "ZGF0YQ==",
+            Path::new("/tmp/dl"),
+            &cfg,
+            Some(&[0, 2]),
+            4,
+        )
+        .unwrap();
+        assert_eq!(tr_args["files-wanted"], json!([0, 2]));
+        assert_eq!(tr_args["files-unwanted"], json!([1, 3]));
+
+        // Empty or out-of-range selective file requests fail cleanly
+        assert!(build_aria2_add_options_with_files(
+            Path::new("/tmp/dl"),
+            &cfg,
+            false,
+            false,
+            Some(&[]),
+        )
+        .is_err());
+        assert!(build_transmission_add_args_with_files(
+            "metainfo",
+            "ZGF0YQ==",
+            Path::new("/tmp/dl"),
+            &cfg,
+            Some(&[5]),
+            4,
+        )
+        .is_err());
+
+        // 3. Real RPC errors on pause/resume/remove propagate, while not-found on remove is ignored
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let body_str = req_text
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b)
+                    .unwrap_or("");
+                let req: Value = serde_json::from_str(body_str).unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let gid = req["params"][1].as_str().unwrap_or("");
+                let resp_body = if matches!(
+                    method,
+                    "aria2.forceRemove" | "aria2.remove" | "aria2.removeDownloadResult"
+                ) && gid == "MISSING-GID"
+                {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "aether",
+                        "error": { "code": 1, "message": "GID#MISSING-GID is not found" }
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "aether",
+                        "error": { "code": 1, "message": "Unauthorized" }
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let aria = Aria2Rpc::new();
+        {
+            let mut st = aria.state.lock().await;
+            st.rpc_url = format!("http://127.0.0.1:{port}/jsonrpc");
+            st.secret = "tok".into();
+            st.client = Some(build_loopback_http_client(4).unwrap());
+        }
+        assert!(aria.pause("G1").await.is_err());
+        assert!(aria.resume("G1").await.is_err());
+        assert!(aria.remove("G1", false).await.is_err());
+        assert!(
+            aria.remove("MISSING-GID", false).await.is_ok(),
+            "not-found on remove must be treated as already removed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rtorrent_scgi_rejects_oversized_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("rt_huge.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                let header = b"Status: 200 OK\r\nContent-Type: text/xml\r\n\r\n";
+                let _ = stream.write_all(header).await;
+                let chunk = vec![b'A'; 1024 * 1024];
+                for _ in 0..17 {
+                    if stream.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let rt = RtorrentScgi::new();
+        {
+            let mut st = rt.state.lock().await;
+            st.sock_path = sock;
+        }
+        let err = rt
+            .pause("0123456789abcdef0123456789abcdef01234567")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("exceeded"),
+            "oversized SCGI reply must be rejected cleanly, got: {err}"
+        );
     }
 }

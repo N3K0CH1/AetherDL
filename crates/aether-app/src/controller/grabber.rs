@@ -215,6 +215,59 @@ pub(super) fn grabber_item_matches_search(g: &GrabbedItem, query_lower: &str) ->
         || g.error.to_ascii_lowercase().contains(query_lower)
 }
 
+/// Deduplicate remote thumbnail URLs from visible/scoped LinkGrabber items (skipping
+/// search-filtered items and items inside collapsed multi-item packages) and cap the result
+/// to at most `max_urls` (`THUMB_CACHE_CAPACITY`) unique URLs.
+/// This guarantees the active thumbnail working set never exceeds the LRU cache capacity,
+/// eliminating infinite eviction-refetch thrashing loops on 65+ video playlists.
+pub(super) fn select_thumbnail_urls_bounded(
+    items: &[GrabbedItem],
+    search_low: &str,
+    collapsed_pkgs: &HashSet<String>,
+    max_urls: usize,
+) -> Vec<String> {
+    if max_urls == 0 {
+        return Vec::new();
+    }
+    let visible: Vec<&GrabbedItem> = items
+        .iter()
+        .filter(|g| grabber_item_matches_search(g, search_low))
+        .collect();
+
+    // Count items per package among visible rows so single-item packages are never treated as collapsed
+    let mut pkg_counts: HashMap<&str, usize> = HashMap::new();
+    for g in &visible {
+        let pkg = if g.package_name.trim().is_empty() {
+            "Grabbed Links"
+        } else {
+            g.package_name.as_str()
+        };
+        *pkg_counts.entry(pkg).or_insert(0) += 1;
+    }
+
+    let mut seen: HashSet<&str> = HashSet::with_capacity(max_urls.min(visible.len()));
+    let mut out: Vec<String> = Vec::with_capacity(max_urls.min(visible.len()));
+    for g in visible {
+        let pkg = if g.package_name.trim().is_empty() {
+            "Grabbed Links"
+        } else {
+            g.package_name.as_str()
+        };
+        if pkg_counts.get(pkg).copied().unwrap_or(0) >= 2 && collapsed_pkgs.contains(pkg) {
+            continue;
+        }
+        let u = g.thumbnail.trim();
+        if u.is_empty() || !seen.insert(u) {
+            continue;
+        }
+        out.push(u.to_string());
+        if out.len() >= max_urls {
+            break;
+        }
+    }
+    out
+}
+
 /// Return IDs of visible ready items (and whether all visible ready items are selected)
 /// for the current search filter.
 pub(super) fn visible_grabber_ready_ids(items: &[GrabbedItem], search: &str) -> (Vec<String>, bool) {
@@ -275,7 +328,25 @@ impl UiController {
         let settings = self.engine.get_settings();
         let tr = self.translator();
         let (grab, collapsed, search, kb_focus_id, disk_free) = {
-            let st = self.state.lock();
+            let mut st = self.state.lock();
+            if !st.collapsed_pkgs.is_empty() {
+                let st_ref = &mut *st;
+                let active_pkgs: HashSet<&str> = st_ref
+                    .last_grabber
+                    .items
+                    .iter()
+                    .map(|g| {
+                        if g.package_name.trim().is_empty() {
+                            "Grabbed Links"
+                        } else {
+                            g.package_name.as_str()
+                        }
+                    })
+                    .collect();
+                st_ref
+                    .collapsed_pkgs
+                    .retain(|k| active_pkgs.contains(k.as_str()));
+            }
             (
                 st.last_grabber.clone(),
                 st.collapsed_pkgs.clone(),
@@ -285,19 +356,17 @@ impl UiController {
             )
         };
 
-        // Snapshot already-decoded thumbnails from LRU cache and kick off async fetches for missing ones
-        let needed_urls: Vec<String> = grab
-            .items
-            .iter()
-            .filter_map(|g| {
-                let u = g.thumbnail.trim();
-                if u.is_empty() {
-                    None
-                } else {
-                    Some(u.to_string())
-                }
-            })
-            .collect();
+        let search_trimmed = search.trim();
+        let search_low = search_trimmed.to_ascii_lowercase();
+
+        // Deduplicate & cap visible thumbnail URLs to THUMB_CACHE_CAPACITY so >64 staged items
+        // never thrash the 64-entry LRU cache in an infinite eviction-refetch loop.
+        let needed_urls = select_thumbnail_urls_bounded(
+            &grab.items,
+            &search_low,
+            &collapsed,
+            THUMB_CACHE_CAPACITY,
+        );
 
         let cached_thumbs = THUMB_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
@@ -310,8 +379,6 @@ impl UiController {
             }
         }
 
-        let search_trimmed = search.trim();
-        let search_low = search_trimmed.to_ascii_lowercase();
         let total_items = grab.items.len();
 
         // Scope ready/error/selected counts & size summary to visible items when search filter is active
@@ -724,6 +791,7 @@ impl UiController {
         });
 
         // Scope Start Selected to visible filtered items when a search query is active
+        // Runs off the Slint UI thread via FIFO DB worker so SQLite/.torrent commits never stutter UI.
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_grabber_start_selected(move || {
@@ -733,56 +801,65 @@ impl UiController {
                     visible_grabber_selected_ready_ids(&st.last_grabber.items, &st.grab_search);
                 (st.grab_search.trim().to_string(), ids)
             };
-            let result = if search.is_empty() {
-                ctrl.engine.grabber_start_selected()
-            } else {
-                let mut total_started = 0usize;
-                let mut first_err = None;
-                for id in visible_sel_ids {
-                    match ctrl.engine.grabber_start_item(&id) {
-                        Ok(n) => total_started += n,
-                        Err(e) => {
-                            first_err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                if let Some(e) = first_err {
-                    if total_started > 0 {
-                        Ok(total_started)
-                    } else {
-                        Err(e)
-                    }
+            let c = Arc::clone(&ctrl);
+            let w_weak = weak.clone();
+            ctrl.run_bg_db(move |eng| {
+                let result = if search.is_empty() {
+                    eng.grabber_start_selected()
                 } else {
-                    Ok(total_started)
-                }
-            };
-
-            match result {
-                Ok(started) => {
-                    if let Some(w) = weak.upgrade() {
-                        if started > 0 {
-                            ctrl.switch_view(&w, "downloads");
-                        } else {
-                            w.invoke_restore_key_focus();
+                    let mut total_started = 0usize;
+                    let mut first_err = None;
+                    for id in visible_sel_ids {
+                        match eng.grabber_start_item(&id) {
+                            Ok(n) => total_started += n,
+                            Err(e) => {
+                                first_err = Some(e);
+                                break;
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    let tr = ctrl.translator();
-                    ctrl.push_toast(
-                        "error",
-                        tr.t_or("toast.start_downloads_failed", "Failed to Start Downloads"),
-                        e.to_string(),
-                        false,
-                        "",
-                        "",
-                    );
-                    if let Some(w) = weak.upgrade() {
-                        w.invoke_restore_key_focus();
+                    if let Some(e) = first_err {
+                        if total_started > 0 {
+                            Ok(total_started)
+                        } else {
+                            Err(e)
+                        }
+                    } else {
+                        Ok(total_started)
+                    }
+                };
+
+                match result {
+                    Ok(started) => {
+                        let c2 = Arc::clone(&c);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = w_weak.upgrade() {
+                                if started > 0 {
+                                    c2.switch_view(&w, "downloads");
+                                } else {
+                                    w.invoke_restore_key_focus();
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        let tr = c.translator();
+                        c.push_toast(
+                            "error",
+                            tr.t_or("toast.start_downloads_failed", "Failed to Start Downloads"),
+                            e.to_string(),
+                            false,
+                            "",
+                            "",
+                        );
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = w_weak.upgrade() {
+                                w.invoke_restore_key_focus();
+                            }
+                        });
                     }
                 }
-            }
+            });
         });
 
         let ctrl = Arc::clone(self);
@@ -809,19 +886,25 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_grabber_start_package(move |pkg| {
-            match ctrl.engine.grabber_start_package(pkg.as_str()) {
+            let pkg_str = pkg.to_string();
+            let c = Arc::clone(&ctrl);
+            let w_weak = weak.clone();
+            ctrl.run_bg_db(move |eng| match eng.grabber_start_package(&pkg_str) {
                 Ok(started) => {
-                    if let Some(w) = weak.upgrade() {
-                        if started > 0 {
-                            ctrl.switch_view(&w, "downloads");
-                        } else {
-                            w.invoke_restore_key_focus();
+                    let c2 = Arc::clone(&c);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = w_weak.upgrade() {
+                            if started > 0 {
+                                c2.switch_view(&w, "downloads");
+                            } else {
+                                w.invoke_restore_key_focus();
+                            }
                         }
-                    }
+                    });
                 }
                 Err(e) => {
-                    let tr = ctrl.translator();
-                    ctrl.push_toast(
+                    let tr = c.translator();
+                    c.push_toast(
                         "error",
                         tr.t_or("toast.start_downloads_failed", "Failed to Start Downloads"),
                         e.to_string(),
@@ -829,11 +912,13 @@ impl UiController {
                         "",
                         "",
                     );
-                    if let Some(w) = weak.upgrade() {
-                        w.invoke_restore_key_focus();
-                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = w_weak.upgrade() {
+                            w.invoke_restore_key_focus();
+                        }
+                    });
                 }
-            }
+            });
         });
 
         let ctrl = Arc::clone(self);
@@ -951,19 +1036,25 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_grabber_start_item(move |id| {
-            match ctrl.engine.grabber_start_item(id.as_str()) {
+            let id_str = id.to_string();
+            let c = Arc::clone(&ctrl);
+            let w_weak = weak.clone();
+            ctrl.run_bg_db(move |eng| match eng.grabber_start_item(&id_str) {
                 Ok(started) => {
-                    if let Some(w) = weak.upgrade() {
-                        if started > 0 {
-                            ctrl.switch_view(&w, "downloads");
-                        } else {
-                            w.invoke_restore_key_focus();
+                    let c2 = Arc::clone(&c);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = w_weak.upgrade() {
+                            if started > 0 {
+                                c2.switch_view(&w, "downloads");
+                            } else {
+                                w.invoke_restore_key_focus();
+                            }
                         }
-                    }
+                    });
                 }
                 Err(e) => {
-                    let tr = ctrl.translator();
-                    ctrl.push_toast(
+                    let tr = c.translator();
+                    c.push_toast(
                         "error",
                         tr.t_or("toast.start_downloads_failed", "Failed to Start Downloads"),
                         e.to_string(),
@@ -971,11 +1062,13 @@ impl UiController {
                         "",
                         "",
                     );
-                    if let Some(w) = weak.upgrade() {
-                        w.invoke_restore_key_focus();
-                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = w_weak.upgrade() {
+                            w.invoke_restore_key_focus();
+                        }
+                    });
                 }
-            }
+            });
         });
 
         let ctrl = Arc::clone(self);

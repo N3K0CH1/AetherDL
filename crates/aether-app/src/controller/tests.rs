@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use aether_core::models::{
-    DownloadItem, DownloadStatus, EngineStatusRow, GrabbedItem, ProxySummary,
+    AppSettings, DownloadItem, DownloadStatus, EngineStatusRow, GrabbedItem, ProxySummary,
 };
 use aether_engine::{EngineSnapshot, GrabberSnapshot};
 use aether_i18n::Translator;
@@ -21,16 +21,16 @@ use super::downloads::{
 };
 use super::grabber::{
     complete_thumbnail_fetch, decode_thumbnail_rgba, grabber_item_matches_search,
-    try_reserve_thumbnail_fetch, visible_grabber_ready_ids, visible_grabber_selected_ready_ids,
-    LruCache, THUMB_FAILED_TTL,
+    select_thumbnail_urls_bounded, try_reserve_thumbnail_fetch, visible_grabber_ready_ids,
+    visible_grabber_selected_ready_ids, LruCache, THUMB_CACHE_CAPACITY, THUMB_FAILED_TTL,
 };
-use super::window::{clamp_restored_geometry, RestoredGeometry};
+use super::window::{clamp_restored_geometry, position_visible_on_monitors, RestoredGeometry};
 use super::{
-    compute_sha_verify_state, compute_shift_range, download_row_eq, enqueue_toast,
-    flush_db_channel, format_torrent_engine_status, grabbed_row_eq, quota_row_eq,
-    resolve_pw_modal_state, resolve_sha256_completion_ui, sync_download_rows_in_place,
-    sync_grabbed_rows_in_place, sync_quota_rows_in_place, DbJob, Sha256JobSnapshot, SparklineKey,
-    UiState, UiToast, MAX_ACTIVE_TOASTS, MAX_EPHEMERAL_TOASTS,
+    build_universe_stars, compute_sha_verify_state, compute_shift_range, download_row_eq,
+    enqueue_toast, extract_display_host, flush_db_channel, format_torrent_engine_status,
+    grabbed_row_eq, quota_row_eq, resolve_pw_modal_state, resolve_sha256_completion_ui,
+    sync_download_rows_in_place, sync_grabbed_rows_in_place, sync_quota_rows_in_place, DbJob,
+    Sha256JobSnapshot, SparklineKey, UiState, UiToast, MAX_ACTIVE_TOASTS, MAX_EPHEMERAL_TOASTS,
 };
 use crate::{ChunkBarData, DownloadRow, GrabbedRow, QuotaRow};
 
@@ -809,17 +809,21 @@ fn multi_select_click_and_keyboard_focus_navigation() {
 }
 
 #[test]
-fn sparkline_dirty_key_detects_history_theme_and_glow_changes() {
-    let k1 = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], true, 1.0);
-    let k2 = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], true, 1.0);
-    let k_light = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], false, 1.0);
-    let k_glow = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], true, 0.45);
-    let k_hist = SparklineKey::from_inputs(&[0.0, 1024.0, 4096.0], true, 1.0);
+fn sparkline_dirty_key_detects_history_theme_glow_accent_and_high_contrast_changes() {
+    let k1 = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], true, 1.0, 0, false);
+    let k2 = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], true, 1.0, 0, false);
+    let k_light = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], false, 1.0, 0, false);
+    let k_glow = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], true, 0.45, 0, false);
+    let k_hist = SparklineKey::from_inputs(&[0.0, 1024.0, 4096.0], true, 1.0, 0, false);
+    let k_accent = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], true, 1.0, 2, false);
+    let k_hc = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], true, 1.0, 0, true);
 
     assert_eq!(k1, k2);
     assert_ne!(k1, k_light);
     assert_ne!(k1, k_glow);
     assert_ne!(k1, k_hist);
+    assert_ne!(k1, k_accent);
+    assert_ne!(k1, k_hc);
 }
 
 #[test]
@@ -1078,4 +1082,131 @@ fn format_torrent_engine_status_uses_localized_builtin_when_version_empty() {
     let (_, sub, ok) = format_torrent_engine_status("native", &engines, tr);
     assert!(ok);
     assert!(sub.contains("built-in"));
+}
+
+#[test]
+fn extract_display_host_handles_urls_credentials_and_magnets() {
+    assert_eq!(
+        extract_display_host("https://www.FileQ.net/13x2ajgtsjhe").as_deref(),
+        Some("fileq.net")
+    );
+    assert_eq!(
+        extract_display_host("https://user:pass@mega.nz:443/file/abc#key").as_deref(),
+        Some("mega.nz")
+    );
+    assert_eq!(
+        extract_display_host("magnet:?xt=urn:btih:abcdef").as_deref(),
+        Some("Magnet Link")
+    );
+    assert_eq!(extract_display_host("not-a-url"), None);
+    assert_eq!(extract_display_host("https://localhost/test"), None);
+}
+
+#[test]
+fn settings_accent_variant_and_high_contrast_round_trip_and_sanitize() {
+    let mut s = AppSettings {
+        accent_variant: "aurora".into(),
+        high_contrast: true,
+        ..AppSettings::default()
+    };
+    let map = s.to_kv_map();
+    let restored = AppSettings::from_kv_map(&map);
+    assert_eq!(restored.accent_variant, "aurora");
+    assert!(restored.high_contrast);
+
+    s.accent_variant = "invalid_palette".into();
+    s.sanitize();
+    assert_eq!(s.accent_variant, "prism");
+}
+
+#[test]
+fn grabber_thumbnail_selection_caps_70_items_without_lru_eviction_thrashing() {
+    let mut items = Vec::with_capacity(70);
+    for i in 0..70usize {
+        let mut g = GrabbedItem::ready(
+            format!("https://video.example/watch?v={i}"),
+            format!("episode_{i:02}.mkv"),
+        );
+        g.id = format!("g{i}");
+        g.package_name = "Big Playlist".into();
+        g.thumbnail = format!("https://img.example/thumb_{i:02}.webp");
+        items.push(g);
+    }
+
+    let collapsed = HashSet::new();
+    let urls = select_thumbnail_urls_bounded(&items, "", &collapsed, THUMB_CACHE_CAPACITY);
+    assert_eq!(
+        urls.len(),
+        THUMB_CACHE_CAPACITY,
+        "scheduled thumbnail working set must never exceed THUMB_CACHE_CAPACITY"
+    );
+
+    // Populate an LRU cache of capacity THUMB_CACHE_CAPACITY with every scheduled URL
+    let mut cache = LruCache::new(THUMB_CACHE_CAPACITY);
+    for (i, u) in urls.iter().enumerate() {
+        cache.insert(u.clone(), i);
+    }
+    // Re-running selection + snapshot must find 100% cache hits and 0 missing URLs (no thrash!)
+    let urls_pass2 = select_thumbnail_urls_bounded(&items, "", &collapsed, THUMB_CACHE_CAPACITY);
+    let cached = cache.snapshot_for_keys(urls_pass2.iter().map(String::as_str));
+    let missing_count = urls_pass2.iter().filter(|u| !cached.contains_key(*u)).count();
+    assert_eq!(missing_count, 0, "steady-state >64 playlist must schedule 0 refetches");
+
+    // Searching for item #68 surfaces its thumbnail inside the bounded working set
+    let filtered_urls =
+        select_thumbnail_urls_bounded(&items, "episode_68", &collapsed, THUMB_CACHE_CAPACITY);
+    assert_eq!(filtered_urls, vec!["https://img.example/thumb_68.webp".to_string()]);
+}
+
+#[test]
+fn position_visible_on_monitors_handles_dwm_overhang_wayland_zero_and_unplugged_monitors() {
+    let primary = vec![((0, 0), (1920, 1080))];
+    assert!(position_visible_on_monitors((120, 80), 1280, &primary));
+    // Windows DWM top border overhang (-7/-8px, up to -24px) must be accepted
+    assert!(position_visible_on_monitors((100, -8), 1280, &primary));
+    assert!(position_visible_on_monitors((100, -24), 1280, &primary));
+    // Titlebar pushed -25px or further above display (only 23px visible < 24px) must be rejected
+    assert!(!position_visible_on_monitors((100, -25), 1280, &primary));
+    // Unplugged secondary monitor to the right (x=2100) must be rejected
+    assert!(!position_visible_on_monitors((2100, 100), 1280, &primary));
+    // Only 50px visible horizontally (< 100px) must be rejected
+    assert!(!position_visible_on_monitors((1870, 100), 1280, &primary));
+    // Wayland / virtual zero-size monitor entries fall back gracefully to valid
+    let wayland_zero = vec![((0, 0), (0, 0))];
+    assert!(position_visible_on_monitors((2100, 100), 1280, &wayland_zero));
+    // Empty monitor list (headless) falls back gracefully
+    assert!(position_visible_on_monitors((2100, 100), 1280, &[]));
+}
+
+#[test]
+fn build_universe_stars_marks_only_single_largest_record_star() {
+    let mk_done = |id: &str, size_mb: u64| {
+        let mut d = DownloadItem::new(
+            format!("https://example.com/{id}.iso"),
+            format!("{id}.iso"),
+            "/tmp".into(),
+        );
+        d.id = id.into();
+        d.status = DownloadStatus::Completed;
+        d.total_bytes = size_mb * 1024 * 1024;
+        d.downloaded_bytes = d.total_bytes;
+        d
+    };
+    // Ascending sizes all > 500 MiB — previously all 3 would get `is_record = true`!
+    let downloads = vec![
+        mk_done("d1", 600),
+        mk_done("d2", 1200),
+        mk_done("d3", 2400),
+    ];
+    let (stars, ids, biggest, total, count) = build_universe_stars(&downloads, "", "");
+    assert_eq!(count, 3);
+    assert_eq!(biggest, 2400 * 1024 * 1024);
+    assert_eq!(total, (600 + 1200 + 2400) * 1024 * 1024);
+    let record_stars: Vec<&str> = stars
+        .iter()
+        .zip(ids.iter())
+        .filter(|(s, _)| s.is_record)
+        .map(|(_, id)| id.as_str())
+        .collect();
+    assert_eq!(record_stars, vec!["d3"]);
 }

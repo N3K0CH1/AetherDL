@@ -6,14 +6,19 @@
     all(not(debug_assertions), target_os = "windows"),
     windows_subsystem = "windows"
 )]
+#![deny(clippy::significant_drop_in_scrutinee)]
 
 //! AetherDL 2.1 native Rust desktop shell built on Slint 1.19 Liquid Glass & `AetherEngine`.
 
 mod clipboard;
 mod controller;
+mod gpu_renderer;
 mod i18n_sync;
 mod models_bridge;
+mod motion;
+mod software_canvas;
 mod sparkline;
+mod taskbar;
 
 use std::fs::File;
 use std::io::Read;
@@ -23,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aether_core::platform::{
-    detect_system_monospace_font, normalize_cli_target, register_windows_aumid, SingleInstanceGuard,
+    normalize_cli_target, register_windows_aumid, SingleInstanceGuard,
 };
 use aether_core::{APP_ID, APP_NAME, APP_VERSION};
 use aether_engine::AetherEngine;
@@ -36,7 +41,8 @@ use slint::ComponentHandle;
 use tracing::{error, info, warn};
 
 use crate::clipboard::{ClipboardActor, ClipboardRunner};
-use crate::controller::{restore_window_geometry, UiController};
+use crate::controller::{cleanup_tray, restore_window_geometry, UiController};
+use crate::taskbar::cleanup_taskbar;
 
 slint::include_modules!();
 
@@ -46,7 +52,11 @@ pub(crate) const MAX_IMPORT_READ_BYTES: u64 = 32 * 1024 * 1024 + 1;
 #[derive(Debug, Parser)]
 #[command(
     name = "aether-dl",
-    about = "AetherDL 2.1.1 — Universal Download Manager (GNU GPL v3.0; source GPL-3.0-or-later, N3K0CH1)",
+    about = concat!(
+        "AetherDL ",
+        env!("CARGO_PKG_VERSION"),
+        " — Universal Download Manager (GNU GPL v3.0; source GPL-3.0-or-later, N3K0CH1)"
+    ),
     disable_version_flag = true
 )]
 struct CliOpts {
@@ -95,21 +105,11 @@ where
 }
 
 /// On Windows GUI builds (`windows_subsystem = "windows"`), attach to the parent console
-/// when `--version`/`-V`/`--help`/`-h` is passed before `--` ONLY if stdout is not already
-/// redirected to a valid pipe, file, or character device.
+/// whenever ANY CLI arguments are passed (so `--help`, `--version`, AND `clap` invalid-flag
+/// errors are visible) ONLY if stdout is not already redirected to a valid pipe, file, or console.
 #[cfg(target_os = "windows")]
 fn attach_parent_console_if_cli_query(args: &[String]) {
-    let mut wants_console = false;
-    for a in args {
-        if a == "--" {
-            break;
-        }
-        if matches!(a.as_str(), "--version" | "-V" | "--help" | "-h") {
-            wants_console = true;
-            break;
-        }
-    }
-    if !wants_console {
+    if args.is_empty() {
         return;
     }
 
@@ -161,8 +161,16 @@ struct RemoteArgsSlot {
     pending: Vec<Vec<String>>,
 }
 
-/// Read up to `max_bytes` from a local file without allocating unbounded memory.
+/// Read up to `max_bytes` from a local regular file without allocating unbounded memory
+/// or blocking indefinitely on dropped directories, FIFOs, sockets, or device nodes.
 pub(crate) fn read_bounded_file_with_limit(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Path is not a regular file",
+        ));
+    }
     let file = File::open(path)?;
     let mut limited = file.take(max_bytes);
     let mut buf = Vec::new();
@@ -338,12 +346,20 @@ fn capture_window_geometry(slint_win: &slint::Window, ctrl: &Arc<UiController>, 
             {
                 ctrl.hide_to_tray(&w);
             }
-        } else if lw > 0 && lh > 0 {
-            let (px, py) = match pos {
-                Some((x, y)) => (Some(x), Some(y)),
-                None => (None, None),
-            };
-            ctrl.schedule_geometry_save(lw, lh, px, py, is_max);
+        } else {
+            if was_min {
+                ctrl.motion.lock().wake();
+                if let Some(w) = weak.upgrade() {
+                    w.window().request_redraw();
+                }
+            }
+            if lw > 0 && lh > 0 {
+                let (px, py) = match pos {
+                    Some((x, y)) => (Some(x), Some(y)),
+                    None => (None, None),
+                };
+                ctrl.schedule_geometry_save(lw, lh, px, py, is_max);
+            }
         }
     }
 }
@@ -354,20 +370,37 @@ fn register_winit_window_events(window: &AppWindow, ctrl: &Arc<UiController>) {
 
     window.window().on_winit_window_event(move |slint_win, event| {
         match event {
-            WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::Occluded(true) => {
+            WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::Occluded(_) => {
                 capture_window_geometry(slint_win, &c_ev, &weak);
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some((w_px, h_px)) = slint_win.with_winit_window(|ww| {
+                    let s = ww.inner_size();
+                    (s.width.max(1) as f32, s.height.max(1) as f32)
+                }) {
+                    let nx = (position.x as f32 / w_px).clamp(0.0, 1.0);
+                    let ny = (position.y as f32 / h_px).clamp(0.0, 1.0);
+                    c_ev.motion.lock().set_cursor(nx, ny);
+                }
+            }
+            WindowEvent::Focused(true) => {
+                capture_window_geometry(slint_win, &c_ev, &weak);
+                c_ev.refresh_clipboard_host_hint();
+            }
             WindowEvent::HoveredFile(_) => {
+                c_ev.motion.lock().set_dragging(true);
                 if let Some(w) = weak.upgrade() {
                     w.set_is_dragging_files(true);
                 }
             }
             WindowEvent::HoveredFileCancelled => {
+                c_ev.motion.lock().set_dragging(false);
                 if let Some(w) = weak.upgrade() {
                     w.set_is_dragging_files(false);
                 }
             }
             WindowEvent::DroppedFile(path) => {
+                c_ev.motion.lock().set_dragging(false);
                 if let Some(w) = weak.upgrade() {
                     w.set_is_dragging_files(false);
                 }
@@ -604,10 +637,13 @@ fn main() {
         let _ = slint::set_xdg_app_id(APP_ID);
     }
 
-    // Configure true platform monospace font family (replaces CSS fallback lists that Slint/parley ignores)
-    window
-        .global::<Theme>()
-        .set_font_mono(detect_system_monospace_font().into());
+    // Embedded SIL OFL JetBrains Mono, Inter & Space Grotesk are loaded directly by ui/theme.slint.
+    // Attach the 3-layer OpenGL pipeline (BeforeRendering atmosphere, BorrowedOpenGLTexture FBOs,
+    // AfterRendering GPU particle overlay). Falls back transparently to tiny-skia on software renderer.
+    let gpu_shared = Arc::new(Mutex::new(gpu_renderer::GpuSharedState::default()));
+    if let Err(err) = gpu_renderer::attach_gpu_renderer(window.window(), Arc::clone(&gpu_shared)) {
+        info!("OpenGL rendering notifier unavailable ({err:?}); using tiny-skia fallback");
+    }
 
     // Restore persisted window geometry (size, position, maximized state)
     restore_window_geometry(&window, &engine.get_settings());
@@ -642,7 +678,11 @@ fn main() {
         clipboard_handle.clone(),
         &window,
         tray,
+        Arc::clone(&gpu_shared),
     );
+
+    // 60Hz kinetic motion & GPU texture pump (automatically idles at 0 redraws when settled >3s)
+    let _motion_timer = controller.start_motion_timer(&window);
 
     // Wire native winit window events (maximize/geometry persistence + drag-and-drop file import)
     register_winit_window_events(&window, &controller);
@@ -667,6 +707,11 @@ fn main() {
     if let Err(err) = window.run() {
         error!("Slint event loop exited with error: {err}");
     }
+
+    // Explicitly hide and drop any live SystemTrayIcon and Windows COM taskbar handle
+    // immediately upon event-loop exit on the UI thread.
+    cleanup_tray();
+    cleanup_taskbar();
 
     // Clean shutdown sequence:
     // 1. Stop and join persistent clipboard actor thread cleanly before engine/runtime teardown
@@ -743,6 +788,11 @@ mod tests {
 
         let missing_path = dir.join("does_not_exist.txt");
         assert!(read_bounded_import_file(&missing_path).is_err());
+
+        // Directories (and non-regular files like FIFOs) must be rejected BEFORE File::open
+        let dir_err = read_bounded_file_with_limit(&dir, 1024)
+            .expect_err("directories must be rejected cleanly");
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidInput);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

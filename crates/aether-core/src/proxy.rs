@@ -25,7 +25,9 @@ use crate::models::{
     ProxyUiStatus, RouteSpec,
 };
 use crate::quotas::{host_key_from_url, is_ip_scoped_quota_host, QuotaTracker};
-use crate::security::{is_internal_host, is_loopback_host, is_loopback_url, redact_proxy_secrets};
+use crate::security::{
+    constant_time_eq, is_internal_host, is_loopback_host, is_loopback_url, redact_proxy_secrets,
+};
 
 pub const DUAL_STACK_DIRECT_IDS: &[&str] = &["direct", "direct_ipv4", "direct_ipv6"];
 const QUARANTINE_STEPS_SECS: &[f64] = &[120.0, 300.0, 900.0];
@@ -141,7 +143,12 @@ pub fn parse_proxy_line(raw_line: &str) -> Option<ProxyEntry> {
         }
     };
 
-    if host.trim().is_empty() || port == 0 {
+    if host.is_empty()
+        || port == 0
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '/' | '\\' | '@'))
+    {
         return None;
     }
     let norm_scheme = match scheme.to_ascii_lowercase().as_str() {
@@ -159,7 +166,7 @@ pub fn parse_proxy_line(raw_line: &str) -> Option<ProxyEntry> {
         id: new_short_id(),
         label: sanitize_route_label(label),
         scheme: norm_scheme.into(),
-        host: host.trim().to_string(),
+        host,
         port,
         username,
         password,
@@ -175,12 +182,39 @@ pub fn parse_proxy_line(raw_line: &str) -> Option<ProxyEntry> {
 }
 
 fn split_proxy_fragment_label(line: &str) -> (&str, &str) {
-    // Only split on `#` that occurs AFTER the last `@` (so `#` inside password is preserved!)
-    let after_at = line.rfind('@').map(|i| i + 1).unwrap_or(0);
-    if let Some(rel_hash) = line[after_at..].find('#') {
-        let idx = after_at + rel_hash;
-        (line[..idx].trim(), line[idx + 1..].trim())
+    if line.contains("://") {
+        // URL-style proxy line: only split on `#` after the authority's `@` (preserving `#` in
+        // passwords) or on whitespace-preceded ` #Label` (preserving `@` inside labels).
+        let first_ws = line.find(char::is_whitespace);
+        let url_part = first_ws.map(|i| &line[..i]).unwrap_or(line);
+        let after_at = url_part.rfind('@').map(|i| i + 1).unwrap_or(0);
+        if let Some(rel_hash) = url_part[after_at..].find('#') {
+            let idx = after_at + rel_hash;
+            return (line[..idx].trim(), line[idx + 1..].trim());
+        }
+        if let Some(ws_idx) = first_ws {
+            let tail = &line[ws_idx..];
+            let trimmed_tail = tail.trim_start();
+            if let Some(label) = trimmed_tail.strip_prefix('#') {
+                return (line[..ws_idx].trim(), label.trim());
+            }
+        }
+        (line, "")
     } else {
+        // Non-URL line (`host:port` / `host:port:user:pass`): ONLY treat `#Label` as a label
+        // delimiter when preceded by whitespace so passwords containing `#` (e.g. `my#secret`)
+        // are never split into UI labels or logs.
+        for (idx, ch) in line.char_indices() {
+            if ch == '#'
+                && idx > 0
+                && line[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace)
+            {
+                return (line[..idx].trim(), line[idx + 1..].trim());
+            }
+        }
         (line, "")
     }
 }
@@ -312,16 +346,30 @@ pub async fn probe_socks5_handshake(host: &str, port: u16, timeout: Duration) ->
     }
 }
 
-/// Quick TCP probe for local HTTP proxy ports (rejects raw SOCKS5-only ports).
+/// Probe a local HTTP proxy port with a real HTTP request and validate an `HTTP/1.` response
+/// prefix so non-HTTP TCP listeners and pure SOCKS5 servers are rejected.
 pub async fn probe_http_proxy_port(host: &str, port: u16, timeout: Duration) -> bool {
-    // Reject if it speaks SOCKS5 cleanly first
-    if probe_socks5_handshake(host, port, Duration::from_millis(250)).await {
-        return false;
-    }
-    matches!(
-        tokio::time::timeout(timeout, TcpStream::connect((host, port))).await,
-        Ok(Ok(_))
-    )
+    tokio::time::timeout(timeout, async {
+        let mut stream = TcpStream::connect((host, port)).await.ok()?;
+        stream
+            .write_all(b"HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .ok()?;
+        let mut prefix = [0u8; 7];
+        let mut filled = 0usize;
+        while filled < prefix.len() {
+            let n = stream.read(&mut prefix[filled..]).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        Some(filled == 7 && &prefix == b"HTTP/1.")
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
 }
 
 /// Detect whether the machine has a globally routable IPv6 address available for dual-stack failover.
@@ -339,6 +387,14 @@ pub fn detect_dual_stack_available() -> bool {
             !ip.is_loopback() && !ip.is_unspecified() && (ip.segments()[0] & 0xffc0) != 0xfe80
         }
         _ => false,
+    }
+}
+
+fn proxy_extra_secrets(p: &ProxyEntry) -> Vec<String> {
+    if p.password.is_empty() {
+        Vec::new()
+    } else {
+        vec![p.password.clone()]
     }
 }
 
@@ -400,6 +456,7 @@ impl ProxyManager {
                 let q_until = q.get(&p.id).map(|s| s.until).unwrap_or(0.0);
                 let quarantined = q_until > now;
                 let healthy = p.enabled && !quarantined;
+                let extra = proxy_extra_secrets(p);
                 ProxyUiStatus {
                     id: p.id.clone(),
                     label: p.display_label(),
@@ -415,7 +472,7 @@ impl ProxyManager {
                     last_ip: p.last_ip.clone(),
                     last_latency_ms: p.last_latency_ms,
                     last_ok_at: p.last_ok_at,
-                    last_error: redact_proxy_secrets(&p.last_error, &[]),
+                    last_error: redact_proxy_secrets(&p.last_error, &extra),
                     created_at: p.created_at,
                     quarantined,
                     quarantined_until: q_until,
@@ -528,7 +585,8 @@ impl ProxyManager {
         let mut list = self.proxies.write();
         if let Some(p) = list.iter_mut().find(|x| x.id == id) {
             if let Some(err) = error {
-                p.last_error = redact_proxy_secrets(&err, &[]);
+                let extra = proxy_extra_secrets(p);
+                p.last_error = redact_proxy_secrets(&err, &extra);
                 p.last_latency_ms = None;
                 self.mark_proxy_failure_inner(id);
             } else {
@@ -554,7 +612,8 @@ impl ProxyManager {
         self.mark_proxy_failure_inner(base);
         let mut list = self.proxies.write();
         if let Some(p) = list.iter_mut().find(|x| x.id == base) {
-            p.last_error = redact_proxy_secrets(reason, &[]);
+            let extra = proxy_extra_secrets(p);
+            p.last_error = redact_proxy_secrets(reason, &extra);
             let _ = self.db.upsert_proxy(p);
         }
         self.bump_gen();
@@ -850,78 +909,164 @@ impl ProxyManager {
         ids
     }
 
-    /// Non-blocking scan of well-known local VPN & SOCKS5/HTTP proxy ports.
+    /// Non-blocking concurrent scan of well-known local VPN & SOCKS5/HTTP proxy ports.
+    /// Probes Clash mixed-port (`127.0.0.1:7890`) as SOCKS5 first (`socks5h`) with HTTP fallback.
     pub async fn discover_local_proxies(&self) -> Vec<ProxyEntry> {
+        let specs = [
+            LocalProxyProbeSpec {
+                id: "auto_tor_9050",
+                label: "Local Tor (9050)",
+                host: "127.0.0.1",
+                port: 9050,
+                kind: LocalProbeKind::Socks5 { tor_isolate: true },
+            },
+            LocalProxyProbeSpec {
+                id: "auto_tor_9150",
+                label: "Tor Browser (9150)",
+                host: "127.0.0.1",
+                port: 9150,
+                kind: LocalProbeKind::Socks5 { tor_isolate: true },
+            },
+            LocalProxyProbeSpec {
+                id: "auto_socks5_1080",
+                label: "Local SOCKS5 (1080)",
+                host: "127.0.0.1",
+                port: 1080,
+                kind: LocalProbeKind::Socks5 { tor_isolate: false },
+            },
+            LocalProxyProbeSpec {
+                id: "auto_v2ray_10808",
+                label: "v2rayN SOCKS5 (10808)",
+                host: "127.0.0.1",
+                port: 10808,
+                kind: LocalProbeKind::Socks5 { tor_isolate: false },
+            },
+            LocalProxyProbeSpec {
+                id: "auto_warp_40000",
+                label: "Cloudflare WARP (40000)",
+                host: "127.0.0.1",
+                port: 40000,
+                kind: LocalProbeKind::Socks5 { tor_isolate: false },
+            },
+            LocalProxyProbeSpec {
+                id: "auto_mullvad_wg",
+                label: "Mullvad WireGuard",
+                host: "10.64.0.1",
+                port: 1080,
+                kind: LocalProbeKind::Socks5 { tor_isolate: false },
+            },
+            LocalProxyProbeSpec {
+                id: "auto_clash_7890",
+                label: "Clash Proxy (7890)",
+                host: "127.0.0.1",
+                port: 7890,
+                kind: LocalProbeKind::MixedSocks5ThenHttp,
+            },
+            LocalProxyProbeSpec {
+                id: "auto_privoxy_8118",
+                label: "Privoxy (8118)",
+                host: "127.0.0.1",
+                port: 8118,
+                kind: LocalProbeKind::Http,
+            },
+        ];
+        self.discover_local_proxies_with_specs(&specs, Duration::from_millis(450))
+            .await
+    }
+
+    async fn discover_local_proxies_with_specs(
+        &self,
+        specs: &[LocalProxyProbeSpec],
+        timeout: Duration,
+    ) -> Vec<ProxyEntry> {
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, spec) in specs.iter().copied().enumerate() {
+            join_set.spawn(async move {
+                let detected = match spec.kind {
+                    LocalProbeKind::Socks5 { tor_isolate } => {
+                        if probe_socks5_handshake(spec.host, spec.port, timeout).await {
+                            Some(("socks5h", tor_isolate))
+                        } else {
+                            None
+                        }
+                    }
+                    LocalProbeKind::MixedSocks5ThenHttp => {
+                        if probe_socks5_handshake(spec.host, spec.port, timeout).await {
+                            Some(("socks5h", false))
+                        } else if probe_http_proxy_port(spec.host, spec.port, timeout).await {
+                            Some(("http", false))
+                        } else {
+                            None
+                        }
+                    }
+                    LocalProbeKind::Http => {
+                        if probe_http_proxy_port(spec.host, spec.port, timeout).await {
+                            Some(("http", false))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                detected.map(|(scheme, tor_isolate)| {
+                    (
+                        idx,
+                        ProxyEntry {
+                            id: spec.id.into(),
+                            label: spec.label.into(),
+                            scheme: scheme.into(),
+                            host: spec.host.into(),
+                            port: spec.port,
+                            username: String::new(),
+                            password: String::new(),
+                            enabled: true,
+                            tor_isolate,
+                            priority: if tor_isolate { -5 } else { 5 },
+                            last_ip: String::new(),
+                            last_latency_ms: None,
+                            last_ok_at: unix_now_f64(),
+                            last_error: String::new(),
+                            created_at: unix_now_f64(),
+                        },
+                    )
+                })
+            });
+        }
+
+        let mut results: Vec<(usize, ProxyEntry)> = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(item)) = res {
+                results.push(item);
+            }
+        }
+        results.sort_by_key(|(idx, _)| *idx);
+
         let mut found = Vec::new();
-        let timeout = Duration::from_millis(450);
-
-        let socks_probes: &[(&str, &str, &str, u16, bool)] = &[
-            ("auto_tor_9050", "Local Tor (9050)", "127.0.0.1", 9050, true),
-            ("auto_tor_9150", "Tor Browser (9150)", "127.0.0.1", 9150, true),
-            ("auto_socks5_1080", "Local SOCKS5 (1080)", "127.0.0.1", 1080, false),
-            ("auto_v2ray_10808", "v2rayN SOCKS5 (10808)", "127.0.0.1", 10808, false),
-            ("auto_warp_40000", "Cloudflare WARP (40000)", "127.0.0.1", 40000, false),
-            ("auto_mullvad_wg", "Mullvad WireGuard", "10.64.0.1", 1080, false),
-        ];
-        for &(id, label, host, port, tor) in socks_probes {
-            if probe_socks5_handshake(host, port, timeout).await {
-                let entry = ProxyEntry {
-                    id: id.into(),
-                    label: label.into(),
-                    scheme: "socks5h".into(),
-                    host: host.into(),
-                    port,
-                    username: String::new(),
-                    password: String::new(),
-                    enabled: true,
-                    tor_isolate: tor,
-                    priority: if tor { -5 } else { 5 },
-                    last_ip: String::new(),
-                    last_latency_ms: None,
-                    last_ok_at: unix_now_f64(),
-                    last_error: String::new(),
-                    created_at: unix_now_f64(),
-                };
-                if self.add_or_skip_duplicate(entry.clone()).unwrap_or(false) {
-                    found.push(entry);
-                }
+        for (_, entry) in results {
+            if self.add_or_skip_duplicate(entry.clone()).unwrap_or(false) {
+                found.push(entry);
             }
         }
-
-        let http_probes: &[(&str, &str, &str, u16)] = &[
-            ("auto_clash_7890", "Clash Proxy (7890)", "127.0.0.1", 7890),
-            ("auto_privoxy_8118", "Privoxy (8118)", "127.0.0.1", 8118),
-        ];
-        for &(id, label, host, port) in http_probes {
-            if probe_http_proxy_port(host, port, timeout).await {
-                let entry = ProxyEntry {
-                    id: id.into(),
-                    label: label.into(),
-                    scheme: "http".into(),
-                    host: host.into(),
-                    port,
-                    username: String::new(),
-                    password: String::new(),
-                    enabled: true,
-                    tor_isolate: false,
-                    priority: 5,
-                    last_ip: String::new(),
-                    last_latency_ms: None,
-                    last_ok_at: unix_now_f64(),
-                    last_error: String::new(),
-                    created_at: unix_now_f64(),
-                };
-                if self.add_or_skip_duplicate(entry.clone()).unwrap_or(false) {
-                    found.push(entry);
-                }
-            }
-        }
-
         if !found.is_empty() {
             self.bump_gen();
         }
         found
     }
+}
+
+#[derive(Clone, Copy)]
+enum LocalProbeKind {
+    Socks5 { tor_isolate: bool },
+    MixedSocks5ThenHttp,
+    Http,
+}
+
+#[derive(Clone, Copy)]
+struct LocalProxyProbeSpec {
+    id: &'static str,
+    label: &'static str,
+    host: &'static str,
+    port: u16,
+    kind: LocalProbeKind,
 }
 
 const RELAY_MAX_LINE_BYTES: usize = 8 * 1024;
@@ -956,6 +1101,12 @@ struct RelayUpstreamConfig {
 
 const RELAY_MAX_CONCURRENT_CONNS: usize = 256;
 const RELAY_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const RELAY_PEER_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[inline]
+fn relay_elapsed_ms(start: tokio::time::Instant) -> u64 {
+    start.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
 
 /// Copy bytes from `reader` to `writer` while enforcing a per-read/write idle timeout
 /// so a stalled local client or unresponsive upstream cannot pin a relay task forever.
@@ -995,27 +1146,251 @@ where
     }
 }
 
+/// Copy one direction of a bidirectional tunnel sharing a monotonic `last_activity_ms`
+/// timestamp across both directions. Only expires when *both* directions have been idle for
+/// `idle_timeout`. If `drain_on_peer_eof` becomes set, exits cleanly once idle for
+/// `peer_eof_drain_timeout` so the relay never lingers for 120s after upstream EOF.
+async fn copy_half_with_shared_idle<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    start: tokio::time::Instant,
+    last_activity_ms: &AtomicU64,
+    idle_timeout: Duration,
+    drain_on_peer_eof: Option<(&AtomicBool, &tokio::sync::Notify, Duration)>,
+) -> std::io::Result<u64>
+where
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+
+    loop {
+        let n = loop {
+            let peer_closed = drain_on_peer_eof
+                .as_ref()
+                .is_some_and(|(flag, _, _)| flag.load(Ordering::Acquire));
+            let active_timeout = if let Some((_, _, drain_timeout)) = drain_on_peer_eof
+                && peer_closed
+            {
+                idle_timeout.min(drain_timeout)
+            } else {
+                idle_timeout
+            };
+
+            let now_ms = relay_elapsed_ms(start);
+            let last_ms = last_activity_ms.load(Ordering::Acquire);
+            let since_activity = Duration::from_millis(now_ms.saturating_sub(last_ms));
+            if since_activity >= active_timeout {
+                if peer_closed {
+                    return Ok(total);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "relay stream idle timeout",
+                ));
+            }
+            let wait = active_timeout
+                .saturating_sub(since_activity)
+                .max(Duration::from_millis(1));
+
+            if let Some((flag, notify, _)) = drain_on_peer_eof
+                && !peer_closed
+            {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                if flag.load(Ordering::Acquire) {
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    res = tokio::time::timeout(wait, reader.read(&mut buf)) => {
+                        match res {
+                            Ok(Ok(0)) => {
+                                last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
+                                return Ok(total);
+                            }
+                            Ok(Ok(n)) => {
+                                last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
+                                break n;
+                            }
+                            Ok(Err(e)) => return Err(e),
+                            Err(_) => continue,
+                        }
+                    }
+                    _ = &mut notified => continue,
+                }
+            } else {
+                match tokio::time::timeout(wait, reader.read(&mut buf)).await {
+                    Ok(Ok(0)) => {
+                        last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
+                        return Ok(total);
+                    }
+                    Ok(Ok(n)) => {
+                        last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
+                        break n;
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => continue,
+                }
+            }
+        };
+
+        let mut written = 0usize;
+        while written < n {
+            let peer_closed = drain_on_peer_eof
+                .as_ref()
+                .is_some_and(|(flag, _, _)| flag.load(Ordering::Acquire));
+            let active_timeout = if let Some((_, _, drain_timeout)) = drain_on_peer_eof
+                && peer_closed
+            {
+                idle_timeout.min(drain_timeout)
+            } else {
+                idle_timeout
+            };
+
+            let now_ms = relay_elapsed_ms(start);
+            let last_ms = last_activity_ms.load(Ordering::Acquire);
+            let since_activity = Duration::from_millis(now_ms.saturating_sub(last_ms));
+            if since_activity >= active_timeout {
+                if peer_closed {
+                    return Ok(total);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "relay write idle timeout",
+                ));
+            }
+            let wait = active_timeout
+                .saturating_sub(since_activity)
+                .max(Duration::from_millis(1));
+
+            match tokio::time::timeout(wait, writer.write(&buf[written..n])).await {
+                Ok(Ok(0)) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "relay write returned 0 bytes",
+                    ));
+                }
+                Ok(Ok(w)) => {
+                    written += w;
+                    total = total.saturating_add(w as u64);
+                    last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+async fn copy_bidirectional_halves_with_idle_timeout<CR, CW, UR, UW>(
+    mut cr: CR,
+    mut cw: CW,
+    mut ur: UR,
+    mut uw: UW,
+    idle_timeout: Duration,
+    peer_eof_drain_timeout: Duration,
+) -> std::io::Result<()>
+where
+    CR: AsyncReadExt + Unpin,
+    CW: AsyncWriteExt + Unpin,
+    UR: AsyncReadExt + Unpin,
+    UW: AsyncWriteExt + Unpin,
+{
+    let start = tokio::time::Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let u2c_eof = Arc::new(AtomicBool::new(false));
+    let u2c_eof_notify = Arc::new(tokio::sync::Notify::new());
+
+    let c2u_last = Arc::clone(&last_activity_ms);
+    let c2u_eof = Arc::clone(&u2c_eof);
+    let c2u_notify = Arc::clone(&u2c_eof_notify);
+    let c2u = async move {
+        let res = copy_half_with_shared_idle(
+            &mut cr,
+            &mut uw,
+            start,
+            &c2u_last,
+            idle_timeout,
+            Some((&c2u_eof, &c2u_notify, peer_eof_drain_timeout)),
+        )
+        .await;
+        if res.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), uw.shutdown()).await;
+        }
+        res
+    };
+
+    let u2c_last = Arc::clone(&last_activity_ms);
+    let u2c_eof_flag = Arc::clone(&u2c_eof);
+    let u2c_notify = Arc::clone(&u2c_eof_notify);
+    let u2c = async move {
+        let res = copy_half_with_shared_idle(
+            &mut ur,
+            &mut cw,
+            start,
+            &u2c_last,
+            idle_timeout,
+            None,
+        )
+        .await;
+        if res.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), cw.shutdown()).await;
+            u2c_eof_flag.store(true, Ordering::Release);
+            u2c_notify.notify_waiters();
+        }
+        res
+    };
+
+    tokio::pin!(c2u);
+    tokio::pin!(u2c);
+
+    tokio::select! {
+        r1 = &mut c2u => {
+            match r1 {
+                Ok(_) => {
+                    u2c.await?;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        }
+        r2 = &mut u2c => {
+            match r2 {
+                Ok(_) => match c2u.await {
+                    Ok(_) => Ok(()),
+                    Err(e) if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::NotConnected
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) => Ok(()),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
 async fn copy_bidirectional_with_idle_timeout(
     client: &mut TcpStream,
     upstream: &mut TcpStream,
     idle_timeout: Duration,
 ) -> std::io::Result<()> {
-    let (mut cr, mut cw) = client.split();
-    let (mut ur, mut uw) = upstream.split();
-    let c2u = async {
-        let res = copy_with_idle_timeout(&mut cr, &mut uw, idle_timeout).await;
-        let _ = uw.shutdown().await;
-        res
-    };
-    let u2c = async {
-        let res = copy_with_idle_timeout(&mut ur, &mut cw, idle_timeout).await;
-        let _ = cw.shutdown().await;
-        res
-    };
-    let (r1, r2) = tokio::join!(c2u, u2c);
-    r1?;
-    r2?;
-    Ok(())
+    let (cr, cw) = client.split();
+    let (ur, uw) = upstream.split();
+    copy_bidirectional_halves_with_idle_timeout(
+        cr,
+        cw,
+        ur,
+        uw,
+        idle_timeout,
+        RELAY_PEER_EOF_DRAIN_TIMEOUT,
+    )
+    .await
 }
 
 impl LocalSocksHttpRelay {
@@ -1199,6 +1574,9 @@ fn parse_plain_http_request_body_len(headers: &[String]) -> std::result::Result<
         } else if nl == "content-length" {
             for part in val.split(',') {
                 let t = part.trim();
+                if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(PlainHttpFramingError::BadRequest);
+                }
                 let parsed = t.parse::<u64>().map_err(|_| PlainHttpFramingError::BadRequest)?;
                 if let Some(prev) = cl_val {
                     if prev != parsed {
@@ -1470,10 +1848,14 @@ where
                 let nl = name.trim().to_ascii_lowercase();
                 if nl == "transfer-encoding" {
                     has_te = true;
-                } else if nl == "content-length"
-                    && let Ok(parsed) = val.trim().parse::<u64>()
-                {
-                    cl_val = Some(parsed);
+                } else if nl == "content-length" {
+                    let t = val.trim();
+                    if !t.is_empty()
+                        && t.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(parsed) = t.parse::<u64>()
+                    {
+                        cl_val = Some(parsed);
+                    }
                 }
             }
             out.push_str(h);
@@ -1507,17 +1889,6 @@ where
     }
     let _ = client_w.shutdown().await;
     Ok(true)
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 async fn handle_relay_client(
@@ -3060,5 +3431,314 @@ mod tests {
             .await
             .expect_err("stalled stream must time out");
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn copy_bidirectional_survives_unidirectional_transfer_past_idle_and_exits_after_u2c_eof()
+    {
+        // 1. Long unidirectional download (300s > 120s idle timeout) where client sends 1 request
+        //    and stays silent while upstream streams chunks every 30s:
+        //    - MUST NOT abort at 120s
+        //    - MUST NOT prematurely send FIN to upstream while downloading
+        //    - Once upstream hits EOF, MUST exit promptly (~2s drain), NOT wait 120s!
+        let (mut client_peer, client_relay) = tokio::io::duplex(64 * 1024);
+        let (mut upstream_peer, upstream_relay) = tokio::io::duplex(64 * 1024);
+        let (cr, cw) = tokio::io::split(client_relay);
+        let (ur, uw) = tokio::io::split(upstream_relay);
+
+        let relay_task = tokio::spawn(async move {
+            copy_bidirectional_halves_with_idle_timeout(
+                cr,
+                cw,
+                ur,
+                uw,
+                Duration::from_secs(120),
+                Duration::from_secs(2),
+            )
+            .await
+        });
+
+        // Client sends initial request bytes, then keeps its write half open (never closes!)
+        client_peer.write_all(b"GET /big.bin").await.unwrap();
+        let mut req_buf = [0u8; 12];
+        upstream_peer.read_exact(&mut req_buf).await.unwrap();
+        assert_eq!(&req_buf, b"GET /big.bin");
+
+        // Upstream streams 10 chunks spaced 30s apart (total 300s >> 120s idle timeout)
+        // and verifies it never receives premature EOF from c2u!
+        let (mut up_r, mut up_w) = tokio::io::split(upstream_peer);
+        let up_task = tokio::spawn(async move {
+            let mut eof_probe = [0u8; 1];
+            for i in 0..10u8 {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                // Confirm c2u did NOT prematurely send FIN on upstream
+                let premature_eof =
+                    tokio::time::timeout(Duration::from_millis(1), up_r.read(&mut eof_probe)).await;
+                assert!(
+                    premature_eof.is_err(),
+                    "c2u must not send premature FIN during active download (chunk {i})"
+                );
+                up_w.write_all(&[b'A' + i; 1024]).await.unwrap();
+            }
+            // Close upstream write half (u2c EOF)
+            up_w.shutdown().await.unwrap();
+            drop(up_w);
+            up_r
+        });
+
+        let mut received = Vec::new();
+        let (mut cli_r, _cli_w_kept_open) = tokio::io::split(client_peer);
+        cli_r.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received.len(), 10 * 1024);
+
+        let _up_r = up_task.await.unwrap();
+
+        // After u2c EOF, even though `_cli_w_kept_open` is STILL open, relay exits in ~2s, NOT 120s!
+        let t_after_eof = tokio::time::Instant::now();
+        let res = relay_task.await.unwrap();
+        assert!(res.is_ok(), "expected clean exit after u2c EOF, got: {res:?}");
+        assert!(
+            t_after_eof.elapsed() < Duration::from_secs(10),
+            "relay held connection too long after u2c EOF: {:?}",
+            t_after_eof.elapsed()
+        );
+
+        // 2. When BOTH halves are idle for `idle_timeout`, relay MUST return TimedOut!
+        let (_c_peer2, c_relay2) = tokio::io::duplex(4096);
+        let (_u_peer2, u_relay2) = tokio::io::duplex(4096);
+        let (cr2, cw2) = tokio::io::split(c_relay2);
+        let (ur2, uw2) = tokio::io::split(u_relay2);
+        let err = copy_bidirectional_halves_with_idle_timeout(
+            cr2,
+            cw2,
+            ur2,
+            uw2,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("both-idle tunnel must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn proxy_parser_preserves_hash_in_non_url_password_and_rejects_bad_hosts() {
+        // Non-URL `host:port:user:pass` containing `#` MUST NOT split password into label!
+        let p = parse_proxy_line("198.51.100.5:8080:alice:my#secret").unwrap();
+        assert_eq!(p.host, "198.51.100.5");
+        assert_eq!(p.port, 8080);
+        assert_eq!(p.username, "alice");
+        assert_eq!(p.password, "my#secret");
+        assert_eq!(p.label, "");
+
+        // Whitespace-preceded ` #Label` still splits cleanly after a `#`-containing password
+        let p_lbl = parse_proxy_line("198.51.100.5:8080:alice:my#secret #EU Edge").unwrap();
+        assert_eq!(p_lbl.password, "my#secret");
+        assert_eq!(p_lbl.label, "EU Edge");
+
+        // URL-style proxy with `#` in password AND `@` in label
+        let p_url =
+            parse_proxy_line("socks5://alice:p#ss@10.64.0.1:1080 #ops@eu").unwrap();
+        assert_eq!(p_url.password, "p#ss");
+        assert_eq!(p_url.host, "10.64.0.1");
+        assert_eq!(p_url.label, "ops@eu");
+
+        // Reject whitespace, control chars, and `?` in host
+        for bad in [
+            "http://evil.com?x=1:8080",
+            "http://bad host:8080",
+            "http://bad\r\nhost:8080",
+            "http://bad\thost:8080",
+            "evil.com?foo:8080",
+            "bad host:8080",
+            "bad\x07host:8080",
+            "http:// example.com:8080",
+        ] {
+            assert!(
+                parse_proxy_line(bad).is_none(),
+                "expected invalid host to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_manager_redacts_bare_password_in_ui_health_and_failure() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("pm_redact.db")).unwrap());
+        let pm = ProxyManager::new(db);
+
+        let added = pm
+            .add_proxies_from_text("198.51.100.9:8080:alice:BareSecretPw#42")
+            .unwrap();
+        let pid = added[0].id.clone();
+
+        pm.update_health(
+            &pid,
+            None,
+            None,
+            Some("upstream rejected auth token BareSecretPw#42 directly".into()),
+        );
+        let ui = pm.get_ui_list();
+        assert!(!ui[0].last_error.contains("BareSecretPw#42"));
+        assert!(ui[0].last_error.contains("***"));
+
+        pm.mark_proxy_failure(&pid, "connect failed with BareSecretPw#42 in trace");
+        let ui2 = pm.get_ui_list();
+        assert!(!ui2[0].last_error.contains("BareSecretPw#42"));
+        assert!(ui2[0].last_error.contains("***"));
+    }
+
+    #[test]
+    fn content_length_parser_rejects_signed_plus_values() {
+        assert!(matches!(
+            parse_plain_http_request_body_len(&["Content-Length: +5\r\n".into()]),
+            Err(PlainHttpFramingError::BadRequest)
+        ));
+        assert!(matches!(
+            parse_plain_http_request_body_len(&["Content-Length: -1\r\n".into()]),
+            Err(PlainHttpFramingError::BadRequest)
+        ));
+        assert!(matches!(
+            parse_plain_http_request_body_len(&["Content-Length: \r\n".into()]),
+            Err(PlainHttpFramingError::BadRequest)
+        ));
+        assert_eq!(
+            parse_plain_http_request_body_len(&["Content-Length: 42\r\n".into()]).ok(),
+            Some(42)
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_local_proxies_probes_clash_socks5_first_validates_http_and_runs_concurrently()
+    {
+        // 1. Mock Clash mixed-port (speaks SOCKS5 and HTTP): MUST be discovered as `socks5h`!
+        let mixed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mixed_port = mixed_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = mixed_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if s.read_exact(&mut first).await.is_ok() {
+                        if first[0] == 0x05 {
+                            let mut rest = [0u8; 3];
+                            let _ = s.read_exact(&mut rest).await;
+                            let _ = s.write_all(&[0x05, 0x00]).await;
+                        } else {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2. Mock HTTP-only proxy port (replies HTTP/1.1 to HTTP, rejects SOCKS5): discovered as `http`
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = http_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        if buf[0] == 0x05 {
+                            // Reject SOCKS5 greeting immediately
+                            drop(s);
+                        } else {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 3. Mock non-HTTP TCP listener (e.g. SSH banner): MUST NOT be discovered as HTTP proxy!
+        let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssh_port = ssh_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = ssh_listener.accept().await {
+                let _ = s.write_all(b"SSH-2.0-OpenSSH_9.9\r\n").await;
+            }
+        });
+
+        // 4. Two slow/stalled ports to verify concurrent probing completes in ~1 timeout, not N*timeout
+        let stall1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall1_port = stall1.local_addr().unwrap().port();
+        let stall2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall2_port = stall2.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = stall1.accept().await {
+                held.push(s);
+            }
+        });
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = stall2.accept().await {
+                held.push(s);
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("disc.db")).unwrap());
+        let pm = ProxyManager::new(db);
+
+        let specs = [
+            LocalProxyProbeSpec {
+                id: "auto_clash_mixed",
+                label: "Clash Mixed",
+                host: "127.0.0.1",
+                port: mixed_port,
+                kind: LocalProbeKind::MixedSocks5ThenHttp,
+            },
+            LocalProxyProbeSpec {
+                id: "auto_clash_http_only",
+                label: "Clash HTTP",
+                host: "127.0.0.1",
+                port: http_port,
+                kind: LocalProbeKind::MixedSocks5ThenHttp,
+            },
+            LocalProxyProbeSpec {
+                id: "auto_ssh_false_pos",
+                label: "Not HTTP",
+                host: "127.0.0.1",
+                port: ssh_port,
+                kind: LocalProbeKind::Http,
+            },
+            LocalProxyProbeSpec {
+                id: "auto_stall_1",
+                label: "Stall 1",
+                host: "127.0.0.1",
+                port: stall1_port,
+                kind: LocalProbeKind::Http,
+            },
+            LocalProxyProbeSpec {
+                id: "auto_stall_2",
+                label: "Stall 2",
+                host: "127.0.0.1",
+                port: stall2_port,
+                kind: LocalProbeKind::Http,
+            },
+        ];
+
+        let t0 = std::time::Instant::now();
+        let found = pm
+            .discover_local_proxies_with_specs(&specs, Duration::from_millis(180))
+            .await;
+        let elapsed = t0.elapsed();
+
+        assert_eq!(found.len(), 2, "expected only mixed + http proxies, got: {found:?}");
+        assert_eq!(found[0].id, "auto_clash_mixed");
+        assert_eq!(found[0].scheme, "socks5h");
+        assert_eq!(found[1].id, "auto_clash_http_only");
+        assert_eq!(found[1].scheme, "http");
+        assert!(
+            elapsed < Duration::from_millis(340),
+            "concurrent probes should finish in ~1 timeout (180ms), took {elapsed:?}"
+        );
     }
 }

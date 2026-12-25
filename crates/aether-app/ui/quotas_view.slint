@@ -8,7 +8,8 @@ import { Tr } from "i18n.slint";
 import { QuotaRow } from "types.slint";
 import {
     GlassSurface, GlassCard, GlassButton, GlowButton, GlassTextInput,
-    GlassSwitch, GlassChip, ProgressTrack, GlassScrollView
+    GlassSwitch, GlassChip, ProgressTrack, ProgressRing, GlassScrollView,
+    SegmentButton, SegmentedTrack, VectorIcon
 } from "widgets.slint";
 
 component QuotaHostCard inherits GlassCard {
@@ -16,6 +17,9 @@ component QuotaHostCard inherits GlassCard {
 
     callback reset-counter(string);
     callback clear-cooldown(string);
+
+    property <string> ring-label:
+        item.is-cooling ? Tr.quotas-ring-wait : (round(clamp(item.percent-used, 0.0, 1.0) * 100) + "%");
 
     hovered: qta.has-hover;
     show-accent: item.is-cooling;
@@ -25,29 +29,93 @@ component QuotaHostCard inherits GlassCard {
 
     VerticalLayout {
         padding: Theme.card-pad;
-        spacing: Theme.compact-density ? 5px : 8px;
+        spacing: Theme.compact-density ? 6px : 9px;
 
-        // Header: Host Label + Global Cap + Cooldown/Ready Badge
+        // Top Row: Radial Fuel Gauge + Host Identity + Weather & Status
         HorizontalLayout {
-            spacing: 6px;
+            spacing: 11px;
             alignment: stretch;
 
-            HorizontalLayout {
-                horizontal-stretch: 1;
-                spacing: 6px;
-                alignment: start;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                ProgressRing {
+                    ring-size: Theme.compact-density ? 46px : 54px;
+                    progress: item.is-cooling ? 1.0 : clamp(item.percent-used, 0.04, 1.0);
+                    tone: item.is-cooling ? "amber" : (item.percent-used > 0.75 ? "rose" : "cyan");
+                    active-glow: item.is-cooling || item.percent-used > 0.05;
+                    center-text: root.ring-label;
+                }
+            }
 
-                Text {
-                    text: item.label;
-                    font-size: 14px;
-                    font-weight: 750;
-                    color: Theme.text-primary;
-                    vertical-alignment: center;
-                    overflow: elide;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 5px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        alignment: start;
+
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            VectorIcon {
+                                width: 14px;
+                                height: 14px;
+                                icon-stroke: 2.0px;
+                                icon-color: item.is-cooling
+                                    ? Theme.accent-indigo
+                                    : (item.percent-used >= 0.78 ? Theme.accent-cyan : Theme.accent-amber);
+                                commands: item.is-cooling
+                                    ? "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
+                                    : (item.percent-used >= 0.78
+                                        ? "M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"
+                                        : "M12 1v2 M12 21v2 M4.22 4.22l1.42 1.42 M18.36 18.36l1.42 1.42 M1 12h2 M21 12h2 M4.22 19.78l1.42-1.42 M18.36 5.64l1.42-1.42 M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10z");
+                            }
+                        }
+                        Text {
+                            text: item.label;
+                            font-family: Theme.font-display;
+                            font-size: 14.5px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        GlassChip {
+                            text: item.status-badge;
+                            tone: item.is-cooling ? "amber" : "emerald";
+                            monospace: item.is-cooling;
+                            dot: true;
+                            pulse: item.is-cooling;
+                        }
+                    }
                 }
 
-                if item.is-global-cap: VerticalLayout {
-                    alignment: center;
+                Text {
+                    text: item.used-text;
+                    font-size: 11px;
+                    font-family: Theme.font-mono;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                if item.is-global-cap: HorizontalLayout {
+                    alignment: start;
                     GlassChip {
                         text: Tr.quotas-global-cap;
                         tooltip: Tr.quotas-global-cap-tip;
@@ -55,32 +123,6 @@ component QuotaHostCard inherits GlassCard {
                     }
                 }
             }
-
-            VerticalLayout {
-                alignment: center;
-                GlassChip {
-                    text: item.status-badge;
-                    tone: item.is-cooling ? "amber" : "emerald";
-                    monospace: item.is-cooling;
-                }
-            }
-        }
-
-        // Usage & Window Summary (already formatted in used-text)
-        Text {
-            text: item.used-text;
-            font-size: 11.5px;
-            font-family: Theme.font-mono;
-            color: Theme.text-secondary;
-            overflow: elide;
-        }
-
-        // Usage / Cooldown Progress Track
-        ProgressTrack {
-            progress: clamp(item.percent-used, 0.0, 1.0);
-            active-glow: false;
-            tone: item.is-cooling ? "rose" : (item.percent-used > 0.75 ? "amber" : "cyan");
-            track-height: 6px;
         }
 
         // Direct & Proxy Route Status Chips
@@ -109,21 +151,22 @@ component QuotaHostCard inherits GlassCard {
 
         // Footer: Tracked Total + Actions
         HorizontalLayout {
-            spacing: 6px;
+            spacing: 5px;
             alignment: stretch;
 
             Text {
                 text: item.tracked-text;
-                font-size: 11px;
+                font-size: 10px;
                 font-family: Theme.font-mono;
                 color: Theme.text-muted;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
+                min-width: 0px;
                 overflow: elide;
             }
 
             GlassButton {
-                text: Tr.quotas-reset-counter;
+                text: item.is-cooling ? Tr.quotas-reset-short : Tr.quotas-reset-counter;
                 compact: true;
                 clicked => { root.reset-counter(item.host); }
             }
@@ -179,35 +222,272 @@ export component QuotasView inherits VerticalLayout {
         }
     }
 
-    spacing: 11px;
+    spacing: 10px;
+
+    // ── Sculpted Interactive Host Quotas KPI Medallions (Click to Filter) ─
+    HorizontalLayout {
+        spacing: 10px;
+        height: 70px;
+
+        // KPI 1: Active Cooldowns -> toggles "cooldown" filter
+        GlassSurface {
+            property <color> tone-c: root.cooling-count > 0 ? Theme.accent-amber : Theme.accent-emerald;
+            property <bool> is-active: root.filter-mode == "cooldown";
+            horizontal-stretch: 1;
+            corner-radius: 14px;
+            surface-bg: is-active
+                ? tone-c.with-alpha(Theme.dark-mode ? 0.16 : 0.10)
+                : (kpi1-ta.has-hover ? Theme.card-hover : Theme.chrome-bg);
+            surface-border: is-active
+                ? tone-c.with-alpha(0.62)
+                : (kpi1-ta.has-hover ? tone-c.with-alpha(0.42) : Theme.border-card);
+            blur-amount: 0px;
+            transform-scale: kpi1-ta.pressed ? 0.975 : (kpi1-ta.has-hover ? 1.015 : 1.0);
+            animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+            if !Theme.high-contrast: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: @linear-gradient(180deg, tone-c.with-alpha(Theme.dark-mode ? 0.14 : 0.08) 0%, transparent 62%);
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 11px;
+                alignment: stretch;
+
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        width: 36px;
+                        height: 36px;
+                        border-radius: 10px;
+                        background: tone-c.with-alpha(Theme.dark-mode ? 0.18 : 0.12);
+                        border-width: 1px;
+                        border-color: tone-c.with-alpha(0.38);
+                        VectorIcon {
+                            width: 17px;
+                            height: 17px;
+                            icon-color: tone-c;
+                            commands: "M12 22c5.523 0 10-4.477 10-10S17.523 2 12 2 2 6.477 2 12s4.477 10 10 10z M12 6v6l4 2";
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: Tr.quotas-stat-cooldowns.to-uppercase();
+                        font-size: 9.5px;
+                        font-weight: 750;
+                        letter-spacing: 0.7px;
+                        color: Theme.text-muted;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.kpi-cooldowns-text;
+                        font-family: Theme.font-display;
+                        font-size: 22px;
+                        font-weight: 700;
+                        color: tone-c;
+                    }
+                }
+            }
+
+            kpi1-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.set-filter-mode(root.filter-mode == "cooldown" ? "all" : "cooldown"); }
+            }
+        }
+
+        // KPI 2: Rolling Usage -> toggles "used" filter
+        GlassSurface {
+            property <color> tone-c: Theme.accent-cyan;
+            property <bool> is-active: root.filter-mode == "used";
+            horizontal-stretch: 1;
+            corner-radius: 14px;
+            surface-bg: is-active
+                ? tone-c.with-alpha(Theme.dark-mode ? 0.16 : 0.10)
+                : (kpi2-ta.has-hover ? Theme.card-hover : Theme.chrome-bg);
+            surface-border: is-active
+                ? tone-c.with-alpha(0.62)
+                : (kpi2-ta.has-hover ? tone-c.with-alpha(0.42) : Theme.border-card);
+            blur-amount: 0px;
+            transform-scale: kpi2-ta.pressed ? 0.975 : (kpi2-ta.has-hover ? 1.015 : 1.0);
+            animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+            if !Theme.high-contrast: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: @linear-gradient(180deg, tone-c.with-alpha(Theme.dark-mode ? 0.14 : 0.08) 0%, transparent 62%);
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 11px;
+                alignment: stretch;
+
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        width: 36px;
+                        height: 36px;
+                        border-radius: 10px;
+                        background: tone-c.with-alpha(Theme.dark-mode ? 0.18 : 0.12);
+                        border-width: 1px;
+                        border-color: tone-c.with-alpha(0.38);
+                        VectorIcon {
+                            width: 17px;
+                            height: 17px;
+                            icon-color: tone-c;
+                            commands: "M22 12h-4l-3 9L9 3l-3 9H2";
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: Tr.quotas-stat-usage.to-uppercase();
+                        font-size: 9.5px;
+                        font-weight: 750;
+                        letter-spacing: 0.7px;
+                        color: Theme.text-muted;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.kpi-usage-text;
+                        font-family: Theme.font-display;
+                        font-size: 22px;
+                        font-weight: 700;
+                        color: tone-c;
+                    }
+                }
+            }
+
+            kpi2-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.set-filter-mode(root.filter-mode == "used" ? "all" : "used"); }
+            }
+        }
+
+        // KPI 3: Healthy Proxy Routes -> resets to All Hosts & refreshes
+        GlassSurface {
+            property <color> tone-c: Theme.accent-indigo;
+            property <bool> is-active: root.filter-mode == "all";
+            horizontal-stretch: 1;
+            corner-radius: 14px;
+            surface-bg: kpi3-ta.has-hover ? Theme.card-hover : Theme.chrome-bg;
+            surface-border: kpi3-ta.has-hover ? tone-c.with-alpha(0.45) : Theme.border-card;
+            blur-amount: 0px;
+            transform-scale: kpi3-ta.pressed ? 0.975 : (kpi3-ta.has-hover ? 1.015 : 1.0);
+            animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+            if !Theme.high-contrast: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: @linear-gradient(180deg, tone-c.with-alpha(Theme.dark-mode ? 0.14 : 0.08) 0%, transparent 62%);
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 11px;
+                alignment: stretch;
+
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        width: 36px;
+                        height: 36px;
+                        border-radius: 10px;
+                        background: tone-c.with-alpha(Theme.dark-mode ? 0.18 : 0.12);
+                        border-width: 1px;
+                        border-color: tone-c.with-alpha(0.38);
+                        VectorIcon {
+                            width: 17px;
+                            height: 17px;
+                            icon-color: tone-c;
+                            commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: Tr.quotas-stat-proxies.to-uppercase();
+                        font-size: 9.5px;
+                        font-weight: 750;
+                        letter-spacing: 0.7px;
+                        color: Theme.text-muted;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.kpi-proxies-text;
+                        font-family: Theme.font-display;
+                        font-size: 22px;
+                        font-weight: 700;
+                        color: tone-c;
+                    }
+                }
+            }
+
+            kpi3-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.set-filter-mode("all");
+                    root.refresh-quotas();
+                }
+            }
+        }
+    }
 
     // ── Top Filter & Controls Bar (splits cleanly into 2 rows when narrow) ─
     VerticalLayout {
+        vertical-stretch: 0;
         spacing: root.narrow-toolbar ? 7px : 0px;
 
         HorizontalLayout {
+            vertical-stretch: 0;
+            height: 32px;
             spacing: 7px;
             alignment: stretch;
 
-            GlassButton {
-                text: Tr.quotas-filter-all;
-                compact: true;
-                active: root.filter-mode == "all";
-                clicked => { root.set-filter-mode("all"); }
-            }
-            GlassButton {
-                text: Tr.quotas-filter-cooldown;
-                badge: root.cooling-count > 0 ? root.cooling-count : "";
-                compact: true;
-                active: root.filter-mode == "cooldown";
-                clicked => { root.set-filter-mode("cooldown"); }
-            }
-            GlassButton {
-                text: Tr.quotas-filter-used;
-                badge: root.with-usage-count > 0 ? root.with-usage-count : "";
-                compact: true;
-                active: root.filter-mode == "used";
-                clicked => { root.set-filter-mode("used"); }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                SegmentedTrack {
+                    SegmentButton {
+                        text: Tr.quotas-filter-all;
+                        active: root.filter-mode == "all";
+                        clicked => { root.set-filter-mode("all"); }
+                    }
+                    SegmentButton {
+                        text: Tr.quotas-filter-cooldown;
+                        badge: root.cooling-count > 0 ? root.cooling-count : "";
+                        badge-tone: "amber";
+                        active: root.filter-mode == "cooldown";
+                        clicked => { root.set-filter-mode("cooldown"); }
+                    }
+                    SegmentButton {
+                        text: Tr.quotas-filter-used;
+                        badge: root.with-usage-count > 0 ? root.with-usage-count : "";
+                        active: root.filter-mode == "used";
+                        clicked => { root.set-filter-mode("used"); }
+                    }
+                }
             }
 
             Rectangle {
@@ -249,10 +529,14 @@ export component QuotasView inherits VerticalLayout {
                 }
             }
 
-            GlassButton {
-                text: Tr.quotas-refresh;
-                compact: true;
-                clicked => { root.refresh-quotas(); }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                GlassButton {
+                    text: Tr.quotas-refresh;
+                    compact: true;
+                    clicked => { root.refresh-quotas(); }
+                }
             }
         }
 
@@ -275,7 +559,7 @@ export component QuotasView inherits VerticalLayout {
         quotas-body := VerticalLayout {
             x: 0px;
             y: 0px;
-            width: parent.width - 8px;
+            width: parent.width - 14px;
             height: self.preferred-height;
             spacing: 12px;
             padding-bottom: 8px;
@@ -310,7 +594,8 @@ export component QuotasView inherits VerticalLayout {
                     alignment: center;
                     Text {
                         text: Tr.quotas-empty-title;
-                        font-size: 15px;
+                        font-family: Theme.font-display;
+                        font-size: 16px;
                         font-weight: 700;
                         color: Theme.text-primary;
                         horizontal-alignment: center;

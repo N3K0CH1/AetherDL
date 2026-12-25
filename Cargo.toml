@@ -11,8 +11,9 @@ members = [
 ]
 
 [workspace.package]
-version = "2.1.1"
+version = "3.0.0"
 edition = "2024"
+rust-version = "1.101"
 authors = ["N3K0CH1"]
 license = "GPL-3.0-or-later"
 
@@ -88,6 +89,7 @@ uuid = { version = "1.30", features = ["v4"] }
 # Desktop, UI & system integration
 slint = { version = "1.19.1", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility", "system-tray", "unstable-winit-030"] }
 slint-build = "1.19.1"
+glow = "0.18"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 rfd = "0.18"
 arboard = { version = "3.7", default-features = false }
@@ -116,6 +118,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Registry",
@@ -137,12 +140,19 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+trim-paths = "object"
 
 [profile.release.package.aes]
+opt-level = 3
+[profile.release.package.ctr]
+opt-level = 3
+[profile.release.package.cipher]
 opt-level = 3
 [profile.release.package.sha2]
 opt-level = 3
 [profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.brotli]
 opt-level = 3
 [profile.release.package.zstd]
 opt-level = 3

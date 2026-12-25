@@ -542,6 +542,18 @@ pub fn can_forward_cookies(from_url: &str, to_url: &str) -> bool {
     !da.is_empty() && da == db
 }
 
+/// Constant-time byte slice equality check for secrets/tokens.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 fn is_win32_reserved_device_name(name: &str) -> bool {
     let stem_lower = name
         .split('.')
@@ -552,8 +564,21 @@ fn is_win32_reserved_device_name(name: &str) -> bool {
     WIN32_RESERVED_DEVICES.contains(&stem_lower.as_str())
 }
 
+fn is_bidi_or_bom_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+            | '\u{FEFF}'
+    )
+}
+
 /// Cross-platform filename sanitization:
-/// - Strips path separators, traversal, control bytes, NTFS ADS colons, invalid Windows chars
+/// - Strips path separators, traversal, control bytes, Unicode Bidi/BOM spoofing format chars,
+///   NTFS ADS colons, and invalid Windows chars
 /// - Prefixes `_` for Win32 reserved device names (`CON`, `NUL`, `COM1`, etc.)
 /// - Clamps to <= 215 UTF-8 bytes preserving compound extensions (`.tar.gz`, etc.) so `.aetherpart` fits <= 255B.
 pub fn sanitize_filename(raw: &str) -> String {
@@ -568,6 +593,9 @@ pub fn sanitize_filename(raw: &str) -> String {
 
     let mut clean = String::with_capacity(no_ads.len());
     for ch in no_ads.chars() {
+        if is_bidi_or_bom_char(ch) {
+            continue;
+        }
         let bad = ch.is_control()
             || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
         if bad {
@@ -893,5 +921,26 @@ mod tests {
                 "expected valid remote API host: {good:?}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_filename_strips_unicode_bidi_rlo_and_bom_spoofing_chars() {
+        // Classic RLO extension spoofing: visually appears as "invoice_exe.pdf"
+        assert_eq!(sanitize_filename("invoice_\u{202E}fdp.exe"), "invoice_fdp.exe");
+        // All Bidi override, embedding, isolate, mark, and BOM format characters stripped
+        let all_bidi = "\u{FEFF}a\u{202A}b\u{202B}c\u{202C}d\u{202D}e\u{202E}f\u{2066}g\u{2067}h\u{2068}i\u{2069}j\u{200E}k\u{200F}l\u{061C}.txt";
+        assert_eq!(sanitize_filename(all_bidi), "abcdefghijkl.txt");
+        // Bidi chars masking a Win32 reserved device name still get prefixed cleanly
+        assert_eq!(sanitize_filename("\u{202E}\u{FEFF}CON.txt"), "_CON.txt");
+        // Filename consisting solely of bidi/BOM chars falls back to "download"
+        assert_eq!(sanitize_filename("\u{202E}\u{2066}\u{FEFF}"), "download");
+    }
+
+    #[test]
+    fn constant_time_eq_compares_bytes_accurately() {
+        assert!(constant_time_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+        assert!(constant_time_eq(b"", b""));
     }
 }

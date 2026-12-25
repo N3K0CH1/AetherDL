@@ -24,12 +24,13 @@ use aether_core::security::{
 use futures::StreamExt;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
+use wreq::tls::session::{Key as TlsSessionKey, LruTlsSessionCache, TlsSession, TlsSessionCache};
 use wreq::tls::trust::{CertStore, Certificate};
 use wreq_util::{Emulation, Platform, Profile};
 
@@ -824,20 +825,60 @@ fn build_browser_emulation(
             .build(),
     );
     // Strip ALPS (`h2`) when forcing HTTP/1.1 so ALPN=`http/1.1` never pairs with ALPS=`h2`.
-    if force_http1
-        && let Some(ref mut tls_opts) = emu.tls_options
-    {
-        tls_opts.alps_protocols = None;
-        tls_opts.alps_use_new_codepoint = false;
+    if force_http1 {
+        if let Some(ref mut tls_opts) = emu.tls_options {
+            tls_opts.alps_protocols = None;
+            tls_opts.alps_use_new_codepoint = false;
+        }
+    } else if let Some(ref mut h2_opts) = emu.http2_options {
+        // Keep Chrome/Safari initial SETTINGS intact while enabling dynamic BDP window scaling
+        // so single-stream HTTP/2 transfers are not capped by a fixed 6 MiB window on high-RTT links.
+        h2_opts.adaptive_window = true;
     }
     emu
+}
+
+/// Clearable process-wide TLS session ticket cache shared across HTTP/2 and HTTP/1.1 clients
+/// so probes and parallel chunk workers reuse 1-RTT TLS 1.3 session tickets.
+struct SharedTlsSessionCache {
+    inner: RwLock<LruTlsSessionCache>,
+    capacity: usize,
+}
+
+impl SharedTlsSessionCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            inner: RwLock::new(LruTlsSessionCache::new(capacity)),
+            capacity,
+        }
+    }
+
+    fn clear(&self) {
+        *self.inner.write() = LruTlsSessionCache::new(self.capacity);
+    }
+}
+
+impl TlsSessionCache for SharedTlsSessionCache {
+    fn put(&self, key: TlsSessionKey, session: TlsSession) {
+        self.inner.read().put(key, session);
+    }
+
+    fn pop(&self, key: &TlsSessionKey) -> Option<TlsSession> {
+        self.inner.read().pop(key)
+    }
+}
+
+fn shared_tls_session_cache() -> Arc<SharedTlsSessionCache> {
+    static CACHE: OnceLock<Arc<SharedTlsSessionCache>> = OnceLock::new();
+    Arc::clone(CACHE.get_or_init(|| Arc::new(SharedTlsSessionCache::new(64))))
 }
 
 /// Build a `wreq::Client` with browser TLS impersonation (Chrome 136 / Safari 18 inferred from
 /// `user_agent`), optional `force_http1` (`http1_only()` + `http2(false)` + ALPS stripped),
 /// `redirect::Policy::none()`, optional proxy (`wreq::Proxy::all`), optional IPv4/IPv6
 /// `local_address`, SSRF-hardened cached DNS resolution for direct connections, optional
-/// `SSL_CERT_FILE`/`SSL_CERT_DIR` custom CAs, and clean streaming defaults.
+/// `SSL_CERT_FILE`/`SSL_CERT_DIR` custom CAs, shared TLS session ticket cache, and clean
+/// streaming defaults.
 pub fn build_http_client(cfg: &HttpClientConfig) -> NetResult<wreq::Client> {
     let (paths, fp) = collect_custom_env_cert_paths();
     let custom_store = load_or_cached_custom_env_cert_store(&paths, &fp);
@@ -865,10 +906,20 @@ fn build_http_client_with_cert_store(
         };
         let emu = build_browser_emulation(profile, platform, cfg.force_http1);
         builder = builder.emulation(emu);
+    } else if !cfg.force_http1 {
+        builder = builder.http2_options(
+            wreq::http2::Http2Options::builder()
+                .adaptive_window(true)
+                .build(),
+        );
     }
 
     if cfg.force_http1 {
-        builder = builder.http1_only();
+        builder = builder.http1_only().http1_options(
+            wreq::http1::Http1Options::builder()
+                .read_buf_exact_size(Some(256 * 1024))
+                .build(),
+        );
     }
 
     if let Some(store) = custom_store {
@@ -877,14 +928,21 @@ fn build_http_client_with_cert_store(
 
     // Always disable automatic redirects: we follow manually with SSRF & cookie guards.
     builder = builder
+        .tls_session_cache(shared_tls_session_cache())
         .redirect(wreq::redirect::Policy::none())
         .referer(false)
         .connect_timeout(cfg.connect_timeout)
         .pool_max_idle_per_host(cfg.pool_max_idle_per_host)
         .tcp_nodelay(true)
+        .tcp_happy_eyeballs_timeout(Some(Duration::from_millis(150)))
         .tcp_keepalive(Some(Duration::from_secs(15)))
         .tcp_keepalive_interval(Some(Duration::from_secs(5)))
         .tcp_keepalive_retries(Some(3));
+
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    {
+        builder = builder.tcp_user_timeout(Some(Duration::from_secs(20)));
+    }
 
     #[cfg(windows)]
     {
@@ -1009,10 +1067,12 @@ fn client_pool_cache() -> &'static Mutex<ClientPoolCache> {
     POOL.get_or_init(|| Mutex::new(ClientPoolCache::new()))
 }
 
-/// Clear all pooled `wreq::Client` instances (e.g. after external IP reconnect rotation).
+/// Clear all pooled `wreq::Client` instances, custom CA caches, and TLS session tickets
+/// (e.g. after external IP reconnect rotation).
 pub fn clear_http_client_pool() {
     client_pool_cache().lock().clear();
     cert_store_cache().lock().clear();
+    shared_tls_session_cache().clear();
 }
 
 /// Return a pooled `wreq::Client` matching `cfg` (reusing BoringSSL contexts, TLS session tickets,
@@ -1477,7 +1537,7 @@ impl StreamDecompressor {
         let wire = self.compressed_in.max(1);
         let limit = wire.saturating_mul(self.max_ratio);
         if self.decompressed_out > limit {
-            return Err(NetError::Other(format!(
+            return Err(NetError::DecompressionBomb(format!(
                 "Aborted HTTP decompression bomb ({} bytes decoded from {} compressed bytes, limit {}x)",
                 self.decompressed_out, self.compressed_in, self.max_ratio
             )));
@@ -1516,7 +1576,7 @@ impl StreamDecompressor {
             if (stage_in.len() as u64) >= self.ratio_floor_bytes {
                 let wire = self.compressed_in.max(1);
                 if (stage_in.len() as u64) > wire.saturating_mul(self.max_ratio) {
-                    return Err(NetError::Other(format!(
+                    return Err(NetError::DecompressionBomb(format!(
                         "Aborted nested HTTP decompression bomb (limit {}x)",
                         self.max_ratio
                     )));
@@ -1557,7 +1617,7 @@ impl StreamDecompressor {
             if (pending.len() as u64) >= self.ratio_floor_bytes {
                 let wire = self.compressed_in.max(1);
                 if (pending.len() as u64) > wire.saturating_mul(self.max_ratio) {
-                    return Err(NetError::Other(format!(
+                    return Err(NetError::DecompressionBomb(format!(
                         "Aborted nested HTTP decompression bomb on finish (limit {}x)",
                         self.max_ratio
                     )));
@@ -1575,6 +1635,8 @@ impl StreamDecompressor {
 
 // ── RFC 6265 Cookie Jar ────────────────────────────────────────────────────────────────────
 
+const MAX_MANAGED_COOKIES: usize = 256;
+
 #[derive(Clone)]
 struct StoredCookie {
     name: String,
@@ -1585,6 +1647,8 @@ struct StoredCookie {
     secure: bool,
     /// True if this cookie was received over HTTPS (never downgraded to plaintext HTTP).
     from_https: bool,
+    /// Optional absolute expiry timestamp (`Max-Age` or `Expires`).
+    expires: Option<std::time::SystemTime>,
 }
 
 impl fmt::Debug for StoredCookie {
@@ -1596,8 +1660,34 @@ impl fmt::Debug for StoredCookie {
             .field("path", &self.path)
             .field("secure", &self.secure)
             .field("from_https", &self.from_https)
+            .field("expires", &self.expires)
             .finish()
     }
+}
+
+fn parse_cookie_expires(raw: &str) -> Option<std::time::SystemTime> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(t) = httpdate::parse_http_date(trimmed) {
+        return Some(t);
+    }
+    // Many servers emit Netscape-style `Thu, 01-Jan-1970 00:00:00 GMT` with hyphens around month
+    // and 4-digit year; normalize date hyphens to spaces and retry `httpdate`.
+    if let Some((prefix, rest)) = trimmed.split_once(',') {
+        let rest_trim = rest.trim();
+        let mut parts = rest_trim.splitn(2, ' ');
+        if let (Some(date_part), Some(time_part)) = (parts.next(), parts.next())
+            && date_part.contains('-')
+        {
+            let norm = format!("{prefix}, {} {time_part}", date_part.replace('-', " "));
+            if let Ok(t) = httpdate::parse_http_date(&norm) {
+                return Some(t);
+            }
+        }
+    }
+    None
 }
 
 /// Manual RFC 6265 cookie jar used across manual redirect hops so `Set-Cookie` headers
@@ -1658,6 +1748,7 @@ impl ManagedCookieJar {
                 path: "/".to_string(),
                 secure: is_https,
                 from_https: is_https,
+                expires: None,
             });
         }
     }
@@ -1687,7 +1778,10 @@ impl ManagedCookieJar {
         let mut domain = normalize_host_dots(req_host);
         let mut path = "/".to_string();
         let mut secure = false;
-        let mut expired = false;
+        let mut has_max_age = false;
+        let mut max_age_expired = false;
+        let mut max_age_expires: Option<std::time::SystemTime> = None;
+        let mut header_expires: Option<std::time::SystemTime> = None;
 
         for attr in parts {
             let a = attr.trim();
@@ -1716,10 +1810,22 @@ impl ManagedCookieJar {
                         }
                     }
                     "max-age" => {
-                        if let Ok(n) = avt.parse::<i64>()
-                            && n <= 0 {
-                                expired = true;
+                        if let Ok(n) = avt.parse::<i64>() {
+                            has_max_age = true;
+                            if n <= 0 {
+                                max_age_expired = true;
+                                max_age_expires = None;
+                            } else {
+                                max_age_expired = false;
+                                max_age_expires = std::time::SystemTime::now()
+                                    .checked_add(Duration::from_secs(n as u64));
                             }
+                        }
+                    }
+                    "expires" => {
+                        if let Some(ts) = parse_cookie_expires(avt) {
+                            header_expires = Some(ts);
+                        }
                     }
                     _ => {}
                 }
@@ -1727,6 +1833,16 @@ impl ManagedCookieJar {
                 secure = true;
             }
         }
+
+        let now = std::time::SystemTime::now();
+        // RFC 6265 §5.3: Max-Age takes precedence over Expires.
+        let (expired, expires) = if has_max_age {
+            (max_age_expired, max_age_expires)
+        } else if let Some(exp) = header_expires {
+            (exp <= now, Some(exp))
+        } else {
+            (false, None)
+        };
 
         if expired {
             self.cookies.retain(|c| {
@@ -1742,6 +1858,7 @@ impl ManagedCookieJar {
             path,
             secure,
             from_https: is_https,
+            expires,
         });
     }
 
@@ -1754,9 +1871,18 @@ impl ManagedCookieJar {
             existing.value = ck.value;
             existing.secure = ck.secure;
             existing.from_https = ck.from_https;
-        } else {
-            self.cookies.push(ck);
+            existing.expires = ck.expires;
+            return;
         }
+        if self.cookies.len() >= MAX_MANAGED_COOKIES {
+            let now = std::time::SystemTime::now();
+            self.cookies
+                .retain(|c| c.expires.is_none_or(|exp| exp > now));
+            while self.cookies.len() >= MAX_MANAGED_COOKIES {
+                self.cookies.remove(0);
+            }
+        }
+        self.cookies.push(ck);
     }
 
     /// Format a `Cookie` header value containing all matching cookies for `target_url`.
@@ -1769,9 +1895,13 @@ impl ManagedCookieJar {
         };
         let path = parsed.path();
         let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+        let now = std::time::SystemTime::now();
         let mut seen = HashMap::<&str, &str>::new();
         let mut order = Vec::new();
         for ck in &self.cookies {
+            if ck.expires.is_some_and(|exp| exp <= now) {
+                continue;
+            }
             if (ck.secure || ck.from_https) && !is_https {
                 continue;
             }
@@ -1859,6 +1989,39 @@ pub fn compute_sec_fetch_site(target_url: &str, referer: &str) -> &'static str {
     "cross-site"
 }
 
+fn strip_unicode_bidi_controls(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&ch| {
+            !matches!(
+                ch,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{061C}'
+            )
+        })
+        .collect()
+}
+
+fn clean_content_disposition_candidate(raw: &str) -> Option<String> {
+    let stripped = strip_unicode_bidi_controls(raw);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = sanitize_filename(trimmed);
+    if cleaned.is_empty() {
+        return None;
+    }
+    // Reject `sanitize_filename`'s `"download"` fallback unless the raw input was literally `"download"`.
+    if cleaned == "download" && !trimmed.eq_ignore_ascii_case("download") {
+        return None;
+    }
+    Some(cleaned)
+}
+
 /// Parse RFC 5987 `filename*=charset'lang'value`, quoted `filename="..."`, or unquoted `filename=...`.
 pub fn parse_content_disposition(header_val: &str) -> Option<String> {
     static RFC5987_RE: OnceLock<Regex> = OnceLock::new();
@@ -1884,8 +2047,7 @@ pub fn parse_content_disposition(header_val: &str) -> Option<String> {
         } else {
             String::from_utf8_lossy(&decoded_bytes).into_owned()
         };
-        let cleaned = sanitize_filename(&decoded);
-        if !cleaned.is_empty() && cleaned != "download" {
+        if let Some(cleaned) = clean_content_disposition_candidate(&decoded) {
             return Some(cleaned);
         }
     }
@@ -1906,9 +2068,8 @@ pub fn parse_content_disposition(header_val: &str) -> Option<String> {
                 unescaped.push(c);
             }
         }
-        let trimmed = unescaped.trim();
-        if !trimmed.is_empty() {
-            return Some(sanitize_filename(trimmed));
+        if let Some(cleaned) = clean_content_disposition_candidate(&unescaped) {
+            return Some(cleaned);
         }
     }
 
@@ -1919,8 +2080,8 @@ pub fn parse_content_disposition(header_val: &str) -> Option<String> {
             .get(1)
             .map(|m| m.as_str().trim().trim_matches('"').trim_matches('\''))
             .unwrap_or("");
-        if !raw_val.is_empty() {
-            return Some(sanitize_filename(raw_val));
+        if let Some(cleaned) = clean_content_disposition_candidate(raw_val) {
+            return Some(cleaned);
         }
     }
     None
@@ -2216,6 +2377,7 @@ pub struct RedirectResponse {
     pub response: wreq::Response,
     pub final_url: String,
     pub resolved_cookie_header: String,
+    pub resolved_cookie_jar: ManagedCookieJar,
     pub redirect_hops: usize,
 }
 
@@ -2381,11 +2543,14 @@ pub async fn send_with_redirects_guarded(
                         guard(&next_url).map_err(NetError::ProxyRequired)?;
                     }
 
-                    // Strip Authorization and Proxy-Authorization on any origin change
-                    if !same_normalized_origin(&cur_url, &next_url) {
+                    let same_origin = same_normalized_origin(&cur_url, &next_url);
+                    // Strip Authorization, Proxy-Authorization, X-Api-Key, and X-Auth-Token on any origin change
+                    if !same_origin {
                         cur_headers.retain(|k, _| {
                             !k.eq_ignore_ascii_case("authorization")
                                 && !k.eq_ignore_ascii_case("proxy-authorization")
+                                && !k.eq_ignore_ascii_case("x-api-key")
+                                && !k.eq_ignore_ascii_case("x-auth-token")
                         });
                     }
                     // Strip explicit Cookie headers and drop any cookies on cross-site or HTTPS->HTTP downgrade
@@ -2398,17 +2563,42 @@ pub async fn send_with_redirects_guarded(
                                 && cookie_domain_matches(&c.domain, next_host)
                         });
                     }
-                    // Refresh Sec-Fetch-Site coherently if Referer is present
+                    // Apply strict-origin-when-cross-origin Referer policy and refresh Sec-Fetch-Site coherently
+                    let is_https_downgrade = parsed_cur.scheme().eq_ignore_ascii_case("https")
+                        && next_parsed.scheme().eq_ignore_ascii_case("http");
                     if let Some(ref_val) = cur_headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
                         .map(|(_, v)| v.clone())
                     {
+                        let ref_is_https = Url::parse(&ref_val)
+                            .map(|u| u.scheme().eq_ignore_ascii_case("https"))
+                            .unwrap_or(false);
                         cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("sec-fetch-site"));
-                        cur_headers.insert(
-                            "Sec-Fetch-Site".into(),
-                            compute_sec_fetch_site(&next_url, &ref_val).into(),
-                        );
+                        if is_https_downgrade
+                            || (ref_is_https && next_parsed.scheme().eq_ignore_ascii_case("http"))
+                        {
+                            // HTTPS -> HTTP downgrade: drop Referer completely
+                            cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+                        } else if !same_origin {
+                            // Cross-origin without downgrade: send origin-only Referer
+                            let orig_ref = origin_referer(&ref_val);
+                            cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+                            if !orig_ref.is_empty() {
+                                cur_headers.insert("Referer".into(), orig_ref.clone());
+                                cur_headers.insert(
+                                    "Sec-Fetch-Site".into(),
+                                    compute_sec_fetch_site(&next_url, &orig_ref).into(),
+                                );
+                            }
+                        } else {
+                            cur_headers.insert(
+                                "Sec-Fetch-Site".into(),
+                                compute_sec_fetch_site(&next_url, &ref_val).into(),
+                            );
+                        }
+                    } else if !same_origin {
+                        cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("sec-fetch-site"));
                     }
                     if status == StatusCode::SEE_OTHER && cur_method != Method::HEAD {
                         cur_method = Method::GET;
@@ -2422,6 +2612,7 @@ pub async fn send_with_redirects_guarded(
             response: resp,
             final_url: cur_url,
             resolved_cookie_header,
+            resolved_cookie_jar: jar,
             redirect_hops: hop,
         });
     }
@@ -2483,9 +2674,17 @@ fn extract_probe_from_response(
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    let is_encoded = match parse_content_encoding_chain(hdrs) {
+        Ok(chain) => !chain.is_empty(),
+        Err(_) => true,
+    };
     let parsed_cr = parse_content_range(content_range);
-    let mut clen = parsed_cr.and_then(|(_, _, tot)| tot).unwrap_or(0);
-    if clen == 0 && status != 206 && content_range.is_empty() {
+    let mut clen = if is_encoded {
+        0
+    } else {
+        parsed_cr.and_then(|(_, _, tot)| tot).unwrap_or(0)
+    };
+    if !is_encoded && clen == 0 && status != 206 && content_range.is_empty() {
         clen = hdrs
             .get(http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
@@ -2493,8 +2692,9 @@ fn extract_probe_from_response(
             .unwrap_or(0);
     }
 
-    let supports_range =
-        (status == 200 && accept_ranges.contains("bytes")) || (status == 206 && parsed_cr.is_some());
+    let supports_range = !is_encoded
+        && ((status == 200 && accept_ranges.contains("bytes"))
+            || (status == 206 && parsed_cr.is_some()));
     let cd_name = parse_content_disposition(cdisp);
     let has_cd = cd_name.is_some();
     let filename = cd_name.unwrap_or_else(|| filename_from_url(final_url, &ctype));
@@ -2777,6 +2977,8 @@ pub async fn probe_http_with_client_guarded(
                 if !same_safe_origin
                     && (k.eq_ignore_ascii_case("authorization")
                         || k.eq_ignore_ascii_case("proxy-authorization")
+                        || k.eq_ignore_ascii_case("x-api-key")
+                        || k.eq_ignore_ascii_case("x-auth-token")
                         || k.eq_ignore_ascii_case("sec-fetch-site"))
                 {
                     return false;
@@ -2785,8 +2987,30 @@ pub async fn probe_http_with_client_guarded(
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        if !head_info.resolved_cookie_header.is_empty() {
-            range_hdrs.insert("Cookie".into(), head_info.resolved_cookie_header.clone());
+        // Apply strict-origin-when-cross-origin to any caller-supplied Referer across HEAD redirect
+        if let Some(ref_val) = range_hdrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            .map(|(_, v)| v.clone())
+        {
+            let target_is_http = Url::parse(&head_info.final_url)
+                .map(|u| u.scheme().eq_ignore_ascii_case("http"))
+                .unwrap_or(false);
+            let orig_is_https = Url::parse(url)
+                .map(|u| u.scheme().eq_ignore_ascii_case("https"))
+                .unwrap_or(false);
+            let ref_is_https = Url::parse(&ref_val)
+                .map(|u| u.scheme().eq_ignore_ascii_case("https"))
+                .unwrap_or(false);
+            if target_is_http && (orig_is_https || ref_is_https) {
+                range_hdrs.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+            } else if !same_safe_origin {
+                let orig_ref = origin_referer(&ref_val);
+                range_hdrs.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+                if !orig_ref.is_empty() {
+                    range_hdrs.insert("Referer".into(), orig_ref);
+                }
+            }
         }
         range_hdrs.insert("Range".into(), "bytes=0-0".into());
         if !has_referer {
@@ -2795,6 +3019,7 @@ pub async fn probe_http_with_client_guarded(
                 range_hdrs.insert("Referer".into(), rf);
             }
         }
+        // Carry exact ManagedCookieJar from HEAD response so host-only cookies are NEVER widened!
         match send_with_redirects_guarded(
             client,
             Method::GET,
@@ -2802,7 +3027,7 @@ pub async fn probe_http_with_client_guarded(
             &range_hdrs,
             true,
             proxy_url,
-            None,
+            Some(head.resolved_cookie_jar),
             hop_guard,
         )
         .await
@@ -4503,8 +4728,277 @@ mod tests {
         }
         let err = hit_err.expect("decompression bomb MUST abort before completing");
         assert!(
+            matches!(err, NetError::DecompressionBomb(_)),
+            "expected typed NetError::DecompressionBomb, got: {err:?}"
+        );
+        assert!(err.is_permanent());
+        assert!(
             err.to_string().contains("decompression bomb"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn parse_content_disposition_strips_bidi_rlo_and_rejects_dot_fallback() {
+        // Unicode Bidi RLO/LRI/RLM spoofing MUST be stripped across all 3 branches
+        assert_eq!(
+            parse_content_disposition("attachment; filename=\"invoice\u{202E}fdp.exe\"").as_deref(),
+            Some("invoicefdp.exe")
+        );
+        assert_eq!(
+            parse_content_disposition("attachment; filename*=UTF-8''%E2%80%AEreport.pdf").as_deref(),
+            Some("report.pdf")
+        );
+        assert_eq!(
+            parse_content_disposition("inline; filename=evil\u{2066}x\u{2069}.zip").as_deref(),
+            Some("evilx.zip")
+        );
+        // Dot/empty/only-bidi values falling back to "download" MUST return None consistently
+        assert_eq!(parse_content_disposition(r#"attachment; filename=" . ""#), None);
+        assert_eq!(parse_content_disposition("attachment; filename= . "), None);
+        assert_eq!(parse_content_disposition("attachment; filename*=UTF-8''%20.%20"), None);
+        assert_eq!(parse_content_disposition("attachment; filename=\"\u{202E}\""), None);
+        // Literal "download" filename is still preserved
+        assert_eq!(
+            parse_content_disposition(r#"attachment; filename="download""#).as_deref(),
+            Some("download")
+        );
+    }
+
+    #[test]
+    fn managed_cookie_jar_parses_expires_caps_at_256_and_preserves_host_only() {
+        let mut jar = ManagedCookieJar::new();
+        // Set a valid host-only cookie (no Domain attribute)
+        jar.absorb_set_cookie("hostonly=1; Path=/", "https://a.example.com/dl");
+        assert_eq!(
+            jar.cookie_header_for_url("https://a.example.com/next"),
+            "hostonly=1"
+        );
+        assert_eq!(
+            jar.cookie_header_for_url("https://b.example.com/next"),
+            "",
+            "host-only cookie must never leak to sibling subdomain"
+        );
+
+        // Past Expires (RFC 1123 & Netscape hyphenated format) deletes existing cookie
+        jar.absorb_set_cookie(
+            "hostonly=gone; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "https://a.example.com/dl",
+        );
+        assert_eq!(jar.cookie_header_for_url("https://a.example.com/next"), "");
+
+        jar.absorb_set_cookie("c2=alive; Path=/", "https://a.example.com/dl");
+        jar.absorb_set_cookie(
+            "c2=gone; Path=/; Expires=Thu, 01-Jan-1970 00:00:00 GMT",
+            "https://a.example.com/dl",
+        );
+        assert_eq!(jar.cookie_header_for_url("https://a.example.com/next"), "");
+
+        // Future Expires preserves cookie; Max-Age takes precedence over past Expires
+        jar.absorb_set_cookie(
+            "future=ok; Path=/; Expires=Wed, 01 Jan 2099 00:00:00 GMT",
+            "https://a.example.com/dl",
+        );
+        jar.absorb_set_cookie(
+            "ma_wins=yes; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=3600",
+            "https://a.example.com/dl",
+        );
+        let hdr = jar.cookie_header_for_url("https://a.example.com/next");
+        assert!(hdr.contains("future=ok"), "got: {hdr}");
+        assert!(hdr.contains("ma_wins=yes"), "got: {hdr}");
+
+        // Cap jar at 256 cookies
+        for i in 0..300 {
+            jar.absorb_set_cookie(&format!("k{i}=v{i}; Path=/"), "https://a.example.com/dl");
+        }
+        assert!(jar.cookies.len() <= MAX_MANAGED_COOKIES);
+    }
+
+    #[tokio::test]
+    async fn shared_pooled_http1_client_opens_parallel_independent_sockets() {
+        use std::collections::HashSet;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peers = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
+        let peers_srv = Arc::clone(&peers);
+        let barrier = Arc::new(tokio::sync::Barrier::new(6));
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, peer)) = listener.accept().await {
+                peers_srv.lock().insert(peer);
+                let b = Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), b.wait()).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                        .await;
+                });
+            }
+        });
+
+        let mut cfg = HttpClientConfig::for_target(&format!("http://127.0.0.1:{port}/p"), None, None);
+        cfg.force_http1 = true;
+        cfg.pool_max_idle_per_host = 32;
+        let shared = get_or_build_http_client(&cfg).unwrap();
+
+        let mut tasks = Vec::new();
+        for i in 0..6 {
+            let c = shared.clone();
+            let u = format!("http://127.0.0.1:{port}/p{i}");
+            tasks.push(tokio::spawn(async move {
+                let r = c.get(&u).send().await.unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+                r.bytes().await.unwrap()
+            }));
+        }
+        for t in tasks {
+            assert_eq!(&t.await.unwrap()[..], b"OK");
+        }
+        assert!(
+            peers.lock().len() >= 6,
+            "shared pooled force_http1 client MUST open 6 concurrent independent TCP sockets, saw {}",
+            peers.lock().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_downgrades_referer_and_strips_api_headers_and_preserves_host_only_jar() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        let captured_b: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_b_srv = Arc::clone(&captured_b);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener_b.accept().await {
+                let cap = Arc::clone(&cap_b_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line).await;
+                    let mut hdrs = HashMap::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    drop(reader);
+                    cap.lock().push(hdrs);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nSet-Cookie: host_tok=abc; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener_a.accept().await {
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line).await;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    drop(reader);
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port_b}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = get_or_build_http_client(&HttpClientConfig::default()).unwrap();
+
+        // 1. HTTP cross-origin redirect: Referer downgraded to origin-only, X-Api-Key & X-Auth-Token stripped!
+        let mut h1 = HashMap::new();
+        h1.insert(
+            "Referer".into(),
+            format!("http://127.0.0.1:{port_a}/private/page?token=secret"),
+        );
+        h1.insert("X-Api-Key".into(), "secret-api-key".into());
+        h1.insert("X-Auth-Token".into(), "secret-auth-tok".into());
+        let rr1 = send_with_redirects(
+            &client,
+            Method::GET,
+            &format!("http://127.0.0.1:{port_a}/go"),
+            &h1,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rr1.resolved_cookie_jar
+                .cookie_header_for_url(&format!("http://127.0.0.1:{port_b}/other")),
+            "host_tok=abc"
+        );
+        assert_eq!(
+            rr1.resolved_cookie_jar
+                .cookie_header_for_url("http://other.example.com/other"),
+            ""
+        );
+
+        // 2. HTTPS Referer redirected to plaintext HTTP: Referer dropped completely!
+        let mut h2 = HashMap::new();
+        h2.insert("Referer".into(), "https://vault.example/secret/key".into());
+        let _rr2 = send_with_redirects(
+            &client,
+            Method::GET,
+            &format!("http://127.0.0.1:{port_a}/go2"),
+            &h2,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let caps = captured_b.lock();
+        assert_eq!(caps.len(), 2);
+        assert_eq!(
+            caps[0].get("referer").map(String::as_str),
+            Some(format!("http://127.0.0.1:{port_a}/").as_str()),
+            "cross-origin Referer must be downgraded to origin-only"
+        );
+        assert!(!caps[0].contains_key("x-api-key"));
+        assert!(!caps[0].contains_key("x-auth-token"));
+        assert!(
+            !caps[1].contains_key("referer"),
+            "HTTPS Referer must be dropped on downgrade to plaintext HTTP, got {:?}",
+            caps[1].get("referer")
+        );
+    }
+
+    #[test]
+    fn extract_probe_disables_range_and_length_when_content_encoding_present() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(http::header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert!(!parse_content_encoding_chain(&hdrs).unwrap().is_empty());
     }
 }

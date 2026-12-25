@@ -36,8 +36,8 @@ use crate::{
     check_proxy_hop, extract_direct_meta, fetch_html_or_direct, finalize_probed_headers,
     format_wait_duration, has_strong_cooldown_context, html_unescape, make_direct_item,
     make_error_item, map_net_err, parse_host_cooldown_seconds, probe_resolved_direct,
-    read_bounded_text, redact_err_for_ctx, resolve_relative_url, scoped_cookie_header,
-    send_get_single, send_post_form, ResolverContext, ResolverError, MAX_RESOLVER_HTML_BYTES,
+    redact_err_for_ctx, resolve_relative_url, scoped_cookie_header, send_get_single,
+    send_post_form, try_read_bounded_text, ResolverContext, ResolverError, MAX_RESOLVER_HTML_BYTES,
 };
 
 fn json_u64(v: Option<&Value>) -> u64 {
@@ -166,7 +166,13 @@ async fn resolve_mediafire_file(
     }
     match probe_resolved_direct(client, url, &direct, &extra, ctx).await {
         Ok(info) if !info.is_html && info.status_code < 400 => {
-            let final_hdrs = finalize_probed_headers(jar, extra, &direct, &info.final_url);
+            let final_hdrs = finalize_probed_headers(
+                jar,
+                extra,
+                &direct,
+                &info.final_url,
+                &info.resolved_cookie_header,
+            );
             Ok(make_direct_item(
                 url,
                 &info.final_url,
@@ -233,7 +239,20 @@ pub async fn resolve_mediafire(
                     )]);
                 }
             };
-            let body = read_bounded_text(resp, MAX_RESOLVER_HTML_BYTES).await;
+            let body = match try_read_bounded_text(resp, MAX_RESOLVER_HTML_BYTES).await {
+                Ok(b) => b,
+                Err(e) => {
+                    return Ok(vec![make_error_item(
+                        url,
+                        "MediaFire",
+                        &format!(
+                            "MediaFire folder error: {}",
+                            redact_err_for_ctx(&e.to_string(), ctx)
+                        ),
+                        Some(true),
+                    )]);
+                }
+            };
             let payload: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let files = payload
                 .pointer("/response/folder_content/files")
@@ -263,32 +282,31 @@ pub async fn resolve_mediafire(
                 }
 
                 let pkg = format!("MediaFire ({folder_key})");
-                let eager_count = entries.len().min(10);
-                let eager = entries[..eager_count].to_vec();
-                let lazy = entries[eager_count..].to_vec();
-
                 let client_arc = Arc::new(client.clone());
                 let pkg_ref = &pkg;
-                let eager_results: Vec<Result<GrabbedItem, ResolverError>> = stream::iter(eager)
-                    .map(|(file_page, _fname, fsize)| {
-                        let cli = Arc::clone(&client_arc);
-                        let mut sub_jar = build_initial_jar(ctx, &file_page);
-                        async move {
-                            let mut item =
-                                resolve_mediafire_file(&file_page, &cli, ctx, &mut sub_jar).await?;
-                            if item.size_bytes == 0 && fsize > 0 {
-                                item.size_bytes = fsize;
+                let entry_count = entries.len();
+                let resolved_results: Vec<Result<GrabbedItem, ResolverError>> =
+                    stream::iter(entries)
+                        .map(|(file_page, _fname, fsize)| {
+                            let cli = Arc::clone(&client_arc);
+                            let mut sub_jar = build_initial_jar(ctx, &file_page);
+                            async move {
+                                let mut item =
+                                    resolve_mediafire_file(&file_page, &cli, ctx, &mut sub_jar)
+                                        .await?;
+                                if item.size_bytes == 0 && fsize > 0 {
+                                    item.size_bytes = fsize;
+                                }
+                                item.package_name = pkg_ref.clone();
+                                Ok(item)
                             }
-                            item.package_name = pkg_ref.clone();
-                            Ok(item)
-                        }
-                    })
-                    .buffer_unordered(4)
-                    .collect()
-                    .await;
+                        })
+                        .buffer_unordered(4)
+                        .collect()
+                        .await;
 
-                let mut items = Vec::with_capacity(entries.len());
-                for res in eager_results {
+                let mut items = Vec::with_capacity(entry_count);
+                for res in resolved_results {
                     match res {
                         Ok(it) => items.push(it),
                         Err(cd @ ResolverError::HostCooldownDetected { .. }) => return Err(cd),
@@ -300,21 +318,6 @@ pub async fn resolve_mediafire(
                             Some(true),
                         )),
                     }
-                }
-                for (file_page, fname, fsize) in lazy {
-                    let mut h = HashMap::new();
-                    h.insert("Referer".into(), "https://www.mediafire.com/".into());
-                    items.push(make_direct_item(
-                        &file_page,
-                        &file_page,
-                        &fname,
-                        &pkg,
-                        fsize,
-                        false,
-                        "",
-                        h,
-                        "mediafire",
-                    ));
                 }
                 if !items.is_empty() {
                     return Ok(items);
@@ -360,11 +363,22 @@ async fn get_gofile_token(
     ctx: &ResolverContext,
     force_refresh: bool,
 ) -> Result<String, ResolverError> {
-    let cache_key = ctx
+    let norm_proxy = ctx
         .proxy_url
         .as_deref()
         .and_then(normalize_proxy_url)
         .unwrap_or_default();
+    let eff_local = if norm_proxy.is_empty() {
+        ctx.local_address
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.trim_matches(|c| c == '[' || c == ']'))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    let cache_key = format!("{norm_proxy}|{eff_local}");
     if !force_refresh {
         let mut guard = gofile_token_cache().lock();
         guard.retain(|_, (ts, _)| ts.elapsed() < GOFILE_TOKEN_TTL);
@@ -383,7 +397,7 @@ async fn get_gofile_token(
         .await
         .map_err(|e| ResolverError::Other(redact_err_for_ctx(&e.to_string(), ctx)))?;
     let status = resp.status().as_u16();
-    let body = read_bounded_text(resp, 512 * 1024).await;
+    let body = try_read_bounded_text(resp, 512 * 1024).await?;
     let Ok(val) = serde_json::from_str::<Value>(&body) else {
         if let Some(gate) = detect_captcha_or_challenge(&body, status) {
             return Err(ResolverError::Other(gate));
@@ -438,8 +452,9 @@ async fn get_gofile_wt(
         .header(http::header::USER_AGENT, DEFAULT_USER_AGENT)
         .send()
         .await
-        && resp.status().as_u16() == 200 {
-            let txt = read_bounded_text(resp, 256 * 1024).await;
+        && resp.status().as_u16() == 200
+        && let Ok(txt) = try_read_bounded_text(resp, 256 * 1024).await
+    {
             let re = WT_RE
                 .get_or_init(|| Regex::new(r#"wt\s*[:=]\s*["']([A-Za-z0-9_-]{8,32})["']"#).unwrap());
             if let Some(caps) = re.captures(&txt) {
@@ -604,7 +619,7 @@ pub async fn resolve_gofile(
                 .await
                 .map_err(|e| map_net_err(map_wreq_error(e, proxy.as_deref())))?;
             let code = r.status().as_u16();
-            let txt = read_bounded_text(r, MAX_RESOLVER_HTML_BYTES).await;
+            let txt = try_read_bounded_text(r, MAX_RESOLVER_HTML_BYTES).await?;
             let js = serde_json::from_str::<Value>(&txt).ok();
             Ok::<(Option<Value>, u16), ResolverError>((js, code))
         }
@@ -704,10 +719,11 @@ pub async fn resolve_gofile(
         if items.len() >= 200 {
             break;
         }
-        let Ok((Some(sub_json), _)) =
-            fetch_contents(sub_id, token.clone(), wt.clone()).await
-        else {
-            continue;
+        let sub_json = match fetch_contents(sub_id, token.clone(), wt.clone()).await {
+            Ok((Some(j), _)) => j,
+            Ok((None, _)) => continue,
+            Err(ResolverError::ProxyRequired(m)) => return Err(ResolverError::ProxyRequired(m)),
+            Err(_) => continue,
         };
         if sub_json.get("status").and_then(Value::as_str) != Some("ok") {
             continue;
@@ -809,7 +825,17 @@ pub async fn resolve_pixeldrain(
             .get(http::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let body = read_bounded_text(resp, MAX_RESOLVER_HTML_BYTES).await;
+        let body = match try_read_bounded_text(resp, MAX_RESOLVER_HTML_BYTES).await {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(vec![make_error_item(
+                    url,
+                    "Pixeldrain",
+                    &format!("Pixeldrain error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                    Some(true),
+                )]);
+            }
+        };
 
         if matches!(status, 401 | 403 | 429) || ctype.contains("html") {
             let gate = detect_captcha_or_challenge(&body, status);
@@ -887,6 +913,11 @@ pub async fn resolve_pixeldrain(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
+                let mut dl_hdrs = HashMap::new();
+                let ck = scoped_cookie_header(&jar, &direct, url);
+                if !ck.is_empty() {
+                    dl_hdrs.insert("Cookie".into(), ck);
+                }
                 return Ok(vec![make_direct_item(
                     url,
                     &direct,
@@ -895,18 +926,34 @@ pub async fn resolve_pixeldrain(
                     json_u64(info.get("size")),
                     true,
                     info.get("mime_type").and_then(Value::as_str).unwrap_or(""),
-                    HashMap::new(),
+                    dl_hdrs,
                     "pixeldrain",
                 )]);
             }
         // Fallback probe of direct endpoint
-        match probe_resolved_direct(&client, url, &direct, &base_hdrs, ctx).await {
+        let mut probe_hdrs = base_hdrs.clone();
+        let ck_probe = scoped_cookie_header(&jar, &direct, url);
+        if !ck_probe.is_empty() {
+            probe_hdrs.insert("Cookie".into(), ck_probe);
+        }
+        match probe_resolved_direct(&client, url, &direct, &probe_hdrs, ctx).await {
             Ok(pinfo) if !pinfo.is_html && pinfo.status_code < 400 => {
                 let fname = if pinfo.filename.is_empty() {
                     format!("{fid}.bin")
                 } else {
                     pinfo.filename
                 };
+                let mut extra_p = HashMap::new();
+                if let Some(ck) = probe_hdrs.get("Cookie") {
+                    extra_p.insert("Cookie".into(), ck.clone());
+                }
+                let final_hdrs = finalize_probed_headers(
+                    &jar,
+                    extra_p,
+                    &direct,
+                    &pinfo.final_url,
+                    &pinfo.resolved_cookie_header,
+                );
                 return Ok(vec![make_direct_item(
                     url,
                     &pinfo.final_url,
@@ -915,7 +962,7 @@ pub async fn resolve_pixeldrain(
                     pinfo.content_length,
                     pinfo.supports_range,
                     &pinfo.content_type,
-                    HashMap::new(),
+                    final_hdrs,
                     "pixeldrain",
                 )]);
             }
@@ -956,7 +1003,20 @@ pub async fn resolve_pixeldrain(
             }
         };
         let status = resp.status().as_u16();
-        let body = read_bounded_text(resp, MAX_RESOLVER_HTML_BYTES).await;
+        let body = match try_read_bounded_text(resp, MAX_RESOLVER_HTML_BYTES).await {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(vec![make_error_item(
+                    url,
+                    "Pixeldrain",
+                    &format!(
+                        "Pixeldrain list error: {}",
+                        redact_err_for_ctx(&e.to_string(), ctx)
+                    ),
+                    Some(true),
+                )]);
+            }
+        };
         let Ok(data) = serde_json::from_str::<Value>(&body) else {
             return Ok(vec![make_error_item(
                 url,
@@ -984,15 +1044,21 @@ pub async fn resolve_pixeldrain(
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or(&format!("{fid}.bin")),
                 );
+                let dl_url = format!("https://pixeldrain.com/api/file/{fid}?download");
+                let mut item_hdrs = HashMap::new();
+                let ck = scoped_cookie_header(&jar, &dl_url, url);
+                if !ck.is_empty() {
+                    item_hdrs.insert("Cookie".into(), ck);
+                }
                 items.push(make_direct_item(
                     &format!("https://pixeldrain.com/u/{fid}"),
-                    &format!("https://pixeldrain.com/api/file/{fid}?download"),
+                    &dl_url,
                     &fname,
                     &title,
                     json_u64(f.get("size")),
                     true,
                     f.get("mime_type").and_then(Value::as_str).unwrap_or(""),
-                    HashMap::new(),
+                    item_hdrs,
                     "pixeldrain",
                 ));
             }
@@ -1220,7 +1286,13 @@ pub async fn resolve_buzzheavier(
             } else {
                 format!("{fid}.bin")
             };
-            let final_hdrs = finalize_probed_headers(&jar, extra, &direct, &info.final_url);
+            let final_hdrs = finalize_probed_headers(
+                &jar,
+                extra,
+                &direct,
+                &info.final_url,
+                &info.resolved_cookie_header,
+            );
             Ok(vec![make_direct_item(
                 url,
                 &info.final_url,
@@ -1380,7 +1452,17 @@ pub async fn resolve_krakenfiles(
         }
     };
     let post_status = post_r.status().as_u16();
-    let post_txt = read_bounded_text(post_r, 512 * 1024).await;
+    let post_txt = match try_read_bounded_text(post_r, 512 * 1024).await {
+        Ok(t) => t,
+        Err(e) => {
+            return Ok(vec![make_error_item(
+                url,
+                "Krakenfiles",
+                &format!("Krakenfiles error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                Some(true),
+            )]);
+        }
+    };
     let Ok(data) = serde_json::from_str::<Value>(&post_txt) else {
         let gate2 = detect_captcha_or_challenge(&post_txt, post_status);
         return Ok(vec![make_error_item(
@@ -1425,7 +1507,13 @@ pub async fn resolve_krakenfiles(
             } else {
                 "krakenfiles_download".into()
             };
-            let final_hdrs = finalize_probed_headers(&jar, extra, &direct, &info.final_url);
+            let final_hdrs = finalize_probed_headers(
+                &jar,
+                extra,
+                &direct,
+                &info.final_url,
+                &info.resolved_cookie_header,
+            );
             Ok(vec![make_direct_item(
                 url,
                 &info.final_url,
@@ -1581,7 +1669,17 @@ pub async fn resolve_workupload(
         }
     };
     let api_status = api_r.status().as_u16();
-    let api_txt = read_bounded_text(api_r, 512 * 1024).await;
+    let api_txt = match try_read_bounded_text(api_r, 512 * 1024).await {
+        Ok(t) => t,
+        Err(e) => {
+            return Ok(vec![make_error_item(
+                url,
+                "Workupload",
+                &format!("Workupload error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                Some(true),
+            )]);
+        }
+    };
     if let Some(gate2) = detect_captcha_or_challenge(&api_txt, api_status) {
         return Ok(vec![make_error_item(url, "Workupload", &gate2, Some(true))]);
     }
@@ -1614,7 +1712,13 @@ pub async fn resolve_workupload(
     }
     match probe_resolved_direct(&client, url, direct, &extra, ctx).await {
         Ok(info) if !info.is_html && info.status_code < 400 => {
-            let final_hdrs = finalize_probed_headers(&jar, extra, direct, &info.final_url);
+            let final_hdrs = finalize_probed_headers(
+                &jar,
+                extra,
+                direct,
+                &info.final_url,
+                &info.resolved_cookie_header,
+            );
             Ok(vec![make_direct_item(
                 url,
                 &info.final_url,
@@ -1716,7 +1820,13 @@ pub async fn resolve_fuckingfast(
     }
     match probe_resolved_direct(&client, url, &direct, &extra, ctx).await {
         Ok(info) if !info.is_html && info.status_code < 400 => {
-            let final_hdrs = finalize_probed_headers(&jar, extra, &direct, &info.final_url);
+            let final_hdrs = finalize_probed_headers(
+                &jar,
+                extra,
+                &direct,
+                &info.final_url,
+                &info.resolved_cookie_header,
+            );
             Ok(vec![make_direct_item(
                 url,
                 &info.final_url,
@@ -1830,6 +1940,10 @@ fn extract_1fichier_adz_form(html_text: &str, page_url: &str) -> Option<(String,
                 }
             for inp in form.select(&input_sel) {
                 if let Some(name) = inp.value().attr("name").filter(|s| !s.is_empty()) {
+                    // Never send `dl_no_ssl` so 1Fichier downloads remain strictly HTTPS
+                    if name.eq_ignore_ascii_case("dl_no_ssl") {
+                        continue;
+                    }
                     fields.insert(
                         name.to_string(),
                         inp.value().attr("value").unwrap_or("").to_string(),
@@ -1842,7 +1956,7 @@ fn extract_1fichier_adz_form(html_text: &str, page_url: &str) -> Option<(String,
     if !matched_form {
         fields.insert("adz".into(), adz_val);
     }
-    fields.entry("dl_no_ssl".into()).or_insert_with(|| "on".into());
+    fields.remove("dl_no_ssl");
     fields.entry("dlinline".into()).or_insert_with(|| "on".into());
 
     Some((action, fields.into_iter().collect()))
@@ -1982,7 +2096,17 @@ pub async fn resolve_1fichier(
                 )]);
             }
             eff_url = post_final_url;
-            let post_html = read_bounded_text(post_r, MAX_RESOLVER_HTML_BYTES).await;
+            let post_html = match try_read_bounded_text(post_r, MAX_RESOLVER_HTML_BYTES).await {
+                Ok(h) => h,
+                Err(e) => {
+                    return Ok(vec![make_error_item(
+                        url,
+                        "1Fichier",
+                        &format!("1Fichier error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                        Some(true),
+                    )]);
+                }
+            };
             let (d2, e2) = parse_1fichier_html(&post_html, &eff_url, post_status);
             direct = d2;
             err = e2;
@@ -2008,7 +2132,13 @@ pub async fn resolve_1fichier(
     }
     match probe_resolved_direct(&client, url, &direct_url, &extra, ctx).await {
         Ok(info) if !info.is_html && info.status_code < 400 => {
-            let final_hdrs = finalize_probed_headers(&jar, extra, &direct_url, &info.final_url);
+            let final_hdrs = finalize_probed_headers(
+                &jar,
+                extra,
+                &direct_url,
+                &info.final_url,
+                &info.resolved_cookie_header,
+            );
             Ok(vec![make_direct_item(
                 url,
                 &info.final_url,
@@ -2139,7 +2269,13 @@ pub async fn resolve_qiwigg(
             } else {
                 "qiwi_download".into()
             };
-            let final_hdrs = finalize_probed_headers(&jar, extra, &direct, &info.final_url);
+            let final_hdrs = finalize_probed_headers(
+                &jar,
+                extra,
+                &direct,
+                &info.final_url,
+                &info.resolved_cookie_header,
+            );
             Ok(vec![make_direct_item(
                 url,
                 &info.final_url,
@@ -2311,7 +2447,7 @@ pub async fn resolve_sendcm_or_datanodes(
         post_hdrs.insert("User-Agent".into(), DEFAULT_USER_AGENT.into());
         post_hdrs.insert("Referer".into(), res.final_url.clone());
 
-        let (post_r, _) = match send_post_form(
+        let (post_r, post_final_url) = match send_post_form(
             &client,
             url,
             &action,
@@ -2344,12 +2480,41 @@ pub async fn resolve_sendcm_or_datanodes(
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
+        let post_status = post_r.status().as_u16();
         let ct_post = post_r
             .headers()
             .get(http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
+        if loc.is_empty() && post_status < 400 {
+            let (is_html, is_attach, ctype, fname, clen, supports_range) =
+                extract_direct_meta(&post_r, &post_final_url);
+            if !is_html
+                && (is_attach
+                    || (!ctype.is_empty()
+                        && !ctype.starts_with("text/")
+                        && !ctype.contains("json")))
+            {
+                let mut extra_p = HashMap::new();
+                extra_p.insert("Referer".into(), res.final_url.clone());
+                let ck_p = scoped_cookie_header(&jar, &post_final_url, &res.final_url);
+                if !ck_p.is_empty() {
+                    extra_p.insert("Cookie".into(), ck_p);
+                }
+                return Ok(vec![make_direct_item(
+                    url,
+                    &post_final_url,
+                    &fname,
+                    label,
+                    clen,
+                    supports_range,
+                    &ctype,
+                    extra_p,
+                    &hkey,
+                )]);
+            }
+        }
         let mut post_html = String::new();
         if loc.is_empty()
             && (ct_post.contains("html")
@@ -2357,7 +2522,17 @@ pub async fn resolve_sendcm_or_datanodes(
                 || ct_post.contains("json")
                 || ct_post.is_empty())
         {
-            post_html = read_bounded_text(post_r, 512 * 1024).await;
+            post_html = match try_read_bounded_text(post_r, 512 * 1024).await {
+                Ok(h) => h,
+                Err(e) => {
+                    return Ok(vec![make_error_item(
+                        url,
+                        label,
+                        &format!("{label} error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                        Some(true),
+                    )]);
+                }
+            };
             if let Some(found) = extract_xfs_post_url(&post_html, &ct_post, &res.final_url) {
                 loc = found;
             }
@@ -2375,7 +2550,13 @@ pub async fn resolve_sendcm_or_datanodes(
             }
             match probe_resolved_direct(&client, url, &loc, &extra, ctx).await {
                 Ok(info) if !info.is_html && info.status_code < 400 => {
-                    let final_hdrs = finalize_probed_headers(&jar, extra, &loc, &info.final_url);
+                    let final_hdrs = finalize_probed_headers(
+                        &jar,
+                        extra,
+                        &loc,
+                        &info.final_url,
+                        &info.resolved_cookie_header,
+                    );
                     return Ok(vec![make_direct_item(
                         url,
                         &info.final_url,
@@ -2616,5 +2797,52 @@ mod tests {
             matches!(xfs_err, ResolverError::ProxyRequired(_)),
             "resolve_sendcm_or_datanodes must propagate ProxyRequired on XFS POST, got {xfs_err:?}"
         );
+    }
+
+    #[test]
+    fn extract_1fichier_adz_form_keeps_https_and_never_sets_dl_no_ssl() {
+        let html_plain = r#"
+            <html><body>
+              <form action="/?abc123" method="post">
+                <input type="hidden" name="adz" value="tok_abc">
+                <input type="checkbox" name="dl_no_ssl" value="on">
+                <button type="submit">Access to download</button>
+              </form>
+            </body></html>
+        "#;
+        let (action, fields) =
+            extract_1fichier_adz_form(html_plain, "https://1fichier.com/?abc123")
+                .expect("adz form should parse");
+        assert_eq!(action, "https://1fichier.com/?abc123");
+        assert_eq!(
+            fields
+                .iter()
+                .find(|(k, _)| k == "adz")
+                .map(|(_, v)| v.as_str()),
+            Some("tok_abc")
+        );
+        assert!(
+            !fields.iter().any(|(k, _)| k == "dl_no_ssl"),
+            "1Fichier form submission must NEVER set dl_no_ssl=on (must stay strictly HTTPS): {fields:?}"
+        );
+
+        let html_checked = r#"
+            <html><body>
+              <form action="/?abc123" method="post">
+                <input type="hidden" name="adz" value="tok_def">
+                <input type="hidden" name="dl_no_ssl" value="on">
+              </form>
+            </body></html>
+        "#;
+        let (_, fields2) =
+            extract_1fichier_adz_form(html_checked, "https://1fichier.com/?abc123").unwrap();
+        assert_eq!(
+            fields2
+                .iter()
+                .find(|(k, _)| k == "adz")
+                .map(|(_, v)| v.as_str()),
+            Some("tok_def")
+        );
+        assert!(!fields2.iter().any(|(k, _)| k == "dl_no_ssl"));
     }
 }

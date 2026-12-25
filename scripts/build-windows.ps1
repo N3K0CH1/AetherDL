@@ -51,6 +51,12 @@ Copy-Item -LiteralPath $BuiltRawExe -Destination $BuiltExe -Force
 Copy-Item -LiteralPath (Join-Path $RootDir "LICENSE") -Destination (Join-Path $AppDistDir "LICENSE") -Force
 Copy-Item -LiteralPath (Join-Path $RootDir "NOTICE") -Destination (Join-Path $AppDistDir "NOTICE") -Force
 Copy-Item -LiteralPath (Join-Path $RootDir "README.md") -Destination (Join-Path $AppDistDir "README.md") -Force
+Copy-Item -LiteralPath (Join-Path $RootDir "assets\icons\aether.ico") -Destination (Join-Path $AppDistDir "aether-dl.ico") -Force
+$LicensesDir = Join-Path $AppDistDir "licenses"
+New-Item -ItemType Directory -Path $LicensesDir -Force | Out-Null
+Get-ChildItem -LiteralPath (Join-Path $RootDir "assets\fonts") -Filter "OFL-*.txt" | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $LicensesDir $_.Name) -Force
+}
 
 Write-Host "==> Smoke-testing built AetherDL.exe --version..."
 $PrevEapVer = $ErrorActionPreference

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       upload_to_release:
-        description: "Upload built artifacts to GitHub Release (leave empty to skip, or enter 'true' / tag name e.g. v2.0.0)"
+        description: "Upload built artifacts to GitHub Release (leave empty to skip, or enter 'true' / tag name e.g. v3.0.0)"
         required: false
         default: ""
         type: string
@@ -75,6 +75,20 @@ jobs:
             throw "Inno Setup 6 compiler (ISCC.exe) could not be found after installation"
           }
 
+      - name: Verify release tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $CargoText = Get-Content -LiteralPath "Cargo.toml" -Raw -Encoding UTF8
+          if ($CargoText -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse workspace version from Cargo.toml"
+          }
+          $Expected = "v$($Matches[1])"
+          if ($env:GITHUB_REF_NAME -ne $Expected) {
+            throw "Git tag '$($env:GITHUB_REF_NAME)' does not match Cargo.toml version '$Expected'"
+          }
+
       - name: Build Windows portable archive & Inno Setup installer
         shell: pwsh
         run: |
@@ -130,6 +144,8 @@ jobs:
               assert any(n.endswith("AetherDL.exe") for n in names), "AetherDL.exe missing in portable zip"
               assert any(n.endswith("/LICENSE") or n == "LICENSE" for n in names), "LICENSE missing in portable zip"
               assert any(n.endswith("/NOTICE") or n == "NOTICE" for n in names), "NOTICE missing in portable zip"
+              assert any("OFL-SpaceGrotesk.txt" in n for n in names), "OFL font licenses missing in portable zip"
+              assert any(n.endswith("/aether-dl.ico") or n == "aether-dl.ico" for n in names), "Windows toast icon missing in portable zip"
 
           sha_lines = [ln.strip() for ln in pathlib.Path("dist/SHA256SUMS-windows.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
           assert len(sha_lines) >= 2, f"Expected >=2 entries in SHA256SUMS-windows.txt, got {sha_lines}"

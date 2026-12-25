@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use crate::models::new_short_id;
 use crate::security::{extract_compound_ext, sanitize_filename};
 
 pub const DISK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
@@ -47,29 +48,52 @@ pub fn lexical_normalize_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Convert a path to Windows extended-length `\\?\` form when needed (`>= 235` chars).
-#[cfg(windows)]
-pub fn win_long_fs_path(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if s.starts_with(r"\\?\") || s.len() < 235 {
+#[cfg(any(windows, test))]
+fn win_long_fs_path_with_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    let raw_s = path.to_string_lossy();
+    if raw_s.starts_with(r"\\?\") {
         return path.to_path_buf();
     }
-    let abs = if path.is_absolute() {
+    let is_win_abs = path.is_absolute()
+        || raw_s.starts_with(r"\\")
+        || (raw_s.len() >= 3
+            && raw_s.as_bytes()[0].is_ascii_alphabetic()
+            && raw_s.as_bytes()[1] == b':'
+            && matches!(raw_s.as_bytes()[2], b'\\' | b'/'));
+    let abs = if is_win_abs {
         path.to_path_buf()
+    } else if let Some(base) = cwd {
+        base.join(path)
     } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
+        path.to_path_buf()
     };
     let normalized = lexical_normalize_path(&abs);
     let abs_str = normalized.to_string_lossy().replace('/', r"\");
     if abs_str.starts_with(r"\\?\") {
-        PathBuf::from(abs_str)
-    } else if let Some(rest) = abs_str.strip_prefix(r"\\") {
-        PathBuf::from(format!(r"\\?\UNC\{rest}"))
-    } else {
-        PathBuf::from(format!(r"\\?\{abs_str}"))
+        return PathBuf::from(abs_str);
     }
+    if abs_str.encode_utf16().count() < 235 {
+        return path.to_path_buf();
+    }
+    if let Some(rest) = abs_str.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{rest}"))
+    } else if abs_str.len() >= 3
+        && abs_str.as_bytes()[0].is_ascii_alphabetic()
+        && abs_str.as_bytes()[1] == b':'
+        && abs_str.as_bytes()[2] == b'\\'
+    {
+        PathBuf::from(format!(r"\\?\{abs_str}"))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Convert a path to Windows extended-length `\\?\` form when its resolved absolute
+/// UTF-16 code-unit length is `>= 235`.
+#[cfg(windows)]
+pub fn win_long_fs_path(path: &Path) -> PathBuf {
+    let cwd = std::env::current_dir().ok();
+    win_long_fs_path_with_cwd(path, cwd.as_deref())
 }
 
 #[cfg(not(windows))]
@@ -90,6 +114,7 @@ pub fn strip_win_long_prefix(path: &Path) -> PathBuf {
 }
 
 /// Write `buf` completely at `offset` without mutating the file cursor (safe for parallel chunks!).
+#[optimize(speed)]
 pub fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -572,21 +597,24 @@ pub async fn safe_rmtree_async(path: &Path) -> io::Result<()> {
 }
 
 fn make_tree_writable_no_follow(dir: &Path) {
-    let _ = clear_readonly(dir);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let ep = win_long_fs_path(&entry.path());
-        let Ok(meta) = fs::symlink_metadata(&ep) else {
+    let mut worklist = vec![win_long_fs_path(dir)];
+    while let Some(current) = worklist.pop() {
+        let _ = clear_readonly(&current);
+        let Ok(entries) = fs::read_dir(&current) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            let _ = safe_unlink(&ep);
-        } else if meta.is_dir() {
-            make_tree_writable_no_follow(&ep);
-        } else {
-            let _ = clear_readonly(&ep);
+        for entry in entries.flatten() {
+            let ep = win_long_fs_path(&entry.path());
+            let Ok(meta) = fs::symlink_metadata(&ep) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let _ = safe_unlink(&ep);
+            } else if meta.is_dir() {
+                worklist.push(ep);
+            } else {
+                let _ = clear_readonly(&ep);
+            }
         }
     }
 }
@@ -639,30 +667,52 @@ pub fn enforce_private_permissions(path: &Path, is_dir: bool) {
     }
 }
 
-/// Choose a unique target filename in `dir` that collides neither with an existing file nor `.aetherpart`.
-pub fn unique_target_filename(dir: &Path, desired: &str) -> String {
+fn is_target_slot_free(p: &Path) -> bool {
+    fs::symlink_metadata(win_long_fs_path(p)).is_err()
+        && fs::symlink_metadata(win_long_fs_path(&part_path(p))).is_err()
+}
+
+fn format_suffixed_filename(stem: &str, suffix: &str) -> String {
+    let max_stem = 215usize.saturating_sub(suffix.len());
+    let mut end = max_stem.min(stem.len());
+    while end > 0 && !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &stem[..end])
+}
+
+fn unique_target_filename_with_limit(dir: &Path, desired: &str, max_numeric: u32) -> String {
     let base = sanitize_filename(desired);
     let candidate = dir.join(&base);
-    let part = part_path(&candidate);
-    if !win_long_fs_path(&candidate).exists() && !win_long_fs_path(&part).exists() {
+    if is_target_slot_free(&candidate) {
         return base;
     }
     let ext = extract_compound_ext(&base);
     let stem = &base[..base.len() - ext.len()];
-    for n in 1u32..10_000 {
+    for n in 1u32..max_numeric {
         let suffix = format!(" ({n}){ext}");
-        let max_stem = 215usize.saturating_sub(suffix.len());
-        let mut end = max_stem.min(stem.len());
-        while end > 0 && !stem.is_char_boundary(end) {
-            end -= 1;
-        }
-        let name = format!("{}{suffix}", &stem[..end]);
+        let name = format_suffixed_filename(stem, &suffix);
         let p = dir.join(&name);
-        if !win_long_fs_path(&p).exists() && !win_long_fs_path(&part_path(&p)).exists() {
+        if is_target_slot_free(&p) {
             return name;
         }
     }
-    base
+    for _ in 0..16 {
+        let suffix = format!(" ({}){ext}", new_short_id());
+        let name = format_suffixed_filename(stem, &suffix);
+        let p = dir.join(&name);
+        if is_target_slot_free(&p) {
+            return name;
+        }
+    }
+    let suffix = format!(" ({}){ext}", new_short_id());
+    format_suffixed_filename(stem, &suffix)
+}
+
+/// Choose a unique target filename in `dir` that collides neither with an existing entry
+/// (including dangling symlinks) nor with its `.aetherpart` companion.
+pub fn unique_target_filename(dir: &Path, desired: &str) -> String {
+    unique_target_filename_with_limit(dir, desired, 10_000)
 }
 
 /// Return the `.aetherpart` companion path for a target file.
@@ -934,5 +984,89 @@ mod tests {
         fs::write(nested.join("leaf.txt"), b"ok").unwrap();
         safe_rmtree_async(&dir.path().join("sub")).await.unwrap();
         assert!(!dir.path().join("sub").exists());
+    }
+
+    #[test]
+    fn unique_target_filename_skips_dangling_symlinks_and_falls_back_to_uuid() {
+        let dir = tempdir().unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Dangling symlink at target path MUST NOT be chosen
+            symlink(dir.path().join("nonexistent_1"), dir.path().join("report.tar.gz")).unwrap();
+            // Dangling symlink at `.aetherpart` of "(1)" MUST ALSO be skipped
+            symlink(
+                dir.path().join("nonexistent_2"),
+                dir.path().join("report (1).tar.gz.aetherpart"),
+            )
+            .unwrap();
+
+            let picked = unique_target_filename(dir.path(), "report.tar.gz");
+            assert_eq!(picked, "report (2).tar.gz");
+        }
+
+        // Exhaust numeric suffix budget and verify UUID fallback never overwrites base
+        fs::write(dir.path().join("item.zip"), b"0").unwrap();
+        fs::write(dir.path().join("item (1).zip"), b"1").unwrap();
+        fs::write(dir.path().join("item (2).zip"), b"2").unwrap();
+        let fallback = unique_target_filename_with_limit(dir.path(), "item.zip", 3);
+        assert_ne!(fallback, "item.zip");
+        assert!(fallback.starts_with("item ("));
+        assert!(fallback.ends_with(").zip"));
+        assert!(fallback.len() <= 215);
+    }
+
+    #[test]
+    fn win_long_fs_path_resolves_relative_paths_and_uses_utf16_length() {
+        let long_cwd = PathBuf::from(format!("C:/{}", "d".repeat(210)));
+        let short_rel = Path::new("sub/archive_with_long_enough_name_30.zip");
+        let resolved = win_long_fs_path_with_cwd(short_rel, Some(&long_cwd));
+        let resolved_s = resolved.to_string_lossy();
+        assert!(
+            resolved_s.starts_with(r"\\?\C:\"),
+            "relative path exceeding 235 UTF-16 code units against CWD must get extended prefix, got: {resolved_s}"
+        );
+        assert!(resolved_s.ends_with(r"\sub\archive_with_long_enough_name_30.zip"));
+
+        // Short relative path against short CWD stays unprefixed
+        let short_cwd = Path::new("C:/work");
+        let kept = win_long_fs_path_with_cwd(Path::new("sub/file.bin"), Some(short_cwd));
+        assert_eq!(kept, PathBuf::from("sub/file.bin"));
+
+        // Multibyte UTF-8 whose byte length >= 235 but UTF-16 length < 235 stays unprefixed
+        let jp_path = PathBuf::from(format!("C:/{}", "あ".repeat(100)));
+        assert!(jp_path.to_string_lossy().len() >= 300);
+        assert!(jp_path.to_string_lossy().encode_utf16().count() < 235);
+        assert_eq!(
+            win_long_fs_path_with_cwd(&jp_path, Some(short_cwd)),
+            jp_path
+        );
+
+        // UNC path >= 235 UTF-16 code units gets \\?\UNC\
+        let unc = PathBuf::from(format!(r"\\server\share\{}", "x".repeat(230)));
+        let unc_long = win_long_fs_path_with_cwd(&unc, None);
+        assert!(unc_long.to_string_lossy().starts_with(r"\\?\UNC\server\share\"));
+    }
+
+    #[test]
+    fn safe_rmtree_iterative_handles_deep_readonly_tree() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("deep_tree");
+        let mut cur = root.clone();
+        for i in 0..48 {
+            cur = cur.join(format!("lvl_{i}"));
+        }
+        fs::create_dir_all(&cur).unwrap();
+        let leaf = cur.join("secret.bin");
+        fs::write(&leaf, b"payload").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&leaf, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::set_permissions(&cur, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        safe_rmtree(&root).unwrap();
+        assert!(!root.exists());
     }
 }

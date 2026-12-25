@@ -49,6 +49,11 @@
     if (_nativeGetComputedStyle) return _safeCall(_nativeGetComputedStyle, window, [el]);
     return window.getComputedStyle ? window.getComputedStyle(el) : null;
   };
+  const _nativeElGetBoundingClientRect = _captureDomMethod(_domElementCtor, 'getBoundingClientRect');
+  const _safeGetBoundingClientRect = (el) => {
+    if (_nativeElGetBoundingClientRect) return _safeCall(_nativeElGetBoundingClientRect, el, []);
+    return el.getBoundingClientRect();
+  };
 
   const _GUARD_SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:/i;
   const _GUARD_DOWNLOAD_PATH_RE = /\/(?:dl|d|download)\b/;
@@ -73,14 +78,30 @@
 
   const hasHumanGate = () => {
     try {
-      if (_safeDocQs(document, GATE_SEL)) return true;
+      if (_safeDocQs(document, GATE_SEL)) {
+        const gates = _safeDocQsa(document, GATE_SEL);
+        for (let i = 0; i < gates.length; i++) {
+          const g = gates[i];
+          if (!g) continue;
+          const checkNode = (_safeTagName(g) === 'INPUT' && _safeLower(_safeGetAttrRaw(g, 'type') || '') === 'hidden')
+            ? (_safeParentElement(g) || g)
+            : g;
+          if (isNotDisplayHidden(checkNode)) return true;
+        }
+      }
       const imgs = _safeDocQsa(document, 'img');
       for (let i = 0; i < imgs.length; i++) {
-        if (_safeIncludes(_safeLower(_safeGetAttrRaw(imgs[i], 'src') || ''), 'captcha')) return true;
+        if (_safeIncludes(_safeLower(_safeGetAttrRaw(imgs[i], 'src') || ''), 'captcha') && isNotDisplayHidden(imgs[i])) return true;
       }
       const inps = _safeDocQsa(document, 'input');
       for (let i = 0; i < inps.length; i++) {
-        if (_safeIncludes(_safeLower(_safeGetAttrRaw(inps[i], 'name') || ''), 'captcha')) return true;
+        const inp = inps[i];
+        if (_safeIncludes(_safeLower(_safeGetAttrRaw(inp, 'name') || ''), 'captcha')) {
+          const checkNode = _safeLower(_safeGetAttrRaw(inp, 'type') || '') === 'hidden'
+            ? (_safeParentElement(inp) || inp)
+            : inp;
+          if (isNotDisplayHidden(checkNode)) return true;
+        }
       }
       return false;
     } catch (_) {
@@ -222,7 +243,7 @@
       try {
         const st = _safeComputedStyle(ch);
         if (st && st.display !== 'none' && st.visibility !== 'hidden' && _nativeParseFloat(st.opacity || '1') >= 0.05) {
-          const r = ch.getBoundingClientRect();
+          const r = _safeGetBoundingClientRect(ch);
           if (r.width > 2 && r.height > 2) return true;
         }
       } catch (_) {
@@ -274,7 +295,7 @@
         }
       }
       let rect;
-      try { rect = el.getBoundingClientRect(); } catch (_) { continue; }
+      try { rect = _safeGetBoundingClientRect(el); } catch (_) { continue; }
       if (rect.width < vw * 0.85 || rect.height < vh * 0.85) continue;
       if (hasVisibleChildren(el)) continue;
       try {

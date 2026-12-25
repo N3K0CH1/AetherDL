@@ -59,6 +59,8 @@ mkdir -p "$DIST_DIR" "$STAGE_DIR"
 cp "$BIN_PATH" "$STAGE_DIR/aether-dl"
 chmod +x "$STAGE_DIR/aether-dl"
 cp -R "$ROOT_DIR/assets" "$STAGE_DIR/"
+# Fonts are compiled directly into the native binary; keep only SIL OFL 1.1 license files
+rm -f "$STAGE_DIR/assets/fonts/"*.ttf
 cp "$ROOT_DIR/README.md" "$STAGE_DIR/"
 [[ -f "$ROOT_DIR/LICENSE" ]] && cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/"
 [[ -f "$ROOT_DIR/NOTICE" ]] && cp "$ROOT_DIR/NOTICE" "$STAGE_DIR/"
@@ -203,7 +205,7 @@ Type=Application
 Name=AetherDL
 GenericName=Download Manager
 Comment=Universal Download Manager
-Exec="$EXEC_APP_ESC" %U
+Exec="$EXEC_APP_ESC" -- %U
 Icon=$APP_ID
 Terminal=false
 Categories=Network;FileTransfer;

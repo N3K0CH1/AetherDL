@@ -10,15 +10,14 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
-    ensure_disk_space, fast_preallocate_async, is_enospc, safe_unlink_async,
-    unique_target_filename, win_long_fs_path,
+    ensure_disk_space, fast_preallocate_async, safe_unlink_async, unique_target_filename,
+    win_long_fs_path,
 };
 use aether_core::quotas::parse_retry_after_header;
 use aether_core::security::is_loopback_url;
@@ -28,7 +27,7 @@ use parking_lot::Mutex;
 
 use crate::client::{
     is_chrome_tls_host, map_wreq_error, parse_content_disposition, parse_content_encoding_chain,
-    parse_content_range, parse_content_range_total, parse_strong_etag,
+    parse_content_range, parse_content_range_total, parse_strong_etag, same_normalized_origin,
     send_with_redirects_guarded, ManagedCookieJar, StreamDecompressor,
 };
 use crate::limiter::SpeedMeter;
@@ -37,8 +36,9 @@ use crate::{NetError, NetResult, HTTP_SLICE_MAX, MAX_CHUNK_RETRIES};
 use super::{
     build_request_headers, check_archive_encryption_and_notify, check_file_tail_encryption_async,
     extract_user_agent, fire_verdict, make_pooled_client_for_url, read_html_snippet,
-    sleep_interruptible_notify, validate_refreshed_http_url, wait_or_cancel, HttpDownloadOptions,
-    ProgressUpdate, SharedTransferState, StopOrTimeout, SOLO_STALL_TIMEOUT,
+    sleep_interruptible_notify, validate_refreshed_http_url, wait_for_stop_signal, wait_or_cancel,
+    HttpDownloadOptions, ProgressUpdate, SequentialWritePipeline, SharedTransferState,
+    StopOrTimeout, SOLO_STALL_TIMEOUT,
 };
 
 const MAX_CAPPED_RANGE_SLICES: u32 = 4096;
@@ -88,51 +88,6 @@ pub(super) fn compute_single_stream_expected_total(
     }
 }
 
-/// Offload `fp.write_all(&wbuf)` to Tokio's blocking pool without reallocating `wbuf`.
-async fn write_buf_blocking(
-    fp_slot: &mut Option<File>,
-    wbuf: &mut Vec<u8>,
-    flush_after: bool,
-) -> NetResult<u64> {
-    if wbuf.is_empty() && !flush_after {
-        return Ok(0);
-    }
-    let mut fp = fp_slot
-        .take()
-        .ok_or_else(|| NetError::Other("Part file handle unavailable".into()))?;
-    let mut owned_buf = std::mem::take(wbuf);
-    let n = owned_buf.len() as u64;
-
-    let res = tokio::task::spawn_blocking(move || {
-        let io_res = if !owned_buf.is_empty() {
-            fp.write_all(&owned_buf)
-                .and_then(|()| if flush_after { fp.flush() } else { Ok(()) })
-        } else if flush_after {
-            fp.flush()
-        } else {
-            Ok(())
-        };
-        owned_buf.clear();
-        (fp, owned_buf, io_res)
-    })
-    .await
-    .map_err(|e| NetError::Other(format!("Disk write join error: {e}")))?;
-
-    let (returned_fp, returned_buf, io_res) = res;
-    *fp_slot = Some(returned_fp);
-    *wbuf = returned_buf;
-
-    if let Err(io_e) = io_res {
-        if is_enospc(&io_e) {
-            return Err(NetError::InsufficientDiskSpace(
-                "Disk became full while writing download".into(),
-            ));
-        }
-        return Err(NetError::Other(format!("Disk write failed: {io_e}")));
-    }
-    Ok(n)
-}
-
 pub(super) async fn run_single_stream_http(
     opts: &HttpDownloadOptions,
     state: &Arc<Mutex<SharedTransferState>>,
@@ -169,8 +124,11 @@ pub(super) async fn run_single_stream_http(
     let mut caller_no_range = !supports_range && win_long_fs_path(&part_path).exists();
     let mut range_resets = 0u32;
     let mut cd_applied = false;
-    // Allocate reusable write buffer ONCE across all single-stream retries/slices
+    // Carry ManagedCookieJar across capped HTTP 206 slices so session/auth cookies persist
+    let mut cookie_jar = ManagedCookieJar::new();
+    // Allocate reusable double buffers ONCE across all single-stream retries/slices
     let mut wbuf = Vec::with_capacity(HTTP_SLICE_MAX);
+    let mut spare_buf = Vec::with_capacity(HTTP_SLICE_MAX);
     let mut decoded_scratch = Vec::new();
 
     loop {
@@ -181,7 +139,7 @@ pub(super) async fn run_single_stream_http(
             return Err(NetError::Paused);
         }
 
-        let (known_total, if_range_val, has_chunks_meta) = {
+        let (known_total, known_etag, if_range_val, has_chunks_meta) = {
             let st = state.lock();
             if st.supports_range && !caller_no_range {
                 supports_range = true;
@@ -191,7 +149,7 @@ pub(super) async fn run_single_stream_http(
             } else {
                 st.last_modified.clone()
             };
-            (st.total_bytes, ir, !st.chunks.is_empty())
+            (st.total_bytes, st.etag.clone(), ir, !st.chunks.is_empty())
         };
 
         let mut existing = if force_no_range || caller_no_range || !supports_range || has_chunks_meta
@@ -231,7 +189,7 @@ pub(super) async fn run_single_stream_http(
                 &req_hdrs,
                 true,
                 proxy_url.as_deref(),
-                Some(ManagedCookieJar::new()),
+                Some(cookie_jar.clone()),
                 opts.redirect_hop_guard.as_deref(),
             ),
             None,
@@ -379,6 +337,15 @@ pub(super) async fn run_single_stream_http(
                 guard(&nu).map_err(NetError::ProxyRequired)?;
             }
             let prev_url = std::mem::replace(&mut url, nu);
+            if prev_url != url {
+                let mut st = state.lock();
+                st.etag.clear();
+                st.last_modified.clear();
+                st.final_url = url.clone();
+                if !same_normalized_origin(&prev_url, &url) {
+                    cookie_jar = ManagedCookieJar::new();
+                }
+            }
             if is_loopback_url(&prev_url) != is_loopback_url(&url) {
                 let use_chrome_next = opts.prefer_chrome_tls
                     || is_chrome_tls_host(&url)
@@ -520,6 +487,40 @@ pub(super) async fn run_single_stream_http(
             }
         }
 
+        let resp_etag_early = hdrs
+            .get(http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_strong_etag)
+            .unwrap_or_default();
+        let resp_lm_early = hdrs
+            .get(http::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        // Strong ETag mismatch on resumed 206: never splice mismatched file versions!
+        if append_mode
+            && !known_etag.is_empty()
+            && !resp_etag_early.is_empty()
+            && known_etag != resp_etag_early
+        {
+            range_resets += 1;
+            if range_resets > 3 {
+                return Err(NetError::Other(
+                    "Server repeatedly returned mismatched ETag on resumed HTTP 206".into(),
+                ));
+            }
+            if safe_unlink_async(&part_path).await.is_err() {
+                force_no_range = true;
+            }
+            let mut st = state.lock();
+            st.downloaded_bytes = 0;
+            st.total_bytes = cr_total_opt.unwrap_or(0);
+            st.etag = resp_etag_early;
+            st.last_modified = resp_lm_early;
+            continue;
+        }
+
         let resp_enc_chain = parse_content_encoding_chain(hdrs)?;
         let written_start = if append_mode { existing } else { 0 };
         if append_mode && written_start > 0 && !resp_enc_chain.is_empty() {
@@ -579,16 +580,8 @@ pub(super) async fn run_single_stream_http(
             force_no_range = false;
         }
 
-        let resp_etag = hdrs
-            .get(http::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_strong_etag)
-            .unwrap_or_default();
-        let resp_lm = hdrs
-            .get(http::header::LAST_MODIFIED)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+        let resp_etag = resp_etag_early;
+        let resp_lm = resp_lm_early;
         let ar_ok = !is_encoded_stream
             && (hdrs
                 .get(http::header::ACCEPT_RANGES)
@@ -664,7 +657,7 @@ pub(super) async fn run_single_stream_http(
         if !append_mode && expected_total > 0 {
             let _ = fast_preallocate_async(&fp, expected_total, true).await;
         }
-        let mut fp_slot = Some(fp);
+        let mut writer = SequentialWritePipeline::new(fp, std::mem::take(&mut spare_buf));
 
         let mut written = written_start;
         let mut next_encoded_disk_check: u64 = 8 * 1024 * 1024;
@@ -674,33 +667,60 @@ pub(super) async fn run_single_stream_http(
         let mut enc_checked = written_start > 0;
         let mut last_flush = Instant::now();
         let mut last_ui = Instant::now();
+        cookie_jar = rr.resolved_cookie_jar;
         let mut stream = rr.response.bytes_stream();
         let mut stream_err: Option<NetError> = None;
 
+        // Hoist stop_fut and reusable stall timer OUTSIDE the per-packet streaming loop!
+        let stop_fut = wait_for_stop_signal(
+            &opts.pause_token,
+            &opts.cancel_token,
+            opts.pause_notify.as_ref(),
+            opts.cancel_notify.as_ref(),
+            None,
+        );
+        tokio::pin!(stop_fut);
+        let mut last_data_at = tokio::time::Instant::now();
+        let mut armed_deadline = last_data_at + SOLO_STALL_TIMEOUT;
+        let stall_sleep = tokio::time::sleep_until(armed_deadline);
+        tokio::pin!(stall_sleep);
+
         while !should_stop() {
-            let next_item = match wait_or_cancel(
-                stream.next(),
-                Some(SOLO_STALL_TIMEOUT),
-                &opts.pause_token,
-                &opts.cancel_token,
-                opts.pause_notify.as_ref(),
-                opts.cancel_notify.as_ref(),
-                None,
-            )
-            .await
-            {
-                StopOrTimeout::Ready(it) => it,
-                StopOrTimeout::Stopped => break,
-                StopOrTimeout::TimedOut => {
-                    stream_err = Some(NetError::Other(format!(
-                        "HTTP stream stalled ({}s timeout)",
-                        SOLO_STALL_TIMEOUT.as_secs()
-                    )));
-                    break;
+            let next_item = loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_fut => break None,
+                    item = stream.next() => {
+                        let now_t = tokio::time::Instant::now();
+                        last_data_at = now_t;
+                        let next_dl = now_t + SOLO_STALL_TIMEOUT;
+                        if next_dl.saturating_duration_since(armed_deadline)
+                            >= Duration::from_millis(250)
+                        {
+                            armed_deadline = next_dl;
+                            stall_sleep.as_mut().reset(armed_deadline);
+                        }
+                        break Some(item);
+                    }
+                    _ = &mut stall_sleep => {
+                        let now_t = tokio::time::Instant::now();
+                        let actual_dl = last_data_at + SOLO_STALL_TIMEOUT;
+                        if now_t >= actual_dl {
+                            stream_err = Some(NetError::Stalled(format!(
+                                "HTTP stream stalled ({}s timeout)",
+                                SOLO_STALL_TIMEOUT.as_secs()
+                            )));
+                            break None;
+                        }
+                        armed_deadline = actual_dl;
+                        stall_sleep.as_mut().reset(armed_deadline);
+                    }
                 }
             };
-            let Some(item) = next_item else {
-                if is_encoded_stream
+            let Some(Some(item)) = next_item else {
+                if stream_err.is_none()
+                    && !should_stop()
+                    && is_encoded_stream
                     && let Err(e) = decompressor.finish(&mut wbuf)
                 {
                     stream_err = Some(e);
@@ -740,26 +760,10 @@ pub(super) async fn run_single_stream_http(
             if should_stop() {
                 break;
             }
-            wbuf.extend_from_slice(data_slice);
-            let thresh = opts
-                .limiter
-                .effective_flush_bytes(written + wbuf.len() as u64);
-            if wbuf.len() >= thresh || last_flush.elapsed() >= Duration::from_millis(100) {
-                if !enc_checked {
-                    let need = 8192usize.saturating_sub(head_buf.len());
-                    head_buf.extend_from_slice(&wbuf[..wbuf.len().min(need)]);
-                }
-                let n = write_buf_blocking(&mut fp_slot, &mut wbuf, false).await?;
-                written += n;
-                last_flush = Instant::now();
-                meter.record(n);
-                if is_encoded_stream && written >= next_encoded_disk_check {
-                    next_encoded_disk_check = written.saturating_add(8 * 1024 * 1024);
-                    ensure_disk_space(&opts.save_dir, 64 * 1024 * 1024, None)
-                        .map_err(NetError::InsufficientDiskSpace)?;
-                }
-
-                if !enc_checked && head_buf.len() >= 64 {
+            if !enc_checked && head_buf.len() < 8192 {
+                let need = 8192usize.saturating_sub(head_buf.len());
+                head_buf.extend_from_slice(&data_slice[..data_slice.len().min(need)]);
+                if head_buf.len() >= 64 {
                     let det = check_archive_encryption_and_notify(
                         state,
                         &opts.on_encryption_detected,
@@ -771,48 +775,115 @@ pub(super) async fn run_single_stream_http(
                         enc_checked = true;
                     }
                 }
-                if last_ui.elapsed() >= Duration::from_millis(100) {
-                    last_ui = Instant::now();
-                    let bps = meter.sample();
-                    let eta = if expected_total > written && bps > 1.0 {
-                        ((expected_total - written) as f64 / bps) as u64
-                    } else {
-                        0
-                    };
-                    if let Some(ref cb) = opts.on_progress {
-                        cb(ProgressUpdate {
-                            downloaded_bytes: written,
-                            total_bytes: expected_total,
-                            speed_bps: bps,
-                            eta_seconds: eta,
-                            chunks: Vec::new(),
-                        });
+            }
+            wbuf.extend_from_slice(data_slice);
+            meter.record(data_slice.len() as u64);
+
+            let live_written = written
+                .saturating_add(writer.pending_bytes())
+                .saturating_add(wbuf.len() as u64);
+            let thresh = opts.limiter.effective_flush_bytes(live_written);
+            let flush_interval = if opts.limiter.is_throttled() {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(250)
+            };
+            if wbuf.len() >= thresh || last_flush.elapsed() >= flush_interval {
+                let committed = writer.submit_and_drain(&mut wbuf).await?;
+                written = written.saturating_add(committed);
+                last_flush = Instant::now();
+                if is_encoded_stream
+                    && written.saturating_add(writer.pending_bytes()) >= next_encoded_disk_check
+                {
+                    next_encoded_disk_check = written
+                        .saturating_add(writer.pending_bytes())
+                        .saturating_add(8 * 1024 * 1024);
+                    let dir_for_check = opts.save_dir.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        ensure_disk_space(&dir_for_check, 64 * 1024 * 1024, None)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(space_err)) => {
+                            stream_err = Some(NetError::InsufficientDiskSpace(space_err));
+                            break;
+                        }
+                        Err(e) => {
+                            stream_err = Some(NetError::Other(format!(
+                                "Disk space check join error: {e}"
+                            )));
+                            break;
+                        }
                     }
+                }
+            }
+            if last_ui.elapsed() >= Duration::from_millis(100) {
+                last_ui = Instant::now();
+                let ui_bytes = written
+                    .saturating_add(writer.pending_bytes())
+                    .saturating_add(wbuf.len() as u64);
+                let bps = meter.sample();
+                let eta = if expected_total > ui_bytes && bps > 1.0 {
+                    ((expected_total - ui_bytes) as f64 / bps) as u64
+                } else {
+                    0
+                };
+                if let Some(ref cb) = opts.on_progress {
+                    cb(ProgressUpdate {
+                        downloaded_bytes: ui_bytes,
+                        total_bytes: expected_total,
+                        speed_bps: bps,
+                        eta_seconds: eta,
+                        chunks: Vec::new(),
+                    });
                 }
             }
         }
 
-        if !wbuf.is_empty() {
-            if !enc_checked {
-                let need = 8192usize.saturating_sub(head_buf.len());
-                head_buf.extend_from_slice(&wbuf[..wbuf.len().min(need)]);
-            }
-            let n = write_buf_blocking(&mut fp_slot, &mut wbuf, true).await?;
-            written += n;
-            meter.record(n);
-            if !enc_checked && head_buf.len() >= 64 {
-                let _ = check_archive_encryption_and_notify(
-                    state,
-                    &opts.on_encryption_detected,
-                    &head_buf,
-                    &[],
-                    expected_total,
-                );
-            }
-        } else {
-            let _ = write_buf_blocking(&mut fp_slot, &mut wbuf, true).await;
+        if !enc_checked && !wbuf.is_empty() && head_buf.len() < 8192 {
+            let need = 8192usize.saturating_sub(head_buf.len());
+            head_buf.extend_from_slice(&wbuf[..wbuf.len().min(need)]);
         }
-        drop(fp_slot);
+        if matches!(stream_err, Some(NetError::InsufficientDiskSpace(_))) {
+            wbuf.clear();
+        }
+        let tail_committed = match writer.flush_all(&mut wbuf).await {
+            Ok(n) => n,
+            Err(flush_err) => {
+                if matches!(stream_err, Some(NetError::InsufficientDiskSpace(_))) {
+                    0
+                } else {
+                    return Err(flush_err);
+                }
+            }
+        };
+        written = written.saturating_add(tail_committed);
+        if let Some(ref cb) = opts.on_progress {
+            let bps = meter.sample();
+            let eta = if expected_total > written && bps > 1.0 {
+                ((expected_total - written) as f64 / bps) as u64
+            } else {
+                0
+            };
+            cb(ProgressUpdate {
+                downloaded_bytes: written,
+                total_bytes: expected_total,
+                speed_bps: bps,
+                eta_seconds: eta,
+                chunks: Vec::new(),
+            });
+        }
+        spare_buf = writer.into_spare_buf();
+        if !enc_checked && head_buf.len() >= 64 {
+            let _ = check_archive_encryption_and_notify(
+                state,
+                &opts.on_encryption_detected,
+                &head_buf,
+                &[],
+                expected_total,
+            );
+        }
 
         // Final tail encryption check once transfer finishes (offloaded to spawn_blocking)
         if !should_stop()

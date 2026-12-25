@@ -25,7 +25,7 @@ use http::Method;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use crate::chunk_pool::ChunkPoolCoordinator;
+use crate::chunk_pool::{ChunkPoolCoordinator, ChunkWritePipeline};
 use crate::client::{
     is_chrome_tls_host, map_wreq_error, mark_chrome_tls_host, parse_content_encoding_chain,
     parse_content_range, parse_content_range_total, parse_strong_etag,
@@ -43,8 +43,8 @@ use super::{
     chunks_valid_for_file, contiguous_prefix_len, dynamic_stall_timeout, extract_user_agent,
     fire_verdict, make_worker_http1_client, merge_stream_flush_error, read_html_snippet,
     sleep_interruptible_notify, take_highest_priority_http_error, url_host,
-    validate_refreshed_http_url, wait_or_cancel, HttpDownloadOptions, ProgressUpdate,
-    RuntimeHostCapTable, SharedTransferState, StopOrTimeout,
+    validate_refreshed_http_url, wait_for_stop_signal, wait_or_cancel, HttpDownloadOptions,
+    ProgressUpdate, RuntimeHostCapTable, SharedTransferState, StopOrTimeout,
 };
 
 #[derive(Debug, Clone)]
@@ -52,6 +52,7 @@ pub(super) struct DownshiftSignal {
     pub(super) status_code: u16,
     pub(super) preserve_range: bool,
     pub(super) if_range_mismatch: bool,
+    pub(super) all_workers_failed_403: bool,
     pub(super) new_total_bytes: u64,
     pub(super) new_etag: String,
     pub(super) new_last_modified: String,
@@ -198,7 +199,10 @@ pub(super) async fn execute_multi_chunk_with_stepdown(
 
                 let dom = url_host(&mc_url);
                 let is_server_cap_signal = matches!(ds.status_code, 429 | 503 | 403 | 502 | 200);
-                let next_chunks = if ds.status_code == 403 && keep_prefix == 0 && !has_non_prefix {
+                // Do NOT poison host_caps when ALL workers hit 403 (e.g. expired auth/link after prior progress)
+                let next_chunks = if ds.status_code == 403
+                    && (ds.all_workers_failed_403 || (keep_prefix == 0 && !has_non_prefix))
+                {
                     1
                 } else {
                     let next = if ds.preserve_range {
@@ -346,15 +350,7 @@ async fn run_multi_chunk_once(
         return Err(MultiChunkErr::Net(NetError::Paused));
     }
 
-    let (saved_chunks, if_range_val) = {
-        let st = state.lock();
-        let ir = if !st.etag.is_empty() {
-            st.etag.clone()
-        } else {
-            st.last_modified.clone()
-        };
-        (st.chunks.clone(), ir)
-    };
+    let saved_chunks = state.lock().chunks.clone();
 
     let part_size = fs::metadata(win_long_fs_path(part_path))
         .map(|m| m.len())
@@ -474,22 +470,18 @@ async fn run_multi_chunk_once(
     let ua_hint = extract_user_agent(extra_headers);
     let base_hdrs = build_request_headers(url, extra_headers);
 
-    // Give EVERY worker its own independent `force_http1: true` `wreq::Client` backed by the
-    // shared `SsrfSafeResolver` DNS cache so N workers genuinely open N independent TCP sockets!
+    // Share ONE pooled `force_http1: true` `wreq::Client` across all workers: in wreq 0.16.5,
+    // HTTP/1.1 uses `Reservation::Unique`, so N concurrent requests genuinely open N independent
+    // TCP sockets while reusing BoringSSL SSL_CTX, TLS 1.3 session tickets, and keep-alive pools!
     let active_initial = initial_workers.len();
-    let mut worker_clients = Vec::with_capacity(active_initial);
-    for _ in 0..active_initial {
-        worker_clients.push(
-            make_worker_http1_client(
-                url,
-                &opts.route,
-                Duration::from_secs(10),
-                use_chrome,
-                ua_hint.clone(),
-            )
-            .map_err(MultiChunkErr::Net)?,
-        );
-    }
+    let shared_worker_client = make_worker_http1_client(
+        url,
+        &opts.route,
+        Duration::from_secs(10),
+        use_chrome,
+        ua_hint,
+    )
+    .map_err(MultiChunkErr::Net)?;
 
     let abort_ev = Arc::new(AtomicBool::new(false));
     let downshift_ev = Arc::new(AtomicBool::new(false));
@@ -498,11 +490,13 @@ async fn run_multi_chunk_once(
         status_code: 0,
         preserve_range: true,
         if_range_mismatch: false,
+        all_workers_failed_403: false,
         new_total_bytes: 0,
         new_etag: String::new(),
         new_last_modified: String::new(),
     }));
     let healthy_workers = Arc::new(Mutex::new(HashSet::<usize>::new()));
+    let healthy_worker_count = Arc::new(AtomicUsize::new(0));
     let healthy_notify = Arc::new(Notify::new());
     let ever_healthy = Arc::new(Mutex::new(HashSet::<usize>::new()));
     let rejected_workers = Arc::new(Mutex::new(HashSet::<usize>::new()));
@@ -520,14 +514,14 @@ async fn run_multi_chunk_once(
 
     let mut handles = Vec::with_capacity(active_initial);
 
-    for (worker_id, client) in initial_workers.into_iter().zip(worker_clients) {
+    for worker_id in initial_workers {
+        let client = shared_worker_client.clone();
         let file = file.clone();
         let coord = coord.clone();
         let state = state.clone();
         let meter = meter.clone();
         let base_hdrs = base_hdrs.clone();
         let url = url.to_string();
-        let if_range_val = if_range_val.clone();
         let proxy_url = if is_loopback_url(&url) {
             None
         } else {
@@ -543,6 +537,7 @@ async fn run_multi_chunk_once(
         let stop_any = stop_any.clone();
         let downshift_meta = downshift_meta.clone();
         let healthy_workers = healthy_workers.clone();
+        let healthy_worker_count = healthy_worker_count.clone();
         let healthy_notify = healthy_notify.clone();
         let ever_healthy = ever_healthy.clone();
         let rejected_workers = rejected_workers.clone();
@@ -578,8 +573,9 @@ async fn run_multi_chunk_once(
 
             let mut cur_chunk = Some(worker_id);
             let mut worker_err: Option<NetError> = None;
-            // Allocate coalescing write buffer ONCE per worker across all chunks/retries
+            // Allocate double-buffering write buffers ONCE per worker across all chunks/retries
             let mut wbuf = Vec::with_capacity(HTTP_SLICE_MAX);
+            let mut spare_buf = Vec::with_capacity(HTTP_SLICE_MAX);
 
             while let Some(chunk_idx) = cur_chunk {
                 if chunk_stop() {
@@ -598,11 +594,28 @@ async fn run_multi_chunk_once(
                     let req_end = end;
                     let mut req_hdrs = base_hdrs.clone();
                     req_hdrs.insert("Range".into(), format!("bytes={pos}-{req_end}"));
-                    if !if_range_val.is_empty() && reuse_chunks {
-                        req_hdrs.insert("If-Range".into(), if_range_val.clone());
+                    // Send If-Range on EVERY ranged request once a validator is known!
+                    let sent_if_range_val = {
+                        let st = state.lock();
+                        if !st.etag.is_empty() {
+                            st.etag.clone()
+                        } else {
+                            st.last_modified.clone()
+                        }
+                    };
+                    if !sent_if_range_val.is_empty() {
+                        req_hdrs.insert("If-Range".into(), sent_if_range_val.clone());
                     }
 
                     let mut marked_healthy = false;
+                    // Bound header-wait timeout once >= 1 peer is already healthy so hung
+                    // handshakes yield fast instead of stalling for the full socket timeout!
+                    let hw_before = healthy_worker_count.load(Ordering::Relaxed);
+                    let hdr_timeout = if hw_before >= 1 {
+                        Some(dynamic_stall_timeout(hw_before + 1))
+                    } else {
+                        None
+                    };
 
                     let resp_res = match wait_or_cancel(
                         send_with_redirects_guarded(
@@ -615,7 +628,7 @@ async fn run_multi_chunk_once(
                             None,
                             redirect_hop_guard.as_deref(),
                         ),
-                        None,
+                        hdr_timeout,
                         &pause_tok,
                         &cancel_tok,
                         pause_notify.as_ref(),
@@ -625,7 +638,11 @@ async fn run_multi_chunk_once(
                     .await
                     {
                         StopOrTimeout::Ready(r) => r,
-                        StopOrTimeout::Stopped | StopOrTimeout::TimedOut => break,
+                        StopOrTimeout::Stopped => break,
+                        StopOrTimeout::TimedOut => Err(NetError::Stalled(format!(
+                            "Chunk {chunk_idx} header wait stalled ({}s timeout)",
+                            hdr_timeout.map(|d| d.as_secs()).unwrap_or(0)
+                        ))),
                     };
 
                     let rr = match resp_res {
@@ -805,6 +822,7 @@ async fn run_multi_chunk_once(
                             let mut dm = downshift_meta.lock();
                             dm.status_code = status;
                             dm.preserve_range = true;
+                            dm.all_workers_failed_403 = status == 403 && !now_any_ok;
                         }
                         stop_any.store(true, Ordering::Release);
                         coord.notify_all();
@@ -841,30 +859,41 @@ async fn run_multi_chunk_once(
                         && num_chunks > 1
                         && (pos > 0
                             || end < total_bytes - 1
-                            || (!if_range_val.is_empty() && reuse_chunks))
+                            || !sent_if_range_val.is_empty())
                     {
                         if !downshift_ev.swap(true, Ordering::AcqRel) {
                             let mut dm = downshift_meta.lock();
-                            let is_ir_200 = !if_range_val.is_empty() && reuse_chunks;
+                            let new_total = hdrs
+                                .get(http::header::CONTENT_LENGTH)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                                .unwrap_or(0);
+                            let new_etag = hdrs
+                                .get(http::header::ETAG)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(parse_strong_etag)
+                                .unwrap_or_default();
+                            let new_lm = hdrs
+                                .get(http::header::LAST_MODIFIED)
+                                .and_then(|v| v.to_str().ok())
+                                .map(|s| s.trim().to_string())
+                                .unwrap_or_default();
+                            // If we sent If-Range and server returned 200 with the exact same
+                            // validator and total size, the server ignored Range rather than
+                            // signaling a mutated file.
+                            let same_file_range_ignored = !sent_if_range_val.is_empty()
+                                && ((new_etag == sent_if_range_val && !new_etag.is_empty())
+                                    || (new_lm == sent_if_range_val && !new_lm.is_empty()))
+                                && (new_total == 0 || new_total == total_bytes);
+                            let is_ir_200 =
+                                !sent_if_range_val.is_empty() && !same_file_range_ignored;
                             dm.status_code = 200;
                             dm.if_range_mismatch = is_ir_200;
                             dm.preserve_range = is_ir_200;
                             if is_ir_200 {
-                                dm.new_total_bytes = hdrs
-                                    .get(http::header::CONTENT_LENGTH)
-                                    .and_then(|v| v.to_str().ok())
-                                    .and_then(|s| s.trim().parse::<u64>().ok())
-                                    .unwrap_or(0);
-                                dm.new_etag = hdrs
-                                    .get(http::header::ETAG)
-                                    .and_then(|v| v.to_str().ok())
-                                    .and_then(parse_strong_etag)
-                                    .unwrap_or_default();
-                                dm.new_last_modified = hdrs
-                                    .get(http::header::LAST_MODIFIED)
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(|s| s.trim().to_string())
-                                    .unwrap_or_default();
+                                dm.new_total_bytes = new_total;
+                                dm.new_etag = new_etag;
+                                dm.new_last_modified = new_lm;
                             }
                         }
                         stop_any.store(true, Ordering::Release);
@@ -945,7 +974,7 @@ async fn run_multi_chunk_once(
                         }
                     }
 
-                    // Strict 206 Content-Range start & total verification!
+                    // Strict 206 Content-Range start & total verification + strong ETag validation!
                     if status == 206 {
                         let cr = hdrs
                             .get(http::header::CONTENT_RANGE)
@@ -961,6 +990,16 @@ async fn run_multi_chunk_once(
                             coord.notify_all();
                             break;
                         };
+                        let resp_etag = hdrs
+                            .get(http::header::ETAG)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_strong_etag)
+                            .unwrap_or_default();
+                        let resp_lm = hdrs
+                            .get(http::header::LAST_MODIFIED)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default();
                         if let Some(cr_tot) = cr_tot_opt
                             && total_bytes > 0
                             && cr_tot != total_bytes
@@ -971,16 +1010,8 @@ async fn run_multi_chunk_once(
                                 dm.if_range_mismatch = true;
                                 dm.preserve_range = true;
                                 dm.new_total_bytes = cr_tot;
-                                dm.new_etag = hdrs
-                                    .get(http::header::ETAG)
-                                    .and_then(|v| v.to_str().ok())
-                                    .and_then(parse_strong_etag)
-                                    .unwrap_or_default();
-                                dm.new_last_modified = hdrs
-                                    .get(http::header::LAST_MODIFIED)
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(|s| s.trim().to_string())
-                                    .unwrap_or_default();
+                                dm.new_etag = resp_etag;
+                                dm.new_last_modified = resp_lm;
                             }
                             stop_any.store(true, Ordering::Release);
                             coord.notify_all();
@@ -996,6 +1027,39 @@ async fn run_multi_chunk_once(
                             coord.notify_all();
                             break;
                         }
+                        // Capture first strong ETag / Last-Modified and abort with clean restart
+                        // if two workers ever receive different strong ETags on HTTP 206!
+                        let etag_mismatch = {
+                            let mut st = state.lock();
+                            if !st.etag.is_empty()
+                                && !resp_etag.is_empty()
+                                && st.etag != resp_etag
+                            {
+                                true
+                            } else {
+                                if st.etag.is_empty() && !resp_etag.is_empty() {
+                                    st.etag = resp_etag.clone();
+                                }
+                                if st.last_modified.is_empty() && !resp_lm.is_empty() {
+                                    st.last_modified = resp_lm.clone();
+                                }
+                                false
+                            }
+                        };
+                        if etag_mismatch {
+                            if !downshift_ev.swap(true, Ordering::AcqRel) {
+                                let mut dm = downshift_meta.lock();
+                                dm.status_code = 206;
+                                dm.if_range_mismatch = true;
+                                dm.preserve_range = true;
+                                dm.new_total_bytes = cr_tot_opt.unwrap_or(total_bytes);
+                                dm.new_etag = resp_etag;
+                                dm.new_last_modified = resp_lm;
+                            }
+                            stop_any.store(true, Ordering::Release);
+                            coord.notify_all();
+                            break;
+                        }
                     }
 
                     fire_verdict(&state, &on_verdict, true, "ok");
@@ -1005,66 +1069,163 @@ async fn run_multi_chunk_once(
                             let mut hw = healthy_workers.lock();
                             hw.insert(worker_id);
                             let hlen = hw.len();
+                            healthy_worker_count.store(hlen, Ordering::Release);
                             peak_healthy.fetch_max(hlen, Ordering::Relaxed);
                         }
                         healthy_notify.notify_waiters();
                         ever_healthy.lock().insert(worker_id);
-                        first_206_flag.store(true, Ordering::Release);
+                        let is_first = !first_206_flag.swap(true, Ordering::AcqRel);
                         first_206_notify.notify_waiters();
-                        state.lock().supports_range = true;
+                        {
+                            let mut st = state.lock();
+                            st.supports_range = true;
+                            if is_first && !rr.final_url.is_empty() {
+                                st.final_url = rr.final_url.clone();
+                            }
+                        }
                         marked_healthy = true;
                     }
 
                     let mut skip_bytes = if status == 200 { pos } else { 0 };
                     wbuf.clear();
+                    let mut pipe = ChunkWritePipeline::new(
+                        Arc::clone(&coord),
+                        Arc::clone(&file),
+                        chunk_idx,
+                        pos,
+                        end,
+                        std::mem::take(&mut spare_buf),
+                    );
                     let mut last_flush = Instant::now();
                     let mut cached_bver = coord.bisect_version();
                     let mut stream = rr.response.bytes_stream();
                     let mut stream_err: Option<NetError> = None;
 
+                    // Hoist stop_fut & reusable stall timer OUTSIDE the per-packet streaming loop!
+                    let stop_fut = wait_for_stop_signal(
+                        &pause_tok,
+                        &cancel_tok,
+                        pause_notify.as_ref(),
+                        cancel_notify.as_ref(),
+                        Some(&stop_any),
+                    );
+                    tokio::pin!(stop_fut);
+                    let mut last_data_at = tokio::time::Instant::now();
+                    let init_timeout =
+                        dynamic_stall_timeout(healthy_worker_count.load(Ordering::Relaxed));
+                    let mut armed_deadline = last_data_at + init_timeout;
+                    let stall_sleep = tokio::time::sleep_until(armed_deadline);
+                    tokio::pin!(stall_sleep);
+
+                    let mut head_inspect_cb = |prev_pos: u64, written: &[u8]| {
+                        if chunk_idx == 0
+                            && !head_done.load(Ordering::Relaxed)
+                            && prev_pos < 8192
+                        {
+                            let mut hb = head_buf.lock();
+                            if prev_pos == hb.len() as u64 {
+                                let need = 8192usize.saturating_sub(hb.len());
+                                hb.extend_from_slice(&written[..written.len().min(need)]);
+                                if hb.len() >= 64 {
+                                    let det = check_archive_encryption_and_notify(
+                                        &state,
+                                        &on_enc,
+                                        &hb,
+                                        &[],
+                                        total_bytes,
+                                    );
+                                    if det.is_some() || hb.len() >= 8192 {
+                                        head_done.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            } else {
+                                head_done.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    };
+
                     while !chunk_stop() {
-                        let chunk_wait_start = Instant::now();
-                        let next_fut = stream.next();
-                        tokio::pin!(next_fut);
                         let next_item = loop {
-                            let peer_notified = healthy_notify.notified();
-                            tokio::pin!(peer_notified);
-                            peer_notified.as_mut().enable();
-                            let stall_peers = healthy_workers.lock().len();
+                            let stall_peers = healthy_worker_count.load(Ordering::Relaxed);
                             let stall_timeout = dynamic_stall_timeout(stall_peers);
-                            let Some(rem) = stall_timeout.checked_sub(chunk_wait_start.elapsed())
-                            else {
-                                stream_err = Some(NetError::Other(format!(
-                                    "Chunk {chunk_idx} stalled ({}s timeout)",
-                                    stall_timeout.as_secs()
-                                )));
-                                break None;
-                            };
-                            let wait_res = tokio::select! {
-                                biased;
-                                r = wait_or_cancel(
-                                    &mut next_fut,
-                                    Some(rem),
-                                    &pause_tok,
-                                    &cancel_tok,
-                                    pause_notify.as_ref(),
-                                    cancel_notify.as_ref(),
-                                    Some(&stop_any),
-                                ) => Some(r),
-                                // If another worker becomes healthy while we're parked on the
-                                // 30s solo timeout, re-evaluate with the shorter straggler timeout.
-                                _ = &mut peer_notified, if stall_peers <= 1 => None,
-                            };
-                            match wait_res {
-                                None => continue,
-                                Some(StopOrTimeout::Ready(item)) => break Some(item),
-                                Some(StopOrTimeout::Stopped) => break None,
-                                Some(StopOrTimeout::TimedOut) => {
-                                    stream_err = Some(NetError::Other(format!(
-                                        "Chunk {chunk_idx} stalled ({}s timeout)",
-                                        stall_timeout.as_secs()
-                                    )));
-                                    break None;
+                            let desired_dl = last_data_at + stall_timeout;
+                            if desired_dl < armed_deadline {
+                                armed_deadline = desired_dl;
+                                stall_sleep.as_mut().reset(armed_deadline);
+                            }
+                            if stall_peers > 1 {
+                                tokio::select! {
+                                    biased;
+                                    _ = &mut stop_fut => break None,
+                                    item = stream.next() => {
+                                        let now_t = tokio::time::Instant::now();
+                                        last_data_at = now_t;
+                                        let next_dl = now_t + stall_timeout;
+                                        if next_dl.saturating_duration_since(armed_deadline)
+                                            >= Duration::from_millis(250)
+                                        {
+                                            armed_deadline = next_dl;
+                                            stall_sleep.as_mut().reset(armed_deadline);
+                                        }
+                                        break Some(item);
+                                    }
+                                    _ = &mut stall_sleep => {
+                                        let now_t = tokio::time::Instant::now();
+                                        let eff_t = dynamic_stall_timeout(
+                                            healthy_worker_count.load(Ordering::Relaxed),
+                                        );
+                                        let actual_dl = last_data_at + eff_t;
+                                        if now_t >= actual_dl {
+                                            stream_err = Some(NetError::Stalled(format!(
+                                                "Chunk {chunk_idx} stalled ({}s timeout)",
+                                                eff_t.as_secs()
+                                            )));
+                                            break None;
+                                        }
+                                        armed_deadline = actual_dl;
+                                        stall_sleep.as_mut().reset(armed_deadline);
+                                    }
+                                }
+                            } else {
+                                // Solo startup path: register peer_notified before re-checking atomic count
+                                let peer_notified = healthy_notify.notified();
+                                tokio::pin!(peer_notified);
+                                peer_notified.as_mut().enable();
+                                if healthy_worker_count.load(Ordering::Acquire) > 1 {
+                                    continue;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    _ = &mut stop_fut => break None,
+                                    item = stream.next() => {
+                                        let now_t = tokio::time::Instant::now();
+                                        last_data_at = now_t;
+                                        let next_dl = now_t + stall_timeout;
+                                        if next_dl.saturating_duration_since(armed_deadline)
+                                            >= Duration::from_millis(250)
+                                        {
+                                            armed_deadline = next_dl;
+                                            stall_sleep.as_mut().reset(armed_deadline);
+                                        }
+                                        break Some(item);
+                                    }
+                                    _ = &mut stall_sleep => {
+                                        let now_t = tokio::time::Instant::now();
+                                        let eff_t = dynamic_stall_timeout(
+                                            healthy_worker_count.load(Ordering::Relaxed),
+                                        );
+                                        let actual_dl = last_data_at + eff_t;
+                                        if now_t >= actual_dl {
+                                            stream_err = Some(NetError::Stalled(format!(
+                                                "Chunk {chunk_idx} stalled ({}s timeout)",
+                                                eff_t.as_secs()
+                                            )));
+                                            break None;
+                                        }
+                                        armed_deadline = actual_dl;
+                                        stall_sleep.as_mut().reset(armed_deadline);
+                                    }
+                                    _ = &mut peer_notified => continue,
                                 }
                             }
                         };
@@ -1098,9 +1259,10 @@ async fn run_multi_chunk_once(
                         let cur_bv = coord.bisect_version();
                         if cur_bv != cached_bver {
                             end = coord.chunk_end(chunk_idx);
+                            pipe.set_cur_end(end);
                             cached_bver = cur_bv;
                         }
-                        let buffered_pos = pos + wbuf.len() as u64;
+                        let buffered_pos = pipe.logical_pos() + wbuf.len() as u64;
                         if buffered_pos > end {
                             break;
                         }
@@ -1116,47 +1278,22 @@ async fn run_multi_chunk_once(
                         }
 
                         wbuf.extend_from_slice(&slice[..take]);
-                        let transferred = pos.saturating_sub(c_start) + wbuf.len() as u64;
+                        let transferred = pipe.logical_pos().saturating_sub(c_start) + wbuf.len() as u64;
                         let flush_thresh = limiter.effective_flush_bytes(transferred);
+                        let flush_interval = if limiter.is_throttled() {
+                            Duration::from_millis(100)
+                        } else {
+                            Duration::from_millis(250)
+                        };
                         if wbuf.len() >= flush_thresh
-                            || last_flush.elapsed() >= Duration::from_millis(100)
-                            || pos + wbuf.len() as u64 > end
+                            || last_flush.elapsed() >= flush_interval
+                            || pipe.logical_pos() + wbuf.len() as u64 > end
                         {
-                            let flush_res = coord
-                                .flush_coalesced_buffer_async(
-                                    &file,
-                                    chunk_idx,
-                                    pos,
+                            let flush_res = pipe
+                                .submit_and_drain(
                                     &mut wbuf,
                                     Some(&meter),
-                                    Some(|prev_pos: u64, written: &[u8]| {
-                                        if chunk_idx == 0
-                                            && !head_done.load(Ordering::Relaxed)
-                                            && prev_pos < 8192
-                                        {
-                                            let mut hb = head_buf.lock();
-                                            if prev_pos == hb.len() as u64 {
-                                                let need = 8192usize.saturating_sub(hb.len());
-                                                hb.extend_from_slice(
-                                                    &written[..written.len().min(need)],
-                                                );
-                                                if hb.len() >= 64 {
-                                                    let det = check_archive_encryption_and_notify(
-                                                        &state,
-                                                        &on_enc,
-                                                        &hb,
-                                                        &[],
-                                                        total_bytes,
-                                                    );
-                                                    if det.is_some() || hb.len() >= 8192 {
-                                                        head_done.store(true, Ordering::Relaxed);
-                                                    }
-                                                }
-                                            } else {
-                                                head_done.store(true, Ordering::Relaxed);
-                                            }
-                                        }
-                                    }),
+                                    Some(&mut head_inspect_cb),
                                 )
                                 .await;
                             match flush_res {
@@ -1165,7 +1302,7 @@ async fn run_multi_chunk_once(
                                     end = new_end;
                                     last_flush = Instant::now();
                                     if chunk_idx == 0
-                                        && pos >= 8192u64.min(total_bytes)
+                                        && pipe.committed_pos() >= 8192u64.min(total_bytes)
                                         && tail_ready.load(Ordering::Relaxed)
                                         && !tail_done.swap(true, Ordering::AcqRel)
                                     {
@@ -1182,7 +1319,8 @@ async fn run_multi_chunk_once(
                                         *lr = Instant::now();
                                         drop(lr);
                                         if let Some(ref cb) = on_progress {
-                                            let done = coord.total_downloaded();
+                                            let (snap, done) =
+                                                coord.snapshot_chunks_and_downloaded();
                                             let bps = meter.lock().sample();
                                             let eta = if total_bytes > done && bps > 1.0 {
                                                 ((total_bytes - done) as f64 / bps) as u64
@@ -1194,7 +1332,7 @@ async fn run_multi_chunk_once(
                                                 total_bytes,
                                                 speed_bps: bps,
                                                 eta_seconds: eta,
-                                                chunks: coord.snapshot_chunks(),
+                                                chunks: snap,
                                             });
                                         }
                                     }
@@ -1208,34 +1346,67 @@ async fn run_multi_chunk_once(
                                     break;
                                 }
                             }
+                        } else if let Some(ref cb) = on_progress {
+                            let mut lr = last_report.lock();
+                            if lr.elapsed() >= Duration::from_millis(120) {
+                                *lr = Instant::now();
+                                drop(lr);
+                                let (snap, committed_done) =
+                                    coord.snapshot_chunks_and_downloaded();
+                                let ui_done = committed_done
+                                    .saturating_add(wbuf.len() as u64)
+                                    .min(total_bytes);
+                                let bps = meter.lock().sample();
+                                let eta = if total_bytes > ui_done && bps > 1.0 {
+                                    ((total_bytes - ui_done) as f64 / bps) as u64
+                                } else {
+                                    0
+                                };
+                                cb(ProgressUpdate {
+                                    downloaded_bytes: ui_done,
+                                    total_bytes,
+                                    speed_bps: bps,
+                                    eta_seconds: eta,
+                                    chunks: snap,
+                                });
+                            }
                         }
                     }
 
-                    if !wbuf.is_empty() {
-                        match coord
-                            .flush_coalesced_buffer_async::<fn(u64, &[u8])>(
-                                &file,
-                                chunk_idx,
-                                pos,
-                                &mut wbuf,
-                                Some(&meter),
-                                None,
-                            )
-                            .await
-                        {
-                            Ok((new_pos, _, _)) => {
-                                pos = new_pos;
-                            }
-                            Err(e) => {
-                                signal_abort();
-                                merge_stream_flush_error(&mut stream_err, e);
-                            }
+                    // Always drain any in-flight write + flush residual wbuf with head inspection!
+                    match pipe
+                        .flush_all(&mut wbuf, Some(&meter), Some(&mut head_inspect_cb))
+                        .await
+                    {
+                        Ok((new_pos, _, _)) => {
+                            pos = new_pos;
                         }
+                        Err(e) => {
+                            signal_abort();
+                            merge_stream_flush_error(&mut stream_err, e);
+                        }
+                    }
+                    spare_buf = pipe.into_spare_buf();
+
+                    if chunk_idx == 0
+                        && pos >= 8192u64.min(total_bytes)
+                        && tail_ready.load(Ordering::Relaxed)
+                        && !tail_done.swap(true, Ordering::AcqRel)
+                    {
+                        check_file_tail_encryption_async(
+                            Arc::clone(&file),
+                            total_bytes,
+                            &state,
+                            &on_enc,
+                        )
+                        .await;
                     }
 
                     if let Some(e) = stream_err {
                         if marked_healthy {
-                            healthy_workers.lock().remove(&worker_id);
+                            let mut hw = healthy_workers.lock();
+                            hw.remove(&worker_id);
+                            healthy_worker_count.store(hw.len(), Ordering::Release);
                         }
                         if e.is_permanent() || e.is_proxy_transport() {
                             signal_abort();
@@ -1248,7 +1419,7 @@ async fn run_multi_chunk_once(
                         }
                         // On a straggler stall while healthy peers are alive, yield immediately
                         // so a fast peer takes over the stalled range without burning retries!
-                        if e.to_string().contains("stalled") {
+                        if e.is_stalled() {
                             let has_healthy_peers = !ever_healthy.lock().is_empty()
                                 && coord.has_other_alive_workers(worker_id);
                             if coord.yield_chunk_to_peer(worker_id, chunk_idx, has_healthy_peers) {
@@ -1282,16 +1453,32 @@ async fn run_multi_chunk_once(
                     end = coord.chunk_end(chunk_idx);
                     if pos <= end && !chunk_stop() {
                         if marked_healthy {
-                            healthy_workers.lock().remove(&worker_id);
+                            let mut hw = healthy_workers.lock();
+                            hw.remove(&worker_id);
+                            healthy_worker_count.store(hw.len(), Ordering::Release);
                         }
+                        // Yield premature EOF to healthy peers before aborting!
+                        let has_healthy_peers = !ever_healthy.lock().is_empty()
+                            && coord.has_other_alive_workers(worker_id);
                         attempt += 1;
                         if attempt > MAX_CHUNK_RETRIES {
+                            if coord.yield_chunk_to_peer(worker_id, chunk_idx, has_healthy_peers) {
+                                yielded = true;
+                                break;
+                            }
                             signal_abort();
                             worker_err = Some(NetError::Other(format!(
                                 "Incomplete chunk {chunk_idx} ({} / {} bytes)",
                                 pos.saturating_sub(c_start),
                                 end.saturating_sub(c_start) + 1
                             )));
+                            break;
+                        }
+                        if has_healthy_peers
+                            && attempt >= 2
+                            && coord.yield_chunk_to_peer(worker_id, chunk_idx, true)
+                        {
+                            yielded = true;
                             break;
                         }
                         sleep_interruptible_notify(
@@ -1369,7 +1556,11 @@ async fn run_multi_chunk_once(
                 cur_chunk = next_idx;
             }
 
-            healthy_workers.lock().remove(&worker_id);
+            {
+                let mut hw = healthy_workers.lock();
+                hw.remove(&worker_id);
+                healthy_worker_count.store(hw.len(), Ordering::Release);
+            }
             coord.release_worker(worker_id);
             worker_err
         }));
@@ -1384,8 +1575,7 @@ async fn run_multi_chunk_once(
         }
     }
 
-    let final_snap = coord.snapshot_chunks();
-    let final_done = coord.total_downloaded();
+    let (final_snap, final_done) = coord.snapshot_chunks_and_downloaded();
     {
         let mut st = state.lock();
         st.chunks = final_snap;

@@ -732,6 +732,10 @@
     'onreset'
   ];
 
+  const _getAttrRaw = _safeGetAttrRaw;
+  const _qsaSafe = _safeQsa;
+  const _hasAttr = _safeHasAttr;
+
   const hasAnyUrlTargetAttr = (node) => {
     if (!_safeIsElement(node)) return false;
     if (_safeHasAttr(node, 'ping')) return true;
@@ -890,10 +894,6 @@
       return null;
     }
   })();
-
-  const _getAttrRaw = _safeGetAttrRaw;
-  const _qsaSafe = _safeQsa;
-  const _hasAttr = _safeHasAttr;
 
   const hasPopoverOrCommandAttr = (node) => (
     _hasAttr(node, 'popovertarget') || _hasAttr(node, 'commandfor')
@@ -1479,9 +1479,9 @@
     const clickedAt = parseInt(_safeGetAttrRaw(el, 'data-aether-clicked-at') || '0', 10) || 0;
     if (clickedAt <= 0) return true;
     const now = Date.now();
-    const docEl = _safeDocElement(document);
-    const domPopupAt = Number((docEl && _safeGetAttrRaw(docEl, 'data-aether-popup-blocked-at')) || 0) || 0;
-    const popupBlockedAt = Math.max(Number(window.__aetherPopupBlockedAt || 0) || 0, domPopupAt);
+    // Rely strictly on the trusted Isolated-World timestamp set by CDP/Rust, never on
+    // attacker-writable DOM attributes such as `data-aether-popup-blocked-at`.
+    const popupBlockedAt = Number(window.__aetherPopupBlockedAt || 0) || 0;
     const navPendingAt = Number(window.__aetherNavPendingAt || 0) || 0;
     const navStillFresh = navPendingAt >= clickedAt && (now - navPendingAt) < NAV_PENDING_TTL_MS;
     if (navStillFresh) return true;

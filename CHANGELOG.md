@@ -12,7 +12,7 @@ All notable changes to **AetherDL** are documented in this file.
 - **True `0 Hz` Idle Motion Timer Parking (`motion.rs`, `controller/mod.rs`):**
   - Replaced continuous idle timer polling with wake-on-demand parking (`should_stop_motion_timer`), keeping background timer wakeups at **0 Hz** whenever animations, captures, and transfers are settled.
 - **Modular Crate Decomposition & Lock-Ordered Engine Concurrency (`aether-net/src/archives/*`, `aether-engine/src/{coordinator.rs,worker/*}`, `aether-capture/src/chromium/targets.rs`):**
-  - Decomposed monolithic archive extraction, download worker, and Chromium target-tracking modules into focused submodules (`archives/{mod,zip,tar,sevenz,rar,split,cli_guard,tests}.rs`, `worker/{mod,http,mega,torrent,adapter}.rs`, `chromium/targets.rs` `TargetRegistry`).
+  - Decomposed monolithic archive extraction, download worker, and Chromium target-tracking modules into focused submodules (`archives/{mod,zip_ext,tar_ext,sevenz_ext,split,budget,cli,tests}.rs`, `worker/{mod,http,mega,torrent,adapters,routing,tests}.rs`, `chromium/targets.rs` `TargetRegistry`).
   - Consolidated 15 separate `DownloadManager` concurrency maps into a single lock-ordered **`CoordinatorState`** (`downloads.write() -> coord.lock()`), eliminating cross-map race windows.
   - Enforced a strict **`aether-app → aether-engine`** architectural boundary by removing direct `aether-net`, `aether-resolvers`, and `aether-capture` crate dependencies from `aether-app`.
 - **Modular Slint UI, Domain Stores, `TorrentBackend` Trait & Declarative Hoster Registry:**

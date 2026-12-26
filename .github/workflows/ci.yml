@@ -17,6 +17,11 @@ jobs:
   test-linux:
     name: Build, Clippy & Tests (Ubuntu)
     runs-on: ubuntu-latest
+    env:
+      # Use LLVM lld + omit debuginfo in Linux CI to slash peak linker RAM and prevent 16 GB OOMs
+      # when linking aether-app's generated Slint UI binary alongside workspace test targets.
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
       - name: Checkout repository
@@ -29,6 +34,7 @@ jobs:
             build-essential \
             cmake \
             clang \
+            lld \
             libclang-dev \
             pkg-config \
             libfontconfig1-dev \
@@ -68,13 +74,14 @@ jobs:
         env:
           AETHER_DISABLE_STARTUP_PROXY_SCAN: "1"
         run: |
-          cargo nextest run --locked --workspace --no-fail-fast
+          cargo nextest run --locked --workspace --exclude aether-app --no-fail-fast
+          cargo nextest run --locked -p aether-app --build-jobs 1 --no-fail-fast
 
       - name: Verify CLI flags (--version & --help)
         run: |
           set -euo pipefail
           VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
-          cargo build --locked -p aether-app
+          cargo build --locked -p aether-app -j 1
           VER_OUT="$(./target/debug/aether-dl --version)"
           echo "$VER_OUT"
           [[ "$VER_OUT" == *"$VER"* ]]

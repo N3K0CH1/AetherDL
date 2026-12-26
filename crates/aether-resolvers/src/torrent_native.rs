@@ -838,9 +838,30 @@ impl NativeTorrentManager {
         let Some((h, sess)) = entry else {
             return Ok(());
         };
-        sess.pause(&h)
-            .await
-            .map_err(|e| format!("librqbit pause failed: {e}"))?;
+        if let Err(e) = sess.pause(&h).await
+            && !e.to_string().to_ascii_lowercase().contains("already paused")
+        {
+            return Err(format!("librqbit pause failed: {e}"));
+        }
+        // Guard against upstream librqbit's `Initializing -> Live` race: when `pause()`
+        // arrives after `initial_check()` finishes (e.g. during `store_initial_check().await`
+        // on slower filesystems like Windows NTFS), `initialize_and_start` transitions
+        // `Initializing -> Paused -> Live` without re-checking `g.paused`.
+        if matches!(h.stats().state, TorrentStatsState::Initializing { .. }) {
+            for _ in 0..30 {
+                tokio::task::yield_now().await;
+                match h.stats().state {
+                    TorrentStatsState::Live => {
+                        let _ = sess.pause(&h).await;
+                        break;
+                    }
+                    TorrentStatsState::Paused | TorrentStatsState::Error => break,
+                    TorrentStatsState::Initializing { .. } => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

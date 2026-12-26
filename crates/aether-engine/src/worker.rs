@@ -2328,15 +2328,20 @@ impl AetherEngine {
                 gid.clear();
             } else if let Ok(st) = self.torrents.poll_stats(&gid).await {
                 if st.state != "removed" {
-                    let _ = self.torrents.resume(&gid).await;
-                    self.torrents
-                        .update_limits(
-                            settings.speed_limit_kbps,
-                            settings.torrent_upload_limit_kbps,
-                            Some(settings.torrent_max_peers),
-                            Some(settings.torrent_sequential),
-                        )
-                        .await;
+                    let already_stopping = cancel_token.load(Ordering::Acquire)
+                        || pause_token.load(Ordering::Acquire)
+                        || self.shutting_down.load(Ordering::Acquire);
+                    if !already_stopping {
+                        let _ = self.torrents.resume(&gid).await;
+                        self.torrents
+                            .update_limits(
+                                settings.speed_limit_kbps,
+                                settings.torrent_upload_limit_kbps,
+                                Some(settings.torrent_max_peers),
+                                Some(settings.torrent_sequential),
+                            )
+                            .await;
+                    }
                     resumed_existing = true;
                 } else {
                     self.torrent_gid_engines.lock().remove(&gid);

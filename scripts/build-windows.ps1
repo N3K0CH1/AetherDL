@@ -29,8 +29,8 @@ $AppVersion = $Matches[1]
 Write-Host "==> Building AetherDL v$AppVersion for Windows x64 (Rust + Slint)..."
 
 if (-not $SkipBuild) {
-    cargo build --release -p aether-app
-    if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed (exit code $LASTEXITCODE)" }
+    cargo build --locked --release -p aether-app
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --locked --release failed (exit code $LASTEXITCODE)" }
 }
 
 $BuiltRawExe = Join-Path $RootDir "target\release\aether-dl.exe"

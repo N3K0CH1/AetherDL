@@ -340,7 +340,7 @@ component AutoFocusTextInput inherits GlassTextInput {
 // ═══════════════════════════════════════════════════════════════════════════
 export component ModalOverlay inherits Rectangle {
     in property <string> active-modal: "none"; // shortcuts|batch|capture|updater|engines|archive-password|about
-    in property <string> app-version: "3.0.2";
+    in property <string> app-version: "3.0.3";
 
     // 1. Shortcuts
     in property <[ShortcutRow]> shortcuts: [];
@@ -399,6 +399,9 @@ export component ModalOverlay inherits Rectangle {
     property <bool> is-open: root.active-modal != "none";
     property <string> rendered-modal: "none";
     changed active-modal => {
+        if (root.active-modal == "archive-password" || root.active-modal == "none") {
+            root.pw-modal-reveal = false;
+        }
         if (root.active-modal != "none") {
             root.rendered-modal = root.active-modal;
         }
@@ -907,8 +910,9 @@ export component ModalOverlay inherits Rectangle {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 8px;
+                FlexboxLayout {
+                    spacing-horizontal: 8px;
+                    spacing-vertical: 8px;
                     alignment: end;
                     GlassButton {
                         in-overlay: true;
@@ -1320,7 +1324,7 @@ export component ContextMenuOverlay inherits Rectangle {
     }
 
     GlassSurface {
-        width: 236px;
+        width: clamp(ctx-col.preferred-width + 2px, 236px, max(236px, min(368px, parent.width - 16px)));
         height: ctx-col.preferred-height + 2px;
         x: clamp(root.anchor-x, 8px, max(8px, parent.width - self.width - 8px));
         y: clamp(root.anchor-y, 8px, max(8px, parent.height - self.height - 8px));
@@ -1343,13 +1347,35 @@ export component ContextMenuOverlay inherits Rectangle {
                 border-radius: 7px;
                 accessible-role: button;
                 accessible-label: item.label;
+                accessible-action-default => {
+                    if (!item.is-separator) {
+                        root.item-clicked(item.id);
+                    }
+                }
+                border-width: (!item.is-separator && cfs.has-focus) ? 1.5px : 0px;
+                border-color: Theme.accent-cyan;
                 background: !item.is-separator && cta.pressed
-                    ? (item.is-danger ? Theme.accent-rose.with-alpha(0.28) : Theme.pill-hover.darker(0.10))
-                    : (!item.is-separator && cta.has-hover
-                        ? (item.is-danger ? Theme.accent-rose.with-alpha(0.18) : Theme.pill-hover)
+                    ? (item.is-danger
+                        ? (Theme.high-contrast ? Theme.card-selected : Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.24 : 0.16))
+                        : Theme.pill-hover.darker(0.10))
+                    : (!item.is-separator && (cta.has-hover || cfs.has-focus)
+                        ? (item.is-danger
+                            ? (Theme.high-contrast ? Theme.pill-hover : Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.16 : 0.10))
+                            : Theme.pill-hover)
                         : transparent);
 
                 animate background { duration: 90ms; easing: ease-out; }
+
+                cfs := FocusScope {
+                    enabled: !item.is-separator;
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Return || ev.text == " ") {
+                            root.item-clicked(item.id);
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
 
                 if item.is-separator: Rectangle {
                     x: 6px;
@@ -1506,7 +1532,7 @@ export component DragDropOverlay inherits Rectangle {
 
     GlassSurface {
         width: min(480px, parent.width - 64px);
-        height: 210px;
+        height: max(210px, dd-col.preferred-height + 2px);
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         corner-radius: 20px;
@@ -1516,7 +1542,7 @@ export component DragDropOverlay inherits Rectangle {
         drop-shadow-blur: Theme.high-contrast ? 0px : (32px * max(0.5, Theme.glow-strength));
         drop-shadow-color: Theme.glow-cyan;
 
-        VerticalLayout {
+        dd-col := VerticalLayout {
             padding: 24px;
             spacing: 12px;
             alignment: center;
@@ -1547,12 +1573,14 @@ export component DragDropOverlay inherits Rectangle {
                 letter-spacing: -0.3px;
                 color: Theme.text-primary;
                 horizontal-alignment: center;
+                wrap: word-wrap;
             }
             Text {
                 text: Tr.drop-sub;
                 font-size: 12.5px;
                 color: Theme.text-secondary;
                 horizontal-alignment: center;
+                wrap: word-wrap;
             }
         }
     }

@@ -1564,7 +1564,23 @@ impl AetherEngine {
         // `shutting_down=true -> cancel_tok=true` ordering never misclassifies shutdown as cancel.
         let cancelled = cancel_tok.load(Ordering::Acquire);
         let shutting_down = self.shutting_down.load(Ordering::Acquire);
-        if cancelled || shutting_down || !self.is_current_worker(&dl_id, run_id) {
+        let is_current = self.is_current_worker(&dl_id, run_id);
+        let can_commit_superseded_webkit = !cancelled
+            && !shutting_down
+            && !is_current
+            && {
+                let map = self.downloads.read();
+                self.worker_run_ids.lock().contains_key(&dl_id)
+                    && map.get(&dl_id).is_some_and(|it| {
+                        it.completed_at.is_none()
+                            && it.engine.eq_ignore_ascii_case("webkit")
+                            && !matches!(
+                                it.status,
+                                DownloadStatus::Completed | DownloadStatus::Extracting
+                            )
+                    })
+            };
+        if cancelled || shutting_down || (!is_current && !can_commit_superseded_webkit) {
             unlink_staging();
             if shutting_down {
                 self.pause_browser_stream_on_shutdown_if_current(&dl_id, run_id);
@@ -1605,11 +1621,11 @@ impl AetherEngine {
             if let Err(_rename_err) = safe_replace(&src_move, &dst_move) {
                 match fs::copy(win_long_fs_path(&src_move), win_long_fs_path(&dst_move)) {
                     Ok(_) => {
-                        let _ = safe_unlink(&src_move);
+                        // Do NOT unlink `src_move` here; `finish_claimed_browser_stream_inner`
+                        // unlinks `staging_path` only AFTER `finalize_moved_browser_stream` commits.
                     }
                     Err(e) => {
                         let _ = safe_unlink(&dst_move);
-                        let _ = safe_unlink(&src_move);
                         return Err(e);
                     }
                 }
@@ -1643,7 +1659,7 @@ impl AetherEngine {
             }
         };
 
-        if !self.finalize_moved_browser_stream(
+        let proceed_extract = self.finalize_moved_browser_stream(
             &dl_id,
             run_id,
             &cancel_tok,
@@ -1651,7 +1667,14 @@ impl AetherEngine {
             &final_name,
             &final_dest,
             final_sz,
-        ) {
+        );
+        // Only unlink `staging_path` (if copy fallback left it behind) AFTER commit/abort.
+        unlink_staging();
+        if !proceed_extract {
+            // For non-auto-extract archives already atomically committed as `Completed`, run a
+            // read-only encryption probe outside locks without ever mutating `status`.
+            self.probe_completed_archive_encryption(&dl_id, &final_dest, &cancel_tok)
+                .await;
             return;
         }
 
@@ -1791,7 +1814,13 @@ impl AetherEngine {
         final_dest: &Path,
         final_sz: u64,
     ) -> bool {
-        let (abort_unlink, completed_record_bytes): (Option<bool>, Option<u64>) = {
+        let (abort_unlink, completed_record_bytes, notify_completed, emit_updated, cleanup_run_id): (
+            Option<bool>,
+            Option<u64>,
+            bool,
+            bool,
+            Option<u64>,
+        ) = {
             let mut map = self.downloads.write();
             // Load `cancel_tok` BEFORE `shutting_down` so `shutdown()`'s
             // `shutting_down=true -> cancel_tok=true` ordering never misclassifies shutdown as cancel.
@@ -1799,8 +1828,19 @@ impl AetherEngine {
             let shutting_down = self.shutting_down.load(Ordering::Acquire);
             let is_current = self.is_current_worker(dl_id, run_id);
 
-            if shutting_down && is_current && let Some(it) = map.get_mut(dl_id) {
-                // Graceful shutdown after moving the finished file to `final_dest`:
+            if shutting_down
+                && let Some(it) = map.get_mut(dl_id)
+                && (is_current
+                    || (self.worker_run_ids.lock().contains_key(dl_id)
+                        && it.completed_at.is_none()
+                        && it.engine.eq_ignore_ascii_case("webkit")
+                        && !matches!(
+                            it.status,
+                            DownloadStatus::Completed | DownloadStatus::Extracting
+                        )))
+            {
+                // Graceful shutdown after moving the finished file to `final_dest`
+                // (including after Pause -> Resume bumped `worker_run_ids` while moving):
                 // preserve the file on disk and persist final state to SQLite.
                 let was_never_completed = it.completed_at.is_none();
                 it.filename = final_name.to_string();
@@ -1820,21 +1860,60 @@ impl AetherEngine {
                     was_never_completed.then(|| it.total_bytes.max(it.downloaded_bytes))
                 };
                 self.persist_download(it, false);
-                (Some(false), record_bytes)
+                (Some(false), record_bytes, false, false, None)
             } else if !shutting_down
                 && !cancelled
-                && is_current
                 && let Some(it) = map.get_mut(dl_id)
+                && it.completed_at.is_none()
+                && !matches!(
+                    it.status,
+                    DownloadStatus::Completed | DownloadStatus::Extracting
+                )
+                && (is_current
+                    || (self.worker_run_ids.lock().contains_key(dl_id)
+                        && it.engine.eq_ignore_ascii_case("webkit")))
             {
+                // Atomically commit `final_dest` / `final_sz` and transition out of
+                // `Downloading`/`Paused` BEFORE releasing `downloads.write()` (both for the
+                // current worker and when Pause -> Resume bumped `worker_run_ids` while the
+                // finished browser-stream file was moving). This guarantees no concurrent
+                // Pause -> Resume can supersede completion, strip headers under a successor
+                // worker, or overwrite `final_dest`.
                 it.filename = final_name.to_string();
                 it.total_bytes = final_sz.max(it.total_bytes);
                 it.downloaded_bytes = final_sz;
                 it.strip_sensitive_headers();
-                self.persist_download(it, false);
-                (None, None)
+                it.speed_bps = 0.0;
+                it.eta_seconds = 0;
+                it.sha256.clear();
+                it.error.clear();
+                if it.auto_extract && is_extractable_archive_name(final_name) {
+                    it.status = DownloadStatus::Extracting;
+                    self.persist_download(it, false);
+                    if !is_current {
+                        // Reclaim `worker_run_ids` so this finishing worker completes post-capture
+                        // extraction cleanly while any queued successor exits as a no-op after `prior_exits`.
+                        self.worker_run_ids
+                            .lock()
+                            .insert(dl_id.to_string(), run_id);
+                        self.workers
+                            .lock()
+                            .insert(dl_id.to_string(), Arc::clone(cancel_tok));
+                    }
+                    (None, None, false, true, None)
+                } else {
+                    it.completed_at = Some(unix_now_f64());
+                    it.status = DownloadStatus::Completed;
+                    let record_bytes = Some(it.total_bytes.max(it.downloaded_bytes));
+                    self.downloaded_ready_ids.lock().insert(dl_id.to_string());
+                    self.persist_download(it, false);
+                    let cleanup_rid = self.worker_run_ids.lock().get(dl_id).copied();
+                    (Some(false), record_bytes, true, true, cleanup_rid)
+                }
             } else {
-                // Removed, non-shutdown cancel, or superseded worker: unlink `final_dest` only if
-                // no other live item (and not a Completed/Extracting `dl_id`) owns `(save_dir, final_name)`.
+                // Removed, non-shutdown cancel/redownload, or superseded by a different transfer:
+                // unlink `final_dest` only if no other live item (and not a Completed/Extracting
+                // `dl_id`) owns `(save_dir, final_name)`.
                 let save_dir_key = normalized_save_dir_key(save_dir);
                 let final_name_key = normalized_filename_key(final_name);
                 let mut dir_cache = HashMap::new();
@@ -1847,12 +1926,21 @@ impl AetherEngine {
                                 DownloadStatus::Completed | DownloadStatus::Extracting
                             ))
                 });
-                (Some(!other_owns_final), None)
+                (Some(!other_owns_final), None, false, false, None)
             }
         };
 
+        if let Some(rid) = cleanup_run_id {
+            self.cleanup_worker_tokens(dl_id, rid);
+        }
         if let Some(bytes) = completed_record_bytes {
             self.record_completed_transfer_stats(bytes);
+        }
+        if emit_updated {
+            self.emit_downloads_updated(true);
+        }
+        if notify_completed {
+            self.emit_notification("Download Complete", final_name.to_string());
         }
         if let Some(should_unlink) = abort_unlink {
             if should_unlink && fs::symlink_metadata(win_long_fs_path(final_dest)).is_ok() {
@@ -3666,8 +3754,8 @@ mod tests {
         assert!(db_zip.completed_at.is_none());
         drop(claimed_zip);
 
-        // 3. Non-shutdown superseded worker (pause+resume replaced `worker_run_ids`) MUST clean
-        //    up its orphaned `final_dest` when no other item owns `(save_dir, final_name)`!
+        // 3. Non-shutdown cancelled/redownloaded worker (`cancel_tok == true`) MUST clean up its
+        //    orphaned `final_dest` when no other item owns `(save_dir, final_name)`!
         engine.shutting_down.store(false, Ordering::Release);
         engine.handle_browser_stream_started(
             &meta,
@@ -3692,7 +3780,9 @@ mod tests {
         let final_orphan = dl_dir.join("orphan.bin");
         fs::rename(&staged_orphan, &final_orphan).unwrap();
 
-        // Supersede `claimed_orphan.run_id` with a fresh worker while item is still `Downloading`.
+        // Simulate `redownload_item` / `remove_download` cancelling `claimed_orphan` and spawning
+        // a fresh worker while item is still `Downloading`.
+        claimed_orphan.cancel_tok.store(true, Ordering::Release);
         let new_reg = engine.register_worker_task(&claimed_orphan.dl_id);
         let new_guard = ActiveTaskGuard::worker(
             Arc::clone(&engine),
@@ -3700,7 +3790,7 @@ mod tests {
             new_reg.run_id,
             new_reg.exit_guard,
         );
-        assert!(!claimed_orphan.cancel_tok.load(Ordering::Acquire));
+        assert!(claimed_orphan.cancel_tok.load(Ordering::Acquire));
         assert!(!engine.finalize_moved_browser_stream(
             &claimed_orphan.dl_id,
             claimed_orphan.run_id,
@@ -3712,12 +3802,12 @@ mod tests {
         ));
         assert!(
             fs::symlink_metadata(&final_orphan).is_err(),
-            "superseded non-shutdown browser-stream worker must clean up orphaned final_dest"
+            "cancelled non-shutdown browser-stream worker must clean up orphaned final_dest"
         );
         drop(new_guard);
         drop(claimed_orphan);
 
-        // 4. Superseded non-shutdown worker MUST preserve `final_dest` if a sibling owns it!
+        // 4. Cancelled non-shutdown worker MUST preserve `final_dest` if a sibling owns it!
         engine.handle_browser_stream_started(
             &meta,
             "guid-sibling-owned".into(),
@@ -3747,6 +3837,7 @@ mod tests {
         );
         sibling.status = DownloadStatus::Completed;
         engine.downloads.write().insert(sibling.id.clone(), sibling);
+        claimed_shared.cancel_tok.store(true, Ordering::Release);
         let sup_reg = engine.register_worker_task(&claimed_shared.dl_id);
         let sup_guard = ActiveTaskGuard::worker(
             Arc::clone(&engine),
@@ -3766,7 +3857,7 @@ mod tests {
         assert_eq!(
             fs::read(&final_shared).unwrap(),
             b"sibling-doc",
-            "superseded worker must NOT delete final_dest owned by another download"
+            "cancelled worker must NOT delete final_dest owned by another download"
         );
         drop(sup_guard);
         drop(claimed_shared);
@@ -5824,6 +5915,837 @@ mod tests {
             saw_failed_notif,
             "handle_browser_stream_failed must emit a Download Failed notification when not shutting down"
         );
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pause_resume_during_browser_stream_move_preserves_file_and_completes() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        let stage_dir = dir.path().join("staging");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("pause_resume_webkit.db")).unwrap();
+        engine.set_runtime_handle(tokio::runtime::Handle::current());
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.auto_extract = false;
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+        let meta = test_meta(dl_dir.clone());
+
+        let payload = b"precious-browser-stream-download-bytes";
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-pause-resume".into(),
+            "https://cdn.example.com/movie.bin".into(),
+            "movie.bin".into(),
+            payload.len() as u64,
+            HashMap::new(),
+            "example".into(),
+            "direct".into(),
+        );
+        let staged = stage_dir.join("movie.bin.part");
+        fs::write(&staged, payload).unwrap();
+
+        let claimed = engine
+            .claim_browser_stream_finish(
+                "guid-pause-resume",
+                staged.clone(),
+                "movie.bin".into(),
+                payload.len() as u64,
+            )
+            .expect("should claim active browser stream");
+        let dl_id = claimed.dl_id.clone();
+
+        // Simulate the move to `final_dest` completing while staging still exists (copy-fallback window).
+        let final_dest = dl_dir.join("movie.bin");
+        fs::copy(&staged, &final_dest).unwrap();
+
+        // User triggers Pause -> Resume while the move is in flight!
+        // `pause_download` transitions status to Paused; `force_start_download` (or resume +
+        // scheduler) bumps `worker_run_ids` and spawns a successor worker waiting on `prior_exits`.
+        assert!(engine.pause_download(&dl_id));
+        assert!(engine.force_start_download(&dl_id));
+        assert!(
+            !engine.is_current_worker(&dl_id, claimed.run_id),
+            "Pause -> Resume must have bumped worker_run_ids"
+        );
+        assert!(
+            !claimed.cancel_tok.load(Ordering::Acquire),
+            "Pause -> Resume must NOT mark the finishing stream cancelled"
+        );
+
+        // Finishing browser stream calls `finalize_moved_browser_stream` -> must preserve `final_dest`
+        // and transition the item cleanly to `Completed`!
+        let proceed_extract = engine.finalize_moved_browser_stream(
+            &claimed.dl_id,
+            claimed.run_id,
+            &claimed.cancel_tok,
+            &claimed.save_dir,
+            "movie.bin",
+            &final_dest,
+            payload.len() as u64,
+        );
+        assert!(!proceed_extract);
+        let _ = safe_unlink(&staged);
+
+        // Release finishing stream's ActiveTaskGuard so the resumed worker unblocks from `prior_exits`.
+        let mut guard = claimed.task_guard;
+        guard.mark_finished();
+        drop(guard);
+
+        // Wait for the resumed worker to finish its clean no-op exit.
+        assert!(
+            wait_cond(Duration::from_secs(3), || {
+                engine.active_tasks.lock().is_empty()
+            })
+            .await,
+            "resumed successor worker should exit cleanly as a no-op"
+        );
+
+        assert_eq!(
+            fs::read(&final_dest).unwrap(),
+            payload,
+            "Pause -> Resume during browser-stream move MUST preserve final_dest on disk"
+        );
+        let mem_item = engine.downloads.read().get(&dl_id).unwrap().clone();
+        assert_eq!(mem_item.status, DownloadStatus::Completed);
+        assert!(mem_item.completed_at.is_some());
+        assert_eq!(mem_item.downloaded_bytes, payload.len() as u64);
+        assert!(
+            mem_item.error.is_empty(),
+            "resumed worker must not overwrite Completed item with error: {}",
+            mem_item.error
+        );
+        let db_item = engine
+            .db
+            .load_downloads()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == dl_id)
+            .unwrap();
+        assert_eq!(db_item.status, DownloadStatus::Completed);
+        assert!(db_item.completed_at.is_some());
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pause_resume_shutdown_during_browser_stream_move_preserves_file_and_persists_state() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        let stage_dir = dir.path().join("staging");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("gap_a_shutdown.db")).unwrap();
+        engine.set_runtime_handle(tokio::runtime::Handle::current());
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.auto_extract = false;
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+        let meta = test_meta(dl_dir.clone());
+
+        // 1. Regular file: Pause -> Resume -> Shutdown during move must preserve `final_dest`
+        //    and persist `Completed` to SQLite without the successor worker clobbering it.
+        let payload = b"gap-a-precious-regular-payload";
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-gap-a-bin".into(),
+            "https://cdn.example.com/gap_a.bin".into(),
+            "gap_a.bin".into(),
+            payload.len() as u64,
+            HashMap::new(),
+            "example".into(),
+            "direct".into(),
+        );
+        let staged_bin = stage_dir.join("gap_a.bin.part");
+        fs::write(&staged_bin, payload).unwrap();
+        let claimed_bin = engine
+            .claim_browser_stream_finish(
+                "guid-gap-a-bin",
+                staged_bin.clone(),
+                "gap_a.bin".into(),
+                payload.len() as u64,
+            )
+            .expect("should claim active browser stream");
+        let dl_bin = claimed_bin.dl_id.clone();
+        let final_bin = dl_dir.join("gap_a.bin");
+        fs::copy(&staged_bin, &final_bin).unwrap();
+
+        assert!(engine.pause_download(&dl_bin));
+        assert!(engine.force_start_download(&dl_bin));
+        assert!(!engine.is_current_worker(&dl_bin, claimed_bin.run_id));
+        assert!(engine.worker_run_ids.lock().contains_key(&dl_bin));
+
+        // Simulate `shutdown()` setting `shutting_down` and cancelling active task tokens while
+        // preserving `worker_run_ids`.
+        engine.shutting_down.store(true, Ordering::Release);
+        claimed_bin.cancel_tok.store(true, Ordering::Release);
+
+        let proceed = engine.finalize_moved_browser_stream(
+            &claimed_bin.dl_id,
+            claimed_bin.run_id,
+            &claimed_bin.cancel_tok,
+            &claimed_bin.save_dir,
+            "gap_a.bin",
+            &final_bin,
+            payload.len() as u64,
+        );
+        assert!(!proceed);
+        let _ = safe_unlink(&staged_bin);
+        let mut guard_bin = claimed_bin.task_guard;
+        guard_bin.mark_finished();
+        drop(guard_bin);
+
+        assert!(
+            wait_cond(Duration::from_secs(3), || {
+                engine.active_tasks.lock().is_empty()
+            })
+            .await,
+            "resumed successor worker should unblock and exit cleanly during shutdown"
+        );
+        assert_eq!(
+            fs::read(&final_bin).unwrap(),
+            payload,
+            "Pause -> Resume -> Shutdown during move MUST preserve final_dest on disk"
+        );
+        let mem_bin = engine.downloads.read().get(&dl_bin).unwrap().clone();
+        assert_eq!(mem_bin.status, DownloadStatus::Completed);
+        assert!(mem_bin.completed_at.is_some());
+        assert_eq!(mem_bin.downloaded_bytes, payload.len() as u64);
+        let db_bin = engine
+            .db
+            .load_downloads()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == dl_bin)
+            .unwrap();
+        assert_eq!(db_bin.status, DownloadStatus::Completed);
+        assert!(db_bin.completed_at.is_some());
+
+        // 2. Auto-extract archive: Pause -> Resume -> Shutdown during move must preserve
+        //    `final_dest` and persist `Extracting` for startup recovery!
+        engine.shutting_down.store(false, Ordering::Release);
+        engine
+            .update_settings(|s| {
+                s.auto_extract = true;
+            })
+            .unwrap();
+        let zip_payload = b"PK-gap-a-archive";
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-gap-a-zip".into(),
+            "https://cdn.example.com/gap_a.zip".into(),
+            "gap_a.zip".into(),
+            zip_payload.len() as u64,
+            HashMap::new(),
+            "example".into(),
+            "direct".into(),
+        );
+        let staged_zip = stage_dir.join("gap_a.zip.part");
+        fs::write(&staged_zip, zip_payload).unwrap();
+        let claimed_zip = engine
+            .claim_browser_stream_finish(
+                "guid-gap-a-zip",
+                staged_zip.clone(),
+                "gap_a.zip".into(),
+                zip_payload.len() as u64,
+            )
+            .expect("should claim active archive browser stream");
+        let dl_zip = claimed_zip.dl_id.clone();
+        let final_zip = dl_dir.join("gap_a.zip");
+        fs::copy(&staged_zip, &final_zip).unwrap();
+
+        assert!(engine.pause_download(&dl_zip));
+        assert!(engine.force_start_download(&dl_zip));
+        assert!(!engine.is_current_worker(&dl_zip, claimed_zip.run_id));
+
+        engine.shutting_down.store(true, Ordering::Release);
+        claimed_zip.cancel_tok.store(true, Ordering::Release);
+
+        assert!(!engine.finalize_moved_browser_stream(
+            &claimed_zip.dl_id,
+            claimed_zip.run_id,
+            &claimed_zip.cancel_tok,
+            &claimed_zip.save_dir,
+            "gap_a.zip",
+            &final_zip,
+            zip_payload.len() as u64,
+        ));
+        let _ = safe_unlink(&staged_zip);
+        let mut guard_zip = claimed_zip.task_guard;
+        guard_zip.mark_finished();
+        drop(guard_zip);
+
+        assert!(
+            wait_cond(Duration::from_secs(3), || {
+                engine.active_tasks.lock().is_empty()
+            })
+            .await
+        );
+        assert_eq!(fs::read(&final_zip).unwrap(), zip_payload);
+        let db_zip = engine
+            .db
+            .load_downloads()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == dl_zip)
+            .unwrap();
+        assert_eq!(db_zip.status, DownloadStatus::Extracting);
+        assert!(db_zip.completed_at.is_none());
+
+        // 3. Explicit cancel via `cancel_all_tasks_for` (redownload/remove) removes `dl_id` from
+        //    `worker_run_ids`, so subsequent shutdown MUST still unlink orphaned `final_dest`!
+        engine.shutting_down.store(false, Ordering::Release);
+        engine
+            .update_settings(|s| {
+                s.auto_extract = false;
+            })
+            .unwrap();
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-gap-a-cancel".into(),
+            "https://cdn.example.com/gap_a_cancel.bin".into(),
+            "gap_a_cancel.bin".into(),
+            12,
+            HashMap::new(),
+            "example".into(),
+            "direct".into(),
+        );
+        let staged_cancel = stage_dir.join("gap_a_cancel.part");
+        fs::write(&staged_cancel, b"cancel-bytes").unwrap();
+        let claimed_cancel = engine
+            .claim_browser_stream_finish(
+                "guid-gap-a-cancel",
+                staged_cancel.clone(),
+                "gap_a_cancel.bin".into(),
+                12,
+            )
+            .expect("should claim cancel stream");
+        let final_cancel = dl_dir.join("gap_a_cancel.bin");
+        fs::rename(&staged_cancel, &final_cancel).unwrap();
+        let _ = engine.cancel_all_tasks_for(&claimed_cancel.dl_id);
+        assert!(!engine.worker_run_ids.lock().contains_key(&claimed_cancel.dl_id));
+        engine.shutting_down.store(true, Ordering::Release);
+        assert!(!engine.finalize_moved_browser_stream(
+            &claimed_cancel.dl_id,
+            claimed_cancel.run_id,
+            &claimed_cancel.cancel_tok,
+            &claimed_cancel.save_dir,
+            "gap_a_cancel.bin",
+            &final_cancel,
+            12,
+        ));
+        assert!(
+            fs::symlink_metadata(&final_cancel).is_err(),
+            "explicitly cancelled stream (absent from worker_run_ids) must unlink final_dest even on shutdown"
+        );
+        let mut guard_cancel = claimed_cancel.task_guard;
+        guard_cancel.mark_finished();
+        drop(guard_cancel);
+
+        engine.shutting_down.store(false, Ordering::Release);
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pause_resume_before_browser_stream_move_starts_moves_and_completes_file() {
+        use std::io::{Cursor, Write as _};
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        let stage_dir = dir.path().join("staging");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("gap_b_pre_move.db")).unwrap();
+        engine.set_runtime_handle(tokio::runtime::Handle::current());
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.auto_extract = false;
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+        let meta = test_meta(dl_dir.clone());
+
+        // 1. Regular file: Pause -> Resume BEFORE `finish_claimed_browser_stream_inner` begins
+        //    moving `staging_path` -> must still move `staging_path` to `final_dest` and complete!
+        let payload = b"gap-b-finished-staging-file-bytes";
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-gap-b-bin".into(),
+            "https://cdn.example.com/gap_b.bin".into(),
+            "gap_b.bin".into(),
+            payload.len() as u64,
+            HashMap::new(),
+            "example".into(),
+            "direct".into(),
+        );
+        let staged_bin = stage_dir.join("gap_b.bin.part");
+        fs::write(&staged_bin, payload).unwrap();
+        let claimed_bin = engine
+            .claim_browser_stream_finish(
+                "guid-gap-b-bin",
+                staged_bin.clone(),
+                "gap_b.bin".into(),
+                payload.len() as u64,
+            )
+            .expect("should claim active browser stream");
+        let dl_bin = claimed_bin.dl_id.clone();
+
+        // Pause -> Resume happens BEFORE `finish_claimed_browser_stream` runs (move not started yet!).
+        assert!(engine.pause_download(&dl_bin));
+        assert!(engine.force_start_download(&dl_bin));
+        assert!(
+            !engine.is_current_worker(&dl_bin, claimed_bin.run_id),
+            "Pause -> Resume must bump worker_run_ids before move starts"
+        );
+        assert!(!claimed_bin.cancel_tok.load(Ordering::Acquire));
+        assert!(staged_bin.exists());
+
+        engine.finish_claimed_browser_stream(claimed_bin).await;
+        assert!(
+            wait_cond(Duration::from_secs(3), || {
+                engine.active_tasks.lock().is_empty()
+            })
+            .await,
+            "resumed successor worker should exit cleanly after finishing stream completes"
+        );
+
+        let final_bin = dl_dir.join("gap_b.bin");
+        assert_eq!(
+            fs::read(&final_bin).unwrap(),
+            payload,
+            "Pause -> Resume before move starts MUST move staging_path to final_dest"
+        );
+        assert!(
+            fs::symlink_metadata(&staged_bin).is_err(),
+            "staging_path must be moved/cleaned after completion"
+        );
+        let mem_bin = engine.downloads.read().get(&dl_bin).unwrap().clone();
+        assert_eq!(mem_bin.status, DownloadStatus::Completed);
+        assert!(mem_bin.completed_at.is_some());
+        assert_eq!(mem_bin.downloaded_bytes, payload.len() as u64);
+        assert!(mem_bin.error.is_empty());
+        let db_bin = engine
+            .db
+            .load_downloads()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == dl_bin)
+            .unwrap();
+        assert_eq!(db_bin.status, DownloadStatus::Completed);
+        assert!(db_bin.completed_at.is_some());
+
+        // 2. Auto-extract ZIP archive: Pause -> Resume BEFORE move starts must move, extract,
+        //    and complete cleanly without the successor worker interfering!
+        engine
+            .update_settings(|s| {
+                s.auto_extract = true;
+            })
+            .unwrap();
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file("hello_gap_b.txt", opts).unwrap();
+            zw.write_all(b"extracted-from-gap-b").unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-gap-b-zip".into(),
+            "https://cdn.example.com/gap_b_bundle.zip".into(),
+            "gap_b_bundle.zip".into(),
+            zip_bytes.len() as u64,
+            HashMap::new(),
+            "example".into(),
+            "direct".into(),
+        );
+        let staged_zip = stage_dir.join("gap_b_bundle.zip.part");
+        fs::write(&staged_zip, &zip_bytes).unwrap();
+        let claimed_zip = engine
+            .claim_browser_stream_finish(
+                "guid-gap-b-zip",
+                staged_zip.clone(),
+                "gap_b_bundle.zip".into(),
+                zip_bytes.len() as u64,
+            )
+            .expect("should claim active zip browser stream");
+        let dl_zip = claimed_zip.dl_id.clone();
+
+        assert!(engine.pause_download(&dl_zip));
+        assert!(engine.force_start_download(&dl_zip));
+        assert!(!engine.is_current_worker(&dl_zip, claimed_zip.run_id));
+
+        engine.finish_claimed_browser_stream(claimed_zip).await;
+        assert!(
+            wait_cond(Duration::from_secs(5), || {
+                engine.active_tasks.lock().is_empty()
+            })
+            .await
+        );
+
+        let final_zip = dl_dir.join("gap_b_bundle.zip");
+        assert_eq!(fs::read(&final_zip).unwrap(), zip_bytes);
+        let mem_zip = engine.downloads.read().get(&dl_zip).unwrap().clone();
+        assert_eq!(mem_zip.status, DownloadStatus::Completed);
+        assert!(mem_zip.completed_at.is_some());
+        assert!(!mem_zip.extracted_dir.is_empty());
+        assert_eq!(
+            fs::read(Path::new(&mem_zip.extracted_dir).join("hello_gap_b.txt")).unwrap(),
+            b"extracted-from-gap-b"
+        );
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn finalize_moved_browser_stream_atomically_transitions_status_preventing_post_move_pause_resume_race()
+    {
+        use std::io::{Cursor, Write as _};
+        use zip::write::SimpleFileOptions;
+        use zip::{AesMode, CompressionMethod, ZipWriter};
+
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        let stage_dir = dir.path().join("staging");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("p3_e1_browser.db")).unwrap();
+        engine.set_runtime_handle(tokio::runtime::Handle::current());
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.auto_extract = false;
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+        let meta = test_meta(dl_dir.clone());
+
+        let sensitive_headers = || {
+            let mut h = HashMap::new();
+            h.insert("Cookie".into(), "sid=secret-cookie".into());
+            h.insert("Authorization".into(), "Bearer secret-token".into());
+            h.insert("Referer".into(), "https://cdn.example.com/dl".into());
+            h
+        };
+
+        // 1. Regular file with Pause arriving during move (`is_current == true`, `status == Paused`):
+        //    `finalize_moved_browser_stream` MUST atomically commit `Completed`, strip sensitive
+        //    headers, clear `worker_run_ids`, and prevent subsequent Resume/ForceStart from
+        //    spawning a successor worker that would fail with stripped headers or overwrite disk.
+        let payload = b"p3-e1-browser-stream-finished-bytes";
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-p3-bin".into(),
+            "https://cdn.example.com/p3_movie.bin".into(),
+            "p3_movie.bin".into(),
+            payload.len() as u64,
+            sensitive_headers(),
+            "example".into(),
+            "direct".into(),
+        );
+        let staged_bin = stage_dir.join("p3_movie.bin.part");
+        fs::write(&staged_bin, payload).unwrap();
+        let claimed_bin = engine
+            .claim_browser_stream_finish(
+                "guid-p3-bin",
+                staged_bin.clone(),
+                "p3_movie.bin".into(),
+                payload.len() as u64,
+            )
+            .expect("should claim active browser stream");
+        let dl_bin = claimed_bin.dl_id.clone();
+        let final_bin = dl_dir.join("p3_movie.bin");
+        fs::rename(&staged_bin, &final_bin).unwrap();
+
+        // Pause arrives during the move (`is_current` stays true because ActiveTaskHandle is live).
+        assert!(engine.pause_download(&dl_bin));
+        assert!(engine.is_current_worker(&dl_bin, claimed_bin.run_id));
+        assert_eq!(
+            engine.downloads.read().get(&dl_bin).unwrap().status,
+            DownloadStatus::Paused
+        );
+
+        let proceed_bin = engine.finalize_moved_browser_stream(
+            &dl_bin,
+            claimed_bin.run_id,
+            &claimed_bin.cancel_tok,
+            &claimed_bin.save_dir,
+            "p3_movie.bin",
+            &final_bin,
+            payload.len() as u64,
+        );
+        assert!(
+            !proceed_bin,
+            "non-extractable browser stream must atomically complete inside finalize_moved_browser_stream"
+        );
+        assert!(
+            !engine.worker_run_ids.lock().contains_key(&dl_bin),
+            "worker_run_ids must be cleared once Completed is committed"
+        );
+        // Resume / ForceStart MUST now be rejected because the item is already Completed!
+        assert!(!engine.resume_download(&dl_bin));
+        assert!(!engine.force_start_download(&dl_bin));
+
+        let mut g_bin = claimed_bin.task_guard;
+        g_bin.mark_finished();
+        drop(g_bin);
+
+        assert_eq!(fs::read(&final_bin).unwrap(), payload);
+        let mem_bin = engine.downloads.read().get(&dl_bin).unwrap().clone();
+        assert_eq!(mem_bin.status, DownloadStatus::Completed);
+        assert!(mem_bin.completed_at.is_some());
+        assert_eq!(mem_bin.downloaded_bytes, payload.len() as u64);
+        assert!(!mem_bin.extra_headers.contains_key("Cookie"));
+        assert!(!mem_bin.extra_headers.contains_key("Authorization"));
+        assert_eq!(
+            mem_bin.extra_headers.get("Referer").map(String::as_str),
+            Some("https://cdn.example.com/dl")
+        );
+        let db_bin = engine
+            .db
+            .load_downloads()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == dl_bin)
+            .unwrap();
+        assert_eq!(db_bin.status, DownloadStatus::Completed);
+        assert!(db_bin.completed_at.is_some());
+
+        // 2. Encrypted ZIP with `auto_extract = false`: atomically commits `Completed`, blocks
+        //    Pause/Resume, and post-lock read-only `probe_completed_archive_encryption` updates
+        //    only `password_protected` + emits `ArchivePasswordDetected { is_completed: true }`.
+        let mut enc_cur = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut enc_cur);
+            let opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .with_aes_encryption(AesMode::Aes256, "s3cr3t");
+            zw.start_file("secret.txt", opts).unwrap();
+            zw.write_all(b"encrypted-payload").unwrap();
+            zw.finish().unwrap();
+        }
+        let enc_bytes = enc_cur.into_inner();
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-p3-enc".into(),
+            "https://cdn.example.com/locked_p3.zip".into(),
+            "locked_p3.zip".into(),
+            enc_bytes.len() as u64,
+            sensitive_headers(),
+            "example".into(),
+            "direct".into(),
+        );
+        let staged_enc = stage_dir.join("locked_p3.zip.part");
+        fs::write(&staged_enc, &enc_bytes).unwrap();
+        let claimed_enc = engine
+            .claim_browser_stream_finish(
+                "guid-p3-enc",
+                staged_enc.clone(),
+                "locked_p3.zip".into(),
+                enc_bytes.len() as u64,
+            )
+            .expect("should claim encrypted zip browser stream");
+        let dl_enc = claimed_enc.dl_id.clone();
+        let final_enc = dl_dir.join("locked_p3.zip");
+        fs::rename(&staged_enc, &final_enc).unwrap();
+
+        let mut imp_rx = engine.subscribe_imperative();
+        assert!(!engine.finalize_moved_browser_stream(
+            &dl_enc,
+            claimed_enc.run_id,
+            &claimed_enc.cancel_tok,
+            &claimed_enc.save_dir,
+            "locked_p3.zip",
+            &final_enc,
+            enc_bytes.len() as u64,
+        ));
+        assert!(!engine.pause_download(&dl_enc));
+        assert!(!engine.force_start_download(&dl_enc));
+        engine
+            .probe_completed_archive_encryption(&dl_enc, &final_enc, &claimed_enc.cancel_tok)
+            .await;
+
+        let mut g_enc = claimed_enc.task_guard;
+        g_enc.mark_finished();
+        drop(g_enc);
+
+        let mem_enc = engine.downloads.read().get(&dl_enc).unwrap().clone();
+        assert_eq!(mem_enc.status, DownloadStatus::Completed);
+        assert!(mem_enc.password_protected);
+        let mut saw_pw_event = false;
+        while let Ok(ev) = imp_rx.try_recv() {
+            if let EngineEvent::ArchivePasswordDetected {
+                download_id,
+                is_completed,
+                ..
+            } = ev
+                && download_id == dl_enc
+                && is_completed
+            {
+                saw_pw_event = true;
+            }
+        }
+        assert!(
+            saw_pw_event,
+            "read-only post-completion probe must emit ArchivePasswordDetected"
+        );
+
+        // 3. Auto-extract ZIP with Pause arriving during move (`is_current == true`):
+        //    `finalize_moved_browser_stream` MUST atomically transition `Paused -> Extracting`
+        //    before releasing lock so Resume / ForceStart cannot spawn a competing successor
+        //    before `maybe_extract_completed` runs!
+        engine
+            .update_settings(|s| {
+                s.auto_extract = true;
+            })
+            .unwrap();
+        let mut zip_cur = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut zip_cur);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file("p3_inside.txt", opts).unwrap();
+            zw.write_all(b"p3-auto-extracted-content").unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = zip_cur.into_inner();
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-p3-zip".into(),
+            "https://cdn.example.com/p3_pack.zip".into(),
+            "p3_pack.zip".into(),
+            zip_bytes.len() as u64,
+            sensitive_headers(),
+            "example".into(),
+            "direct".into(),
+        );
+        let staged_zip = stage_dir.join("p3_pack.zip.part");
+        fs::write(&staged_zip, &zip_bytes).unwrap();
+        let claimed_zip = engine
+            .claim_browser_stream_finish(
+                "guid-p3-zip",
+                staged_zip.clone(),
+                "p3_pack.zip".into(),
+                zip_bytes.len() as u64,
+            )
+            .expect("should claim zip browser stream");
+        let dl_zip = claimed_zip.dl_id.clone();
+        let final_zip = dl_dir.join("p3_pack.zip");
+        fs::rename(&staged_zip, &final_zip).unwrap();
+
+        assert!(engine.pause_download(&dl_zip));
+        assert!(engine.is_current_worker(&dl_zip, claimed_zip.run_id));
+        assert!(
+            engine.finalize_moved_browser_stream(
+                &dl_zip,
+                claimed_zip.run_id,
+                &claimed_zip.cancel_tok,
+                &claimed_zip.save_dir,
+                "p3_pack.zip",
+                &final_zip,
+                zip_bytes.len() as u64,
+            ),
+            "auto-extract archive must proceed to maybe_extract_completed"
+        );
+        assert_eq!(
+            engine.downloads.read().get(&dl_zip).unwrap().status,
+            DownloadStatus::Extracting,
+            "status must already be Extracting before releasing lock"
+        );
+        // Neither Pause nor Resume nor ForceStart can interfere while Extracting!
+        assert!(!engine.pause_download(&dl_zip));
+        assert!(!engine.resume_download(&dl_zip));
+        assert!(!engine.force_start_download(&dl_zip));
+        assert!(engine.is_current_worker(&dl_zip, claimed_zip.run_id));
+
+        let mut outcome = engine
+            .maybe_extract_completed(&dl_zip, claimed_zip.run_id, &final_zip, &claimed_zip.cancel_tok)
+            .await
+            .expect("maybe_extract_completed must succeed");
+        let dec = engine.finalize_post_extract_step(
+            &dl_zip,
+            claimed_zip.run_id,
+            &claimed_zip.cancel_tok,
+            &mut outcome,
+        );
+        assert!(matches!(dec, PostExtractDecision::Completed(_)));
+        let mut g_zip = claimed_zip.task_guard;
+        g_zip.mark_finished();
+        drop(g_zip);
+
+        let mem_zip = engine.downloads.read().get(&dl_zip).unwrap().clone();
+        assert_eq!(mem_zip.status, DownloadStatus::Completed);
+        assert!(!mem_zip.extracted_dir.is_empty());
+        assert_eq!(
+            fs::read(Path::new(&mem_zip.extracted_dir).join("p3_inside.txt")).unwrap(),
+            b"p3-auto-extracted-content"
+        );
+
+        // 4. Concurrent removal before `finalize_moved_browser_stream`: must NEVER resurrect
+        //    the deleted item and must unlink orphaned `final_dest`.
+        engine
+            .update_settings(|s| {
+                s.auto_extract = false;
+            })
+            .unwrap();
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-p3-del".into(),
+            "https://cdn.example.com/deleted.bin".into(),
+            "deleted.bin".into(),
+            10,
+            HashMap::new(),
+            "example".into(),
+            "direct".into(),
+        );
+        let staged_del = stage_dir.join("deleted.bin.part");
+        fs::write(&staged_del, b"0123456789").unwrap();
+        let claimed_del = engine
+            .claim_browser_stream_finish(
+                "guid-p3-del",
+                staged_del.clone(),
+                "deleted.bin".into(),
+                10,
+            )
+            .expect("should claim stream before removal");
+        let dl_del = claimed_del.dl_id.clone();
+        let final_del = dl_dir.join("deleted.bin");
+        fs::rename(&staged_del, &final_del).unwrap();
+
+        engine.downloads.write().remove(&dl_del);
+        assert!(!engine.finalize_moved_browser_stream(
+            &dl_del,
+            claimed_del.run_id,
+            &claimed_del.cancel_tok,
+            &claimed_del.save_dir,
+            "deleted.bin",
+            &final_del,
+            10,
+        ));
+        assert!(!engine.downloads.read().contains_key(&dl_del));
+        assert!(
+            fs::symlink_metadata(&final_del).is_err(),
+            "orphaned final_dest for removed item must be unlinked"
+        );
+        let mut g_del = claimed_del.task_guard;
+        g_del.mark_finished();
+        drop(g_del);
 
         engine.shutdown().await;
     }

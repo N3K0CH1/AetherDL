@@ -22,8 +22,8 @@ use aether_net::client::{probe_http, send_with_redirects, build_http_client, Htt
 use aether_net::http_engine::{download_http, HttpDownloadOptions, RuntimeHostCapTable};
 use aether_net::limiter::TokenBucketLimiter;
 use aether_net::mega::{
-    make_ctr_keystream, mega_b64encode, resolve_mega_url, split_file_key, stream_mega_file,
-    MegaDownloadOptions,
+    compute_mega_file_mac, make_ctr_keystream, make_mega_raw_key, mega_b64encode,
+    resolve_mega_url, split_file_key, stream_mega_file, MegaDownloadOptions,
 };
 use aether_net::NetError;
 use aes::Aes128;
@@ -318,12 +318,18 @@ async fn mode_c_single_stream_handles_http_416_oversized_and_live_encryption_cal
 
 #[tokio::test]
 async fn mega_parallel_streaming_decryption_and_509_contiguous_prefix_truncation() {
-    let raw_key: [u8; 32] = [
-        0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11,
-        0x00, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x10, 0x20, 0x30, 0x40, 0x50,
-        0x60, 0x70,
+    let aes_key_seed: [u8; 16] = [
+        0x2b, 0x3b, 0x43, 0x53, 0x63, 0x73, 0x8b, 0x9b, 0xab, 0xab, 0xec, 0xed, 0xae, 0xaf, 0x71,
+        0x70,
     ];
-    let (aes_key, iv_nonce) = split_file_key(&raw_key).unwrap();
+    let iv_nonce_seed: [u8; 8] = [0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02];
+
+    // 2.5 MiB plaintext (> 2 MiB MEGA parallel threshold) -> compute valid 64-bit condensed CBC-MAC
+    let (plaintext, expected_sha) = make_deterministic_bytes(2_500_000, 42);
+    let expected_mac = compute_mega_file_mac(&plaintext, &aes_key_seed, &iv_nonce_seed);
+    let raw_key = make_mega_raw_key(&aes_key_seed, &iv_nonce_seed, &expected_mac);
+    let (aes_key, iv_nonce, parsed_mac) = split_file_key(&raw_key).unwrap();
+    assert_eq!(parsed_mac, expected_mac);
     let key_b64 = mega_b64encode(&raw_key);
 
     // Build encrypted MEGA attribute JSON ("MEGA{\"n\":\"mega_test.bin\"}")
@@ -341,8 +347,6 @@ async fn mega_parallel_streaming_decryption_and_509_contiguous_prefix_truncation
     }
     let attr_b64 = mega_b64encode(&attr_ct);
 
-    // 2.5 MiB plaintext (> 2 MiB MEGA parallel threshold) -> encrypt with AES-128-CTR
-    let (plaintext, expected_sha) = make_deterministic_bytes(2_500_000, 42);
     let mut enc = make_ctr_keystream(&aes_key, &iv_nonce, 0);
     let ciphertext = Arc::new(enc.decrypt_copy(&plaintext));
 

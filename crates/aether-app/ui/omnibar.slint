@@ -29,7 +29,7 @@ export component Omnibar inherits GlassSurface {
         omni-input.focus();
     }
 
-    property <float> beam-phase: analyzing-count > 0 ? mod(animation-tick() / 1200ms, 1.0) : 0.0;
+    property <float> beam-phase: (analyzing-count > 0 && Theme.motion-enabled) ? mod(animation-tick() / 1200ms, 1.0) : 0.5;
     property <bool> compact-actions: root.pane-width < 820px;
     property <bool> show-cmd-cap: root.pane-width >= 860px;
 
@@ -112,14 +112,13 @@ export component Omnibar inherits GlassSurface {
             }
         }
 
-        // Smart breathing Clipboard Host Pill (when clipboard holds a supported URL)
+        // Smart Clipboard Host Pill (when clipboard holds a supported URL)
         if root.clipboard-url-host != "" && root.text == "" && !root.compact-actions: VerticalLayout {
             alignment: center;
             GlassChip {
                 text: Tr.omnibar-paste-prefix + root.clipboard-url-host + Tr.omnibar-paste-suffix;
                 tone: "cyan";
                 dot: true;
-                pulse: true;
                 clickable: true;
                 tooltip: Tr.omnibar-paste-tooltip-prefix + root.clipboard-url-host + Tr.omnibar-paste-tooltip-suffix;
                 clicked => { root.paste-and-grab(); }

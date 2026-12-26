@@ -14,26 +14,26 @@ mono = "JetBrains Mono"
 [palette.prism]
 # Velocity-mapped 3-stop Aether Prism (Dark / Light)
 cyan_dark = "#22d3ee"
-indigo_dark = "#6366f1"
+indigo_dark = "#818cf8"
 orchid_dark = "#e879f9"
-cyan_light = "#0891b2"
+cyan_light = "#0e7490"
 indigo_light = "#4f46e5"
-orchid_light = "#c026d3"
+orchid_light = "#a21caf"
 
 [palette.gold]
 # Scarce Champagne Gold — strictly reserved for Speed Records & Lifetime Milestones
 primary_dark = "#f5b942"
 highlight_dark = "#fff0b3"
-primary_light = "#b47b09"
-highlight_light = "#fde68a"
+primary_light = "#92400e"
+highlight_light = "#b45309"
 
 [palette.semantic]
 emerald_dark = "#34d399"
-emerald_light = "#059669"
+emerald_light = "#047857"
 amber_dark = "#f59e0b"
-amber_light = "#b45309"
+amber_light = "#92400e"
 rose_dark = "#fb7185"
-rose_light = "#e11d48"
+rose_light = "#be123c"
 purple_dark = "#a78bfa"
 purple_light = "#7c3aed"
 
@@ -44,13 +44,13 @@ video_light = "#be185d"
 audio_dark = "#a78bfa"
 audio_light = "#6d28d9"
 archive_dark = "#60a5fa"
-archive_light = "#2563eb"
+archive_light = "#1d4ed8"
 software_dark = "#22d3ee"
-software_light = "#0891b2"
+software_light = "#0c637a"
 document_dark = "#fbbf24"
-document_light = "#b45309"
+document_light = "#92400e"
 image_dark = "#34d399"
-image_light = "#059669"
+image_light = "#046c4e"
 other_dark = "#94a3b8"
 other_light = "#475569"
 
@@ -78,7 +78,7 @@ specular_top = "rgba(255, 255, 255, 0.16)"
 divider = "rgba(255, 255, 255, 0.065)"
 text_primary = "#f4f6fb"
 text_secondary = "#a8b1c6"
-text_muted = "#6e778f"
+text_muted = "#858fa8"
 
 [surfaces.porcelain]
 # Warm archival porcelain paper — designed natively, never inverted from dark
@@ -104,7 +104,7 @@ specular_top = "rgba(255, 255, 255, 0.85)"
 divider = "rgba(24, 24, 32, 0.075)"
 text_primary = "#14161f"
 text_secondary = "#474d61"
-text_muted = "#73798c"
+text_muted = "#5c6275"
 
 [metrics]
 radius_sm = 9

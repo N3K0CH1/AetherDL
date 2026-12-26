@@ -2,6 +2,35 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.0.3] — 2026-12-26
+
+### 4-Pass Full-Codebase Security, Reliability, GPU & UI/UX Hardening (125 Fixes · 725 Verified Tests)
+
+#### Security, Networking, MEGA & Archive Hardening (`aether-core`, `aether-net`)
+- **Archive Bomb & Memory-Limit Fail-Closed Enforcement (`archives.rs`):**
+  - Introduced typed `ArchiveError::ArchiveBomb` blocking external CLI fallbacks (`7z`/`bsdtar`/`unzip`/`unrar`) across ZIP, TAR, 7z, and RAR extraction, with cumulative nested `ArchiveBudget` tracking, bounded TAR/7z/ZIP-XZ (`XzReader::new_mem_limit` + CRC32) and ZIP-LZMA (9-byte header + encrypted size bound) extractors, fail-closed encrypted ZIP-XZ & `.tar.zst` excessive `windowLog` handling, and hardened CLI listing validators (`validate_7z_slt_listing` / `validate_unrar_vt_listing`) rejecting blank/unknown sizes.
+- **HTTP Streaming, MEGA & Adapter Hardening (`client.rs`, `single_stream.rs`, `stream_first.rs`, `mega.rs`, `adapters.rs`, `updater.rs`):**
+  - Enforced mid-write `BoundedDecompressSink` + `Zstd::do_finish()` decompression bomb protection, HTTP 206 `Last-Modified` validation when strong ETags are absent or downgraded to weak, stall-timer resets after rate-limiter waits, full 64-bit condensed CBC-MAC (`MegaMacHasher`) verification and `429`/`-4` quota cooldowns on MEGA, and hardened `yt-dlp` proxy/scheme/format, FTP `REST 0`, RFC 2397 `data:` URI, and fail-closed updater proxy handling.
+- **SSRF, Single-Instance IPC, SQLite & Build Hardening (`platform.rs`, `security.rs`, `proxy.rs`, `database.rs`, `scripts/`, `.github/`):**
+  - Upgraded single-instance IPC to lock-first startup with `SHA256(token:nonce)` authenticated ACKs; hardened `is_internal_host` / `parse_connect_host_port` against NUL/control/delimiter smuggling, Linux loopback aliases, and extended Win32 reserved DOS device names; added `busy_timeout(5000ms)` before `PRAGMA journal_mode=WAL;`; fixed duplicate proxy ID updates; enforced `--locked` across all release/CI build scripts and guarded Windows smoke-test PowerShell error handling.
+
+#### Browser Capture, Resolvers & BitTorrent Hardening (`aether-capture`, `aether-resolvers`)
+- **Chromium CDP Target Lifecycle & SSRF/Popup Isolation (`launcher.rs`, `fetch.rs`, `flow.rs`, `policy.rs`, `cookies.rs`, `cdp.rs`):**
+  - Eliminated cold-start and `navigate_existing` target-creation races via `creating_primary_target` / `primary_binding_target` guards and primary pre-claiming; preserved legitimate Step-2 / OAuth / CAPTCHA popup tabs prior to commit while reaping third-party HTML bait popups; ensured `unwrap_mode` shortener tabs always receive ad-blocking and overlay guards; prevented duplicate flat CDP session leaks on transient Flow Assistant `eval_isolated` timeouts; expanded CDP `Fetch.enable` subresource SSRF coverage (99 patterns), `--proxy-bypass-list=<-loopback>`, and strict `SameSite`/cookie prefix/SQLite isolation.
+- **Resolvers & BitTorrent Backends (`lib.rs`, `bencode.rs`, `cloud_shares.rs`, `torrent_native.rs`, `torrent_rpc/*`):**
+  - Stripped stale `Cookie` headers on cross-site / HTTPS-downgraded `resolve_generic_direct` redirects (fixing OneDrive cookie leaks); added full BEP 47 logical-to-raw file index translation and strict v1/v2/hybrid `.torrent` length validation; fixed UTF-8 slicing in pCloud metadata extraction; ensured crash-safe RPC temp-dir cleanup and dead-slot GID pruning across all 4 RPC daemons.
+
+#### Engine, App Shell & 3-Layer GPU Lifecycle (`aether-engine`, `aether-app`)
+- **Atomic Download Completion & Lifecycle Races (`capture_bridge.rs`, `worker.rs`, `manager.rs`):**
+  - Eliminated post-move / post-promotion `Pause → Resume` and `Pause → Resume → Shutdown` completion races across browser-stream and standard workers, fixed BitTorrent `seed_done` vs `Pause → Resume` seeding GID leaks and active/seeding `remove_download(delete_file=true)` handoffs, and scoped `swap_download_order` to matching statuses.
+- **GPU Tray Restore, Star Map FBO & `effects_tier == 0` Repaints (`gpu_renderer.rs`, `motion.rs`, `controller/{mod,window,downloads,grabber}.rs`):**
+  - Fixed `hide_to_tray()` → `show_and_focus_window()` GPU texture rebinding on Windows/X11/macOS (`gl_epoch` sync) and uninitialized OpenGL Star Map FBO sampling after Wayland teardown (`starmap_initialized` + immediate FBO clear on creation); added `MotionEngine::scene_dirty` so High Contrast & Glow=None (`effects_tier == 0`) immediately repaint Universe Star Map search/hover/resize and HC Core alert updates while keeping `0 FPS` idle; fixed non-ratcheting speed-record milestones, maximized window restore geometry, stale keyboard focus pruning, and Universe search spotlight preservation on hover.
+
+#### Optical Kinetic Glass UI/UX, WCAG Contrast & 12-Locale Polish (`aether-app/ui/*`, `tokens.toml`, `aether-i18n`)
+- **WCAG 2.1 AA & High Contrast AAA Compliance:** Audited and fixed all normal-text and High Contrast AAA contrast pairs across all 10 spectra (5 Dark + 5 Light + Dark/Light HC): opaque `chip-bg`, `DangerButton`, `CaptureMissionCard` Light, `CapturePill` countdown badge, `QuotasView` KPI labels, Batch Bar, `StagedItemCard`, CTA specular highlights, `TelemetryBar` HC cooldown hover, and HC danger menu states.
+- **Focus Isolation, Orb Timers, Tooltips & Accessibility:** Isolated keyboard focus cleanly across modals above Focus Mode, `TelemetryPopoverOverlay`, `ContextMenuOverlay` (with Tab/Enter/Esc keyboard focus), and `DragDropOverlay`; fixed orb click/double-click debounce via `Timer.restart()` and view/modal cancellation; eliminated tooltip resurrection after click/maximize/scroll/Escape across all 15 live-refresh sites; added `HistoryView` keyboard focus rings (`is-kb-focused`) and eliminated all remaining idle 60 Hz `animation-tick()` loops.
+- **12-Locale Exact Typography & Responsive Layout (786 keys × 12 = 9,432 strings, 100% parity):** Auto-sized TitleBar and ContextMenu popups, widened dropdown popups in `GrabberView` & `SettingsView`, converted the 5-button Energy Spectrum row to `FlexboxLayout`, expanded armed `"Confirm Delete File?"` full-width in `TransferInspector`, refined `TitleBar`/`DownloadsView`/`HistoryView`/`GrabberView`/`CaptureMissionCard` breakpoints, and shortened French compact quota ring label (`"ATT."`).
+
 ## [3.0.2] — 2026-12-25
 
 ### Critical Frameless Input Fix (Unclickable Window After Drag/Resize/Titlebar Click)

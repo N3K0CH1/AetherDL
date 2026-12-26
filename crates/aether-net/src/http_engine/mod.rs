@@ -489,6 +489,21 @@ pub(crate) fn url_host(raw: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Return `true` when two non-empty HTTP `Last-Modified` header values disagree.
+/// Compares parsed RFC 7231/9110 HTTP dates via `httpdate::parse_http_date`, falling back
+/// to trimmed string comparison if either value is not a valid HTTP date.
+pub(crate) fn http_last_modified_mismatch(expected: &str, actual: &str) -> bool {
+    let exp = expected.trim();
+    let act = actual.trim();
+    if exp.is_empty() || act.is_empty() {
+        return false;
+    }
+    match (httpdate::parse_http_date(exp), httpdate::parse_http_date(act)) {
+        (Ok(t1), Ok(t2)) => t1 != t2,
+        _ => exp != act,
+    }
+}
+
 pub(crate) fn extract_user_agent(headers: &HashMap<String, String>) -> Option<String> {
     headers
         .iter()

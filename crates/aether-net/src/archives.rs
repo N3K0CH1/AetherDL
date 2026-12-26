@@ -9,11 +9,13 @@
 //! `.001` byte-split joiner, external CLI fallbacks, password priority loops, and
 //! bounded nested unwrapping.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -24,9 +26,13 @@ use aether_core::fs_io::{
 use aether_core::platform::{
     configure_background_command, find_binary, kill_process_tree, spawn_command_retry_busy,
 };
-use aether_core::security::{redact_proxy_secrets, sanitize_filename};
+use aether_core::security::{
+    is_win32_reserved_device_name, redact_proxy_secrets, sanitize_filename,
+};
 use regex::Regex;
-use sevenz_rust2::{Archive as SevenZArchive, ArchiveEntry, Error as SevenZError, Password};
+use sevenz_rust2::{
+    Archive as SevenZArchive, ArchiveEntry, EntryDecision, Error as SevenZError, Password,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -47,12 +53,6 @@ pub const ARCHIVE_SUFFIXES: &[&str] = &[
     ".rar",
 ];
 
-const WIN_RESERVED_STEMS: &[&str] = &[
-    "con", "prn", "aux", "nul", "conin$", "conout$", "com1", "com2", "com3", "com4", "com5",
-    "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7",
-    "lpt8", "lpt9",
-];
-
 /// Typed error returned by archive inspection and extraction routines.
 #[derive(Debug, Error)]
 pub enum ArchiveError {
@@ -62,6 +62,8 @@ pub enum ArchiveError {
     WrongPassword(String),
     #[error("Unsafe archive path: {0}")]
     UnsafePath(String),
+    #[error("Archive bomb rejected: {0}")]
+    ArchiveBomb(String),
     #[error("Insufficient disk space: {0}")]
     InsufficientDiskSpace(String),
     #[error("Archive extraction cancelled")]
@@ -725,16 +727,23 @@ pub fn detect_archive_file_encryption(archive_path: &Path) -> Option<bool> {
                         if has_7z_aes_coder(&nh) {
                             return Some(true);
                         }
-                        match SevenZArchive::open(&long_p) {
-                            Ok(arc) => {
-                                let enc = (0..arc.files.len()).any(|i| arc.is_file_encrypted(i));
-                                return Some(enc);
+                        if file.seek(io::SeekFrom::Start(0)).is_ok() {
+                            match SevenZArchive::read_with_memory_limit(
+                                &mut file,
+                                &Password::empty(),
+                                SEVENZ_PROBE_MEM_LIMIT_KB,
+                            ) {
+                                Ok(arc) => {
+                                    let enc =
+                                        (0..arc.files.len()).any(|i| arc.is_file_encrypted(i));
+                                    return Some(enc);
+                                }
+                                Err(SevenZError::PasswordRequired)
+                                | Err(SevenZError::MaybeBadPassword(_)) => {
+                                    return Some(true);
+                                }
+                                Err(_) => return None,
                             }
-                            Err(SevenZError::PasswordRequired)
-                            | Err(SevenZError::MaybeBadPassword(_)) => {
-                                return Some(true);
-                            }
-                            Err(_) => return None,
                         }
                     }
                 }
@@ -810,13 +819,7 @@ pub fn sanitize_archive_member_path(
             if stripped.is_empty() || stripped == "." || stripped == ".." {
                 return Err(ArchiveError::UnsafePath(raw_name.into()));
             }
-            let stem0 = stripped
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .trim_end_matches(['.', ' '])
-                .to_ascii_lowercase();
-            if WIN_RESERVED_STEMS.contains(&stem0.as_str()) {
+            if is_win32_reserved_device_name(stripped) {
                 format!("_{stripped}")
             } else {
                 stripped.to_string()
@@ -860,13 +863,7 @@ fn validate_cli_archive_member_path(
     for comp in rel.components() {
         let seg = comp.as_os_str().to_string_lossy();
         let trimmed = seg.trim_end_matches(['.', ' ']);
-        let stem0 = trimmed
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(['.', ' '])
-            .to_ascii_lowercase();
-        if WIN_RESERVED_STEMS.contains(&stem0.as_str()) {
+        if is_win32_reserved_device_name(trimmed) {
             return Err(ArchiveError::UnsafePath(format!(
                 "{raw_name} (reserved device stem)"
             )));
@@ -984,16 +981,222 @@ fn check_cancelled(cancel: &Option<CancelToken>) -> Result<(), ArchiveError> {
 const MAX_ARCHIVE_ENTRIES: usize = 200_000;
 const ARCHIVE_BOMB_RATIO_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ARCHIVE_EXPANSION_RATIO: u64 = 200;
+const SEVENZ_EXTRACT_MEM_LIMIT_KB: usize = 256 * 1024;
+const SEVENZ_PROBE_MEM_LIMIT_KB: usize = 64 * 1024;
+
+/// Tracks cumulative expansion budget across nested archive unwrapping (`depth = 0..=2`)
+/// against the original outer archive's on-disk size.
+#[derive(Debug, Clone, Copy)]
+struct ArchiveBudget {
+    root_archive_disk_size: u64,
+    prior_extracted_bytes: u64,
+}
+
+impl ArchiveBudget {
+    fn for_archive(disk_size: u64) -> Self {
+        Self {
+            root_archive_disk_size: disk_size,
+            prior_extracted_bytes: 0,
+        }
+    }
+
+    fn bomb_budget_bytes(&self, current_disk_size: Option<u64>) -> u64 {
+        let effective_disk = match current_disk_size.filter(|&s| s > 0) {
+            Some(cur) if self.root_archive_disk_size > 0 => self.root_archive_disk_size.min(cur),
+            Some(cur) => cur,
+            None => self.root_archive_disk_size,
+        };
+        effective_disk
+            .max(1)
+            .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO)
+    }
+
+    fn exceeds_limit(&self, layer_bytes: u64, current_disk_size: Option<u64>) -> bool {
+        let cumulative = self.prior_extracted_bytes.saturating_add(layer_bytes);
+        cumulative >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES
+            && cumulative > self.bomb_budget_bytes(current_disk_size)
+    }
+
+    fn remaining_layer_bytes(&self, current_disk_size: Option<u64>) -> u64 {
+        let cap = self
+            .bomb_budget_bytes(current_disk_size)
+            .max(ARCHIVE_BOMB_RATIO_FLOOR_BYTES);
+        cap.saturating_sub(self.prior_extracted_bytes)
+    }
+
+    fn advance(&self, layer_bytes: u64) -> Self {
+        Self {
+            root_archive_disk_size: self.root_archive_disk_size,
+            prior_extracted_bytes: self.prior_extracted_bytes.saturating_add(layer_bytes),
+        }
+    }
+}
+
+fn measure_archive_set_disk_size(archive_path: &Path) -> u64 {
+    let group = find_multipart_group(archive_path);
+    if group.is_empty() {
+        return fs::metadata(win_long_fs_path(archive_path))
+            .map(|m| m.len())
+            .unwrap_or(0);
+    }
+    group
+        .iter()
+        .map(|p| fs::metadata(win_long_fs_path(p)).map(|m| m.len()).unwrap_or(0))
+        .fold(0u64, u64::saturating_add)
+}
+
+fn sum_regular_file_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(win_long_fs_path(&dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let ep = entry.path();
+            let Ok(meta) = fs::symlink_metadata(win_long_fs_path(&ep)) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(ep);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Maximum valid LZMA properties byte: `lc` in `0..=8`, `lp` in `0..=4`, `pb` in `0..=4`,
+/// encoded as `(pb * 5 + lp) * 9 + lc <= (4 * 5 + 4) * 9 + 8 == 224`.
+const LZMA_MAX_PROPS_BYTE: u8 = (4 * 5 + 4) * 9 + 8;
+
+/// Returns `true` when an error message from a native decompressor indicates an out-of-memory,
+/// memory-limit, or excessive dictionary-size condition that must be treated as `ArchiveBomb`
+/// (failing closed without falling back to external CLI extractors).
+fn is_decompressor_oom_or_mem_limit_msg(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("mem_limit")
+        || low.contains("memory limit")
+        || low.contains("out of memory")
+        || low.contains("too much memory")
+        || low.contains("memory allocation")
+        || low.contains("allocation too large")
+        || low.contains("dict size too large")
+        || low.contains("dictionary size")
+        || low.contains("dictionary allocation")
+        || low.contains("dictionary too large")
+}
+
+fn is_decompressor_oom_or_mem_limit_io(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::OutOfMemory || is_decompressor_oom_or_mem_limit_msg(&e.to_string())
+}
+
+fn map_zip_open_err(e: zip::result::ZipError) -> ArchiveError {
+    match e {
+        zip::result::ZipError::UnsupportedArchive(msg)
+            if msg.to_ascii_lowercase().contains("password") =>
+        {
+            ArchiveError::PasswordRequired(msg.to_string())
+        }
+        zip::result::ZipError::InvalidPassword => {
+            ArchiveError::WrongPassword("Incorrect ZIP password".into())
+        }
+        zip::result::ZipError::DecompressedSizeLimitExceeded { .. } => {
+            ArchiveError::ArchiveBomb(format!("ZIP entry exceeded decompressed size limit: {e}"))
+        }
+        zip::result::ZipError::Io(ref io_e) if is_enospc(io_e) => {
+            ArchiveError::InsufficientDiskSpace("Disk became full while opening ZIP entry".into())
+        }
+        zip::result::ZipError::Io(ref io_e) if is_decompressor_oom_or_mem_limit_io(io_e) => {
+            ArchiveError::ArchiveBomb(format!(
+                "ZIP entry exceeded safe decompressor memory limit: {io_e}"
+            ))
+        }
+        other => {
+            if is_decompressor_oom_or_mem_limit_msg(&other.to_string()) {
+                ArchiveError::ArchiveBomb(format!(
+                    "ZIP entry exceeded safe decompressor memory limit: {other}"
+                ))
+            } else {
+                ArchiveError::Failed(format!("ZIP entry open failed: {other}"))
+            }
+        }
+    }
+}
+
+/// Validates the 9-byte PKWARE APPNOTE 5.8.8 ZIP LZMA header on an unencrypted entry before
+/// handing it to `zip`'s unbounded `LzmaReader::new_with_props`:
+/// - `[0..2]`: LZMA SDK version (ignored)
+/// - `[2..4]`: properties size (must equal 5)
+/// - `[4]`: LZMA `props` byte (must be `<= LZMA_MAX_PROPS_BYTE`)
+/// - `[5..9]`: little-endian `dict_size` (must fit `DICT_SIZE_MAX` and `SEVENZ_EXTRACT_MEM_LIMIT_KB`)
+fn validate_unencrypted_zip_lzma_header<R: Read>(mut raw_entry: R) -> Result<(), ArchiveError> {
+    let mut hdr = [0u8; 9];
+    raw_entry
+        .read_exact(&mut hdr)
+        .map_err(|e| map_io_err(e, "ZIP LZMA header read error"))?;
+    let props_size = u16::from_le_bytes([hdr[2], hdr[3]]);
+    if props_size != 5 {
+        return Err(ArchiveError::Failed(format!(
+            "Invalid ZIP LZMA properties size: expected 5, got {props_size}"
+        )));
+    }
+    let props = hdr[4];
+    let dict_size = u32::from_le_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]);
+    if dict_size > lzma_rust2::DICT_SIZE_MAX {
+        return Err(ArchiveError::ArchiveBomb(format!(
+            "ZIP LZMA entry declared excessive dictionary size ({dict_size} bytes > max {})",
+            lzma_rust2::DICT_SIZE_MAX
+        )));
+    }
+    if props > LZMA_MAX_PROPS_BYTE {
+        return Err(ArchiveError::Failed(format!(
+            "Invalid ZIP LZMA properties byte: {props}"
+        )));
+    }
+    let needed_kb = lzma_rust2::lzma_get_memory_usage_by_props(dict_size, props)
+        .map_err(|e| ArchiveError::Failed(format!("Invalid ZIP LZMA header parameters: {e}")))?;
+    let limit_kb = SEVENZ_EXTRACT_MEM_LIMIT_KB as u32;
+    if needed_kb > limit_kb {
+        return Err(ArchiveError::ArchiveBomb(format!(
+            "ZIP LZMA entry exceeded safe decompressor memory limit ({needed_kb} KiB > {limit_kb} KiB; dict_size={dict_size} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+/// For encrypted ZIP LZMA entries, the 9-byte LZMA header is encrypted so `by_index_raw` cannot
+/// inspect `dict_size` prior to decryption. However, `zip-9.10.1` uses `LazyDecompressor` (so
+/// `by_index_decrypt` validates the password without allocating the LZMA decoder) and
+/// `lzma_rust2::LzmaReader::new_with_props` clamps the allocated dictionary window to
+/// `min(dict_size, declared_size)` whenever `declared_size <= u64::MAX / 2` (and rejects
+/// `dict_size > DICT_SIZE_MAX` before allocation). Checking worst-case LZMA memory usage
+/// (`lc = 8, lp = 4`, `dict_size = declared_size`) therefore bounds peak allocation to
+/// `<= SEVENZ_EXTRACT_MEM_LIMIT_KB` while preserving normal password-protected LZMA extraction.
+fn zip_encrypted_lzma_within_mem_limit(declared_size: u64) -> bool {
+    if declared_size > u64::from(lzma_rust2::DICT_SIZE_MAX) {
+        return false;
+    }
+    match lzma_rust2::lzma_get_memory_usage(declared_size as u32, 8, 4) {
+        Ok(needed_kb) => needed_kb <= SEVENZ_EXTRACT_MEM_LIMIT_KB as u32,
+        Err(_) => false,
+    }
+}
 
 fn safe_extract_zip(
     archive_path: &Path,
     dest_dir: &Path,
     password: &str,
     cancel: &Option<CancelToken>,
+    budget: Option<ArchiveBudget>,
 ) -> Result<(), ArchiveError> {
     let file = File::open(win_long_fs_path(archive_path))
         .map_err(|e| ArchiveError::Failed(format!("Failed to open ZIP: {e}")))?;
-    safe_extract_zip_reader(file, dest_dir, password, cancel)
+    safe_extract_zip_reader(file, dest_dir, password, cancel, budget)
 }
 
 fn safe_extract_zip_reader<R: Read + Seek>(
@@ -1001,6 +1204,7 @@ fn safe_extract_zip_reader<R: Read + Seek>(
     dest_dir: &Path,
     password: &str,
     cancel: &Option<CancelToken>,
+    budget: Option<ArchiveBudget>,
 ) -> Result<(), ArchiveError> {
     let archive_disk_size = reader
         .seek(SeekFrom::End(0))
@@ -1008,12 +1212,13 @@ fn safe_extract_zip_reader<R: Read + Seek>(
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|e| ArchiveError::Failed(format!("Failed to rewind ZIP reader: {e}")))?;
+    let eff_budget = budget.unwrap_or_else(|| ArchiveBudget::for_archive(archive_disk_size));
 
     let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| ArchiveError::Failed(format!("Invalid ZIP archive: {e}")))?;
 
     if archive.len() > MAX_ARCHIVE_ENTRIES {
-        return Err(ArchiveError::Failed(format!(
+        return Err(ArchiveError::ArchiveBomb(format!(
             "ZIP archive exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
         )));
     }
@@ -1047,15 +1252,16 @@ fn safe_extract_zip_reader<R: Read + Seek>(
     let comp_limit = total_compressed
         .max(1)
         .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO);
-    let disk_limit = archive_disk_size
-        .max(1)
-        .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO);
-    if total_uncompressed >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES
-        && (total_uncompressed > comp_limit || total_uncompressed > disk_limit)
-    {
-        return Err(ArchiveError::Failed(format!(
-            "ZIP archive exceeded safe decompression ratio limit ({} bytes from {} compressed / {} archive bytes, max {}x)",
-            total_uncompressed, total_compressed, archive_disk_size, MAX_ARCHIVE_EXPANSION_RATIO
+    let exceeds_comp =
+        total_uncompressed >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES && total_uncompressed > comp_limit;
+    if exceeds_comp || eff_budget.exceeds_limit(total_uncompressed, Some(archive_disk_size)) {
+        return Err(ArchiveError::ArchiveBomb(format!(
+            "ZIP archive exceeded safe decompression ratio limit ({} bytes cumulative / {} layer from {} compressed / {} root bytes, max {}x)",
+            eff_budget.prior_extracted_bytes.saturating_add(total_uncompressed),
+            total_uncompressed,
+            total_compressed,
+            eff_budget.root_archive_disk_size,
+            MAX_ARCHIVE_EXPANSION_RATIO
         )));
     }
 
@@ -1069,9 +1275,6 @@ fn safe_extract_zip_reader<R: Read + Seek>(
     };
     let mut copy_buf = vec![0u8; 256 * 1024];
     let mut total_written: u64 = 0;
-    let bomb_max_total = archive_disk_size
-        .max(1)
-        .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO);
 
     for (idx, target, is_dir, declared_size) in validated {
         check_cancelled(cancel)?;
@@ -1084,23 +1287,102 @@ fn safe_extract_zip_reader<R: Read + Seek>(
             fs::create_dir_all(win_long_fs_path(parent))
                 .map_err(|e| map_io_err(e, "Failed to create parent directory"))?;
         }
+        // Inspect raw entry BEFORE calling `by_index` / `by_index_decrypt`:
+        // - `zip`'s built-in `CompressionMethod::Xz` path constructs `XzReader::new(..., false)`
+        //   without a memory limit, allowing a 4 GiB LZMA2 dictionary OOM DoS. Decode XZ manually
+        //   with `XzReader::new_mem_limit` + IEEE CRC32 verification and fail closed on encrypted XZ.
+        // - `zip`'s built-in `CompressionMethod::Lzma` path calls `LzmaReader::new_with_props`
+        //   without a memory limit, allowing up to ~4 GiB dictionary declarations. Pre-validate
+        //   unencrypted LZMA 9-byte headers against `SEVENZ_EXTRACT_MEM_LIMIT_KB`, and bound
+        //   encrypted LZMA entries before the first `zf.read(...)` instantiates `LazyDecompressor`.
+        let raw_entry = archive.by_index_raw(idx).map_err(map_zip_open_err)?;
+        let entry_compression = raw_entry.compression();
+        if entry_compression == zip::CompressionMethod::Xz {
+            if raw_entry.encrypted() {
+                return Err(ArchiveError::ArchiveBomb(
+                    "Encrypted XZ-compressed ZIP entries are unsupported (cannot safely bound XZ decompressor memory limit)".into(),
+                ));
+            }
+            let expected_crc = raw_entry.crc32();
+            let mut xz_reader = lzma_rust2::XzReader::new_mem_limit(
+                raw_entry,
+                false,
+                SEVENZ_EXTRACT_MEM_LIMIT_KB as u32,
+            );
+            let mut crc = flate2::Crc::new();
+            let mut out = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(win_long_fs_path(&target))
+                .map_err(|e| map_io_err(e, "Failed to create extracted file"))?;
+            let mut entry_written: u64 = 0;
+            loop {
+                check_cancelled(cancel)?;
+                let n = xz_reader.read(&mut copy_buf).map_err(|e| {
+                    if is_enospc(&e) {
+                        return ArchiveError::InsufficientDiskSpace(
+                            "Disk became full while extracting ZIP".into(),
+                        );
+                    }
+                    if is_decompressor_oom_or_mem_limit_io(&e) {
+                        return ArchiveError::ArchiveBomb(format!(
+                            "ZIP XZ entry exceeded safe decompressor memory limit: {e}"
+                        ));
+                    }
+                    map_io_err(e, "ZIP XZ read error")
+                })?;
+                if n == 0 {
+                    break;
+                }
+                entry_written = entry_written.saturating_add(n as u64);
+                if entry_written > declared_size {
+                    return Err(ArchiveError::ArchiveBomb(format!(
+                        "ZIP entry exceeded declared uncompressed size ({entry_written} > {declared_size} bytes; possible lying-header ZIP bomb)"
+                    )));
+                }
+                total_written = total_written.saturating_add(n as u64);
+                if eff_budget.exceeds_limit(total_written, Some(archive_disk_size)) {
+                    return Err(ArchiveError::ArchiveBomb(format!(
+                        "ZIP extraction exceeded safe expansion limit ({} cumulative bytes written from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+                        eff_budget.prior_extracted_bytes.saturating_add(total_written),
+                        eff_budget.root_archive_disk_size
+                    )));
+                }
+                crc.update(&copy_buf[..n]);
+                out.write_all(&copy_buf[..n])
+                    .map_err(|e| map_io_err(e, "ZIP write error"))?;
+            }
+            if crc.sum() != expected_crc {
+                return Err(ArchiveError::Failed(format!(
+                    "ZIP XZ entry CRC32 mismatch (expected {expected_crc:#010x}, got {:#010x})",
+                    crc.sum()
+                )));
+            }
+            continue;
+        }
+        if entry_compression == zip::CompressionMethod::Lzma && !raw_entry.encrypted() {
+            validate_unencrypted_zip_lzma_header(raw_entry)?;
+        } else {
+            drop(raw_entry);
+        }
+
         let mut zf = match pwd_bytes {
             Some(pw) => archive.by_index_decrypt(idx, pw),
             None => archive.by_index(idx),
         }
-        .map_err(|e| match e {
-            zip::result::ZipError::UnsupportedArchive(msg)
-                if msg.to_ascii_lowercase().contains("password") =>
-            {
-                ArchiveError::PasswordRequired(msg.to_string())
-            }
-            zip::result::ZipError::InvalidPassword => {
-                ArchiveError::WrongPassword("Incorrect ZIP password".into())
-            }
-            other => ArchiveError::Failed(format!("ZIP entry open failed: {other}")),
-        })?;
+        .map_err(map_zip_open_err)?;
 
         let entry_encrypted = zf.encrypted();
+        if entry_encrypted
+            && entry_compression == zip::CompressionMethod::Lzma
+            && !zip_encrypted_lzma_within_mem_limit(declared_size)
+        {
+            return Err(ArchiveError::ArchiveBomb(format!(
+                "Encrypted ZIP LZMA entry ({declared_size} bytes declared) exceeds safe decompressor memory limit ({SEVENZ_EXTRACT_MEM_LIMIT_KB} KiB)"
+            )));
+        }
+
         let mut out = OpenOptions::new()
             .create(true)
             .write(true)
@@ -1116,15 +1398,26 @@ fn safe_extract_zip_reader<R: Read + Seek>(
                         "Disk became full while extracting ZIP".into(),
                     );
                 }
-                if entry_encrypted {
-                    let low = e.to_string().to_ascii_lowercase();
-                    if low.contains("password")
+                if is_decompressor_oom_or_mem_limit_io(&e) {
+                    return ArchiveError::ArchiveBomb(format!(
+                        "ZIP entry exceeded safe decompressor memory limit: {e}"
+                    ));
+                }
+                let low = e.to_string().to_ascii_lowercase();
+                if low.contains("larger than its declared")
+                    || low.contains("declared uncompressed size")
+                {
+                    return ArchiveError::ArchiveBomb(format!(
+                        "ZIP entry exceeded declared uncompressed size (lying-header ZIP bomb): {e}"
+                    ));
+                }
+                if entry_encrypted
+                    && (low.contains("password")
                         || low.contains("crc")
                         || low.contains("authentication code")
-                        || low.contains("hmac")
-                    {
-                        return ArchiveError::WrongPassword(format!("ZIP decryption error: {e}"));
-                    }
+                        || low.contains("hmac"))
+                {
+                    return ArchiveError::WrongPassword(format!("ZIP decryption error: {e}"));
                 }
                 map_io_err(e, "ZIP read error")
             })?;
@@ -1133,14 +1426,16 @@ fn safe_extract_zip_reader<R: Read + Seek>(
             }
             entry_written = entry_written.saturating_add(n as u64);
             if entry_written > declared_size {
-                return Err(ArchiveError::Failed(format!(
+                return Err(ArchiveError::ArchiveBomb(format!(
                     "ZIP entry exceeded declared uncompressed size ({entry_written} > {declared_size} bytes; possible lying-header ZIP bomb)"
                 )));
             }
             total_written = total_written.saturating_add(n as u64);
-            if total_written >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES && total_written > bomb_max_total {
-                return Err(ArchiveError::Failed(format!(
-                    "ZIP extraction exceeded safe expansion limit ({total_written} bytes written from {archive_disk_size}-byte archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)"
+            if eff_budget.exceeds_limit(total_written, Some(archive_disk_size)) {
+                return Err(ArchiveError::ArchiveBomb(format!(
+                    "ZIP extraction exceeded safe expansion limit ({} cumulative bytes written from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+                    eff_budget.prior_extracted_bytes.saturating_add(total_written),
+                    eff_budget.root_archive_disk_size
                 )));
             }
             out.write_all(&copy_buf[..n])
@@ -1179,11 +1474,12 @@ fn safe_extract_7z(
     dest_dir: &Path,
     password: &str,
     cancel: &Option<CancelToken>,
+    budget: Option<ArchiveBudget>,
 ) -> Result<(), ArchiveError> {
     let long_p = win_long_fs_path(archive_path);
     let file = File::open(&long_p)
         .map_err(|e| ArchiveError::Failed(format!("Failed to open 7z: {e}")))?;
-    safe_extract_7z_reader(file, dest_dir, password, cancel)
+    safe_extract_7z_reader(file, dest_dir, password, cancel, budget)
 }
 
 fn map_7z_extract_error(e: SevenZError, is_encrypted: bool) -> ArchiveError {
@@ -1191,6 +1487,15 @@ fn map_7z_extract_error(e: SevenZError, is_encrypted: bool) -> ArchiveError {
         SevenZError::PasswordRequired => {
             ArchiveError::PasswordRequired("7z archive requires a password".into())
         }
+        SevenZError::MaxMemLimited { max_kb, actaul_kb } => ArchiveError::ArchiveBomb(format!(
+            "7z archive exceeded safe memory limit ({actaul_kb} KiB > {max_kb} KiB)"
+        )),
+        SevenZError::EntryLimitExceeded { max, actual } => ArchiveError::ArchiveBomb(format!(
+            "7z archive exceeds maximum entry limit ({actual} > {max})"
+        )),
+        SevenZError::TotalSizeLimitExceeded { max, actual } => ArchiveError::ArchiveBomb(format!(
+            "7z archive exceeds total size limit ({actual} > {max} bytes)"
+        )),
         SevenZError::MaybeBadPassword(ref io_e) if is_enospc(io_e) => {
             ArchiveError::InsufficientDiskSpace("Disk became full while extracting 7z".into())
         }
@@ -1217,6 +1522,7 @@ fn safe_extract_7z_reader<R: Read + Seek>(
     dest_dir: &Path,
     password: &str,
     cancel: &Option<CancelToken>,
+    budget: Option<ArchiveBudget>,
 ) -> Result<(), ArchiveError> {
     let archive_disk_size = source
         .seek(SeekFrom::End(0))
@@ -1224,6 +1530,7 @@ fn safe_extract_7z_reader<R: Read + Seek>(
     source
         .seek(SeekFrom::Start(0))
         .map_err(|e| ArchiveError::Failed(format!("Failed to rewind 7z reader: {e}")))?;
+    let eff_budget = budget.unwrap_or_else(|| ArchiveBudget::for_archive(archive_disk_size));
 
     let pw = if password.is_empty() {
         Password::empty()
@@ -1231,11 +1538,26 @@ fn safe_extract_7z_reader<R: Read + Seek>(
         Password::from(password)
     };
 
-    // Inspect entries upfront for path safety, symlinks/special nodes, bomb limits & disk space!
-    let mut reader = sevenz_rust2::ArchiveReader::new(source, pw.clone()).map_err(|e| match e {
+    // Bound 7z header/dictionary memory upfront and inspect entries for path safety,
+    // symlinks/special nodes, bomb limits & disk space!
+    let mut reader = sevenz_rust2::ArchiveReader::new_with_memory_limit(
+        source,
+        pw.clone(),
+        SEVENZ_EXTRACT_MEM_LIMIT_KB,
+    )
+    .map_err(|e| match e {
         SevenZError::PasswordRequired => {
             ArchiveError::PasswordRequired("7z archive requires a password".into())
         }
+        SevenZError::MaxMemLimited { max_kb, actaul_kb } => ArchiveError::ArchiveBomb(format!(
+            "7z header exceeded safe memory limit ({actaul_kb} KiB > {max_kb} KiB)"
+        )),
+        SevenZError::EntryLimitExceeded { max, actual } => ArchiveError::ArchiveBomb(format!(
+            "7z archive exceeds maximum entry limit ({actual} > {max})"
+        )),
+        SevenZError::TotalSizeLimitExceeded { max, actual } => ArchiveError::ArchiveBomb(format!(
+            "7z archive exceeds total size limit ({actual} > {max} bytes)"
+        )),
         SevenZError::MaybeBadPassword(ref io_e) if is_enospc(io_e) => {
             ArchiveError::InsufficientDiskSpace("Disk became full while opening 7z".into())
         }
@@ -1250,7 +1572,7 @@ fn safe_extract_7z_reader<R: Read + Seek>(
     let archive_has_encrypted = {
         let arc = reader.archive();
         if arc.files.len() > MAX_ARCHIVE_ENTRIES {
-            return Err(ArchiveError::Failed(format!(
+            return Err(ArchiveError::ArchiveBomb(format!(
                 "7z archive exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
             )));
         }
@@ -1271,12 +1593,11 @@ fn safe_extract_7z_reader<R: Read + Seek>(
         }
         any_enc
     };
-    let bomb_max_total = archive_disk_size
-        .max(1)
-        .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO);
-    if total_uncompressed >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES && total_uncompressed > bomb_max_total {
-        return Err(ArchiveError::Failed(format!(
-            "7z archive exceeded safe expansion limit ({total_uncompressed} bytes declared from {archive_disk_size}-byte archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)"
+    if eff_budget.exceeds_limit(total_uncompressed, Some(archive_disk_size)) {
+        return Err(ArchiveError::ArchiveBomb(format!(
+            "7z archive exceeded safe expansion limit ({} cumulative bytes declared from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+            eff_budget.prior_extracted_bytes.saturating_add(total_uncompressed),
+            eff_budget.root_archive_disk_size
         )));
     }
     ensure_disk_space(dest_dir, total_uncompressed, None)
@@ -1294,7 +1615,7 @@ fn safe_extract_7z_reader<R: Read + Seek>(
     let mut total_written: u64 = 0;
     let mut copy_buf = vec![0u8; 256 * 1024];
 
-    let res = reader.for_each_entries(|entry: &ArchiveEntry, data: &mut dyn Read| {
+    let res = reader.for_each_entries_with_decision(|entry: &ArchiveEntry, data: &mut dyn Read| {
         saw_any_entry.store(true, Ordering::Relaxed);
         cur_entry_encrypted.store(
             encrypted_entry_names.contains(entry.name()),
@@ -1305,7 +1626,7 @@ fn safe_extract_7z_reader<R: Read + Seek>(
             *bomb_err_cb.lock() = Some(format!(
                 "7z extraction exceeded maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
             ));
-            return Ok(false);
+            return Ok(EntryDecision::Stop);
         }
         if cancel
             .as_ref()
@@ -1313,29 +1634,29 @@ fn safe_extract_7z_reader<R: Read + Seek>(
             .unwrap_or(false)
         {
             cancel_err_cb.store(true, Ordering::Relaxed);
-            return Ok(false);
+            return Ok(EntryDecision::Stop);
         }
         if is_7z_entry_unsafe_link_or_special(entry) {
             *unsafe_err_cb.lock() = Some(format!(
                 "7z symlink/reparse or special entry rejected: {}",
                 entry.name()
             ));
-            return Ok(false);
+            return Ok(EntryDecision::Stop);
         }
         let rel = match validate_archive_member_path(entry.name(), dest_dir) {
             Ok(r) => r,
             Err(e) => {
                 *unsafe_err_cb.lock() = Some(e.to_string());
-                return Ok(false);
+                return Ok(EntryDecision::Stop);
             }
         };
         if rel.as_os_str().is_empty() {
-            return Ok(true);
+            return Ok(EntryDecision::Continue);
         }
         let target = dest_dir.join(rel);
         if entry.is_directory() {
             fs::create_dir_all(win_long_fs_path(&target))?;
-            return Ok(true);
+            return Ok(EntryDecision::Continue);
         }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(win_long_fs_path(parent))?;
@@ -1355,7 +1676,7 @@ fn safe_extract_7z_reader<R: Read + Seek>(
                     .unwrap_or(false)
                 {
                     cancel_err_cb.store(true, Ordering::Relaxed);
-                    return Ok(false);
+                    return Ok(EntryDecision::Stop);
                 }
                 let n = data.read(&mut copy_buf)?;
                 if n == 0 {
@@ -1366,21 +1687,21 @@ fn safe_extract_7z_reader<R: Read + Seek>(
                     *bomb_err_cb.lock() = Some(format!(
                         "7z entry exceeded declared uncompressed size ({entry_written} > {declared_size} bytes; possible lying-header 7z bomb)"
                     ));
-                    return Ok(false);
+                    return Ok(EntryDecision::Stop);
                 }
                 total_written = total_written.saturating_add(n as u64);
-                if total_written >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES
-                    && total_written > bomb_max_total
-                {
+                if eff_budget.exceeds_limit(total_written, Some(archive_disk_size)) {
                     *bomb_err_cb.lock() = Some(format!(
-                        "7z extraction exceeded safe expansion limit ({total_written} bytes written from {archive_disk_size}-byte archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)"
+                        "7z extraction exceeded safe expansion limit ({} cumulative bytes written from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+                        eff_budget.prior_extracted_bytes.saturating_add(total_written),
+                        eff_budget.root_archive_disk_size
                     ));
-                    return Ok(false);
+                    return Ok(EntryDecision::Stop);
                 }
                 out.write_all(&copy_buf[..n])?;
             }
         }
-        Ok(true)
+        Ok(EntryDecision::Continue)
     });
 
     if cancel_err.load(Ordering::Relaxed) {
@@ -1390,7 +1711,7 @@ fn safe_extract_7z_reader<R: Read + Seek>(
         return Err(ArchiveError::UnsafePath(msg));
     }
     if let Some(msg) = bomb_err.lock().take() {
-        return Err(ArchiveError::Failed(msg));
+        return Err(ArchiveError::ArchiveBomb(msg));
     }
 
     let active_entry_encrypted = if saw_any_entry.load(Ordering::Relaxed) {
@@ -1401,33 +1722,142 @@ fn safe_extract_7z_reader<R: Read + Seek>(
     res.map_err(|e| map_7z_extract_error(e, active_entry_encrypted))
 }
 
+#[derive(Debug)]
+struct TarBombError(String);
+
+impl std::fmt::Display for TarBombError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TarBombError {}
+
+/// Bounds total decompressed bytes read from a TAR stream (including headers, PAX/LongName
+/// metadata, padding, and skipped entries) so pre-entry TAR decompression bombs fail closed
+/// before unbounded memory or CPU consumption.
+struct BoundedDecompressReader<R> {
+    inner: R,
+    bytes_read: u64,
+    max_bytes: u64,
+    root_disk_size: u64,
+    bomb_tripped: Rc<RefCell<Option<String>>>,
+    cancel: Option<CancelToken>,
+    cancel_tripped: Rc<Cell<bool>>,
+}
+
+impl<R: Read> BoundedDecompressReader<R> {
+    fn new(
+        inner: R,
+        max_bytes: u64,
+        root_disk_size: u64,
+        bomb_tripped: Rc<RefCell<Option<String>>>,
+        cancel: Option<CancelToken>,
+        cancel_tripped: Rc<Cell<bool>>,
+    ) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+            max_bytes,
+            root_disk_size,
+            bomb_tripped,
+            cancel,
+            cancel_tripped,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedDecompressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self
+            .cancel
+            .as_ref()
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            self.cancel_tripped.set(true);
+            return Err(io::Error::other("Archive extraction cancelled"));
+        }
+        let remain = self.max_bytes.saturating_sub(self.bytes_read);
+        let probe_cap = usize::try_from(remain.saturating_add(1)).unwrap_or(usize::MAX);
+        let cap = buf.len().min(probe_cap);
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        if self.bytes_read > self.max_bytes {
+            let msg = format!(
+                "TAR stream exceeded safe decompressed byte limit ({} > {} bytes, max {MAX_ARCHIVE_EXPANSION_RATIO}x of {}-byte archive)",
+                self.bytes_read, self.max_bytes, self.root_disk_size
+            );
+            *self.bomb_tripped.borrow_mut() = Some(msg.clone());
+            return Err(io::Error::other(TarBombError(msg)));
+        }
+        Ok(n)
+    }
+}
+
+fn map_tar_reader_io_err(
+    e: io::Error,
+    ctx: &str,
+    bomb_tripped: &Rc<RefCell<Option<String>>>,
+    cancel_tripped: &Rc<Cell<bool>>,
+) -> ArchiveError {
+    if cancel_tripped.get() {
+        return ArchiveError::Cancelled;
+    }
+    if let Some(msg) = bomb_tripped.borrow().clone() {
+        return ArchiveError::ArchiveBomb(msg);
+    }
+    if let Some(inner) = e.get_ref() {
+        if let Some(bomb) = inner.downcast_ref::<TarBombError>() {
+            return ArchiveError::ArchiveBomb(bomb.0.clone());
+        }
+        let mut src = inner.source();
+        while let Some(s) = src {
+            if let Some(bomb) = s.downcast_ref::<TarBombError>() {
+                return ArchiveError::ArchiveBomb(bomb.0.clone());
+            }
+            src = s.source();
+        }
+    }
+    if is_decompressor_oom_or_mem_limit_io(&e) {
+        return ArchiveError::ArchiveBomb(format!(
+            "{ctx}: decompressor exceeded safe memory limit ({e})"
+        ));
+    }
+    map_io_err(e, ctx)
+}
+
 fn safe_extract_tar_reader<R: Read>(
     reader: R,
     archive_disk_size: u64,
     dest_dir: &Path,
     cancel: &Option<CancelToken>,
+    budget: ArchiveBudget,
+    bomb_tripped: Rc<RefCell<Option<String>>>,
+    cancel_tripped: Rc<Cell<bool>>,
 ) -> Result<(), ArchiveError> {
     let mut archive = tar::Archive::new(reader);
-    let entries = archive
-        .entries()
-        .map_err(|e| ArchiveError::Failed(format!("Failed to read TAR entries: {e}")))?;
+    let entries = archive.entries().map_err(|e| {
+        map_tar_reader_io_err(e, "Failed to read TAR entries", &bomb_tripped, &cancel_tripped)
+    })?;
     let mut copy_buf = vec![0u8; 256 * 1024];
     let mut entry_count: usize = 0;
     let mut total_written: u64 = 0;
-    let bomb_max_total = archive_disk_size
-        .max(1)
-        .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO);
 
     for entry_res in entries {
         check_cancelled(cancel)?;
         entry_count = entry_count.saturating_add(1);
         if entry_count > MAX_ARCHIVE_ENTRIES {
-            return Err(ArchiveError::Failed(format!(
+            return Err(ArchiveError::ArchiveBomb(format!(
                 "TAR archive exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
             )));
         }
-        let mut entry =
-            entry_res.map_err(|e| ArchiveError::Failed(format!("Corrupt TAR entry: {e}")))?;
+        let mut entry = entry_res.map_err(|e| {
+            map_tar_reader_io_err(e, "Corrupt TAR entry", &bomb_tripped, &cancel_tripped)
+        })?;
         let etype = entry.header().entry_type();
         let raw_path = entry
             .path()
@@ -1461,13 +1891,16 @@ fn safe_extract_tar_reader<R: Read>(
             continue;
         }
         let size = entry.header().size().unwrap_or(0);
-        if archive_disk_size > 0
-            && total_written.saturating_add(size) >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES
-            && total_written.saturating_add(size) > bomb_max_total
+        if (archive_disk_size > 0 || budget.root_archive_disk_size > 0)
+            && budget.exceeds_limit(total_written.saturating_add(size), Some(archive_disk_size))
         {
-            return Err(ArchiveError::Failed(format!(
-                "TAR archive exceeded safe expansion limit ({} bytes from {archive_disk_size}-byte archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
-                total_written.saturating_add(size)
+            return Err(ArchiveError::ArchiveBomb(format!(
+                "TAR archive exceeded safe expansion limit ({} cumulative bytes from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+                budget
+                    .prior_extracted_bytes
+                    .saturating_add(total_written)
+                    .saturating_add(size),
+                budget.root_archive_disk_size
             )));
         }
         ensure_disk_space(dest_dir, size, None).map_err(ArchiveError::InsufficientDiskSpace)?;
@@ -1483,24 +1916,31 @@ fn safe_extract_tar_reader<R: Read>(
             .map_err(|e| map_io_err(e, "Failed to create TAR output file"))?;
         loop {
             check_cancelled(cancel)?;
-            let n = entry
-                .read(&mut copy_buf)
-                .map_err(|e| map_io_err(e, "TAR read error"))?;
+            let n = entry.read(&mut copy_buf).map_err(|e| {
+                map_tar_reader_io_err(e, "TAR read error", &bomb_tripped, &cancel_tripped)
+            })?;
             if n == 0 {
                 break;
             }
             total_written = total_written.saturating_add(n as u64);
-            if archive_disk_size > 0
-                && total_written >= ARCHIVE_BOMB_RATIO_FLOOR_BYTES
-                && total_written > bomb_max_total
+            if (archive_disk_size > 0 || budget.root_archive_disk_size > 0)
+                && budget.exceeds_limit(total_written, Some(archive_disk_size))
             {
-                return Err(ArchiveError::Failed(format!(
-                    "TAR extraction exceeded safe expansion limit ({total_written} bytes written from {archive_disk_size}-byte archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)"
+                return Err(ArchiveError::ArchiveBomb(format!(
+                    "TAR extraction exceeded safe expansion limit ({} cumulative bytes written from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+                    budget.prior_extracted_bytes.saturating_add(total_written),
+                    budget.root_archive_disk_size
                 )));
             }
             out.write_all(&copy_buf[..n])
                 .map_err(|e| map_io_err(e, "TAR write error"))?;
         }
+    }
+    if cancel_tripped.get() {
+        return Err(ArchiveError::Cancelled);
+    }
+    if let Some(msg) = bomb_tripped.borrow().clone() {
+        return Err(ArchiveError::ArchiveBomb(msg));
     }
     Ok(())
 }
@@ -1531,25 +1971,107 @@ fn safe_extract_tar_from_reader<R: Read>(
     archive_disk_size: u64,
     dest_dir: &Path,
     cancel: &Option<CancelToken>,
+    budget: Option<ArchiveBudget>,
 ) -> Result<(), ArchiveError> {
+    let eff_budget = budget.unwrap_or_else(|| ArchiveBudget::for_archive(archive_disk_size));
+    let max_stream_bytes = eff_budget.remaining_layer_bytes(Some(archive_disk_size));
+    let bomb_tripped = Rc::new(RefCell::new(None));
+    let cancel_tripped = Rc::new(Cell::new(false));
     let low = archive_name.to_ascii_lowercase();
     if low.ends_with(".tar.gz") || low.ends_with(".tgz") {
         // MultiGzDecoder handles concatenated multi-stream pigz/bgzip archives without truncating!
-        let dec = flate2::read::MultiGzDecoder::new(reader);
-        safe_extract_tar_reader(dec, archive_disk_size, dest_dir, cancel)
+        let dec = BoundedDecompressReader::new(
+            flate2::read::MultiGzDecoder::new(reader),
+            max_stream_bytes,
+            eff_budget.root_archive_disk_size,
+            Rc::clone(&bomb_tripped),
+            cancel.clone(),
+            Rc::clone(&cancel_tripped),
+        );
+        safe_extract_tar_reader(
+            dec,
+            archive_disk_size,
+            dest_dir,
+            cancel,
+            eff_budget,
+            bomb_tripped,
+            cancel_tripped,
+        )
     } else if low.ends_with(".tar.zst") || low.ends_with(".tzst") {
         let dec = zstd::stream::read::Decoder::new(reader)
             .map_err(|e| ArchiveError::Failed(format!("Zstd init failed: {e}")))?;
-        safe_extract_tar_reader(dec, archive_disk_size, dest_dir, cancel)
+        let bounded = BoundedDecompressReader::new(
+            dec,
+            max_stream_bytes,
+            eff_budget.root_archive_disk_size,
+            Rc::clone(&bomb_tripped),
+            cancel.clone(),
+            Rc::clone(&cancel_tripped),
+        );
+        safe_extract_tar_reader(
+            bounded,
+            archive_disk_size,
+            dest_dir,
+            cancel,
+            eff_budget,
+            bomb_tripped,
+            cancel_tripped,
+        )
     } else if low.ends_with(".tar.xz") || low.ends_with(".txz") {
-        let dec = lzma_rust2::XzReader::new(reader, true);
-        safe_extract_tar_reader(dec, archive_disk_size, dest_dir, cancel)
+        let dec = BoundedDecompressReader::new(
+            lzma_rust2::XzReader::new_mem_limit(reader, true, SEVENZ_EXTRACT_MEM_LIMIT_KB as u32),
+            max_stream_bytes,
+            eff_budget.root_archive_disk_size,
+            Rc::clone(&bomb_tripped),
+            cancel.clone(),
+            Rc::clone(&cancel_tripped),
+        );
+        safe_extract_tar_reader(
+            dec,
+            archive_disk_size,
+            dest_dir,
+            cancel,
+            eff_budget,
+            bomb_tripped,
+            cancel_tripped,
+        )
     } else if low.ends_with(".tar.bz2") || low.ends_with(".tbz2") {
         // MultiBzDecoder handles concatenated multi-stream pbzip2/lbzip2 archives!
-        let dec = bzip2::read::MultiBzDecoder::new(reader);
-        safe_extract_tar_reader(dec, archive_disk_size, dest_dir, cancel)
+        let dec = BoundedDecompressReader::new(
+            bzip2::read::MultiBzDecoder::new(reader),
+            max_stream_bytes,
+            eff_budget.root_archive_disk_size,
+            Rc::clone(&bomb_tripped),
+            cancel.clone(),
+            Rc::clone(&cancel_tripped),
+        );
+        safe_extract_tar_reader(
+            dec,
+            archive_disk_size,
+            dest_dir,
+            cancel,
+            eff_budget,
+            bomb_tripped,
+            cancel_tripped,
+        )
     } else {
-        safe_extract_tar_reader(reader, archive_disk_size, dest_dir, cancel)
+        let bounded = BoundedDecompressReader::new(
+            reader,
+            max_stream_bytes,
+            eff_budget.root_archive_disk_size,
+            Rc::clone(&bomb_tripped),
+            cancel.clone(),
+            Rc::clone(&cancel_tripped),
+        );
+        safe_extract_tar_reader(
+            bounded,
+            archive_disk_size,
+            dest_dir,
+            cancel,
+            eff_budget,
+            bomb_tripped,
+            cancel_tripped,
+        )
     }
 }
 
@@ -1557,6 +2079,7 @@ fn safe_extract_tar(
     archive_path: &Path,
     dest_dir: &Path,
     cancel: &Option<CancelToken>,
+    budget: Option<ArchiveBudget>,
 ) -> Result<(), ArchiveError> {
     let name = archive_path
         .file_name()
@@ -1566,7 +2089,7 @@ fn safe_extract_tar(
     let archive_disk_size = fs::metadata(&long_p).map(|m| m.len()).unwrap_or(0);
     let file = File::open(&long_p)
         .map_err(|e| ArchiveError::Failed(format!("Failed to open TAR: {e}")))?;
-    safe_extract_tar_from_reader(file, &name, archive_disk_size, dest_dir, cancel)
+    safe_extract_tar_from_reader(file, &name, archive_disk_size, dest_dir, cancel, budget)
 }
 
 // ── Zero-Copy `.001/.002/...` Multi-Volume Reader (`Read + Seek`) & Legacy Joiner ──────────
@@ -1773,7 +2296,11 @@ fn detect_multivolume_encryption(vols: &[PathBuf]) -> Option<bool> {
                         return Some(true);
                     }
                     if reader.seek(SeekFrom::Start(0)).is_ok() {
-                        match SevenZArchive::read(&mut reader, &Password::empty()) {
+                        match SevenZArchive::read_with_memory_limit(
+                            &mut reader,
+                            &Password::empty(),
+                            SEVENZ_PROBE_MEM_LIMIT_KB,
+                        ) {
                             Ok(arc) => {
                                 let enc = (0..arc.files.len()).any(|i| arc.is_file_encrypted(i));
                                 return Some(enc);
@@ -2539,21 +3066,94 @@ fn is_unsafe_archive_attrs(attrs: &str) -> bool {
     false
 }
 
-fn validate_7z_slt_listing(stdout: &str, dest_dir: &Path) -> Result<(), ArchiveError> {
+fn is_7z_dir_attrs(raw: &str) -> bool {
+    for tok in raw.split_whitespace() {
+        if let Some((win_prefix, posix_suffix)) = tok.split_once('_') {
+            if !win_prefix.is_empty()
+                && is_strict_win32_flags(win_prefix)
+                && win_prefix.contains('D')
+            {
+                return true;
+            }
+            if is_strict_posix_mode(posix_suffix) && posix_suffix.starts_with('d') {
+                return true;
+            }
+            continue;
+        }
+        if is_strict_posix_mode(tok) && tok.starts_with('d') {
+            return true;
+        }
+        if is_strict_win32_flags(tok) && tok.contains('D') {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_7z_slt_listing(
+    stdout: &str,
+    dest_dir: &Path,
+    budget: ArchiveBudget,
+) -> Result<u64, ArchiveError> {
     let mut in_entries = false;
+    let mut archive_type: Option<String> = None;
     let mut cur_path: Option<String> = None;
+    let mut cur_is_dir = false;
     let mut seen_keys: HashSet<&str> = HashSet::new();
+    let mut entry_count: usize = 0;
+    let mut total_size: u64 = 0;
+    let mut cur_size: Option<u64> = None;
+    let mut cur_unpack_size: Option<u64> = None;
+
+    let flush_entry_size = |total: &mut u64,
+                            sz: &mut Option<u64>,
+                            usz: &mut Option<u64>,
+                            is_dir: &mut bool,
+                            path: &Option<String>|
+     -> Result<(), ArchiveError> {
+        let dir = std::mem::take(is_dir);
+        let parsed_sz = sz.take();
+        let parsed_usz = usz.take();
+        if !dir && parsed_sz.is_none() && parsed_usz.is_none() {
+            return Err(ArchiveError::Failed(format!(
+                "7z listing missing uncompressed size for non-directory entry: {}",
+                path.as_deref().unwrap_or("<unknown>")
+            )));
+        }
+        let entry_sz = parsed_sz.unwrap_or(0).max(parsed_usz.unwrap_or(0));
+        *total = total.saturating_add(entry_sz);
+        if budget.exceeds_limit(*total, None) {
+            return Err(ArchiveError::ArchiveBomb(format!(
+                "7z listing exceeded safe expansion limit ({} cumulative bytes declared from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+                budget.prior_extracted_bytes.saturating_add(*total),
+                budget.root_archive_disk_size
+            )));
+        }
+        Ok(())
+    };
 
     for raw_line in stdout.lines() {
         let line = raw_line.trim_end_matches('\r');
         if !in_entries {
             if line.starts_with("----------") {
                 in_entries = true;
+            } else if let Some(rest) = line.strip_prefix("Type = ") {
+                archive_type = Some(rest.trim().to_ascii_lowercase());
             }
             continue;
         }
         if line.is_empty() {
+            if cur_path.is_some() {
+                flush_entry_size(
+                    &mut total_size,
+                    &mut cur_size,
+                    &mut cur_unpack_size,
+                    &mut cur_is_dir,
+                    &cur_path,
+                )?;
+            }
             cur_path = None;
+            cur_is_dir = false;
             seen_keys.clear();
             continue;
         }
@@ -2568,9 +3168,19 @@ fn validate_7z_slt_listing(stdout: &str, dest_dir: &Path) -> Result<(), ArchiveE
             )));
         }
         if cur_path.is_none() && key != "Path" {
-            return Err(ArchiveError::UnsafePath(format!(
-                "7z entry block must begin with Path, got: {key}"
-            )));
+            let is_single_stream = matches!(
+                archive_type.as_deref(),
+                Some("xz" | "bzip2" | "gzip" | "zstd")
+            );
+            if is_single_stream && entry_count == 0 {
+                cur_path = Some("<stream>".to_string());
+                cur_is_dir = false;
+                entry_count = 1;
+            } else {
+                return Err(ArchiveError::UnsafePath(format!(
+                    "7z entry block must begin with Path, got: {key}"
+                )));
+            }
         }
         if !seen_keys.insert(key) {
             return Err(ArchiveError::UnsafePath(format!(
@@ -2609,9 +3219,16 @@ fn validate_7z_slt_listing(stdout: &str, dest_dir: &Path) -> Result<(), ArchiveE
                 if val.is_empty() {
                     return Err(ArchiveError::UnsafePath("Empty 7z entry path rejected".into()));
                 }
+                entry_count = entry_count.saturating_add(1);
+                if entry_count > MAX_ARCHIVE_ENTRIES {
+                    return Err(ArchiveError::ArchiveBomb(format!(
+                        "7z listing exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
+                    )));
+                }
                 // Preserve exact leading/trailing spaces in `Path = ...` value.
                 let _ = validate_cli_archive_member_path(val, dest_dir)?;
                 cur_path = Some(val.to_string());
+                cur_is_dir = val.ends_with('/') || val.ends_with('\\');
             }
             "Symbolic Link" | "Hard Link" | "Link" | "Copy Link" | "Device Major"
             | "Device Minor" | "Dev Major" | "Dev Minor" => {
@@ -2638,6 +3255,9 @@ fn validate_7z_slt_listing(stdout: &str, dest_dir: &Path) -> Result<(), ArchiveE
                         cur_path.as_deref().unwrap_or(val.trim())
                     )));
                 }
+                if is_7z_dir_attrs(val) {
+                    cur_is_dir = true;
+                }
             }
             "Folder" | "Encrypted" | "Solid" | "Multivolume" | "Anti" | "Split Before"
             | "Split After" | "64-bit" | "Big-endian" | "Commented" | "Read-only" | "Deleted"
@@ -2648,6 +3268,9 @@ fn validate_7z_slt_listing(stdout: &str, dest_dir: &Path) -> Result<(), ArchiveE
                         "Malformed 7z boolean field '{key}' rejected (possible embedded newline): {val}"
                     )));
                 }
+                if key == "Folder" && v == "+" {
+                    cur_is_dir = true;
+                }
             }
             "Modified" | "Created" | "Accessed" | "Metadata Changed" => {
                 if !is_valid_archive_timestamp(val, true) {
@@ -2656,12 +3279,38 @@ fn validate_7z_slt_listing(stdout: &str, dest_dir: &Path) -> Result<(), ArchiveE
                     )));
                 }
             }
-            "Size" | "Packed Size" | "Offset" | "Volume Index" | "Physical Size"
+            "Size" | "Unpack Size" => {
+                let v = val.trim();
+                if !v.is_empty() {
+                    if !v.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(ArchiveError::UnsafePath(format!(
+                            "Malformed 7z numeric field '{key}' rejected (possible embedded newline): {val}"
+                        )));
+                    }
+                    let parsed = v.parse::<u64>().unwrap_or(u64::MAX);
+                    if key == "Size" {
+                        cur_size = Some(parsed);
+                    } else {
+                        cur_unpack_size = Some(parsed);
+                    }
+                    let projected = total_size.saturating_add(
+                        cur_size.unwrap_or(0).max(cur_unpack_size.unwrap_or(0)),
+                    );
+                    if budget.exceeds_limit(projected, None) {
+                        return Err(ArchiveError::ArchiveBomb(format!(
+                            "7z listing exceeded safe expansion limit ({} cumulative bytes declared from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+                            budget.prior_extracted_bytes.saturating_add(projected),
+                            budget.root_archive_disk_size
+                        )));
+                    }
+                }
+            }
+            "Packed Size" | "Offset" | "Volume Index" | "Physical Size"
             | "Headers Size" | "Block" | "Blocks" | "Volumes" | "Links" | "iNode"
             | "Num Blocks" | "Streams" | "Total Physical Size" | "Tail Size"
             | "Embedded Stub Size" | "Virtual Size" | "Cluster Size" | "Sector Size"
             | "User ID" | "Group ID" | "Position" | "Alternate Streams"
-            | "Alternate Streams Size" | "Unpack Size" | "Stream ID" | "Total Size"
+            | "Alternate Streams Size" | "Stream ID" | "Total Size"
             | "Free Space" => {
                 let v = val.trim();
                 if !v.is_empty() && !v.bytes().all(|b| b.is_ascii_digit()) {
@@ -2693,21 +3342,79 @@ fn validate_7z_slt_listing(stdout: &str, dest_dir: &Path) -> Result<(), ArchiveE
             _ => {}
         }
     }
+    if cur_path.is_some() {
+        flush_entry_size(
+            &mut total_size,
+            &mut cur_size,
+            &mut cur_unpack_size,
+            &mut cur_is_dir,
+            &cur_path,
+        )?;
+    }
     if !in_entries {
         return Err(ArchiveError::UnsafePath(
             "7z listing missing '----------' entry separator (fail-closed)".into(),
         ));
     }
-    Ok(())
+    ensure_disk_space(dest_dir, total_size, None).map_err(ArchiveError::InsufficientDiskSpace)?;
+    Ok(total_size)
 }
 
-/// Validate `unrar vt` output; returns `Ok(true)` if technical `Name:` entries were parsed,
-/// or `Ok(false)` if tabular fallback (`unrar lb`) is needed to verify member paths.
-fn validate_unrar_vt_listing(stdout: &str, dest_dir: &Path) -> Result<bool, ArchiveError> {
+/// Validate `unrar vt` output; returns `Ok(Some(total_size))` if technical `Name:` entries were
+/// parsed and passed path/symlink/entry-count/bomb/disk-space checks, or `Ok(None)` if no
+/// technical `Name:` entries were found.
+fn validate_unrar_vt_listing(
+    stdout: &str,
+    dest_dir: &Path,
+    budget: ArchiveBudget,
+) -> Result<Option<u64>, ArchiveError> {
     let mut saw_named = false;
     let mut cur_name: Option<String> = None;
+    let mut cur_is_file = false;
     let mut expect_type_next = false;
     let mut seen_fields: HashSet<String> = HashSet::new();
+    let mut seen_split_names: HashSet<String> = HashSet::new();
+    let mut entry_count: usize = 0;
+    let mut total_size: u64 = 0;
+    let mut cur_size: Option<u64> = None;
+    let mut cur_is_split_continuation = false;
+    let mut missing_size_err: Option<String> = None;
+
+    let flush_unrar_entry = |total: &mut u64,
+                             sz: &mut Option<u64>,
+                             is_cont: &mut bool,
+                             is_file: &mut bool,
+                             name: &Option<String>,
+                             missing_err: &mut Option<String>|
+     -> Result<(), ArchiveError> {
+        let entry_sz_opt = sz.take();
+        let cont = std::mem::take(is_cont);
+        let file_entry = std::mem::take(is_file);
+        if !cont {
+            let entry_sz = match entry_sz_opt {
+                Some(v) => v,
+                None if file_entry => {
+                    if missing_err.is_none() {
+                        *missing_err = Some(format!(
+                            "RAR file entry has unknown or missing uncompressed Size (cannot enforce bomb/disk-space limits): {}",
+                            name.as_deref().unwrap_or("")
+                        ));
+                    }
+                    0
+                }
+                None => 0,
+            };
+            *total = total.saturating_add(entry_sz);
+            if budget.exceeds_limit(*total, None) {
+                return Err(ArchiveError::ArchiveBomb(format!(
+                    "RAR listing exceeded safe expansion limit ({} cumulative bytes declared from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+                    budget.prior_extracted_bytes.saturating_add(*total),
+                    budget.root_archive_disk_size
+                )));
+            }
+        }
+        Ok(())
+    };
 
     for raw_line in stdout.lines() {
         let line_no_cr = raw_line.trim_end_matches('\r');
@@ -2718,7 +3425,18 @@ fn validate_unrar_vt_listing(stdout: &str, dest_dir: &Path) -> Result<bool, Arch
                     cur_name.as_deref().unwrap_or("")
                 )));
             }
+            if cur_name.is_some() {
+                flush_unrar_entry(
+                    &mut total_size,
+                    &mut cur_size,
+                    &mut cur_is_split_continuation,
+                    &mut cur_is_file,
+                    &cur_name,
+                    &mut missing_size_err,
+                )?;
+            }
             cur_name = None;
+            cur_is_file = false;
             expect_type_next = false;
             seen_fields.clear();
             continue;
@@ -2730,10 +3448,19 @@ fn validate_unrar_vt_listing(stdout: &str, dest_dir: &Path) -> Result<bool, Arch
                 if name.is_empty() {
                     return Err(ArchiveError::UnsafePath("Empty RAR entry name rejected".into()));
                 }
+                entry_count = entry_count.saturating_add(1);
+                if entry_count > MAX_ARCHIVE_ENTRIES {
+                    return Err(ArchiveError::ArchiveBomb(format!(
+                        "RAR listing exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
+                    )));
+                }
                 let _ = validate_cli_archive_member_path(name, dest_dir)?;
                 cur_name = Some(name.to_string());
+                cur_is_file = false;
                 saw_named = true;
                 expect_type_next = true;
+                cur_size = None;
+                cur_is_split_continuation = false;
                 seen_fields.clear();
                 seen_fields.insert("name".to_string());
             } else if saw_named {
@@ -2814,7 +3541,11 @@ fn validate_unrar_vt_listing(stdout: &str, dest_dir: &Path) -> Result<bool, Arch
         match key_low.as_str() {
             "type" => {
                 let ty = raw_val.trim().to_ascii_lowercase();
-                if ty != "file" && ty != "directory" {
+                if ty == "file" {
+                    cur_is_file = true;
+                } else if ty == "directory" {
+                    cur_is_file = false;
+                } else {
                     return Err(ArchiveError::UnsafePath(format!(
                         "RAR non-regular entry ({ty}) rejected: {}",
                         cur_name.as_deref().unwrap_or(ty.as_str())
@@ -2831,10 +3562,13 @@ fn validate_unrar_vt_listing(stdout: &str, dest_dir: &Path) -> Result<bool, Arch
             }
             "size" => {
                 let v = raw_val.trim();
-                if v != "?" && (v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit())) {
-                    return Err(ArchiveError::UnsafePath(format!(
-                        "Malformed RAR numeric field '{key_low}' rejected: {line_no_cr}"
-                    )));
+                if v != "?" {
+                    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(ArchiveError::UnsafePath(format!(
+                            "Malformed RAR numeric field '{key_low}' rejected: {line_no_cr}"
+                        )));
+                    }
+                    cur_size = Some(v.parse::<u64>().unwrap_or(u64::MAX));
                 }
             }
             "packed size" | "file version" => {
@@ -2854,6 +3588,17 @@ fn validate_unrar_vt_listing(stdout: &str, dest_dir: &Path) -> Result<bool, Arch
                     return Err(ArchiveError::UnsafePath(format!(
                         "Malformed RAR Ratio field rejected: {line_no_cr}"
                     )));
+                }
+                if v == "-->" {
+                    if let Some(ref nm) = cur_name {
+                        seen_split_names.insert(nm.clone());
+                    }
+                } else if matches!(v, "<--" | "<->")
+                    && cur_name
+                        .as_deref()
+                        .is_some_and(|nm| seen_split_names.contains(nm))
+                {
+                    cur_is_split_continuation = true;
                 }
             }
             "mtime" | "ctime" | "atime" => {
@@ -2935,20 +3680,40 @@ fn validate_unrar_vt_listing(stdout: &str, dest_dir: &Path) -> Result<bool, Arch
             }
         }
     }
-    if cur_name.is_some() && expect_type_next {
-        return Err(ArchiveError::UnsafePath(format!(
-            "RAR entry missing required Type: field: {}",
-            cur_name.as_deref().unwrap_or("")
-        )));
+    if cur_name.is_some() {
+        if expect_type_next {
+            return Err(ArchiveError::UnsafePath(format!(
+                "RAR entry missing required Type: field: {}",
+                cur_name.as_deref().unwrap_or("")
+            )));
+        }
+        flush_unrar_entry(
+            &mut total_size,
+            &mut cur_size,
+            &mut cur_is_split_continuation,
+            &mut cur_is_file,
+            &cur_name,
+            &mut missing_size_err,
+        )?;
     }
-    Ok(saw_named)
+    if let Some(msg) = missing_size_err {
+        return Err(ArchiveError::ArchiveBomb(msg));
+    }
+    if !saw_named {
+        return Ok(None);
+    }
+    ensure_disk_space(dest_dir, total_size, None).map_err(ArchiveError::InsufficientDiskSpace)?;
+    Ok(Some(total_size))
 }
 
 fn validate_unzip_zipinfo_listing(
     zipinfo_verbose: &str,
     zipinfo_names: &str,
     dest_dir: &Path,
-) -> Result<(), ArchiveError> {
+    budget: ArchiveBudget,
+) -> Result<u64, ArchiveError> {
+    let mut tabular_count: usize = 0;
+    let mut total_size: u64 = 0;
     for raw_line in zipinfo_verbose.lines() {
         let line = raw_line.trim_start();
         let mut toks = line.split_whitespace();
@@ -2964,6 +3729,12 @@ fn validate_unzip_zipinfo_listing(
         if !is_tabular_entry {
             continue;
         }
+        tabular_count = tabular_count.saturating_add(1);
+        if tabular_count > MAX_ARCHIVE_ENTRIES {
+            return Err(ArchiveError::ArchiveBomb(format!(
+                "ZIP listing exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
+            )));
+        }
         let unsafe_dos_type = is_zipinfo_dos_mode(first_tok)
             && !matches!(first_tok.as_bytes()[0], b'-' | b'd');
         if unsafe_dos_type || is_unsafe_archive_attrs(first_tok) {
@@ -2971,22 +3742,57 @@ fn validate_unzip_zipinfo_listing(
                 "ZIP symlink/special entry rejected: {line}"
             )));
         }
+        // zipinfo columns: `<mode> <ver> <os> <uncompressed_size> ...`
+        let _os_tok = toks.next();
+        let Some(size_tok) = toks.next() else {
+            return Err(ArchiveError::UnsafePath(format!(
+                "Malformed zipinfo entry missing uncompressed size: {line}"
+            )));
+        };
+        if size_tok.is_empty() || !size_tok.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ArchiveError::UnsafePath(format!(
+                "Malformed zipinfo uncompressed size token '{size_tok}': {line}"
+            )));
+        }
+        let entry_sz = size_tok.parse::<u64>().unwrap_or(u64::MAX);
+        total_size = total_size.saturating_add(entry_sz);
+        if budget.exceeds_limit(total_size, None) {
+            return Err(ArchiveError::ArchiveBomb(format!(
+                "ZIP listing exceeded safe expansion limit ({} cumulative bytes declared from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+                budget.prior_extracted_bytes.saturating_add(total_size),
+                budget.root_archive_disk_size
+            )));
+        }
     }
+    let mut name_count: usize = 0;
     for raw_line in zipinfo_names.lines() {
         let name = raw_line.trim_end_matches('\r');
         if name.is_empty() {
             continue;
         }
+        name_count = name_count.saturating_add(1);
+        if name_count > MAX_ARCHIVE_ENTRIES {
+            return Err(ArchiveError::ArchiveBomb(format!(
+                "ZIP listing exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
+            )));
+        }
         let _ = validate_cli_archive_member_path(name, dest_dir)?;
     }
-    Ok(())
+    if name_count != tabular_count {
+        return Err(ArchiveError::UnsafePath(format!(
+            "Archive zipinfo listing entry-count mismatch ({tabular_count} tabular vs {name_count} names; possible embedded newline or malformed output)"
+        )));
+    }
+    ensure_disk_space(dest_dir, total_size, None).map_err(ArchiveError::InsufficientDiskSpace)?;
+    Ok(total_size)
 }
 
 fn validate_bsdtar_listing(
     verbose_out: &str,
     names_out: &str,
     dest_dir: &Path,
-) -> Result<(), ArchiveError> {
+    budget: ArchiveBudget,
+) -> Result<u64, ArchiveError> {
     let verbose_lines: Vec<&str> = verbose_out
         .lines()
         .map(|l| l.trim_end_matches('\r'))
@@ -3004,6 +3810,12 @@ fn validate_bsdtar_listing(
             name_lines.len()
         )));
     }
+    if verbose_lines.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(ArchiveError::ArchiveBomb(format!(
+            "bsdtar listing exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
+        )));
+    }
+    let mut total_size: u64 = 0;
     for (v_line, name) in verbose_lines.iter().zip(name_lines.iter()) {
         let line = v_line.trim_start();
         let Some(first_tok) = line.split_whitespace().next() else {
@@ -3021,21 +3833,22 @@ fn validate_bsdtar_listing(
             )));
         }
         let _ = validate_cli_archive_member_path(name, dest_dir)?;
-        let valid_suffix = v_line.strip_suffix(name).is_some_and(|prefix| {
+        let parsed_size: Option<u64> = v_line.strip_suffix(name).and_then(|prefix| {
             let basic_ok = (prefix.ends_with(' ') || prefix.ends_with('\t'))
                 && !prefix.contains(" link to ")
                 && !prefix.contains(" -> ")
                 && !prefix.ends_with(" link ");
             if !basic_ok {
-                return false;
+                return None;
             }
             let ptoks: Vec<&str> = prefix.split_whitespace().collect();
             if ptoks.len() < 6 {
-                return false;
+                return None;
             }
             let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
             let nlink_ok = is_digits(ptoks[1]);
-            let size_ok = is_digits(ptoks[ptoks.len() - 4]);
+            let size_tok = ptoks[ptoks.len() - 4];
+            let size_ok = is_digits(size_tok);
             let time_or_year = ptoks[ptoks.len() - 1];
             let time_ok = if let Some((hh, mm)) = time_or_year.split_once(':') {
                 (1..=2).contains(&hh.len())
@@ -3045,15 +3858,28 @@ fn validate_bsdtar_listing(
             } else {
                 time_or_year.len() >= 4 && is_digits(time_or_year)
             };
-            nlink_ok && size_ok && time_ok
+            if nlink_ok && size_ok && time_ok {
+                Some(size_tok.parse::<u64>().unwrap_or(u64::MAX))
+            } else {
+                None
+            }
         });
-        if !valid_suffix {
+        let Some(entry_sz) = parsed_size else {
             return Err(ArchiveError::UnsafePath(format!(
                 "Archive link or mismatched bsdtar entry rejected: {line}"
             )));
+        };
+        total_size = total_size.saturating_add(entry_sz);
+        if budget.exceeds_limit(total_size, None) {
+            return Err(ArchiveError::ArchiveBomb(format!(
+                "bsdtar listing exceeded safe expansion limit ({} cumulative bytes declared from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+                budget.prior_extracted_bytes.saturating_add(total_size),
+                budget.root_archive_disk_size
+            )));
         }
     }
-    Ok(())
+    ensure_disk_space(dest_dir, total_size, None).map_err(ArchiveError::InsufficientDiskSpace)?;
+    Ok(total_size)
 }
 
 fn run_7z_cli(
@@ -3062,9 +3888,10 @@ fn run_7z_cli(
     dest_dir: &Path,
     password: &str,
     cancel: &Option<CancelToken>,
+    budget: ArchiveBudget,
 ) -> Result<(), ArchiveError> {
     let safe_src = safe_cli_archive_path(src)?;
-    // Pre-list with `7z l -slt --` BEFORE extraction to block symlinks/reparse points and zip-slip!
+    // Pre-list with `7z l -slt --` BEFORE extraction to block symlinks/reparse points, zip-slip, and archive bombs!
     let list_args = vec![
         "l".to_string(),
         "-slt".to_string(),
@@ -3074,7 +3901,7 @@ fn run_7z_cli(
         safe_src.clone(),
     ];
     let listing = run_listing_cli(bin, &list_args, password, cancel)?;
-    validate_7z_slt_listing(&listing, dest_dir)?;
+    let _ = validate_7z_slt_listing(&listing, dest_dir, budget)?;
 
     let args = vec![
         "x".to_string(),
@@ -3093,6 +3920,7 @@ fn run_unrar_cli(
     dest_dir: &Path,
     password: &str,
     cancel: &Option<CancelToken>,
+    budget: ArchiveBudget,
 ) -> Result<(), ArchiveError> {
     let bin_name = bin
         .file_name()
@@ -3113,7 +3941,7 @@ fn run_unrar_cli(
     };
 
     // Pre-list with `unrar vt -c- -v -@ --` BEFORE extraction to suppress untrusted comments,
-    // cover all volumes in multi-volume sets, and reject symlinks/links and zip-slip!
+    // cover all volumes in multi-volume sets, and reject symlinks/links, zip-slip, and archive bombs!
     let vt_args = vec![
         "vt".into(),
         "-c-".into(),
@@ -3125,7 +3953,10 @@ fn run_unrar_cli(
         safe_src.clone(),
     ];
     let vt_out = run_listing_cli(bin, &vt_args, password, cancel)?;
-    if !validate_unrar_vt_listing(&vt_out, dest_dir)? {
+    if validate_unrar_vt_listing(&vt_out, dest_dir, budget)?.is_none() {
+        // `unrar vt` emitted no technical `Name:` entries with sizes. Check `unrar lb` ONLY to
+        // distinguish an empty archive from an uninspectable non-empty archive; fail closed rather
+        // than blindly extracting unbounded archives whose sizes cannot be verified!
         let lb_args = vec![
             "lb".into(),
             "-c-".into(),
@@ -3137,12 +3968,26 @@ fn run_unrar_cli(
             safe_src.clone(),
         ];
         let lb_out = run_listing_cli(bin, &lb_args, password, cancel)?;
+        let mut lb_entries: usize = 0;
         for line in lb_out.lines() {
             let member = line.trim_end_matches('\r');
             if !member.is_empty() {
+                lb_entries = lb_entries.saturating_add(1);
+                if lb_entries > MAX_ARCHIVE_ENTRIES {
+                    return Err(ArchiveError::ArchiveBomb(format!(
+                        "RAR listing exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
+                    )));
+                }
                 let _ = validate_cli_archive_member_path(member, dest_dir)?;
             }
         }
+        if lb_entries == 0 {
+            return Ok(());
+        }
+        return Err(ArchiveError::Failed(
+            "unrar technical listing (vt) returned no inspectable entry sizes; refusing unbounded extraction via unrar lb"
+                .into(),
+        ));
     }
 
     let sep = std::path::MAIN_SEPARATOR;
@@ -3184,10 +4029,11 @@ fn run_bsdtar_cli(
     dest_dir: &Path,
     password: &str,
     cancel: &Option<CancelToken>,
+    budget: ArchiveBudget,
 ) -> Result<(), ArchiveError> {
     let safe_src = safe_cli_archive_path(src)?;
 
-    // Pre-list with `-tvf` (symlink/hardlink check) and `-tf` (exact path check) BEFORE extracting!
+    // Pre-list with `-tvf` (symlink/hardlink/size check) and `-tf` (exact path check) BEFORE extracting!
     let mut tv_args = Vec::new();
     let mut t_args = Vec::new();
     if !password.is_empty() {
@@ -3202,7 +4048,7 @@ fn run_bsdtar_cli(
 
     let tv_out = run_listing_cli(bin, &tv_args, password, cancel)?;
     let t_out = run_listing_cli(bin, &t_args, password, cancel)?;
-    validate_bsdtar_listing(&tv_out, &t_out, dest_dir)?;
+    let _ = validate_bsdtar_listing(&tv_out, &t_out, dest_dir, budget)?;
 
     let args = build_bsdtar_extract_args(&safe_src, dest_dir, password);
     run_extractor_cli(bin, &args, password, cancel)
@@ -3230,6 +4076,7 @@ fn run_unzip_cli(
     dest_dir: &Path,
     password: &str,
     cancel: &Option<CancelToken>,
+    budget: ArchiveBudget,
 ) -> Result<(), ArchiveError> {
     let safe_src = safe_cli_archive_path(src)?;
     if has_unzip_glob_wildcards(&safe_src) {
@@ -3239,7 +4086,7 @@ fn run_unzip_cli(
         ));
     }
 
-    // Pre-list with `unzip -Z` (mode/symlink check) and `unzip -Z -1` (exact member paths) BEFORE extracting!
+    // Pre-list with `unzip -Z` (mode/symlink/size check) and `unzip -Z -1` (exact member paths) BEFORE extracting!
     let zv_out = run_listing_cli(bin, &["-Z".into(), safe_src.clone()], password, cancel)?;
     let z1_out = run_listing_cli(
         bin,
@@ -3247,7 +4094,7 @@ fn run_unzip_cli(
         password,
         cancel,
     )?;
-    validate_unzip_zipinfo_listing(&zv_out, &z1_out, dest_dir)?;
+    let _ = validate_unzip_zipinfo_listing(&zv_out, &z1_out, dest_dir, budget)?;
 
     let args = build_unzip_extract_args(&safe_src, dest_dir, password);
     run_extractor_cli(bin, &args, password, cancel)
@@ -3264,13 +4111,15 @@ pub fn extract_archive(
     archive_path: &Path,
     opts: &ExtractOptions,
 ) -> Result<Option<PathBuf>, ArchiveError> {
-    extract_archive_depth(archive_path, opts, 0)
+    let root_disk_size = measure_archive_set_disk_size(archive_path);
+    extract_archive_depth(archive_path, opts, 0, ArchiveBudget::for_archive(root_disk_size))
 }
 
 fn extract_archive_depth(
     archive_path: &Path,
     opts: &ExtractOptions,
     depth: u8,
+    budget: ArchiveBudget,
 ) -> Result<Option<PathBuf>, ArchiveError> {
     let meta = match fs::symlink_metadata(win_long_fs_path(archive_path)) {
         Ok(m) => m,
@@ -3320,7 +4169,7 @@ fn extract_archive_depth(
 
     let tag = &Uuid::new_v4().simple().to_string()[..8];
     let stage_dir = parent.join(format!(".__aether_extract_{tag}"));
-    let res = extract_into_staging(archive_path, &stage_dir, opts);
+    let res = extract_into_staging(archive_path, &stage_dir, opts, budget);
     if let Err(e) = res {
         let _ = safe_rmtree(&stage_dir);
         return Err(e);
@@ -3328,6 +4177,19 @@ fn extract_archive_depth(
 
     // Strip any symlinks created by external CLIs before moving into final_dest
     strip_symlinks_in_tree(&stage_dir);
+
+    // Measure actual extracted payload bytes in staging so cumulative nested budget
+    // reflects both native and external-CLI layers before promoting.
+    let layer_extracted_bytes = sum_regular_file_bytes(&stage_dir);
+    if budget.exceeds_limit(layer_extracted_bytes, None) {
+        let _ = safe_rmtree(&stage_dir);
+        return Err(ArchiveError::ArchiveBomb(format!(
+            "Archive extraction exceeded safe cumulative expansion limit ({} bytes from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
+            budget.prior_extracted_bytes.saturating_add(layer_extracted_bytes),
+            budget.root_archive_disk_size
+        )));
+    }
+    let next_budget = budget.advance(layer_extracted_bytes);
 
     let long_final_dest = win_long_fs_path(&final_dest);
     let promote_res = if !long_final_dest.exists() {
@@ -3365,10 +4227,12 @@ fn extract_archive_depth(
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     if is_extractable_archive_name(&in_name) && split_archive_info(&in_name).is_none() {
-                        match extract_archive_depth(only, opts, depth + 1) {
+                        match extract_archive_depth(only, opts, depth + 1, next_budget) {
                             Ok(_) => {}
                             Err(e @ ArchiveError::Cancelled)
-                            | Err(e @ ArchiveError::InsufficientDiskSpace(_)) => return Err(e),
+                            | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                            | Err(e @ ArchiveError::UnsafePath(_))
+                            | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                             Err(_) => {}
                         }
                     }
@@ -3408,6 +4272,7 @@ fn maybe_unpack_7z_staged_tar(
     stage_dir: &Path,
     archive_name: &str,
     opts: &ExtractOptions,
+    budget: ArchiveBudget,
 ) -> Result<(), ArchiveError> {
     if !is_compressed_tar_name(&archive_name.to_ascii_lowercase()) {
         return Ok(());
@@ -3461,33 +4326,36 @@ fn maybe_unpack_7z_staged_tar(
     let _temp_guard = TempTarGuard(temp_tar.clone());
 
     reset_staging_dir(stage_dir)?;
-    let first_err = match safe_extract_tar(&temp_tar, stage_dir, &opts.cancel_token) {
+    let first_err = match safe_extract_tar(&temp_tar, stage_dir, &opts.cancel_token, Some(budget)) {
         Ok(()) => return Ok(()),
         Err(e @ ArchiveError::Cancelled)
         | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+        | Err(e @ ArchiveError::UnsafePath(_))
+        | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
         Err(e) => e,
     };
     if !opts.disable_external_tools {
         if let Some(bin) = find_bsdtar_bin() {
             check_cancelled(&opts.cancel_token)?;
             reset_staging_dir(stage_dir)?;
-            match run_bsdtar_cli(&bin, &temp_tar, stage_dir, "", &opts.cancel_token) {
+            match run_bsdtar_cli(&bin, &temp_tar, stage_dir, "", &opts.cancel_token, budget) {
                 Ok(()) => return Ok(()),
                 Err(e @ ArchiveError::Cancelled)
                 | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                | Err(e @ ArchiveError::UnsafePath(_))
+                | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                 Err(_) => {}
             }
         }
         if let Some(bin) = find_7z_bin() {
             check_cancelled(&opts.cancel_token)?;
             reset_staging_dir(stage_dir)?;
-            match run_7z_cli(&bin, &temp_tar, stage_dir, "", &opts.cancel_token) {
+            match run_7z_cli(&bin, &temp_tar, stage_dir, "", &opts.cancel_token, budget) {
                 Ok(()) => return Ok(()),
                 Err(e @ ArchiveError::Cancelled)
                 | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                | Err(e @ ArchiveError::UnsafePath(_))
+                | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                 Err(_) => {}
             }
         }
@@ -3499,15 +4367,18 @@ fn extract_tar_with_fallbacks(
     archive_path: &Path,
     stage_dir: &Path,
     opts: &ExtractOptions,
+    budget: ArchiveBudget,
 ) -> Result<(), ArchiveError> {
     reset_staging_dir(stage_dir)?;
-    let first_err = match safe_extract_tar(archive_path, stage_dir, &opts.cancel_token) {
-        Ok(()) => return Ok(()),
-        Err(e @ ArchiveError::Cancelled)
-        | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
-        Err(e) => e,
-    };
+    let first_err =
+        match safe_extract_tar(archive_path, stage_dir, &opts.cancel_token, Some(budget)) {
+            Ok(()) => return Ok(()),
+            Err(e @ ArchiveError::Cancelled)
+            | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+            | Err(e @ ArchiveError::UnsafePath(_))
+            | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
+            Err(e) => e,
+        };
 
     if opts.disable_external_tools {
         return Err(first_err);
@@ -3515,11 +4386,12 @@ fn extract_tar_with_fallbacks(
     if let Some(bin) = find_bsdtar_bin() {
         check_cancelled(&opts.cancel_token)?;
         reset_staging_dir(stage_dir)?;
-        match run_bsdtar_cli(&bin, archive_path, stage_dir, "", &opts.cancel_token) {
+        match run_bsdtar_cli(&bin, archive_path, stage_dir, "", &opts.cancel_token, budget) {
             Ok(()) => return Ok(()),
             Err(e @ ArchiveError::Cancelled)
             | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-            | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+            | Err(e @ ArchiveError::UnsafePath(_))
+            | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
             Err(_) => {}
         }
     }
@@ -3530,14 +4402,15 @@ fn extract_tar_with_fallbacks(
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        match run_7z_cli(&bin, archive_path, stage_dir, "", &opts.cancel_token) {
+        match run_7z_cli(&bin, archive_path, stage_dir, "", &opts.cancel_token, budget) {
             Ok(()) => {
-                maybe_unpack_7z_staged_tar(stage_dir, &archive_name, opts)?;
+                maybe_unpack_7z_staged_tar(stage_dir, &archive_name, opts, budget)?;
                 return Ok(());
             }
             Err(e @ ArchiveError::Cancelled)
             | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-            | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+            | Err(e @ ArchiveError::UnsafePath(_))
+            | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
             Err(_) => {}
         }
     }
@@ -3549,6 +4422,7 @@ fn extract_byte_split_zero_copy(
     base_inner: &str,
     stage_dir: &Path,
     opts: &ExtractOptions,
+    budget: ArchiveBudget,
 ) -> Result<(), ArchiveError> {
     let parent = parent_dir_or_dot(archive_path).unwrap_or_else(|| Path::new("."));
     let vols = collect_byte_split_volumes(parent, base_inner)?;
@@ -3569,11 +4443,19 @@ fn extract_byte_split_zero_copy(
         let mv = MultiVolumeReader::open(vols)
             .map_err(|e| ArchiveError::Failed(format!("Failed opening split TAR volumes: {e}")))?;
         let mv_len = mv.total_len();
-        match safe_extract_tar_from_reader(mv, base_inner, mv_len, stage_dir, &opts.cancel_token) {
+        match safe_extract_tar_from_reader(
+            mv,
+            base_inner,
+            mv_len,
+            stage_dir,
+            &opts.cancel_token,
+            Some(budget),
+        ) {
             Ok(()) => return Ok(()),
             Err(e @ ArchiveError::Cancelled)
             | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-            | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+            | Err(e @ ArchiveError::UnsafePath(_))
+            | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
             Err(first_err) => {
                 if opts.disable_external_tools {
                     return Err(first_err);
@@ -3587,14 +4469,21 @@ fn extract_byte_split_zero_copy(
                 {
                     check_cancelled(&opts.cancel_token)?;
                     reset_staging_dir(stage_dir)?;
-                    let bsd_res =
-                        run_bsdtar_cli(&bsdtar_bin, &joined, stage_dir, "", &opts.cancel_token);
+                    let bsd_res = run_bsdtar_cli(
+                        &bsdtar_bin,
+                        &joined,
+                        stage_dir,
+                        "",
+                        &opts.cancel_token,
+                        budget,
+                    );
                     let _ = safe_unlink(&joined);
                     match bsd_res {
                         Ok(()) => return Ok(()),
                         Err(e @ ArchiveError::Cancelled)
                         | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                        | Err(e @ ArchiveError::UnsafePath(_))
+                        | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                         Err(_) => {}
                     }
                 }
@@ -3602,14 +4491,15 @@ fn extract_byte_split_zero_copy(
                 if let Some(ref bin) = sevenz {
                     check_cancelled(&opts.cancel_token)?;
                     reset_staging_dir(stage_dir)?;
-                    match run_7z_cli(bin, archive_path, stage_dir, "", &opts.cancel_token) {
+                    match run_7z_cli(bin, archive_path, stage_dir, "", &opts.cancel_token, budget) {
                         Ok(()) => {
-                            maybe_unpack_7z_staged_tar(stage_dir, base_inner, opts)?;
+                            maybe_unpack_7z_staged_tar(stage_dir, base_inner, opts, budget)?;
                             return Ok(());
                         }
                         Err(e @ ArchiveError::Cancelled)
                         | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                        | Err(e @ ArchiveError::UnsafePath(_))
+                        | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                         Err(_) => {}
                     }
                 }
@@ -3617,7 +4507,7 @@ fn extract_byte_split_zero_copy(
                     && let Some(joined) =
                         join_byte_split_volumes(parent, base_inner, &opts.cancel_token)?
                 {
-                    let res = extract_tar_with_fallbacks(&joined, stage_dir, opts);
+                    let res = extract_tar_with_fallbacks(&joined, stage_dir, opts, budget);
                     let _ = safe_unlink(&joined);
                     return res;
                 }
@@ -3651,11 +4541,12 @@ fn extract_byte_split_zero_copy(
             reset_staging_dir(stage_dir)?;
             let mv = MultiVolumeReader::open(vols.clone())
                 .map_err(|e| ArchiveError::Failed(format!("Failed opening split ZIP volumes: {e}")))?;
-            match safe_extract_zip_reader(mv, stage_dir, pw, &opts.cancel_token) {
+            match safe_extract_zip_reader(mv, stage_dir, pw, &opts.cancel_token, Some(budget)) {
                 Ok(()) => return Ok(()),
                 Err(e @ ArchiveError::Cancelled)
                 | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                | Err(e @ ArchiveError::UnsafePath(_))
+                | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                 Err(e @ ArchiveError::WrongPassword(_))
                 | Err(e @ ArchiveError::PasswordRequired(_)) => {
                     last_err = Some(e);
@@ -3669,11 +4560,12 @@ fn extract_byte_split_zero_copy(
             if let Some(ref bin) = sevenz {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
-                match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token, budget) {
                     Ok(()) => return Ok(()),
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    | Err(e @ ArchiveError::UnsafePath(_))
+                    | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                     Err(e @ ArchiveError::WrongPassword(_))
                     | Err(e @ ArchiveError::PasswordRequired(_)) => {
                         last_err = Some(e);
@@ -3687,7 +4579,7 @@ fn extract_byte_split_zero_copy(
             && !opts.disable_external_tools
             && let Some(joined) = join_byte_split_volumes(parent, base_inner, &opts.cancel_token)?
         {
-            let res = extract_into_staging(&joined, stage_dir, opts);
+            let res = extract_into_staging(&joined, stage_dir, opts, budget);
             let _ = safe_unlink(&joined);
             return res;
         }
@@ -3702,11 +4594,12 @@ fn extract_byte_split_zero_copy(
             reset_staging_dir(stage_dir)?;
             let mv = MultiVolumeReader::open(vols.clone())
                 .map_err(|e| ArchiveError::Failed(format!("Failed opening split 7z volumes: {e}")))?;
-            match safe_extract_7z_reader(mv, stage_dir, pw, &opts.cancel_token) {
+            match safe_extract_7z_reader(mv, stage_dir, pw, &opts.cancel_token, Some(budget)) {
                 Ok(()) => return Ok(()),
                 Err(e @ ArchiveError::Cancelled)
                 | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                | Err(e @ ArchiveError::UnsafePath(_))
+                | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                 Err(e @ ArchiveError::WrongPassword(_))
                 | Err(e @ ArchiveError::PasswordRequired(_)) => {
                     last_err = Some(e);
@@ -3717,11 +4610,12 @@ fn extract_byte_split_zero_copy(
             if let Some(ref bin) = sevenz {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
-                match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token, budget) {
                     Ok(()) => return Ok(()),
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    | Err(e @ ArchiveError::UnsafePath(_))
+                    | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                     Err(e @ ArchiveError::WrongPassword(_))
                     | Err(e @ ArchiveError::PasswordRequired(_)) => {
                         last_err = Some(e);
@@ -3744,11 +4638,12 @@ fn extract_byte_split_zero_copy(
         for pw in &candidates {
             check_cancelled(&opts.cancel_token)?;
             reset_staging_dir(stage_dir)?;
-            match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+            match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token, budget) {
                 Ok(()) => return Ok(()),
                 Err(e @ ArchiveError::Cancelled)
                 | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                | Err(e @ ArchiveError::UnsafePath(_))
+                | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                 Err(e @ ArchiveError::WrongPassword(_))
                 | Err(e @ ArchiveError::PasswordRequired(_)) => {
                     last_err = Some(e);
@@ -3769,7 +4664,7 @@ fn extract_byte_split_zero_copy(
     let Some(joined) = join_byte_split_volumes(parent, base_inner, &opts.cancel_token)? else {
         return Err(ArchiveError::Failed("No split volumes found to join".into()));
     };
-    let inner_res = extract_into_staging(&joined, stage_dir, opts);
+    let inner_res = extract_into_staging(&joined, stage_dir, opts, budget);
     let _ = safe_unlink(&joined);
     inner_res
 }
@@ -3778,6 +4673,7 @@ fn extract_into_staging(
     archive_path: &Path,
     stage_dir: &Path,
     opts: &ExtractOptions,
+    budget: ArchiveBudget,
 ) -> Result<(), ArchiveError> {
     check_cancelled(&opts.cancel_token)?;
     let name = archive_path
@@ -3789,13 +4685,13 @@ fn extract_into_staging(
     // 1. Byte-split numeric volumes (.7z.001, .zip.001, .rar.001, .tar.gz.001, ...) via zero-copy MultiVolumeReader
     if let Some(caps) = split_num_re().captures(&name) {
         let base_inner = &caps["base"];
-        return extract_byte_split_zero_copy(archive_path, base_inner, stage_dir, opts);
+        return extract_byte_split_zero_copy(archive_path, base_inner, stage_dir, opts, budget);
     }
 
     // 2. Native Rust TAR + compressed TAR (.tar, .tar.gz, .tgz, .tar.zst, .tzst, .tar.xz, .txz, .tar.bz2, .tbz2)
     //    with bsdtar / 7z fallback on non-security extraction errors!
     if is_tar_archive_name(&lower) {
-        return extract_tar_with_fallbacks(archive_path, stage_dir, opts);
+        return extract_tar_with_fallbacks(archive_path, stage_dir, opts, budget);
     }
 
     let pwds = clean_passwords(&opts.passwords);
@@ -3868,11 +4764,12 @@ fn extract_into_staging(
             if !has_winzip_vols {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
-                match safe_extract_zip(archive_path, stage_dir, pw, &opts.cancel_token) {
+                match safe_extract_zip(archive_path, stage_dir, pw, &opts.cancel_token, Some(budget)) {
                     Ok(()) => return Ok(()),
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    | Err(e @ ArchiveError::UnsafePath(_))
+                    | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                     Err(e @ ArchiveError::WrongPassword(_))
                     | Err(e @ ArchiveError::PasswordRequired(_)) => {
                         last_err = Some(e);
@@ -3884,11 +4781,12 @@ fn extract_into_staging(
             if let Some(ref bin) = sevenz {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
-                match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token, budget) {
                     Ok(()) => return Ok(()),
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    | Err(e @ ArchiveError::UnsafePath(_))
+                    | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                     Err(e @ ArchiveError::WrongPassword(_))
                     | Err(e @ ArchiveError::PasswordRequired(_)) => {
                         last_err = Some(e);
@@ -3902,11 +4800,12 @@ fn extract_into_staging(
             {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
-                match run_bsdtar_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                match run_bsdtar_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token, budget) {
                     Ok(()) => return Ok(()),
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    | Err(e @ ArchiveError::UnsafePath(_))
+                    | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                     Err(e @ ArchiveError::WrongPassword(_))
                     | Err(e @ ArchiveError::PasswordRequired(_)) => {
                         last_err = Some(e);
@@ -3921,11 +4820,12 @@ fn extract_into_staging(
             {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
-                match run_unzip_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                match run_unzip_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token, budget) {
                     Ok(()) => return Ok(()),
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    | Err(e @ ArchiveError::UnsafePath(_))
+                    | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -3939,11 +4839,12 @@ fn extract_into_staging(
         for pw in &candidates {
             check_cancelled(&opts.cancel_token)?;
             reset_staging_dir(stage_dir)?;
-            match safe_extract_7z(archive_path, stage_dir, pw, &opts.cancel_token) {
+            match safe_extract_7z(archive_path, stage_dir, pw, &opts.cancel_token, Some(budget)) {
                 Ok(()) => return Ok(()),
                 Err(e @ ArchiveError::Cancelled)
                 | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                | Err(e @ ArchiveError::UnsafePath(_))
+                | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                 Err(e @ ArchiveError::WrongPassword(_))
                 | Err(e @ ArchiveError::PasswordRequired(_)) => {
                     last_err = Some(e);
@@ -3954,11 +4855,12 @@ fn extract_into_staging(
             if let Some(ref bin) = sevenz {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
-                match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token, budget) {
                     Ok(()) => return Ok(()),
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    | Err(e @ ArchiveError::UnsafePath(_))
+                    | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                     Err(e @ ArchiveError::WrongPassword(_))
                     | Err(e @ ArchiveError::PasswordRequired(_)) => {
                         last_err = Some(e);
@@ -3973,11 +4875,12 @@ fn extract_into_staging(
             {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
-                match run_bsdtar_cli(bin, archive_path, stage_dir, "", &opts.cancel_token) {
+                match run_bsdtar_cli(bin, archive_path, stage_dir, "", &opts.cancel_token, budget) {
                     Ok(()) => return Ok(()),
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    | Err(e @ ArchiveError::UnsafePath(_))
+                    | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -4003,11 +4906,12 @@ fn extract_into_staging(
             {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
-                match run_unrar_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                match run_unrar_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token, budget) {
                     Ok(()) => return Ok(()),
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    | Err(e @ ArchiveError::UnsafePath(_))
+                    | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                     Err(e @ ArchiveError::WrongPassword(_))
                     | Err(e @ ArchiveError::PasswordRequired(_)) => {
                         last_err = Some(e);
@@ -4019,11 +4923,12 @@ fn extract_into_staging(
             if let Some(ref bin) = sevenz {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
-                match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token, budget) {
                     Ok(()) => return Ok(()),
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    | Err(e @ ArchiveError::UnsafePath(_))
+                    | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                     Err(e @ ArchiveError::WrongPassword(_))
                     | Err(e @ ArchiveError::PasswordRequired(_)) => {
                         last_err = Some(e);
@@ -4038,11 +4943,12 @@ fn extract_into_staging(
             {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
-                match run_bsdtar_cli(bin, archive_path, stage_dir, "", &opts.cancel_token) {
+                match run_bsdtar_cli(bin, archive_path, stage_dir, "", &opts.cancel_token, budget) {
                     Ok(()) => return Ok(()),
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    | Err(e @ ArchiveError::UnsafePath(_))
+                    | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -4292,41 +5198,45 @@ mod tests {
         assert_eq!(detect_archive_file_encryption(&bad_7z), None);
     }
 
+    fn test_budget() -> ArchiveBudget {
+        ArchiveBudget::for_archive(1024)
+    }
+
     #[test]
     fn external_cli_prelisting_validators_block_symlinks_reparse_zipslip_and_globs() {
         let dir = tempdir().unwrap();
 
         // 7z -slt listing: safe entry passes
         let ok_7z = "----------\nPath = sub/readme.txt\nSize = 12\nAttributes = -rw-r--r--\n";
-        assert!(validate_7z_slt_listing(ok_7z, dir.path()).is_ok());
+        assert!(validate_7z_slt_listing(ok_7z, dir.path(), test_budget()).is_ok());
 
         // 7z -slt listing: Symbolic Link / POSIX `l` mode / Win32 `L` reparse / zip-slip rejected
         assert!(matches!(
-            validate_7z_slt_listing("----------\nPath = link\nSymbolic Link = /etc/passwd\n", dir.path()),
+            validate_7z_slt_listing("----------\nPath = link\nSymbolic Link = /etc/passwd\n", dir.path(), test_budget()),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
-            validate_7z_slt_listing("----------\nPath = link\nAttributes = lrwxrwxrwx\n", dir.path()),
+            validate_7z_slt_listing("----------\nPath = link\nAttributes = lrwxrwxrwx\n", dir.path(), test_budget()),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
-            validate_7z_slt_listing("----------\nPath = junc\nAttributes = DL\n", dir.path()),
+            validate_7z_slt_listing("----------\nPath = junc\nAttributes = DL\n", dir.path(), test_budget()),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
-            validate_7z_slt_listing("----------\nPath = ../escape.txt\nAttributes = -rw-r--r--\n", dir.path()),
+            validate_7z_slt_listing("----------\nPath = ../escape.txt\nAttributes = -rw-r--r--\n", dir.path(), test_budget()),
             Err(ArchiveError::UnsafePath(_))
         ));
 
         // unrar vt listing: safe passes, Symlink/Target/zip-slip rejected
-        let ok_unrar = "        Name: sub/file.bin\n        Type: File\n  Attributes: -rw-r--r--\n";
-        assert!(validate_unrar_vt_listing(ok_unrar, dir.path()).unwrap());
+        let ok_unrar = "        Name: sub/file.bin\n        Type: File\n        Size: 12\n  Attributes: -rw-r--r--\n";
+        assert!(validate_unrar_vt_listing(ok_unrar, dir.path(), test_budget()).unwrap().is_some());
         assert!(matches!(
-            validate_unrar_vt_listing("        Name: lnk\n        Type: Symlink\n      Target: /etc/shadow\n", dir.path()),
+            validate_unrar_vt_listing("        Name: lnk\n        Type: Symlink\n      Target: /etc/shadow\n", dir.path(), test_budget()),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
-            validate_unrar_vt_listing("        Name: ../evil\n        Type: File\n", dir.path()),
+            validate_unrar_vt_listing("        Name: ../evil\n        Type: File\n", dir.path(), test_budget()),
             Err(ArchiveError::UnsafePath(_))
         ));
 
@@ -4334,7 +5244,7 @@ mod tests {
         assert!(has_unzip_glob_wildcards("/tmp/[evil]*.zip"));
         assert!(!has_unzip_glob_wildcards("/tmp/normal_file.zip"));
         assert!(matches!(
-            validate_unzip_zipinfo_listing("lrwxrwxrwx  3.0 unx 7 tx stor 26-Dec-23 15:00 lnk\n", "lnk\n", dir.path()),
+            validate_unzip_zipinfo_listing("lrwxrwxrwx  3.0 unx 7 tx stor 26-Dec-23 15:00 lnk\n", "lnk\n", dir.path(), test_budget()),
             Err(ArchiveError::UnsafePath(_))
         ));
 
@@ -4343,7 +5253,7 @@ mod tests {
         assert!(safe_cli_archive_path(Path::new("-switch.rar")).unwrap().starts_with('.'));
 
         // unrar-free explicitly rejected
-        let err = run_unrar_cli(Path::new("/usr/bin/unrar-free"), Path::new("a.rar"), dir.path(), "", &None);
+        let err = run_unrar_cli(Path::new("/usr/bin/unrar-free"), Path::new("a.rar"), dir.path(), "", &None, test_budget());
         assert!(matches!(err, Err(ArchiveError::ToolMissing(_))));
     }
 
@@ -4391,21 +5301,22 @@ mod tests {
 
         // 2. 7z -slt: combined `A_lrwxrwxrwx`, embedded newline filename, and trailing-space traversal
         assert!(matches!(
-            validate_7z_slt_listing("----------\nPath = sym\nAttributes = A_lrwxrwxrwx\n", dir.path()),
+            validate_7z_slt_listing("----------\nPath = sym\nAttributes = A_lrwxrwxrwx\n", dir.path(), test_budget()),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
-            validate_7z_slt_listing("----------\nPath = safe\n../../escape.txt\nSize = 5\n", dir.path()),
+            validate_7z_slt_listing("----------\nPath = safe\n../../escape.txt\nSize = 5\n", dir.path(), test_budget()),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
-            validate_7z_slt_listing("----------\nPath = sub/CON \nSize = 5\n", dir.path()),
+            validate_7z_slt_listing("----------\nPath = sub/CON \nSize = 5\n", dir.path(), test_budget()),
             Err(ArchiveError::UnsafePath(_))
         ));
-        // Empty value with `" = "` still passes cleanly
+        // Empty value with `" = "` on optional fields still passes cleanly
         assert!(validate_7z_slt_listing(
-            "----------\nPath = ok.txt\nPacked Size = \nAttributes = A_-rw-r--r--\n",
-            dir.path()
+            "----------\nPath = ok.txt\nSize = 5\nPacked Size = \nAttributes = A_-rw-r--r--\n",
+            dir.path(),
+            test_budget()
         )
         .is_ok());
 
@@ -4413,14 +5324,16 @@ mod tests {
         assert!(matches!(
             validate_unrar_vt_listing(
                 "        Name: safe\n../../escape.txt\n        Type: File\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
             validate_unrar_vt_listing(
                 "        Name: safe\n\n../../escape.txt\n        Type: File\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
@@ -4434,7 +5347,7 @@ Details: RAR 5\n\
         Type: File\n\
         Size: 42\n\
   Attributes: -rw-r--r--\n";
-        assert!(validate_unrar_vt_listing(ok_unrar_with_banner, dir.path()).unwrap());
+        assert!(validate_unrar_vt_listing(ok_unrar_with_banner, dir.path(), test_budget()).unwrap().is_some());
 
         // 4. unzip -Z: archive comments with prose words allowed; tabular symlink/device entries blocked
         let ok_zipinfo = "\
@@ -4446,12 +5359,13 @@ LICENSE ALL LOCAL\n\
 -rw-r--r--  3.0 unx       10 tx stor 26-Dec-23 15:00 readme.txt\n\
 -rw-a--     2.0 fat       20 t- defN 26-Dec-23 15:00 win.txt\n\
 2 files, 30 bytes uncompressed, 30 bytes compressed:  0.0%\n";
-        assert!(validate_unzip_zipinfo_listing(ok_zipinfo, "readme.txt\nwin.txt\n", dir.path()).is_ok());
+        assert!(validate_unzip_zipinfo_listing(ok_zipinfo, "readme.txt\nwin.txt\n", dir.path(), test_budget()).is_ok());
         assert!(matches!(
             validate_unzip_zipinfo_listing(
                 "Archive: bad.zip\nA_lrwxrwxrwx  3.0 unx 7 tx stor 26-Dec-23 15:00 lnk\n",
                 "lnk\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
@@ -4471,6 +5385,7 @@ LICENSE ALL LOCAL\n\
                echo 'Archive: test.part1.rar'\n\
                echo '        Name: ok.txt'\n\
                echo '        Type: File'\n\
+               echo '        Size: 12'\n\
                echo '  Attributes: -rw-r--r--'\n\
              fi\n\
              exit 0\n",
@@ -4484,7 +5399,7 @@ LICENSE ALL LOCAL\n\
         let dest = dir.path().join("out");
         fs::create_dir_all(&dest).unwrap();
 
-        run_unrar_cli(&mock_unrar, &src, &dest, "", &None).unwrap();
+        run_unrar_cli(&mock_unrar, &src, &dest, "", &None, test_budget()).unwrap();
         let logged = fs::read_to_string(&args_log).unwrap();
         let first_line = logged.lines().next().unwrap_or("");
         assert!(first_line.starts_with("vt "), "expected vt invocation, got: {first_line}");
@@ -4512,11 +5427,11 @@ LICENSE ALL LOCAL\n\
 
         // 1. 7z -slt missing `----------` separator MUST fail closed (never Ok(()))
         assert!(matches!(
-            validate_7z_slt_listing("Listing archive: test.7z\nPath = ok.txt\nSize = 5\n", dir.path()),
+            validate_7z_slt_listing("Listing archive: test.7z\nPath = ok.txt\nSize = 5\n", dir.path(), test_budget()),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
-            validate_7z_slt_listing("", dir.path()),
+            validate_7z_slt_listing("", dir.path(), test_budget()),
             Err(ArchiveError::UnsafePath(_))
         ));
 
@@ -4524,7 +5439,8 @@ LICENSE ALL LOCAL\n\
         assert!(matches!(
             validate_7z_slt_listing(
                 "----------\nPath = safe\nX = /../../escape\nSize = 5\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
@@ -4532,7 +5448,8 @@ LICENSE ALL LOCAL\n\
         assert!(matches!(
             validate_7z_slt_listing(
                 "----------\nSize = 5\nPath = ok.txt\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
@@ -4541,35 +5458,40 @@ LICENSE ALL LOCAL\n\
         assert!(matches!(
             validate_7z_slt_listing(
                 "----------\nPath = safe\nSize = /../../escape\nSize = 5\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
             validate_7z_slt_listing(
                 "----------\nPath = safe\nSize = 10\nSize = 20\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
             validate_7z_slt_listing(
                 "----------\nPath = safe\nFolder = ../../escape\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
             validate_7z_slt_listing(
                 "----------\nPath = safe\nEncrypted = maybe\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
             validate_7z_slt_listing(
                 "----------\nPath = safe\nLink = /etc/passwd\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
@@ -4578,7 +5500,8 @@ LICENSE ALL LOCAL\n\
         assert!(matches!(
             validate_unrar_vt_listing(
                 "        Name: safe\nType: File\n\n../../escape\n        Type: File\n        Size: 10\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
@@ -4603,14 +5526,15 @@ Details: RAR 5, volume\n\
  Packed size: 64\n\
        Ratio: 100%\n\
   Attributes: ..A....\n";
-        assert!(validate_unrar_vt_listing(valid_multivol, dir.path()).unwrap());
+        assert!(validate_unrar_vt_listing(valid_multivol, dir.path(), test_budget()).unwrap().is_some());
 
         // 5. unrar vt spoofed `Comment:` / `Size:` / `Packed size:` / `Ratio:` / `Attributes:` / duplicate fields
         // Spoofed Comment: before Type: (Type: MUST come immediately after Name:)
         assert!(matches!(
             validate_unrar_vt_listing(
                 "        Name: safe\nComment: ../../escape\n        Type: File\n        Size: 10\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
@@ -4618,7 +5542,8 @@ Details: RAR 5, volume\n\
         assert!(matches!(
             validate_unrar_vt_listing(
                 "        Name: safe\nType: File\nComment: ../../escape\n        Type: File\n        Size: 10\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
@@ -4626,7 +5551,8 @@ Details: RAR 5, volume\n\
         assert!(matches!(
             validate_unrar_vt_listing(
                 "        Name: safe\n        Type: File\n     Comment: first\n     Comment: ../../escape\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
@@ -4634,28 +5560,32 @@ Details: RAR 5, volume\n\
         assert!(matches!(
             validate_unrar_vt_listing(
                 "        Name: safe\n        Type: File\n        Size: ../../escape\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
             validate_unrar_vt_listing(
                 "        Name: safe\n        Type: File\n Packed size: ../../escape\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
             validate_unrar_vt_listing(
                 "        Name: safe\n        Type: File\n       Ratio: ../../escape\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert!(matches!(
             validate_unrar_vt_listing(
                 "        Name: safe\n        Type: File\n  Attributes: ../../escape\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
@@ -4722,7 +5652,7 @@ Details: RAR 5, volume\n\
         );
         fs::write(&mock_unzip, unzip_script).unwrap();
         fs::set_permissions(&mock_unzip, fs::Permissions::from_mode(0o755)).unwrap();
-        run_unzip_cli(&mock_unzip, &src, &dest, "", &None).unwrap();
+        run_unzip_cli(&mock_unzip, &src, &dest, "", &None, test_budget()).unwrap();
         let unzip_recorded: Vec<String> = fs::read_to_string(&unzip_log)
             .unwrap()
             .lines()
@@ -4764,7 +5694,7 @@ Details: RAR 5, volume\n\
         fs::write(&mock_bsdtar, bsdtar_script).unwrap();
         fs::set_permissions(&mock_bsdtar, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let err_wp = run_bsdtar_cli(&mock_bsdtar, &src, &dest, secret_pw, &None).unwrap_err();
+        let err_wp = run_bsdtar_cli(&mock_bsdtar, &src, &dest, secret_pw, &None, test_budget()).unwrap_err();
         assert!(matches!(err_wp, ArchiveError::WrongPassword(_)), "got: {err_wp:?}");
         assert!(
             !err_wp.to_string().contains(secret_pw),
@@ -4845,7 +5775,7 @@ Original time: 2026-12-23 18:52:27\n\
   BLAKE2 MAC: 0123456789abcdef0123456789abcdef\n\
  Pack-BLAKE2: fedcba9876543210fedcba9876543210\n\
      Host OS: OS/2\n";
-        assert!(validate_unrar_vt_listing(unrar7_ok, dir.path()).unwrap());
+        assert!(validate_unrar_vt_listing(unrar7_ok, dir.path(), test_budget()).unwrap().is_some());
 
         // 2. Real-world 7z 26.06 RAR4/Unix/NTFS listing MUST PASS.
         let sevenz_ok = "\
@@ -4893,7 +5823,7 @@ Copy Link = \n\
 Device Major = \n\
 Device Minor = \n\
 Comment = Build 2026/12 (see https://example.com/docs)\n";
-        assert!(validate_7z_slt_listing(sevenz_ok, dir.path()).is_ok());
+        assert!(validate_7z_slt_listing(sevenz_ok, dir.path(), test_budget()).is_ok());
 
         // 3. 7z security blocks: Copy Link, Device Major/Minor, Dev Major/Minor, Alternate Stream = +,
         //    invalid booleans, invalid timestamps/checksums/numerics, and embedded-newline traversal.
@@ -4922,7 +5852,7 @@ Comment = Build 2026/12 (see https://example.com/docs)\n";
         ] {
             assert!(
                 matches!(
-                    validate_7z_slt_listing(bad_7z, dir.path()),
+                    validate_7z_slt_listing(bad_7z, dir.path(), test_budget()),
                     Err(ArchiveError::UnsafePath(_))
                 ),
                 "7z listing MUST be rejected:\n{bad_7z}"
@@ -4954,7 +5884,7 @@ Comment = Build 2026/12 (see https://example.com/docs)\n";
         ] {
             assert!(
                 matches!(
-                    validate_unrar_vt_listing(bad_unrar, dir.path()),
+                    validate_unrar_vt_listing(bad_unrar, dir.path(), test_budget()),
                     Err(ArchiveError::UnsafePath(_))
                 ),
                 "unrar listing MUST be rejected:\n{bad_unrar}"
@@ -4999,7 +5929,7 @@ Comment = Build 2026/12 (see https://example.com/docs)\n";
                 &None,
             )
             .expect("7z l -slt failed");
-            validate_7z_slt_listing(&listing, &dest).unwrap_or_else(|e| {
+            validate_7z_slt_listing(&listing, &dest, test_budget()).unwrap_or_else(|e| {
                 panic!("real 7z l -slt failed validation for {ext}: {e}\n{listing}")
             });
         }
@@ -5018,7 +5948,7 @@ drwxr-xr-x  0 user group 0 Dec 23 15:00 docs/\r\n\
 docs/\r\n\
 docs/readme.txt\r\n\
 docs/notes link to readme.txt\r\n";
-        assert!(validate_bsdtar_listing(ok_verbose_crlf, ok_names_crlf, dir.path()).is_ok());
+        assert!(validate_bsdtar_listing(ok_verbose_crlf, ok_names_crlf, dir.path(), test_budget()).is_ok());
 
         // On non-Windows (where '>' is a legal filename char), filenames containing " -> " also pass.
         #[cfg(not(windows))]
@@ -5026,7 +5956,8 @@ docs/notes link to readme.txt\r\n";
             assert!(validate_bsdtar_listing(
                 "-rw-r--r--  0 user group 10 Dec 23 15:00 docs/a -> b.txt\n",
                 "docs/a -> b.txt\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             )
             .is_ok());
         }
@@ -5080,7 +6011,7 @@ docs/notes link to readme.txt\r\n";
         ] {
             assert!(
                 matches!(
-                    validate_bsdtar_listing(verbose, names, dir.path()),
+                    validate_bsdtar_listing(verbose, names, dir.path(), test_budget()),
                     Err(ArchiveError::UnsafePath(_))
                 ),
                 "bsdtar listing MUST be rejected:\nverbose={verbose:?}\nnames={names:?}"
@@ -5101,13 +6032,13 @@ Original time: ????-??-?? ??:??\n\
 \n\
         Name: sub/unknown_meta.bin\n\
         Type: File\n\
-        Size: ?\n\
+        Size: 1024\n\
  Packed size: 512\n\
        mtime: ????-??-?? ??:??\n\
        ctime: ????-??-?? ??:??:??\n\
        atime: 2026-12-23 18:52:26\n\
   Attributes: ?\n";
-        assert!(validate_unrar_vt_listing(unrar_unknown_fields, dir.path()).unwrap());
+        assert!(validate_unrar_vt_listing(unrar_unknown_fields, dir.path(), test_budget()).unwrap().is_some());
 
         // Strict rejections: Packed size / File version remain strictly numeric; malformed `?` rejected.
         for bad in [
@@ -5123,7 +6054,7 @@ Original time: ????-??-?? ??:??\n\
         ] {
             assert!(
                 matches!(
-                    validate_unrar_vt_listing(bad, dir.path()),
+                    validate_unrar_vt_listing(bad, dir.path(), test_budget()),
                     Err(ArchiveError::UnsafePath(_))
                 ),
                 "malformed unrar '?' listing MUST be rejected:\n{bad}"
@@ -5182,27 +6113,30 @@ Details: RAR 5\n\
         Name: notes.txt\n\
         Type: File\n\
         Size: 10\n";
-        assert!(validate_unrar_vt_listing(ok_unrar_paths, dir.path()).unwrap());
+        assert!(validate_unrar_vt_listing(ok_unrar_paths, dir.path(), test_budget()).unwrap().is_some());
 
         // End-to-end unrar Archive: traversal (`C:../evil`) MUST still be blocked
         assert!(matches!(
             validate_unrar_vt_listing(
                 "Archive: C:../evil\n        Name: ok.txt\n        Type: File\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
 
         // End-to-end 7z Comment with `https://example.com/.../docs` passes; `C:../evil` blocked
         assert!(validate_7z_slt_listing(
-            "----------\nPath = ok.txt\nComment = https://example.com/.../docs\n",
-            dir.path()
+            "----------\nPath = ok.txt\nSize = 5\nComment = https://example.com/.../docs\n",
+            dir.path(),
+            test_budget()
         )
         .is_ok());
         assert!(matches!(
             validate_7z_slt_listing(
                 "----------\nPath = ok.txt\nComment = C:../evil\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
@@ -5218,7 +6152,7 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
 -rw-r--r--+  0 user group 12 Dec 23 15:00 docs/readme.txt\n\
 -rw-r--r--.  0 user group 12 Dec 23 15:00 docs/selinux.txt\n";
         let ok_acl_names = "docs/\ndocs/readme.txt\ndocs/selinux.txt\n";
-        assert!(validate_bsdtar_listing(ok_acl_verbose, ok_acl_names, dir.path()).is_ok());
+        assert!(validate_bsdtar_listing(ok_acl_verbose, ok_acl_names, dir.path(), test_budget()).is_ok());
 
         for ok_attr in [
             "-rw-r--r--+",
@@ -5285,7 +6219,7 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
         ] {
             assert!(
                 matches!(
-                    validate_bsdtar_listing(verbose, names, dir.path()),
+                    validate_bsdtar_listing(verbose, names, dir.path(), test_budget()),
                     Err(ArchiveError::UnsafePath(_))
                 ),
                 "bsdtar listing MUST be rejected:\nverbose={verbose:?}\nnames={names:?}"
@@ -5374,7 +6308,7 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
         ] {
             assert!(
                 matches!(
-                    validate_bsdtar_listing(verbose, names, dir.path()),
+                    validate_bsdtar_listing(verbose, names, dir.path(), test_budget()),
                     Err(ArchiveError::UnsafePath(_))
                 ),
                 "bsdtar listing MUST be rejected:\nverbose={verbose:?}\nnames={names:?}"
@@ -5414,7 +6348,7 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
             ),
         ] {
             assert!(
-                validate_bsdtar_listing(verbose, names, dir.path()).is_ok(),
+                validate_bsdtar_listing(verbose, names, dir.path(), test_budget()).is_ok(),
                 "valid bsdtar listing MUST pass:\nverbose={verbose:?}\nnames={names:?}"
             );
         }
@@ -5424,7 +6358,8 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
             validate_unzip_zipinfo_listing(
                 "?rw-a--     2.0 fat       20 t- defN 26-Dec-23 15:00 weird.bin\n",
                 "weird.bin\n",
-                dir.path()
+                dir.path(),
+                test_budget()
             ),
             Err(ArchiveError::UnsafePath(_))
         ));
@@ -5432,7 +6367,8 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
             "drw-a--     2.0 fat        0 bx stor 26-Dec-23 15:00 sub/\n\
              -rw-a--     2.0 fat       20 t- defN 26-Dec-23 15:00 sub/ok.txt\n",
             "sub/\nsub/ok.txt\n",
-            dir.path()
+            dir.path(),
+            test_budget()
         )
         .is_ok());
     }
@@ -6047,6 +6983,7 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
             out_dir.path(),
             "",
             &None,
+            None,
         )
         .unwrap_err();
         assert!(
@@ -6089,11 +7026,11 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
         assert!(is_compressed_tar_name("release.tgz"));
         assert!(is_compressed_tar_name("release.tar.xz.001"));
         let opts = ExtractOptions::default();
-        maybe_unpack_7z_staged_tar(&stage_dir, "bundle.7z", &opts).unwrap();
+        maybe_unpack_7z_staged_tar(&stage_dir, "bundle.7z", &opts, test_budget()).unwrap();
         assert!(inner_tar.is_file());
 
         // Compressed TAR name triggers stage-2 TAR unpack and removes the intermediate `.tar`
-        maybe_unpack_7z_staged_tar(&stage_dir, "release.tar.gz", &opts).unwrap();
+        maybe_unpack_7z_staged_tar(&stage_dir, "release.tar.gz", &opts, test_budget()).unwrap();
         assert!(!inner_tar.exists(), "intermediate .tar file should be removed");
         assert_eq!(
             fs::read(stage_dir.join("sub/hello.txt")).unwrap(),
@@ -6150,11 +7087,8 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
         let bomb_err = extract_archive(&bomb_zip, &opts)
             .expect_err("zip bomb exceeding ratio cap must fail closed");
         assert!(
-            bomb_err.to_string().to_ascii_lowercase().contains("ratio")
-                || bomb_err.to_string().to_ascii_lowercase().contains("bomb")
-                || bomb_err.to_string().to_ascii_lowercase().contains("limit")
-                || bomb_err.to_string().to_ascii_lowercase().contains("exceed"),
-            "unexpected zip-bomb error: {bomb_err}"
+            matches!(bomb_err, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb, got: {bomb_err:?}"
         );
     }
 
@@ -6190,13 +7124,11 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
         }
         let dest_zip = dir.path().join("out_zip");
         fs::create_dir_all(&dest_zip).unwrap();
-        let err_zip = safe_extract_zip(&lying_zip_path, &dest_zip, "", &None)
+        let err_zip = safe_extract_zip(&lying_zip_path, &dest_zip, "", &None, None)
             .expect_err("lying-header ZIP exceeding declared uncompressed size MUST abort");
         assert!(
-            err_zip.to_string().to_ascii_lowercase().contains("declared")
-                || err_zip.to_string().to_ascii_lowercase().contains("bomb")
-                || err_zip.to_string().to_ascii_lowercase().contains("exceed"),
-            "unexpected lying-header ZIP error: {err_zip}"
+            matches!(err_zip, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb for lying-header ZIP, got: {err_zip:?}"
         );
 
         // 2. Compressed `.tar.gz` bomb: 20 MiB zeros compresses to ~25 KiB (>200x expansion!)
@@ -6222,13 +7154,11 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
         }
         let dest_tar = dir.path().join("out_tar");
         fs::create_dir_all(&dest_tar).unwrap();
-        let err_tar = safe_extract_tar(&bomb_targz, &dest_tar, &None)
+        let err_tar = safe_extract_tar(&bomb_targz, &dest_tar, &None, None)
             .expect_err("compressed TAR bomb exceeding 200x expansion MUST abort");
         assert!(
-            err_tar.to_string().to_ascii_lowercase().contains("expansion")
-                || err_tar.to_string().to_ascii_lowercase().contains("limit")
-                || err_tar.to_string().to_ascii_lowercase().contains("exceed"),
-            "unexpected TAR bomb error: {err_tar}"
+            matches!(err_tar, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb for TAR bomb, got: {err_tar:?}"
         );
     }
 
@@ -6266,8 +7196,12 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
 
         let dest = dir.path().join("out_overlap");
         fs::create_dir_all(&dest).unwrap();
-        let err = safe_extract_zip_reader(std::io::Cursor::new(zip_bytes), &dest, "", &None)
+        let err = safe_extract_zip_reader(std::io::Cursor::new(zip_bytes), &dest, "", &None, None)
             .expect_err("ZIP exceeding archive_disk_size * 200 MUST be rejected upfront");
+        assert!(
+            matches!(err, ArchiveError::ArchiveBomb(_)),
+            "expected upfront ArchiveError::ArchiveBomb rejection, got: {err:?}"
+        );
         assert!(
             err.to_string().contains("ratio limit"),
             "expected upfront ratio limit rejection (not mid-extraction), got: {err}"
@@ -6275,6 +7209,861 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
         assert!(
             fs::read_dir(&dest).unwrap().next().is_none(),
             "upfront disk_limit check must reject before creating any extracted file"
+        );
+    }
+
+    #[test]
+    fn archive_bomb_never_falls_back_to_external_clis_and_cli_validators_enforce_bomb_limits() {
+        let dir = tempdir().unwrap();
+
+        // 1. Native ZIP bomb with `disable_external_tools: false` MUST return ArchiveBomb immediately
+        //    and NEVER fall through to system 7z/unzip/bsdtar!
+        let bomb_zip = dir.path().join("no_fallback_bomb.zip");
+        {
+            let f = File::create(&bomb_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let fopts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(9));
+            zw.start_file("zeros.bin", fopts).unwrap();
+            let chunk = vec![0u8; 64 * 1024];
+            for _ in 0..320 {
+                zw.write_all(&chunk).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let err = extract_archive(
+            &bomb_zip,
+            &ExtractOptions {
+                disable_external_tools: false,
+                ..Default::default()
+            },
+        )
+        .expect_err("ZIP bomb must abort even when external CLIs are enabled");
+        assert!(
+            matches!(err, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb without CLI fallback, got: {err:?}"
+        );
+        assert!(
+            !dir.path().join("no_fallback_bomb").exists(),
+            "bomb extraction must not create destination folder"
+        );
+
+        // 2. All 4 CLI pre-listing validators MUST reject declared uncompressed bombs with ArchiveBomb!
+        let tiny_budget = ArchiveBudget::for_archive(1024); // 1 KiB -> 200 KiB budget, 16 MiB floor
+        let bomb_sz: u64 = 20 * 1024 * 1024;
+        assert!(matches!(
+            validate_7z_slt_listing(
+                &format!("----------\nPath = bomb.bin\nSize = {bomb_sz}\nAttributes = -rw-r--r--\n"),
+                dir.path(),
+                tiny_budget
+            ),
+            Err(ArchiveError::ArchiveBomb(_))
+        ));
+        assert!(matches!(
+            validate_unrar_vt_listing(
+                &format!("        Name: bomb.bin\n        Type: File\n        Size: {bomb_sz}\n"),
+                dir.path(),
+                tiny_budget
+            ),
+            Err(ArchiveError::ArchiveBomb(_))
+        ));
+        assert!(matches!(
+            validate_bsdtar_listing(
+                &format!("-rw-r--r--  0 user group {bomb_sz} Dec 23 15:00 bomb.bin\n"),
+                "bomb.bin\n",
+                dir.path(),
+                tiny_budget
+            ),
+            Err(ArchiveError::ArchiveBomb(_))
+        ));
+        assert!(matches!(
+            validate_unzip_zipinfo_listing(
+                &format!("-rw-r--r--  3.0 unx {bomb_sz} tx defN 26-Dec-23 15:00 bomb.bin\n"),
+                "bomb.bin\n",
+                dir.path(),
+                tiny_budget
+            ),
+            Err(ArchiveError::ArchiveBomb(_))
+        ));
+
+        // 3. Multi-volume split RAR continuation entries (`Ratio: <--`) must NOT double-count Size
+        let split_rar_ok = "\
+Archive: part1.rar\n\
+Details: RAR 5, volume\n\
+\n\
+        Name: big.bin\n\
+        Type: File\n\
+        Size: 10000000\n\
+       Ratio: -->\n\
+\n\
+Archive: part2.rar\n\
+Details: RAR 5, volume\n\
+\n\
+        Name: big.bin\n\
+        Type: File\n\
+        Size: 10000000\n\
+       Ratio: <--\n";
+        let sum = validate_unrar_vt_listing(split_rar_ok, dir.path(), tiny_budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sum, 10_000_000, "split continuation must not double-count Size");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unrar_cli_fails_closed_when_vt_falls_back_to_nonempty_lb() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let x_ran = dir.path().join("unrar_x_ran.flag");
+        let mock_unrar = dir.path().join("unrar");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"vt\" ]; then\n\
+               echo 'UNRAR 7.30 freeware'\n\
+               echo 'Archive: opaque.rar'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"lb\" ]; then\n\
+               echo 'huge_unbounded.bin'\n\
+               exit 0\n\
+             fi\n\
+             touch '{}'\n\
+             exit 0\n",
+            x_ran.display()
+        );
+        fs::write(&mock_unrar, script).unwrap();
+        fs::set_permissions(&mock_unrar, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let src = dir.path().join("opaque.rar");
+        fs::write(&src, b"dummy").unwrap();
+        let dest = dir.path().join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        let err = run_unrar_cli(&mock_unrar, &src, &dest, "", &None, test_budget())
+            .expect_err("unrar lb fallback with non-empty archive must fail closed");
+        assert!(
+            matches!(err, ArchiveError::Failed(_)),
+            "expected clear Failed error on unrar lb fallback, got: {err:?}"
+        );
+        assert!(
+            !x_ran.exists(),
+            "unrar x must NEVER run when technical vt listing lacked entry sizes"
+        );
+    }
+
+    #[test]
+    fn nested_archive_unwrapping_enforces_root_budget_across_layers() {
+        let dir = tempdir().unwrap();
+
+        // Build inner.zip (~10 KiB compressed -> 10 MiB uncompressed) AND store a 10 MiB uncompressed
+        // inner.zip (Wait: to make inner.zip itself 10 MiB on disk while outer.zip is ~30 KiB,
+        // store inner.zip with `CompressionMethod::Stored` inside inner? No: store `zeros.bin`
+        // deflated to ~10 KiB + 9 MiB of zeros inside inner? Even simpler:
+        // inner.zip = deflated 18 MiB zeros? Wait: inner alone would hit 16 MiB.
+        // To specifically test that layer 0 + layer 1 cumulative bytes are enforced against
+        // outer.zip's disk size:
+        // - Layer 1 (`inner.zip`, stored with Store/zeros padding so inner.zip is 10 MiB on disk
+        //   containing a 10 MiB file -> inner alone is 1x ratio and < 16 MiB floor!).
+        // - Layer 0 (`outer.zip`, Deflated level 9): compresses 10 MiB `inner.zip` down to ~20 KiB!
+        //   Layer 0 extracts 10 MiB (< 16 MiB floor, passes!).
+        //   Layer 1 extracts 10 MiB (individually < 16 MiB floor and 1x of inner.zip's 10 MiB,
+        //   so a reset per-layer budget would ALLOW it!).
+        //   With cumulative root budget: 10 MiB + 10 MiB = 20 MiB >= 16 MiB AND > 20 KiB * 200 (4 MiB)
+        //   -> MUST FAIL with ArchiveError::ArchiveBomb!
+        let inner_zip_bytes = {
+            let mut cur = io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                let opts_store = SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                zw.start_file("payload.bin", opts_store).unwrap();
+                let chunk = vec![0u8; 64 * 1024];
+                for _ in 0..160 {
+                    // 10 MiB stored zeros (so inner.zip itself is ~10 MiB -> 1x ratio!)
+                    zw.write_all(&chunk).unwrap();
+                }
+                zw.finish().unwrap();
+            }
+            cur.into_inner()
+        };
+        assert!(
+            inner_zip_bytes.len() >= 10 * 1024 * 1024 && inner_zip_bytes.len() < 11 * 1024 * 1024
+        );
+
+        let outer_zip = dir.path().join("nested_bomb.zip");
+        {
+            let f = File::create(&outer_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts_best = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(9));
+            zw.start_file("inner.zip", opts_best).unwrap();
+            zw.write_all(&inner_zip_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let outer_disk_size = fs::metadata(&outer_zip).unwrap().len();
+        assert!(
+            outer_disk_size * MAX_ARCHIVE_EXPANSION_RATIO < 16 * 1024 * 1024,
+            "outer.zip should compress to a few KiB (got {outer_disk_size} bytes)"
+        );
+
+        let err = extract_archive(
+            &outer_zip,
+            &ExtractOptions {
+                disable_external_tools: true,
+                ..Default::default()
+            },
+        )
+        .expect_err("nested archive exceeding cumulative root 200x budget MUST fail");
+        assert!(
+            matches!(err, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb on nested layer, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn tar_bounded_decompressor_rejects_pre_entry_longname_and_zero_padding_bombs() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let dir = tempdir().unwrap();
+
+        // Build a `.tar.gz` containing a 20 MiB GNU LongName (`L`) metadata entry followed by a
+        // tiny 4-byte regular file. Without `BoundedDecompressReader`, `tar::Archive::entries()`
+        // allocates and decompresses all 20 MiB of LongName bytes BEFORE yielding the first entry!
+        let longname_bomb = dir.path().join("longname_bomb.tar.gz");
+        {
+            let f = File::create(&longname_bomb).unwrap();
+            let mut gz = GzEncoder::new(f, Compression::best());
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::GNULongName);
+            let bomb_len = 20 * 1024 * 1024u64;
+            hdr.set_size(bomb_len);
+            hdr.set_mode(0o644);
+            hdr.set_path("././@LongLink").unwrap();
+            hdr.set_cksum();
+            gz.write_all(hdr.as_bytes()).unwrap();
+            let block = vec![b'a'; 64 * 1024];
+            for _ in 0..320 {
+                gz.write_all(&block).unwrap();
+            }
+            // Append EOF zero blocks
+            gz.write_all(&[0u8; 1024]).unwrap();
+            gz.finish().unwrap();
+        }
+        let dest = dir.path().join("out_longname");
+        fs::create_dir_all(&dest).unwrap();
+        let err = safe_extract_tar(&longname_bomb, &dest, &None, None)
+            .expect_err("pre-entry TAR GNU LongName bomb MUST abort via BoundedDecompressReader");
+        assert!(
+            matches!(err, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb on pre-entry TAR bomb, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn sevenz_bomb_and_early_stop_return_typed_errors() {
+        let dir = tempdir().unwrap();
+        let bomb_7z = dir.path().join("bomb.7z");
+        {
+            let mut sw = sevenz_rust2::ArchiveWriter::create(&bomb_7z).unwrap();
+            // 20 MiB of zeros compresses to a few KiB in LZMA2 (>200x expansion)
+            sw.push_archive_entry(
+                ArchiveEntry::new_file("zeros.bin"),
+                Some(std::io::repeat(0u8).take(20 * 1024 * 1024)),
+            )
+            .unwrap();
+            sw.finish().unwrap();
+        }
+        let err = extract_archive(
+            &bomb_7z,
+            &ExtractOptions {
+                disable_external_tools: false,
+                ..Default::default()
+            },
+        )
+        .expect_err("7z bomb must fail closed without falling back to external 7z CLI");
+        assert!(
+            matches!(err, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb for 7z bomb, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn xz_4gib_dictionary_bomb_rejected_without_allocation_in_tar_and_zip() {
+        let dir = tempdir().unwrap();
+
+        // 24-byte valid XZ Stream Header + Block Header declaring LZMA2 props=40 (0x28),
+        // which specifies a 4 GiB - 1 byte (0xFFFF_FFFF) dictionary!
+        const XZ_4GIB_DICT_HDR: &[u8] = &[
+            0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00, 0x01, 0x69, 0x22, 0xDE, 0x36, 0x02, 0x00,
+            0x21, 0x01, 0x28, 0x00, 0x00, 0x00, 0xE6, 0xA0, 0x11, 0xB3,
+        ];
+
+        // 1. `.tar.xz`: MUST fail closed with ArchiveBomb (never allocate 4 GiB, never fall back!)
+        let bomb_tar_xz = dir.path().join("dict_bomb.tar.xz");
+        fs::write(&bomb_tar_xz, XZ_4GIB_DICT_HDR).unwrap();
+        let dest_tar = dir.path().join("out_tar_xz");
+        fs::create_dir_all(&dest_tar).unwrap();
+        let err_tar = safe_extract_tar(&bomb_tar_xz, &dest_tar, &None, None)
+            .expect_err("4 GiB LZMA2 dictionary in .tar.xz MUST fail closed");
+        assert!(
+            matches!(err_tar, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb for 4 GiB .tar.xz dict, got: {err_tar:?}"
+        );
+        let err_tar_top = extract_archive(
+            &bomb_tar_xz,
+            &ExtractOptions {
+                disable_external_tools: false,
+                ..Default::default()
+            },
+        )
+        .expect_err("extract_archive must not fall back to external CLIs on XZ dict bomb");
+        assert!(
+            matches!(err_tar_top, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb from extract_archive for .tar.xz, got: {err_tar_top:?}"
+        );
+
+        // Helper to build a single-file ZIP with raw payload patched to CompressionMethod::Xz (95)
+        let make_xz_zip = |name: &str, raw_xz: &[u8], uncomp_len: u32, crc32: u32, encrypted: bool| -> Vec<u8> {
+            let mut cur = io::Cursor::new(Vec::<u8>::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                let fopts = SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                zw.start_file(name, fopts).unwrap();
+                zw.write_all(raw_xz).unwrap();
+                zw.finish().unwrap();
+            }
+            let mut bytes = cur.into_inner();
+            assert_eq!(&bytes[0..4], b"PK\x03\x04");
+            let cd_pos = find_subslice(&bytes, b"PK\x01\x02").expect("CD header");
+            // Patch compression method (LFH +8..10, CD +10..12) to 95 (Xz)
+            bytes[8..10].copy_from_slice(&95u16.to_le_bytes());
+            bytes[cd_pos + 10..cd_pos + 12].copy_from_slice(&95u16.to_le_bytes());
+            // Patch CRC32 (LFH +14..18, CD +16..20) and uncompressed size (LFH +22..26, CD +24..28)
+            bytes[14..18].copy_from_slice(&crc32.to_le_bytes());
+            bytes[cd_pos + 16..cd_pos + 20].copy_from_slice(&crc32.to_le_bytes());
+            bytes[22..26].copy_from_slice(&uncomp_len.to_le_bytes());
+            bytes[cd_pos + 24..cd_pos + 28].copy_from_slice(&uncomp_len.to_le_bytes());
+            if encrypted {
+                // Set general-purpose bit 0 (encrypted) in LFH +6..8 and CD +8..10
+                bytes[6] |= 0x01;
+                bytes[cd_pos + 8] |= 0x01;
+            }
+            bytes
+        };
+
+        // 2. `.zip` (`CompressionMethod::Xz`): 4 GiB dict MUST fail closed with ArchiveBomb!
+        let bomb_zip = dir.path().join("dict_bomb_xz.zip");
+        fs::write(&bomb_zip, make_xz_zip("payload.bin", XZ_4GIB_DICT_HDR, 16, 0, false)).unwrap();
+        let dest_zip = dir.path().join("out_zip_xz");
+        fs::create_dir_all(&dest_zip).unwrap();
+        let err_zip = safe_extract_zip(&bomb_zip, &dest_zip, "", &None, None)
+            .expect_err("4 GiB LZMA2 dictionary in XZ-compressed ZIP MUST fail closed");
+        assert!(
+            matches!(err_zip, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb for 4 GiB XZ ZIP dict, got: {err_zip:?}"
+        );
+
+        // 3. Valid normal XZ-compressed ZIP entry extracts cleanly and verifies IEEE CRC32!
+        const VALID_XZ_HELLO: &[u8] = &[
+            253, 55, 122, 88, 90, 0, 0, 4, 230, 214, 180, 70, 2, 0, 33, 1, 22, 0, 0, 0, 116, 47,
+            229, 163, 1, 0, 11, 104, 101, 108, 108, 111, 32, 120, 122, 32, 122, 105, 112, 0, 97,
+            74, 57, 208, 187, 124, 97, 164, 0, 1, 36, 12, 166, 24, 216, 216, 31, 182, 243, 125, 1,
+            0, 0, 0, 0, 4, 89, 90,
+        ];
+        let valid_zip = dir.path().join("valid_xz.zip");
+        fs::write(
+            &valid_zip,
+            make_xz_zip("hello.txt", VALID_XZ_HELLO, 12, 0x8a8f_6f8e, false),
+        )
+        .unwrap();
+        let dest_ok = dir.path().join("out_zip_xz_ok");
+        fs::create_dir_all(&dest_ok).unwrap();
+        safe_extract_zip(&valid_zip, &dest_ok, "", &None, None)
+            .expect("valid XZ-compressed ZIP entry must extract cleanly");
+        assert_eq!(fs::read(dest_ok.join("hello.txt")).unwrap(), b"hello xz zip");
+
+        // 4. Corrupted CRC32 on XZ ZIP entry MUST fail
+        let bad_crc_zip = dir.path().join("bad_crc_xz.zip");
+        fs::write(
+            &bad_crc_zip,
+            make_xz_zip("hello.txt", VALID_XZ_HELLO, 12, 0xdead_beef, false),
+        )
+        .unwrap();
+        let dest_bad_crc = dir.path().join("out_zip_xz_bad_crc");
+        fs::create_dir_all(&dest_bad_crc).unwrap();
+        let err_crc = safe_extract_zip(&bad_crc_zip, &dest_bad_crc, "", &None, None)
+            .expect_err("corrupted CRC32 on XZ ZIP entry must fail");
+        assert!(
+            matches!(err_crc, ArchiveError::Failed(ref m) if m.contains("CRC32")),
+            "expected CRC32 failure, got: {err_crc:?}"
+        );
+
+        // 5. Encrypted XZ-compressed ZIP entry MUST fail closed
+        let enc_xz_zip = dir.path().join("enc_xz.zip");
+        fs::write(
+            &enc_xz_zip,
+            make_xz_zip("secret.txt", VALID_XZ_HELLO, 12, 0x8a8f_6f8e, true),
+        )
+        .unwrap();
+        let dest_enc = dir.path().join("out_zip_xz_enc");
+        fs::create_dir_all(&dest_enc).unwrap();
+        let err_enc = safe_extract_zip(&enc_xz_zip, &dest_enc, "pw", &None, None)
+            .expect_err("encrypted XZ ZIP entry must fail closed");
+        assert!(
+            matches!(err_enc, ArchiveError::ArchiveBomb(ref m) if m.contains("Encrypted XZ")),
+            "expected ArchiveBomb for encrypted XZ, got: {err_enc:?}"
+        );
+        let err_enc_full = extract_archive(
+            &enc_xz_zip,
+            &ExtractOptions {
+                passwords: vec!["pw".into()],
+                disable_external_tools: false,
+                ..Default::default()
+            },
+        )
+        .expect_err("extract_archive MUST NOT fall back to CLIs on encrypted XZ ZIP");
+        assert!(
+            matches!(err_enc_full, ArchiveError::ArchiveBomb(ref m) if m.contains("Encrypted XZ")),
+            "expected ArchiveBomb from extract_archive on encrypted XZ ZIP, got: {err_enc_full:?}"
+        );
+    }
+
+    #[test]
+    fn validate_7z_slt_supports_single_stream_without_path_and_rejects_blank_file_size() {
+        let dir = tempdir().unwrap();
+
+        // 1. Valid `Type = xz` single-stream listing without `Path = ` MUST pass within budget
+        let xz_slt = "\
+7-Zip 26.06 (x64)\n\
+--\n\
+Path = /tmp/release.tar.xz\n\
+Type = xz\n\
+Physical Size = 12345678\n\
+Method = LZMA2:24 CRC64\n\
+\n\
+----------\n\
+Size = 56535040\n\
+Packed Size = 12345678\n\
+Method = LZMA2:24 CRC64\n";
+        let budget_ok = ArchiveBudget::for_archive(12_345_678);
+        let parsed = validate_7z_slt_listing(xz_slt, dir.path(), budget_ok)
+            .expect("valid single-stream Type = xz listing without Path must pass");
+        assert_eq!(parsed, 56_535_040);
+
+        // Same listing against a tiny 1 KiB archive budget MUST still trip ArchiveBomb
+        assert!(matches!(
+            validate_7z_slt_listing(xz_slt, dir.path(), test_budget()),
+            Err(ArchiveError::ArchiveBomb(_))
+        ));
+
+        // 2. Blank `Size = ` on non-directory `Type = zstd` (and `Type = bzip2`) MUST fail closed
+        let zstd_blank_size = "\
+--\n\
+Path = /tmp/release.tar.zst\n\
+Type = zstd\n\
+\n\
+----------\n\
+Size = \n\
+Packed Size = 4096\n";
+        assert!(matches!(
+            validate_7z_slt_listing(zstd_blank_size, dir.path(), budget_ok),
+            Err(ArchiveError::Failed(_))
+        ));
+
+        // 3. Valid directory entries (`Folder = +` or `Attributes = D...`) with blank/omitted Size MUST pass
+        let dir_entries = "\
+--\n\
+Path = /tmp/sample.7z\n\
+Type = 7z\n\
+\n\
+----------\n\
+Path = sub_a\n\
+Folder = +\n\
+Size = \n\
+Attributes = D drwxr-xr-x\n\
+\n\
+Path = sub_b\n\
+Attributes = D_drwxr-xr-x\n\
+\n\
+Path = sub_a/file.txt\n\
+Size = 42\n\
+Attributes = A -rw-r--r--\n";
+        let total = validate_7z_slt_listing(dir_entries, dir.path(), test_budget())
+            .expect("directory entries without Size must remain allowed");
+        assert_eq!(total, 42);
+    }
+
+    #[test]
+    fn validate_unrar_vt_rejects_unknown_question_mark_and_missing_file_size() {
+        let dir = tempdir().unwrap();
+
+        // 1. RAR5 `Size: ?` (`FHFL_UNPUNKNOWN`) on `Type: File` MUST fail closed with ArchiveBomb
+        let rar_unknown_size = "\
+Archive: unknown.rar\n\
+Details: RAR 5\n\
+\n\
+        Name: payload.bin\n\
+        Type: File\n\
+        Size: ?\n\
+ Packed size: 512\n\
+  Attributes: -rw-r--r--\n";
+        assert!(matches!(
+            validate_unrar_vt_listing(rar_unknown_size, dir.path(), test_budget()),
+            Err(ArchiveError::ArchiveBomb(_))
+        ));
+
+        // 2. Omitted `Size:` on non-continuation `Type: File` MUST fail closed with ArchiveBomb
+        let rar_missing_size = "\
+Archive: missing.rar\n\
+Details: RAR 5\n\
+\n\
+        Name: payload.bin\n\
+        Type: File\n\
+ Packed size: 512\n";
+        assert!(matches!(
+            validate_unrar_vt_listing(rar_missing_size, dir.path(), test_budget()),
+            Err(ArchiveError::ArchiveBomb(_))
+        ));
+
+        // 3. `Type: Directory` without `Size:` remains allowed
+        let rar_dir_only = "\
+Archive: dirs.rar\n\
+Details: RAR 5\n\
+\n\
+        Name: docs\n\
+        Type: Directory\n\
+  Attributes: drwxr-xr-x\n";
+        assert_eq!(
+            validate_unrar_vt_listing(rar_dir_only, dir.path(), test_budget()).unwrap(),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn archive_member_path_handles_extended_win32_reserved_devices() {
+        let dir = tempdir().unwrap();
+        for name in ["COM0.txt", "LPT\u{00B9}.dat", "sub/COM0.txt", "sub/LPT\u{00B9}.dat"] {
+            // CLI validator rejects unconditionally across all platforms
+            assert!(
+                matches!(
+                    validate_cli_archive_member_path(name, dir.path()),
+                    Err(ArchiveError::UnsafePath(_))
+                ),
+                "validate_cli_archive_member_path must reject extended Win32 device: {name}"
+            );
+            // Windows native sanitizer prefixes `_` on the reserved component
+            let sanitized = sanitize_archive_member_path(name, dir.path(), true).unwrap();
+            let leaf = sanitized.file_name().unwrap().to_string_lossy();
+            assert!(
+                leaf.starts_with('_'),
+                "expected leading '_' for Windows-sanitized {name}, got {sanitized:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zip_lzma_huge_dictionary_bomb_rejected_and_legit_lzma_extracts() {
+        let dir = tempdir().unwrap();
+
+        // Helper to build a single-file ZIP whose stored payload is patched to
+        // `CompressionMethod::Lzma` (method 14).
+        let make_lzma_zip =
+            |name: &str, raw_lzma: &[u8], uncomp_len: u32, crc32: u32| -> Vec<u8> {
+                let mut cur = io::Cursor::new(Vec::<u8>::new());
+                {
+                    let mut zw = zip::ZipWriter::new(&mut cur);
+                    let fopts = SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored);
+                    zw.start_file(name, fopts).unwrap();
+                    zw.write_all(raw_lzma).unwrap();
+                    zw.finish().unwrap();
+                }
+                let mut bytes = cur.into_inner();
+                assert_eq!(&bytes[0..4], b"PK\x03\x04");
+                let cd_pos = find_subslice(&bytes, b"PK\x01\x02").expect("CD header");
+                // Patch compression method (LFH +8..10, CD +10..12) to 14 (Lzma)
+                bytes[8..10].copy_from_slice(&14u16.to_le_bytes());
+                bytes[cd_pos + 10..cd_pos + 12].copy_from_slice(&14u16.to_le_bytes());
+                // Patch CRC32 (LFH +14..18, CD +16..20) and uncompressed size (LFH +22..26, CD +24..28)
+                bytes[14..18].copy_from_slice(&crc32.to_le_bytes());
+                bytes[cd_pos + 16..cd_pos + 20].copy_from_slice(&crc32.to_le_bytes());
+                bytes[22..26].copy_from_slice(&uncomp_len.to_le_bytes());
+                bytes[cd_pos + 24..cd_pos + 28].copy_from_slice(&uncomp_len.to_le_bytes());
+                bytes
+            };
+
+        // Helper to build an AES-256 encrypted single-file ZIP whose `0x9901` AES extra field
+        // actual compression method is patched from Stored (0) to Lzma (14).
+        let make_aes_lzma_zip =
+            |name: &str, raw_lzma: &[u8], uncomp_len: u32, crc32: u32, password: &str| -> Vec<u8> {
+                let mut cur = io::Cursor::new(Vec::<u8>::new());
+                {
+                    let mut zw = zip::ZipWriter::new(&mut cur);
+                    let fopts = SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored)
+                        .with_aes_encryption(zip::AesMode::Aes256, password);
+                    zw.start_file(name, fopts).unwrap();
+                    zw.write_all(raw_lzma).unwrap();
+                    zw.finish().unwrap();
+                }
+                let mut bytes = cur.into_inner();
+                assert_eq!(&bytes[0..4], b"PK\x03\x04");
+                let cd_pos = find_subslice(&bytes, b"PK\x01\x02").expect("CD header");
+                // Patch uncompressed size (LFH +22..26, CD +24..28)
+                bytes[22..26].copy_from_slice(&uncomp_len.to_le_bytes());
+                bytes[cd_pos + 24..cd_pos + 28].copy_from_slice(&uncomp_len.to_le_bytes());
+                // Patch actual_compression_method in both LFH and CD AES extra fields (0x9901, len=7),
+                // handling both AE-1 (ver=1, CRC checked) and AE-2 (ver=2, CRC=0).
+                let hdr_needle = [0x01u8, 0x99, 0x07, 0x00];
+                let mut patched = 0usize;
+                let mut is_ae1 = false;
+                let mut search_from = 0usize;
+                while let Some(rel) = find_subslice(&bytes[search_from..], &hdr_needle) {
+                    let pos = search_from + rel;
+                    if pos + 11 <= bytes.len()
+                        && &bytes[pos + 6..pos + 9] == b"AE\x03"
+                        && bytes[pos + 9..pos + 11] == [0x00, 0x00]
+                    {
+                        if bytes[pos + 4..pos + 6] == [0x01, 0x00] {
+                            is_ae1 = true;
+                        }
+                        bytes[pos + 9..pos + 11].copy_from_slice(&14u16.to_le_bytes());
+                        patched += 1;
+                    }
+                    search_from = pos + hdr_needle.len();
+                }
+                assert_eq!(patched, 2, "expected both LFH and CD AES extra fields");
+                if is_ae1 {
+                    bytes[14..18].copy_from_slice(&crc32.to_le_bytes());
+                    bytes[cd_pos + 16..cd_pos + 20].copy_from_slice(&crc32.to_le_bytes());
+                }
+                bytes
+            };
+
+        // 1. Unencrypted ZIP LZMA bomb declaring a 512 MiB dictionary (> 256 MiB limit)
+        let mut bomb_512m = Vec::with_capacity(14);
+        bomb_512m.extend_from_slice(&[9, 20]); // LZMA SDK version
+        bomb_512m.extend_from_slice(&5u16.to_le_bytes()); // props size = 5
+        bomb_512m.push(0x5d); // valid props (lc=3, lp=0, pb=2)
+        bomb_512m.extend_from_slice(&(512u32 * 1024 * 1024).to_le_bytes()); // 512 MiB dict
+        bomb_512m.extend_from_slice(&[0u8; 5]); // range coder init bytes
+        let bomb_512m_zip = make_lzma_zip("bomb.bin", &bomb_512m, 16, 0);
+
+        let dest_512m = dir.path().join("out_lzma_512m");
+        fs::create_dir_all(&dest_512m).unwrap();
+        let err_reader = safe_extract_zip_reader(
+            io::Cursor::new(bomb_512m_zip.clone()),
+            &dest_512m,
+            "",
+            &None,
+            None,
+        )
+        .expect_err("512 MiB LZMA dictionary in ZIP MUST fail closed");
+        assert!(
+            matches!(err_reader, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb for 512 MiB LZMA dict, got: {err_reader:?}"
+        );
+
+        // Top-level extract_archive MUST return ArchiveBomb without attempting CLI fallback
+        let bomb_512m_path = dir.path().join("lzma_512m_bomb.zip");
+        fs::write(&bomb_512m_path, &bomb_512m_zip).unwrap();
+        let err_top = extract_archive(
+            &bomb_512m_path,
+            &ExtractOptions {
+                passwords: vec!["unused".into()],
+                disable_external_tools: false,
+                ..Default::default()
+            },
+        )
+        .expect_err("extract_archive MUST NOT fall back to external CLIs on LZMA dict bomb");
+        assert!(
+            matches!(err_top, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb from extract_archive, got: {err_top:?}"
+        );
+
+        // 2. Unencrypted ZIP LZMA bomb declaring dict_size = u32::MAX (> DICT_SIZE_MAX)
+        let mut bomb_4g = vec![9, 20, 5, 0, 0x5d];
+        bomb_4g.extend_from_slice(&u32::MAX.to_le_bytes());
+        bomb_4g.extend_from_slice(&[0u8; 5]);
+        let bomb_4g_zip = make_lzma_zip("bomb4g.bin", &bomb_4g, 16, 0);
+        let dest_4g = dir.path().join("out_lzma_4g");
+        fs::create_dir_all(&dest_4g).unwrap();
+        let err_4g = safe_extract_zip_reader(
+            io::Cursor::new(bomb_4g_zip),
+            &dest_4g,
+            "",
+            &None,
+            None,
+        )
+        .expect_err("4 GiB - 1 LZMA dictionary in ZIP MUST fail closed");
+        assert!(
+            matches!(err_4g, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb for u32::MAX LZMA dict, got: {err_4g:?}"
+        );
+
+        // 3. Malformed (non-bomb) ZIP LZMA headers return ArchiveError::Failed
+        let mut bad_props_size = vec![9, 20, 4, 0, 0x5d];
+        bad_props_size.extend_from_slice(&4096u32.to_le_bytes());
+        let dest_bad = dir.path().join("out_lzma_bad");
+        fs::create_dir_all(&dest_bad).unwrap();
+        let err_ps = safe_extract_zip_reader(
+            io::Cursor::new(make_lzma_zip("bad_ps.bin", &bad_props_size, 16, 0)),
+            &dest_bad,
+            "",
+            &None,
+            None,
+        )
+        .expect_err("invalid LZMA properties size must fail");
+        assert!(
+            matches!(err_ps, ArchiveError::Failed(_)),
+            "expected Failed for malformed LZMA props size, got: {err_ps:?}"
+        );
+
+        let mut bad_props_byte = vec![9, 20, 5, 0, 225];
+        bad_props_byte.extend_from_slice(&4096u32.to_le_bytes());
+        let err_pb = safe_extract_zip_reader(
+            io::Cursor::new(make_lzma_zip("bad_pb.bin", &bad_props_byte, 16, 0)),
+            &dest_bad,
+            "",
+            &None,
+            None,
+        )
+        .expect_err("invalid LZMA props byte (> 224) must fail");
+        assert!(
+            matches!(err_pb, ArchiveError::Failed(_)),
+            "expected Failed for invalid LZMA props byte, got: {err_pb:?}"
+        );
+
+        // 4. Legitimate small ZIP LZMA entry (8 MiB dict, props=0x5d -> "Hello, world!")
+        const VALID_ZIP_LZMA_HELLO: &[u8] = &[
+            // ZIP LZMA header: version (9.20), props_size (5), props (93=0x5d), dict_size (8 MiB)
+            9, 20, 5, 0, 93, 0, 0, 128, 0,
+            // Raw LZMA compressed stream for b"Hello, world!" (with EOS marker)
+            0, 36, 25, 73, 152, 111, 22, 2, 140, 232, 230, 91, 177, 71, 198, 206, 183, 99, 255,
+            255, 60, 172, 0, 0,
+        ];
+        let mut crc = flate2::Crc::new();
+        crc.update(b"Hello, world!");
+        let hello_crc = crc.sum();
+        let valid_lzma_zip = make_lzma_zip("hello.txt", VALID_ZIP_LZMA_HELLO, 13, hello_crc);
+
+        let dest_ok = dir.path().join("out_lzma_ok");
+        fs::create_dir_all(&dest_ok).unwrap();
+        safe_extract_zip_reader(io::Cursor::new(valid_lzma_zip.clone()), &dest_ok, "", &None, None)
+            .expect("legitimate ZIP LZMA entry must extract cleanly");
+        assert_eq!(fs::read(dest_ok.join("hello.txt")).unwrap(), b"Hello, world!");
+
+        let valid_lzma_path = dir.path().join("valid_lzma.zip");
+        fs::write(&valid_lzma_path, &valid_lzma_zip).unwrap();
+        let extracted_dir = extract_archive(
+            &valid_lzma_path,
+            &ExtractOptions {
+                disable_external_tools: true,
+                ..Default::default()
+            },
+        )
+        .expect("extract_archive must extract legitimate ZIP LZMA archive cleanly")
+        .expect("extract_archive must return destination directory");
+        assert_eq!(
+            fs::read(extracted_dir.join("hello.txt")).unwrap(),
+            b"Hello, world!"
+        );
+
+        // 5. AES-256 encrypted legitimate small ZIP LZMA entry still works with right password
+        let enc_ok_zip =
+            make_aes_lzma_zip("secret.txt", VALID_ZIP_LZMA_HELLO, 13, hello_crc, "pw123");
+        let dest_enc_ok = dir.path().join("out_lzma_enc_ok");
+        fs::create_dir_all(&dest_enc_ok).unwrap();
+        assert!(matches!(
+            safe_extract_zip_reader(
+                io::Cursor::new(enc_ok_zip.clone()),
+                &dest_enc_ok,
+                "wrong",
+                &None,
+                None,
+            ),
+            Err(ArchiveError::WrongPassword(_))
+        ));
+        safe_extract_zip_reader(
+            io::Cursor::new(enc_ok_zip),
+            &dest_enc_ok,
+            "pw123",
+            &None,
+            None,
+        )
+        .expect("encrypted legitimate small ZIP LZMA entry must extract cleanly");
+        assert_eq!(
+            fs::read(dest_enc_ok.join("secret.txt")).unwrap(),
+            b"Hello, world!"
+        );
+
+        // 6. AES-256 encrypted ZIP LZMA entry whose decrypted header has dict_size = u32::MAX
+        //    MUST map `zf.read(...)`'s "dict size too large" error to ArchiveBomb (never CLI fallback)
+        let enc_bomb_zip = make_aes_lzma_zip("enc_bomb.bin", &bomb_4g, 16, 0, "pw123");
+        let dest_enc_bomb = dir.path().join("out_lzma_enc_bomb");
+        fs::create_dir_all(&dest_enc_bomb).unwrap();
+        let err_enc_bomb = safe_extract_zip_reader(
+            io::Cursor::new(enc_bomb_zip),
+            &dest_enc_bomb,
+            "pw123",
+            &None,
+            None,
+        )
+        .expect_err("encrypted ZIP LZMA entry with dict_size > DICT_SIZE_MAX must return ArchiveBomb");
+        assert!(
+            matches!(err_enc_bomb, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb on encrypted LZMA dict bomb, got: {err_enc_bomb:?}"
+        );
+
+        // 7. Encrypted LZMA declared-size memory bound and OOM error classifier boundaries
+        assert!(zip_encrypted_lzma_within_mem_limit(0));
+        assert!(zip_encrypted_lzma_within_mem_limit(16));
+        assert!(zip_encrypted_lzma_within_mem_limit(64 * 1024 * 1024));
+        assert!(!zip_encrypted_lzma_within_mem_limit(256 * 1024 * 1024));
+        assert!(!zip_encrypted_lzma_within_mem_limit(300 * 1024 * 1024));
+        assert!(!zip_encrypted_lzma_within_mem_limit(u64::MAX));
+
+        assert!(is_decompressor_oom_or_mem_limit_io(&io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "alloc failed"
+        )));
+        assert!(is_decompressor_oom_or_mem_limit_io(&io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "i/o error: dict size too large"
+        )));
+        assert!(is_decompressor_oom_or_mem_limit_io(&io::Error::other(
+            "Frame requires too much memory for decoding"
+        )));
+        assert!(!is_decompressor_oom_or_mem_limit_io(&io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid checksum"
+        )));
+    }
+
+    #[test]
+    fn tar_zst_excessive_window_log_fails_closed_as_archive_bomb() {
+        let dir = tempdir().unwrap();
+        let zst_path = dir.path().join("bomb.tar.zst");
+        // Minimal RFC 8878 Zstd frame header with Window_Descriptor = 0xA8 (Exponent=21 =>
+        // windowLog=31 => 2 GiB, exceeding ZSTD_WINDOWLOG_LIMIT_DEFAULT=27) + empty last block.
+        let frame_window_log_31: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xA8, 0x01, 0x00, 0x00];
+        fs::write(&zst_path, frame_window_log_31).unwrap();
+        let err = extract_archive(
+            &zst_path,
+            &ExtractOptions {
+                disable_external_tools: false,
+                ..Default::default()
+            },
+        )
+        .expect_err("excessive windowLog .tar.zst MUST fail closed without CLI fallback");
+        assert!(
+            matches!(err, ArchiveError::ArchiveBomb(_)),
+            "expected ArchiveError::ArchiveBomb for .tar.zst windowLog=31, got: {err:?}"
         );
     }
 }

@@ -317,6 +317,10 @@ pub fn bencode(val: &BencodeValue) -> Vec<u8> {
 pub struct TorrentFileEntry {
     pub path: String,
     pub size: u64,
+    /// 0-based index in the raw `.torrent` file list (preserving gaps left by skipped BEP 47
+    /// padding entries so BitTorrent backends select the exact intended file).
+    #[serde(default)]
+    pub raw_index: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,8 +330,35 @@ pub struct TorrentMetadataInfo {
     pub info_hash_v2: String,
     pub total_size: u64,
     pub files: Vec<TorrentFileEntry>,
+    /// Total raw file count in the `.torrent` metadata (including skipped BEP 47 padding entries).
+    #[serde(default)]
+    pub raw_file_count: usize,
     pub is_private: bool,
     pub trackers: Vec<String>,
+}
+
+/// Translate 0-based logical indices into `TorrentMetadataInfo::files` into sorted, deduplicated
+/// 0-based raw `.torrent` file indices (`TorrentFileEntry::raw_index`).
+pub fn translate_logical_file_indices(
+    meta: &TorrentMetadataInfo,
+    logical_indices: &[usize],
+) -> Result<Vec<usize>, String> {
+    if logical_indices.is_empty() {
+        return Err("Selective file list cannot be empty".into());
+    }
+    let mut raw_indices = Vec::with_capacity(logical_indices.len());
+    for &idx in logical_indices {
+        let entry = meta.files.get(idx).ok_or_else(|| {
+            format!(
+                "Selected file index {idx} is out of range (torrent has {} selectable files)",
+                meta.files.len()
+            )
+        })?;
+        raw_indices.push(entry.raw_index);
+    }
+    raw_indices.sort_unstable();
+    raw_indices.dedup();
+    Ok(raw_indices)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,38 +465,56 @@ fn walk_v2_file_tree(
     tree: &BTreeMap<Vec<u8>, BencodeValue>,
     prefix: &[String],
     out: &mut Vec<TorrentFileEntry>,
+    raw_idx: &mut usize,
 ) -> Result<u64, ResolverError> {
     let mut total: u64 = 0;
     for (k, v) in tree {
         if k.is_empty() {
             let Some(sub) = v.as_dict() else {
-                continue;
+                return Err(ResolverError::Other(
+                    "Invalid .torrent file (non-dict file tree entry)".into(),
+                ));
             };
             validate_bep47_symlink_fields(sub)?;
-            if prefix.is_empty()
-                && (sub.contains_key(b"symlink path".as_slice())
-                    || sub
-                        .get(b"attr".as_slice())
-                        .and_then(BencodeValue::as_bytes)
-                        .is_some_and(|attr| attr.contains(&b'l')))
-            {
+            let joined = prefix.join("/");
+            if joined.is_empty() {
                 return Err(ResolverError::Other(
                     "Invalid .torrent file (empty v2 file path)".into(),
                 ));
             }
-            if let Some(len) = sub.get(b"length".as_slice()).and_then(BencodeValue::as_int) {
-                let joined = prefix.join("/");
-                if joined.is_empty() {
+            let is_symlink = sub.contains_key(b"symlink path".as_slice())
+                || sub
+                    .get(b"attr".as_slice())
+                    .and_then(BencodeValue::as_bytes)
+                    .is_some_and(|attr| attr.contains(&b'l'));
+            match sub.get(b"length".as_slice()) {
+                Some(len_val) => {
+                    let Some(len) = len_val.as_int() else {
+                        return Err(ResolverError::Other(
+                            "Invalid .torrent file (non-integer v2 file length)".into(),
+                        ));
+                    };
+                    if len < 0 {
+                        return Err(ResolverError::Other(
+                            "Invalid .torrent file (negative file length)".into(),
+                        ));
+                    }
+                    let sz = len as u64;
+                    let cur_raw = *raw_idx;
+                    *raw_idx += 1;
+                    out.push(TorrentFileEntry {
+                        path: joined,
+                        size: sz,
+                        raw_index: cur_raw,
+                    });
+                    total = total.saturating_add(sz);
+                }
+                None if is_symlink => {}
+                None => {
                     return Err(ResolverError::Other(
-                        "Invalid .torrent file (empty v2 file path)".into(),
+                        "Invalid .torrent file (v2 file entry missing length)".into(),
                     ));
                 }
-                let sz = len.max(0) as u64;
-                out.push(TorrentFileEntry {
-                    path: joined,
-                    size: sz,
-                });
-                total = total.saturating_add(sz);
             }
         } else {
             if k.iter().any(|&byte| byte < 0x20 || byte == 0x7f) {
@@ -476,11 +525,13 @@ fn walk_v2_file_tree(
             let seg = String::from_utf8_lossy(k).into_owned();
             validate_torrent_path_segment(&seg)?;
             let Some(sub) = v.as_dict() else {
-                continue;
+                return Err(ResolverError::Other(
+                    "Invalid .torrent file (non-dict file tree entry)".into(),
+                ));
             };
             let mut next_prefix = prefix.to_vec();
             next_prefix.push(seg);
-            total = total.saturating_add(walk_v2_file_tree(sub, &next_prefix, out)?);
+            total = total.saturating_add(walk_v2_file_tree(sub, &next_prefix, out, raw_idx)?);
         }
     }
     Ok(total)
@@ -921,15 +972,32 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMetadataInfo, ResolverEr
         .unwrap_or_else(|| "torrent".into());
     let name = sanitize_filename(&raw_name);
 
+    // Validate v1 `info["length"]` whenever present (including single-file hybrid torrents
+    // that also declare a v2 `file tree`) so negative or non-integer lengths cannot smuggle through.
+    if let Some(len_val) = info.get(b"length".as_slice()) {
+        let Some(raw_sz) = len_val.as_int() else {
+            return Err(ResolverError::Other(
+                "Invalid .torrent file (missing or non-integer length)".into(),
+            ));
+        };
+        if raw_sz < 0 {
+            return Err(ResolverError::Other(
+                "Invalid .torrent file (negative file length)".into(),
+            ));
+        }
+    }
+
     let mut files_out = Vec::new();
-    let total_size: u64 = if let Some(files_val) = info.get(b"files".as_slice()) {
+    let (total_size, raw_file_count): (u64, usize) = if let Some(files_val) =
+        info.get(b"files".as_slice())
+    {
         let Some(file_list) = files_val.as_list() else {
             return Err(ResolverError::Other(
                 "Invalid .torrent file (files is not a list)".into(),
             ));
         };
         let mut tot = 0u64;
-        for f in file_list {
+        for (raw_idx, f) in file_list.iter().enumerate() {
             let Some(fd) = f.as_dict() else {
                 return Err(ResolverError::Other(
                     "Invalid .torrent file (file entry is not a dictionary)".into(),
@@ -952,13 +1020,8 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMetadataInfo, ResolverEr
                     "Invalid .torrent file (missing file path list)".into(),
                 ));
             };
-            let is_pad_attr = fd
-                .get(b"attr".as_slice())
-                .and_then(BencodeValue::as_bytes)
-                .is_some_and(|attr| attr.contains(&b'p'));
-            if is_pad_attr || parts.first().map(String::as_str) == Some(".pad") {
-                continue;
-            }
+            // Validate `length` BEFORE skipping BEP 47 pad entries so malformed/negative
+            // pad lengths cannot smuggle through to clients that ignore BEP 47 padding.
             let Some(raw_sz) = fd.get(b"length".as_slice()).and_then(BencodeValue::as_int) else {
                 return Err(ResolverError::Other(
                     "Invalid .torrent file (missing or non-integer file length)".into(),
@@ -969,6 +1032,13 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMetadataInfo, ResolverEr
                     "Invalid .torrent file (negative file length)".into(),
                 ));
             }
+            let is_pad_attr = fd
+                .get(b"attr".as_slice())
+                .and_then(BencodeValue::as_bytes)
+                .is_some_and(|attr| attr.contains(&b'p'));
+            if is_pad_attr || parts.first().map(String::as_str) == Some(".pad") {
+                continue;
+            }
             let sz = raw_sz as u64;
             let path = parts.join("/");
             if path.is_empty() {
@@ -976,23 +1046,34 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMetadataInfo, ResolverEr
                     "Invalid .torrent file (empty joined file path)".into(),
                 ));
             }
-            files_out.push(TorrentFileEntry { path, size: sz });
+            files_out.push(TorrentFileEntry {
+                path,
+                size: sz,
+                raw_index: raw_idx,
+            });
             tot = tot.saturating_add(sz);
         }
         // In hybrid torrents, also validate the v2 `file tree` so unsafe segments cannot smuggle through
-        if let Some(ftree) = info
-            .get(b"file tree".as_slice())
-            .and_then(BencodeValue::as_dict)
-        {
+        if let Some(ftree_val) = info.get(b"file tree".as_slice()) {
+            let Some(ftree) = ftree_val.as_dict() else {
+                return Err(ResolverError::Other(
+                    "Invalid .torrent file (file tree is not a dictionary)".into(),
+                ));
+            };
             let mut v2_check = Vec::new();
-            walk_v2_file_tree(ftree, &[], &mut v2_check)?;
+            let mut v2_raw_idx = 0usize;
+            walk_v2_file_tree(ftree, &[], &mut v2_check, &mut v2_raw_idx)?;
         }
-        tot
-    } else if let Some(ftree) = info
-        .get(b"file tree".as_slice())
-        .and_then(BencodeValue::as_dict)
-    {
-        walk_v2_file_tree(ftree, &[], &mut files_out)?
+        (tot, file_list.len())
+    } else if let Some(ftree_val) = info.get(b"file tree".as_slice()) {
+        let Some(ftree) = ftree_val.as_dict() else {
+            return Err(ResolverError::Other(
+                "Invalid .torrent file (file tree is not a dictionary)".into(),
+            ));
+        };
+        let mut v2_raw_idx = 0usize;
+        let tot = walk_v2_file_tree(ftree, &[], &mut files_out, &mut v2_raw_idx)?;
+        (tot, v2_raw_idx)
     } else {
         let Some(raw_sz) = info.get(b"length".as_slice()).and_then(BencodeValue::as_int) else {
             return Err(ResolverError::Other(
@@ -1008,8 +1089,9 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMetadataInfo, ResolverEr
         files_out.push(TorrentFileEntry {
             path: name.clone(),
             size: sz,
+            raw_index: 0,
         });
-        sz
+        (sz, 1)
     };
 
     validate_torrent_root_endpoints(root)?;
@@ -1023,6 +1105,7 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMetadataInfo, ResolverEr
         info_hash_v2,
         total_size,
         files: files_out,
+        raw_file_count,
         is_private,
         trackers,
     })
@@ -2456,7 +2539,9 @@ mod tests {
         let meta_v1 = parse_torrent_bytes(&raw_v1).unwrap();
         assert_eq!(meta_v1.total_size, 1000);
         assert_eq!(meta_v1.files.len(), 1);
+        assert_eq!(meta_v1.raw_file_count, 2);
         assert_eq!(meta_v1.files[0].path, "docs/readme.txt");
+        assert_eq!(meta_v1.files[0].raw_index, 0);
 
         // Pure v2 (BEP 52 file tree, no `pieces`)
         let mut leaf_meta = BTreeMap::new();
@@ -2480,7 +2565,9 @@ mod tests {
         assert_eq!(meta_v2.info_hash.len(), 64);
         assert_eq!(meta_v2.info_hash, meta_v2.info_hash_v2);
         assert_eq!(meta_v2.total_size, 2048);
+        assert_eq!(meta_v2.raw_file_count, 1);
         assert_eq!(meta_v2.files[0].path, "media/movie.mkv");
+        assert_eq!(meta_v2.files[0].raw_index, 0);
 
         // Hybrid (has BOTH `pieces` and `meta version=2` + `file tree`)
         let mut info_hyb = BTreeMap::new();
@@ -4044,5 +4131,314 @@ mod tests {
         let mut bad_v2_root = BTreeMap::new();
         bad_v2_root.insert(b"info".to_vec(), BencodeValue::Dict(bad_v2_info));
         assert!(parse_torrent_bytes(&bencode(&BencodeValue::Dict(bad_v2_root))).is_err());
+    }
+
+    #[test]
+    fn bep47_pad_files_preserve_raw_index_and_translate_logical_indices() {
+        let mk_file = |parts: &[&[u8]], len: i64, pad_attr: bool| {
+            let mut d = BTreeMap::new();
+            if pad_attr {
+                d.insert(b"attr".to_vec(), BencodeValue::Bytes(b"p".to_vec()));
+            }
+            d.insert(b"length".to_vec(), BencodeValue::Int(len));
+            d.insert(
+                b"path".to_vec(),
+                BencodeValue::List(
+                    parts
+                        .iter()
+                        .map(|p| BencodeValue::Bytes((*p).to_vec()))
+                        .collect(),
+                ),
+            );
+            BencodeValue::Dict(d)
+        };
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"bep47-pack".to_vec()));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x11; 20]));
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![
+                mk_file(&[b"alpha.bin"], 12000, false),         // raw 0 -> logical 0
+                mk_file(&[b".pad", b"4384"], 4384, true),       // raw 1 -> skipped
+                mk_file(&[b"sub", b"beta.bin"], 10000, false),  // raw 2 -> logical 1
+                mk_file(&[b".pad", b"6384"], 6384, false),      // raw 3 -> skipped (.pad path)
+                mk_file(&[b"gamma.bin"], 8192, false),          // raw 4 -> logical 2
+            ]),
+        );
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let raw = bencode(&BencodeValue::Dict(root));
+
+        let meta = parse_torrent_bytes(&raw).unwrap();
+        assert_eq!(meta.raw_file_count, 5);
+        assert_eq!(meta.files.len(), 3);
+        assert_eq!(meta.files[0].path, "alpha.bin");
+        assert_eq!(meta.files[0].raw_index, 0);
+        assert_eq!(meta.files[1].path, "sub/beta.bin");
+        assert_eq!(meta.files[1].raw_index, 2);
+        assert_eq!(meta.files[2].path, "gamma.bin");
+        assert_eq!(meta.files[2].raw_index, 4);
+
+        assert_eq!(
+            translate_logical_file_indices(&meta, &[2, 0, 2]).unwrap(),
+            vec![0, 4]
+        );
+        assert_eq!(
+            translate_logical_file_indices(&meta, &[1]).unwrap(),
+            vec![2]
+        );
+        assert!(translate_logical_file_indices(&meta, &[]).is_err());
+        assert!(translate_logical_file_indices(&meta, &[3]).is_err());
+
+        // Multi-file pure v2 `file tree` assigns sequential raw_index and raw_file_count
+        let mk_v2_leaf = |len: i64| {
+            let mut m = BTreeMap::new();
+            m.insert(b"length".to_vec(), BencodeValue::Int(len));
+            let mut node = BTreeMap::new();
+            node.insert(Vec::new(), BencodeValue::Dict(m));
+            BencodeValue::Dict(node)
+        };
+        let mut ftree = BTreeMap::new();
+        ftree.insert(b"a.bin".to_vec(), mk_v2_leaf(1024));
+        ftree.insert(b"b.bin".to_vec(), mk_v2_leaf(2048));
+        let mut info_v2 = BTreeMap::new();
+        info_v2.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+        info_v2.insert(b"name".to_vec(), BencodeValue::Bytes(b"v2-multi".to_vec()));
+        info_v2.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info_v2.insert(b"file tree".to_vec(), BencodeValue::Dict(ftree));
+        let mut root_v2 = BTreeMap::new();
+        root_v2.insert(b"info".to_vec(), BencodeValue::Dict(info_v2));
+        let meta_v2 = parse_torrent_bytes(&bencode(&BencodeValue::Dict(root_v2))).unwrap();
+        assert_eq!(meta_v2.raw_file_count, 2);
+        assert_eq!(meta_v2.files.len(), 2);
+        assert_eq!(meta_v2.files[0].raw_index, 0);
+        assert_eq!(meta_v2.files[1].raw_index, 1);
+    }
+
+    #[test]
+    fn v2_file_tree_rejects_negative_lengths_non_dict_children_and_missing_non_symlink_lengths() {
+        let wrap_v2 = |ftree: BTreeMap<Vec<u8>, BencodeValue>| -> Vec<u8> {
+            let mut info = BTreeMap::new();
+            info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"v2-test".to_vec()));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+            info.insert(b"file tree".to_vec(), BencodeValue::Dict(ftree));
+            let mut root = BTreeMap::new();
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            bencode(&BencodeValue::Dict(root))
+        };
+
+        // 1. Negative file length MUST be rejected (never clamped to 0)
+        {
+            let mut leaf = BTreeMap::new();
+            leaf.insert(b"length".to_vec(), BencodeValue::Int(-1024));
+            let mut node = BTreeMap::new();
+            node.insert(Vec::new(), BencodeValue::Dict(leaf));
+            let mut ftree = BTreeMap::new();
+            ftree.insert(b"bad.bin".to_vec(), BencodeValue::Dict(node));
+            let err = parse_torrent_bytes(&wrap_v2(ftree)).unwrap_err().to_string();
+            assert!(
+                err.contains("negative file length"),
+                "expected negative file length error, got: {err}"
+            );
+        }
+
+        // 2. Non-dict file tree child (directory/file key) MUST be rejected
+        {
+            let mut ftree = BTreeMap::new();
+            ftree.insert(b"corrupt".to_vec(), BencodeValue::Int(123));
+            assert!(parse_torrent_bytes(&wrap_v2(ftree)).is_err());
+        }
+
+        // 3. Non-dict leaf "" entry MUST be rejected
+        {
+            let mut node = BTreeMap::new();
+            node.insert(Vec::new(), BencodeValue::Bytes(b"not-a-dict".to_vec()));
+            let mut ftree = BTreeMap::new();
+            ftree.insert(b"badleaf.bin".to_vec(), BencodeValue::Dict(node));
+            assert!(parse_torrent_bytes(&wrap_v2(ftree)).is_err());
+        }
+
+        // 4. Non-symlink leaf "" missing length MUST be rejected
+        {
+            let mut leaf = BTreeMap::new();
+            leaf.insert(b"pieces root".to_vec(), BencodeValue::Bytes(vec![0u8; 32]));
+            let mut node = BTreeMap::new();
+            node.insert(Vec::new(), BencodeValue::Dict(leaf));
+            let mut ftree = BTreeMap::new();
+            ftree.insert(b"nolength.bin".to_vec(), BencodeValue::Dict(node));
+            assert!(parse_torrent_bytes(&wrap_v2(ftree)).is_err());
+        }
+
+        // 5. Non-symlink leaf "" with non-integer length MUST be rejected
+        {
+            let mut leaf = BTreeMap::new();
+            leaf.insert(b"length".to_vec(), BencodeValue::Bytes(b"100".to_vec()));
+            let mut node = BTreeMap::new();
+            node.insert(Vec::new(), BencodeValue::Dict(leaf));
+            let mut ftree = BTreeMap::new();
+            ftree.insert(b"strlength.bin".to_vec(), BencodeValue::Dict(node));
+            assert!(parse_torrent_bytes(&wrap_v2(ftree)).is_err());
+        }
+
+        // 6. Valid BEP 47 symlink leaf "" without length alongside a regular file stays accepted
+        {
+            let mut reg_leaf = BTreeMap::new();
+            reg_leaf.insert(b"length".to_vec(), BencodeValue::Int(512));
+            let mut reg_node = BTreeMap::new();
+            reg_node.insert(Vec::new(), BencodeValue::Dict(reg_leaf));
+
+            let mut sym_leaf = BTreeMap::new();
+            sym_leaf.insert(b"attr".to_vec(), BencodeValue::Bytes(b"l".to_vec()));
+            sym_leaf.insert(
+                b"symlink path".to_vec(),
+                BencodeValue::List(vec![BencodeValue::Bytes(b"real.bin".to_vec())]),
+            );
+            let mut sym_node = BTreeMap::new();
+            sym_node.insert(Vec::new(), BencodeValue::Dict(sym_leaf));
+
+            let mut ftree = BTreeMap::new();
+            ftree.insert(b"real.bin".to_vec(), BencodeValue::Dict(reg_node));
+            ftree.insert(b"link.bin".to_vec(), BencodeValue::Dict(sym_node));
+            let meta = parse_torrent_bytes(&wrap_v2(ftree)).unwrap();
+            assert_eq!(meta.files.len(), 1);
+            assert_eq!(meta.files[0].path, "real.bin");
+            assert_eq!(meta.files[0].size, 512);
+        }
+    }
+
+    #[test]
+    fn parse_torrent_bytes_validates_hybrid_single_file_length_and_bep47_pad_lengths() {
+        let make_single_file_hybrid = |v1_length: BencodeValue| -> Vec<u8> {
+            let mut leaf = BTreeMap::new();
+            leaf.insert(b"length".to_vec(), BencodeValue::Int(512));
+            let mut node = BTreeMap::new();
+            node.insert(Vec::new(), BencodeValue::Dict(leaf));
+            let mut ftree = BTreeMap::new();
+            ftree.insert(b"file.bin".to_vec(), BencodeValue::Dict(node));
+
+            let mut info = BTreeMap::new();
+            info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"file.bin".to_vec()));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+            info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x22; 20]));
+            info.insert(b"length".to_vec(), v1_length);
+            info.insert(b"file tree".to_vec(), BencodeValue::Dict(ftree));
+
+            let mut root = BTreeMap::new();
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            bencode(&BencodeValue::Dict(root))
+        };
+
+        // 1. Valid single-file hybrid with non-negative v1 info["length"] succeeds
+        let ok_meta =
+            parse_torrent_bytes(&make_single_file_hybrid(BencodeValue::Int(512))).unwrap();
+        assert_eq!(ok_meta.total_size, 512);
+
+        // 2. Single-file hybrid with negative v1 info["length"] MUST be rejected
+        let neg_err = parse_torrent_bytes(&make_single_file_hybrid(BencodeValue::Int(-1)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            neg_err.contains("negative file length"),
+            "expected negative file length error, got: {neg_err}"
+        );
+
+        // 3. Single-file hybrid with non-integer v1 info["length"] MUST be rejected
+        let str_err = parse_torrent_bytes(&make_single_file_hybrid(BencodeValue::Bytes(
+            b"512".to_vec(),
+        )))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            str_err.contains("missing or non-integer length"),
+            "expected missing/non-integer length error, got: {str_err}"
+        );
+
+        // 4. v1 multi-file BEP 47 pad entries with negative, non-integer, or missing length MUST be rejected
+        let make_v1_with_pad = |pad_entry: BTreeMap<Vec<u8>, BencodeValue>| -> Vec<u8> {
+            let mut real = BTreeMap::new();
+            real.insert(b"length".to_vec(), BencodeValue::Int(1024));
+            real.insert(
+                b"path".to_vec(),
+                BencodeValue::List(vec![BencodeValue::Bytes(b"real.bin".to_vec())]),
+            );
+            let mut info = BTreeMap::new();
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"pad-pack".to_vec()));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+            info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x33; 20]));
+            info.insert(
+                b"files".to_vec(),
+                BencodeValue::List(vec![BencodeValue::Dict(real), BencodeValue::Dict(pad_entry)]),
+            );
+            let mut root = BTreeMap::new();
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            bencode(&BencodeValue::Dict(root))
+        };
+
+        // 4a. attr="p" pad entry with negative length
+        {
+            let mut pad = BTreeMap::new();
+            pad.insert(b"attr".to_vec(), BencodeValue::Bytes(b"p".to_vec()));
+            pad.insert(b"length".to_vec(), BencodeValue::Int(-1));
+            pad.insert(
+                b"path".to_vec(),
+                BencodeValue::List(vec![
+                    BencodeValue::Bytes(b".pad".to_vec()),
+                    BencodeValue::Bytes(b"1".to_vec()),
+                ]),
+            );
+            let err = parse_torrent_bytes(&make_v1_with_pad(pad))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("negative file length"),
+                "expected negative file length error on BEP 47 pad entry, got: {err}"
+            );
+        }
+
+        // 4b. attr="p" pad entry with non-integer length
+        {
+            let mut pad = BTreeMap::new();
+            pad.insert(b"attr".to_vec(), BencodeValue::Bytes(b"p".to_vec()));
+            pad.insert(b"length".to_vec(), BencodeValue::Bytes(b"4096".to_vec()));
+            pad.insert(
+                b"path".to_vec(),
+                BencodeValue::List(vec![
+                    BencodeValue::Bytes(b".pad".to_vec()),
+                    BencodeValue::Bytes(b"4096".to_vec()),
+                ]),
+            );
+            assert!(parse_torrent_bytes(&make_v1_with_pad(pad)).is_err());
+        }
+
+        // 4c. attr="p" pad entry missing length
+        {
+            let mut pad = BTreeMap::new();
+            pad.insert(b"attr".to_vec(), BencodeValue::Bytes(b"p".to_vec()));
+            pad.insert(
+                b"path".to_vec(),
+                BencodeValue::List(vec![
+                    BencodeValue::Bytes(b".pad".to_vec()),
+                    BencodeValue::Bytes(b"0".to_vec()),
+                ]),
+            );
+            assert!(parse_torrent_bytes(&make_v1_with_pad(pad)).is_err());
+        }
+
+        // 4d. .pad path entry (without attr="p") with negative length
+        {
+            let mut pad = BTreeMap::new();
+            pad.insert(b"length".to_vec(), BencodeValue::Int(-16));
+            pad.insert(
+                b"path".to_vec(),
+                BencodeValue::List(vec![
+                    BencodeValue::Bytes(b".pad".to_vec()),
+                    BencodeValue::Bytes(b"16".to_vec()),
+                ]),
+            );
+            assert!(parse_torrent_bytes(&make_v1_with_pad(pad)).is_err());
+        }
     }
 }

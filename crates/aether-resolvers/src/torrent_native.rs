@@ -32,7 +32,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::bencode::{
     enrich_magnet_trackers, inject_trackers_into_torrent, is_raw_torrent_private,
-    looks_like_private_magnet, normalize_infohash_hex, parse_torrent_bytes, validate_magnet_uri,
+    looks_like_private_magnet, normalize_infohash_hex, parse_torrent_bytes,
+    translate_logical_file_indices, validate_magnet_uri,
 };
 
 /// Actionable fail-closed error returned whenever forced BitTorrent MSE/PE peer encryption
@@ -608,7 +609,9 @@ impl NativeTorrentManager {
             .await
     }
 
-    /// Add raw `.torrent` bytes to `save_dir` with optional selective file indices (`only_files`).
+    /// Add raw `.torrent` bytes to `save_dir` with optional logical selective file indices
+    /// (`only_files` into `TorrentMetadataInfo::files`), translating each logical index to its
+    /// raw `.torrent` index (`TorrentFileEntry::raw_index`) to account for BEP 47 padding entries.
     pub async fn add_torrent_bytes_with_files(
         &self,
         raw: &[u8],
@@ -620,6 +623,10 @@ impl NativeTorrentManager {
         if cfg.require_encryption {
             return Err(NATIVE_ENCRYPTION_UNSUPPORTED_ERR.to_string());
         }
+        let raw_only_files = only_files
+            .as_deref()
+            .map(|logical| translate_logical_file_indices(&parsed, logical))
+            .transpose()?;
         let is_priv = cfg.private_mode || is_raw_torrent_private(raw, &[]);
         let sess = self.ensure_session_for_privacy(cfg, is_priv).await?;
         self.ensure_no_cross_session_collision(&parsed.info_hash, is_priv, &sess)
@@ -630,12 +637,12 @@ impl NativeTorrentManager {
         } else {
             inject_trackers_into_torrent(raw, &[])
         };
-        let opts = cfg.build_add_options_with_files(save_dir, only_files.clone());
+        let opts = cfg.build_add_options_with_files(save_dir, raw_only_files.clone());
         let resp = sess
             .add_torrent(AddTorrent::from_bytes(payload), Some(opts))
             .await
             .map_err(|e| format!("librqbit add_torrent_bytes failed: {e}"))?;
-        self.register_response(resp, sess, only_files).await
+        self.register_response(resp, sess, raw_only_files).await
     }
 
     /// Add a `magnet:?` URI to `save_dir` (routing private magnets to the isolated no-DHT/no-LSD
@@ -683,7 +690,9 @@ impl NativeTorrentManager {
         self.register_response(resp, sess, only_files).await
     }
 
-    /// Live-update the selected file indices (`only_files`) for an already-managed torrent.
+    /// Live-update the selected logical file indices (`only_files` into non-padding files) for
+    /// an already-managed torrent, translating logical indices to raw `.torrent` file indices
+    /// when BEP 47 padding entries are present in metadata.
     pub async fn update_only_files(&self, gid: &str, only_files: &[usize]) -> Result<(), String> {
         let key = gid.trim().to_ascii_lowercase();
         let entry = self
@@ -701,7 +710,43 @@ impl NativeTorrentManager {
             )
             .await;
         }
-        let selected: HashSet<usize> = only_files.iter().copied().collect();
+        let translated_opt: Option<Result<Vec<usize>, String>> = h
+            .with_metadata(|meta| {
+                let logical_to_raw: Vec<usize> = meta
+                    .file_infos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, fi)| {
+                        !fi.attrs.padding
+                            && fi
+                                .relative_filename
+                                .components()
+                                .next()
+                                .is_none_or(|c| c.as_os_str() != ".pad")
+                    })
+                    .map(|(raw_idx, _)| raw_idx)
+                    .collect();
+                if only_files.is_empty() {
+                    return Err("Selective file list cannot be empty".into());
+                }
+                let mut raw_sel = Vec::with_capacity(only_files.len());
+                for &idx in only_files {
+                    let raw_idx = *logical_to_raw.get(idx).ok_or_else(|| {
+                        format!(
+                            "Selected file index {idx} is out of range (torrent has {} selectable files)",
+                            logical_to_raw.len()
+                        )
+                    })?;
+                    raw_sel.push(raw_idx);
+                }
+                Ok(raw_sel)
+            })
+            .ok();
+        let selected: HashSet<usize> = match translated_opt {
+            Some(Ok(raw_sel)) => raw_sel.into_iter().collect(),
+            Some(Err(e)) => return Err(e),
+            None => only_files.iter().copied().collect(),
+        };
         sess.update_only_files(&h, &selected)
             .await
             .map_err(|e| format!("librqbit update_only_files failed: {e}"))?;

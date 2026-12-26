@@ -31,6 +31,18 @@ use crate::motion::VisualSceneState;
 /// Callback invoked inside `AfterRendering` when a deterministic GPU frame capture is requested.
 pub type FrameCaptureCallback = Box<dyn FnMut(u32, u32, Vec<u8>) + Send + 'static>;
 
+/// Raw OpenGL texture descriptor `(tex_id, width, height)`.
+pub type GpuTexDesc = (u32, u32, u32);
+
+/// Callback invoked synchronously on the UI thread inside `RenderingTeardown`
+/// BEFORE OpenGL FBO textures are deleted so Slint drops every borrowed texture handle first.
+pub type GpuTeardownHook = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// Callback invoked synchronously on the UI thread inside `RenderingSetup`
+/// right AFTER new OpenGL FBO textures are created so `AppWindow` binds valid textures
+/// before Frame 0 paints.
+pub type GpuSetupHook = Arc<dyn Fn(GpuTexDesc, GpuTexDesc, GpuTexDesc) + Send + Sync + 'static>;
+
 /// Shared state bridged between the UI/controller thread and the OpenGL rendering notifier.
 /// Stores raw GL texture handles `(tex_id, width, height)` so this struct remains `Send + Sync`.
 pub struct GpuSharedState {
@@ -53,6 +65,8 @@ pub struct GpuSharedState {
     pub active_gpu: bool,
     pub capture_next_frame: Option<FrameCaptureCallback>,
     pub frame_count: u64,
+    pub on_teardown: Option<GpuTeardownHook>,
+    pub on_setup: Option<GpuSetupHook>,
 }
 
 impl Default for GpuSharedState {
@@ -71,7 +85,22 @@ impl Default for GpuSharedState {
             active_gpu: false,
             capture_next_frame: None,
             frame_count: 0,
+            on_teardown: None,
+            on_setup: None,
         }
+    }
+}
+
+impl GpuSharedState {
+    /// Register synchronous UI-thread lifecycle hooks invoked inside `RenderingTeardown`
+    /// (before `gl.delete_texture`) and `RenderingSetup` (right after FBO creation).
+    pub fn set_lifecycle_hooks<FT, FS>(&mut self, on_teardown: FT, on_setup: FS)
+    where
+        FT: Fn() + Send + Sync + 'static,
+        FS: Fn(GpuTexDesc, GpuTexDesc, GpuTexDesc) + Send + Sync + 'static,
+    {
+        self.on_teardown = Some(Arc::new(on_teardown));
+        self.on_setup = Some(Arc::new(on_setup));
     }
 }
 
@@ -261,10 +290,38 @@ impl OffscreenTarget {
             );
             let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
             if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                 gl.delete_framebuffer(fbo);
                 gl.delete_texture(tex);
                 return Err(format!("Incomplete FBO status 0x{status:x}"));
             }
+            // Immediately clear newly allocated FBO color attachment to transparent black so
+            // it can never expose uninitialized VRAM garbage on any GPU driver, while preserving
+            // caller scissor/color-mask/clear-color state and restoring framebuffer binding `0`.
+            let prev_scissor = gl.is_enabled(glow::SCISSOR_TEST);
+            let prev_color_mask = gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK);
+            let mut prev_clear_color = [0.0f32; 4];
+            gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut prev_clear_color);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.color_mask(true, true, true, true);
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.clear_color(
+                prev_clear_color[0],
+                prev_clear_color[1],
+                prev_clear_color[2],
+                prev_clear_color[3],
+            );
+            gl.color_mask(
+                prev_color_mask[0],
+                prev_color_mask[1],
+                prev_color_mask[2],
+                prev_color_mask[3],
+            );
+            if prev_scissor {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             Ok(Self {
                 fbo,
                 tex,
@@ -498,8 +555,20 @@ struct GlResources {
     core_target: OffscreenTarget,
     waveform_target: OffscreenTarget,
     starmap_target: OffscreenTarget,
+    /// Tracks whether `starmap_target` has rendered at least one Star Map pass since the current
+    /// GL context's `RenderingSetup` (reset to `false` across Wayland teardown/re-setup).
+    starmap_initialized: bool,
     /// Previous FBOs kept alive until `frames_left == 0` AND Slint has bound a newer texture.
     retired_targets: Vec<(u8, OffscreenTarget)>,
+}
+
+#[inline]
+fn should_render_starmap(
+    render_starmap: bool,
+    frame_count: u64,
+    starmap_initialized: bool,
+) -> bool {
+    render_starmap || frame_count < 2 || !starmap_initialized
 }
 
 unsafe fn compile_program(
@@ -2376,16 +2445,26 @@ pub fn attach_gpu_renderer(
                                 core_target: ct,
                                 waveform_target: wt,
                                 starmap_target: st,
+                                starmap_initialized: false,
                                 retired_targets: Vec::new(),
                             };
-                            let mut g = shared.lock();
-                            g.renderer_name = renderer_str;
-                            g.core_tex = Some(res.core_target.tex_descriptor());
-                            g.waveform_tex = Some(res.waveform_target.tex_descriptor());
-                            g.starmap_tex = Some(res.starmap_target.tex_descriptor());
-                            g.gl_epoch = g.gl_epoch.wrapping_add(1);
-                            g.active_gpu = true;
+                            let core_desc = res.core_target.tex_descriptor();
+                            let wave_desc = res.waveform_target.tex_descriptor();
+                            let star_desc = res.starmap_target.tex_descriptor();
+                            let on_setup = {
+                                let mut g = shared.lock();
+                                g.renderer_name = renderer_str;
+                                g.core_tex = Some(core_desc);
+                                g.waveform_tex = Some(wave_desc);
+                                g.starmap_tex = Some(star_desc);
+                                g.gl_epoch = g.gl_epoch.wrapping_add(1);
+                                g.active_gpu = true;
+                                g.on_setup.clone()
+                            };
                             resources = Some(res);
+                            if let Some(cb) = on_setup {
+                                cb(core_desc, wave_desc, star_desc);
+                            }
                         }
                         Err(err) => {
                             warn!("AetherDL GPU shader setup failed ({err}); keeping tiny-skia fallback");
@@ -2429,7 +2508,11 @@ pub fn attach_gpu_renderer(
                         let g = shared.lock();
                         (
                             g.scene.clone(),
-                            g.render_starmap || g.frame_count < 2,
+                            should_render_starmap(
+                                g.render_starmap,
+                                g.frame_count,
+                                res.starmap_initialized,
+                            ),
                             (
                                 g.starmap_desired_size.0.clamp(320, 3840),
                                 g.starmap_desired_size.1.clamp(120, 1024),
@@ -2469,6 +2552,9 @@ pub fn attach_gpu_renderer(
                         }
 
                         render_all_fbo_canvases(res, &scene, render_starmap);
+                        if render_starmap {
+                            res.starmap_initialized = true;
+                        }
                         if !scene.high_contrast && scene.effects_tier >= 1 {
                             render_atmosphere_underlay(res, &saved, &scene);
                         }
@@ -2524,14 +2610,20 @@ pub fn attach_gpu_renderer(
             }
             RenderingState::RenderingTeardown => {
                 if let Some(res) = resources.take() {
-                    let mut g = shared.lock();
-                    g.core_tex = None;
-                    g.waveform_tex = None;
-                    g.starmap_tex = None;
-                    g.bound_starmap_tex_id = 0;
-                    g.gl_epoch = g.gl_epoch.wrapping_add(1);
-                    g.active_gpu = false;
-                    drop(g);
+                    let on_teardown = {
+                        let mut g = shared.lock();
+                        g.core_tex = None;
+                        g.waveform_tex = None;
+                        g.starmap_tex = None;
+                        g.bound_starmap_tex_id = 0;
+                        g.gl_epoch = g.gl_epoch.wrapping_add(1);
+                        g.active_gpu = false;
+                        g.on_teardown.clone()
+                    };
+                    // Synchronously clear Slint's BorrowedOpenGLTextures BEFORE deleting GL handles.
+                    if let Some(cb) = on_teardown {
+                        cb();
+                    }
                     unsafe {
                         let gl = res.gl;
                         res.core_target.destroy(&gl);
@@ -2552,4 +2644,56 @@ pub fn attach_gpu_renderer(
             _ => {}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn gpu_shared_state_lifecycle_hooks_can_update_shared_state_without_deadlock() {
+        let shared = Arc::new(Mutex::new(GpuSharedState::default()));
+        let teardown_calls = Arc::new(AtomicUsize::new(0));
+        let setup_calls = Arc::new(AtomicUsize::new(0));
+
+        let td_cnt = Arc::clone(&teardown_calls);
+        let td_shared = Arc::clone(&shared);
+        let su_cnt = Arc::clone(&setup_calls);
+        let su_shared = Arc::clone(&shared);
+        shared.lock().set_lifecycle_hooks(
+            move || {
+                td_shared.lock().bound_starmap_tex_id = 0;
+                td_cnt.fetch_add(1, Ordering::Relaxed);
+            },
+            move |_core, _wave, star| {
+                su_shared.lock().bound_starmap_tex_id = star.0;
+                su_cnt.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+
+        let on_setup = shared.lock().on_setup.clone().expect("setup hook set");
+        on_setup((10, 512, 512), (11, 1280, 220), (12, 1463, 295));
+        assert_eq!(setup_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.lock().bound_starmap_tex_id, 12);
+
+        let on_teardown = shared.lock().on_teardown.clone().expect("teardown hook set");
+        on_teardown();
+        assert_eq!(teardown_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.lock().bound_starmap_tex_id, 0);
+    }
+
+    #[test]
+    fn should_render_starmap_forces_initial_pass_after_teardown_even_with_high_frame_count() {
+        // Initial boot
+        assert!(should_render_starmap(false, 0, false));
+        // Steady state on Downloads page after starmap has rendered once
+        assert!(!should_render_starmap(false, 1200, true));
+        // After Wayland hide_to_tray() -> show_and_focus_window() on Downloads page:
+        // `frame_count` is still high and `render_starmap` is false, but fresh `GlResources`
+        // starts with `starmap_initialized == false`, forcing an immediate first pass.
+        assert!(should_render_starmap(false, 1200, false));
+        // Universe tab active always renders starmap
+        assert!(should_render_starmap(true, 1200, true));
+    }
 }

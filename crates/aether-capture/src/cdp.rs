@@ -23,7 +23,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 use url::Url;
 
 use crate::cookies::StoredCookie;
@@ -1263,38 +1263,166 @@ impl CdpClient {
     }
 
     pub async fn storage_set_cookies(&self, cookies: &[StoredCookie]) -> Result<(), CaptureError> {
+        self.storage_set_cookies_with_timeouts(
+            cookies,
+            Duration::from_secs(3),
+            Duration::from_secs(2),
+        )
+        .await
+    }
+
+    async fn storage_set_cookies_with_timeouts(
+        &self,
+        cookies: &[StoredCookie],
+        batch_timeout: Duration,
+        per_cookie_timeout: Duration,
+    ) -> Result<(), CaptureError> {
         if cookies.is_empty() {
             return Ok(());
         }
         let cdp_cookies: Vec<Value> = cookies
             .iter()
-            .filter_map(|c| c.sanitized())
-            .map(|c| {
-                let mut obj = serde_json::Map::new();
-                obj.insert("name".into(), json!(c.name));
-                obj.insert("value".into(), json!(c.value));
-                obj.insert("domain".into(), json!(c.domain));
-                obj.insert("path".into(), json!(c.path));
-                obj.insert("secure".into(), json!(c.secure));
-                obj.insert("httpOnly".into(), json!(c.http_only));
-                if c.expires > 0 {
-                    obj.insert("expires".into(), json!(c.expires as f64));
-                }
-                Value::Object(obj)
-            })
+            .filter_map(format_cdp_cookie_param)
             .collect();
         if cdp_cookies.is_empty() {
             return Ok(());
         }
-        self.call(
-            "Storage.setCookies",
-            json!({ "cookies": cdp_cookies }),
-            None,
-            Duration::from_secs(3),
-        )
-        .await?;
-        Ok(())
+        match self
+            .call(
+                "Storage.setCookies",
+                json!({ "cookies": cdp_cookies }),
+                None,
+                batch_timeout,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(batch_err) => {
+                // Only enter per-cookie fallback on a live CDP protocol rejection (e.g. an invalid
+                // cookie entry); propagate timeouts and closed-socket errors immediately so we
+                // never hang for O(N * 2s) against a stalled or disconnected browser.
+                if !matches!(batch_err, CaptureError::CdpProtocol(_))
+                    || self.is_closed()
+                    || is_cdp_connection_closed_error(&batch_err)
+                {
+                    return Err(batch_err);
+                }
+                if cdp_cookies.len() == 1 {
+                    let name = cdp_cookies[0]
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    warn!(
+                        cookie_name = name,
+                        error = %batch_err,
+                        "CDP Storage.setCookies rejected cookie entry; skipping"
+                    );
+                    return Ok(());
+                }
+                warn!(
+                    count = cdp_cookies.len(),
+                    error = %batch_err,
+                    "CDP Storage.setCookies batch rejected; falling back to per-cookie seeding"
+                );
+                for entry in cdp_cookies {
+                    if self.is_closed() {
+                        return Err(CaptureError::CdpProtocol("CDP socket closed".into()));
+                    }
+                    let name = entry
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if let Err(err) = self
+                        .call(
+                            "Storage.setCookies",
+                            json!({ "cookies": [entry] }),
+                            None,
+                            per_cookie_timeout,
+                        )
+                        .await
+                    {
+                        if matches!(err, CaptureError::CdpTimeout(_))
+                            || !matches!(err, CaptureError::CdpProtocol(_))
+                            || self.is_closed()
+                            || is_cdp_connection_closed_error(&err)
+                        {
+                            return Err(err);
+                        }
+                        warn!(
+                            cookie_name = %name,
+                            error = %err,
+                            "Skipping rejected cookie during per-cookie Storage.setCookies fallback"
+                        );
+                    }
+                }
+                Ok(())
+            }
+        }
     }
+}
+
+fn is_cdp_connection_closed_error(err: &CaptureError) -> bool {
+    match err {
+        CaptureError::CdpProtocol(msg) => {
+            let low = msg.to_ascii_lowercase();
+            low.contains("socket closed")
+                || low.contains("socket disconnected")
+                || low.contains("writer channel closed")
+                || low.contains("response channel dropped")
+                || low.contains("client closed")
+        }
+        _ => false,
+    }
+}
+
+/// Format a `StoredCookie` into a CDP `Network.CookieParam` JSON object, preserving IPv6 brackets,
+/// `__Host-` host-only URL semantics, and `sameSite` attributes.
+pub(crate) fn format_cdp_cookie_param(raw: &StoredCookie) -> Option<Value> {
+    let c = raw.sanitized()?;
+    let bare_host = c
+        .domain
+        .trim_start_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let is_ipv6 = bare_host.parse::<std::net::Ipv6Addr>().is_ok();
+    let host_for_url = if is_ipv6 {
+        format!("[{bare_host}]")
+    } else {
+        bare_host.to_string()
+    };
+    let is_host_prefix = c
+        .name
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"__host-"));
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".into(), json!(c.name));
+    obj.insert("value".into(), json!(c.value));
+    if is_host_prefix {
+        // RFC 6265bis `__Host-` cookies must be host-only (no Domain attribute) on HTTPS with path `/`.
+        obj.insert("url".into(), json!(format!("https://{host_for_url}/")));
+    } else if is_ipv6 {
+        let scheme = if c.secure { "https" } else { "http" };
+        obj.insert("domain".into(), json!(host_for_url));
+        obj.insert(
+            "url".into(),
+            json!(format!("{scheme}://{host_for_url}{}", c.path)),
+        );
+    } else {
+        obj.insert("domain".into(), json!(c.domain));
+    }
+    obj.insert("path".into(), json!(c.path));
+    obj.insert("secure".into(), json!(c.secure));
+    obj.insert("httpOnly".into(), json!(c.http_only));
+    if c.expires > 0 {
+        obj.insert("expires".into(), json!(c.expires as f64));
+    }
+    if let Some(ref ss) = c.same_site {
+        obj.insert("sameSite".into(), json!(ss));
+    }
+    Some(Value::Object(obj))
 }
 
 /// Convert raw CDP `Storage.getCookies` JSON entries into sanitized `StoredCookie` records.
@@ -1316,6 +1444,10 @@ pub fn parse_cdp_cookies(raw_cookies: &[Value]) -> Vec<StoredCookie> {
             .filter(|f| f.is_finite() && *f > 0.0)
             .map(|f| (f.trunc() as i64).min(crate::cookies::MAX_COOKIE_EXPIRY_UNIX))
             .unwrap_or(0);
+        let same_site = c
+            .get("sameSite")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         let ck = StoredCookie {
             include_subdomains: domain.starts_with('.'),
             domain: domain.to_string(),
@@ -1325,6 +1457,7 @@ pub fn parse_cdp_cookies(raw_cookies: &[Value]) -> Vec<StoredCookie> {
             expires,
             name: name.to_string(),
             value: value.to_string(),
+            same_site,
         };
         if let Some(clean) = ck.sanitized() {
             out.push(clean);
@@ -2219,6 +2352,7 @@ mod extra_cdp_tests {
                 expires: 0,
                 secure: true,
                 http_only: true,
+                same_site: Some("None".into()),
             },
             crate::StoredCookie {
                 include_subdomains: false,
@@ -2229,6 +2363,7 @@ mod extra_cdp_tests {
                 expires: 1_900_000_000,
                 secure: false,
                 http_only: false,
+                same_site: None,
             },
         ];
         client.storage_set_cookies(&cookies).await.unwrap();
@@ -2243,11 +2378,296 @@ mod extra_cdp_tests {
                 sent[0]
             );
             assert_eq!(sent[0]["httpOnly"], json!(true));
+            assert_eq!(sent[0]["sameSite"], json!("None"));
             assert_eq!(sent[1]["name"], json!("pref"));
             assert_eq!(sent[1]["expires"], json!(1_900_000_000.0));
             assert_eq!(sent[1]["secure"], json!(false));
+            assert!(sent[1].get("sameSite").is_none());
         }
 
         client.close().await;
+    }
+
+    #[tokio::test]
+    async fn storage_set_cookies_preserves_ipv6_brackets_samesite_and_falls_back_per_cookie_on_batch_reject() {
+        use futures::{SinkExt, StreamExt};
+        use parking_lot::Mutex as SyncMutex;
+
+        // 1. Roundtrip parse_cdp_cookies -> format_cdp_cookie_param preserves SameSite=None; Secure & IPv6 brackets
+        let raw_cdp = vec![
+            json!({
+                "name": "cf_turnstile",
+                "value": "ok123",
+                "domain": ".host.example",
+                "path": "/",
+                "secure": true,
+                "httpOnly": true,
+                "sameSite": "None"
+            }),
+            json!({
+                "name": "local_v6",
+                "value": "abc",
+                "domain": "::1",
+                "path": "/api",
+                "secure": false,
+                "httpOnly": false
+            }),
+            json!({
+                "name": "__Host-token",
+                "value": "sec",
+                "domain": "::1",
+                "path": "/",
+                "secure": true,
+                "httpOnly": true,
+                "sameSite": "Strict"
+            }),
+        ];
+        let parsed = parse_cdp_cookies(&raw_cdp);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].same_site.as_deref(), Some("None"));
+        assert_eq!(parsed[1].domain, "[::1]");
+        assert_eq!(parsed[2].domain, "[::1]");
+
+        let v6_param = format_cdp_cookie_param(&parsed[1]).unwrap();
+        assert_eq!(v6_param["domain"], json!("[::1]"));
+        assert_eq!(v6_param["url"], json!("http://[::1]/api"));
+
+        let host_v6_param = format_cdp_cookie_param(&parsed[2]).unwrap();
+        assert!(host_v6_param.get("domain").is_none());
+        assert_eq!(host_v6_param["url"], json!("https://[::1]/"));
+        assert_eq!(host_v6_param["sameSite"], json!("Strict"));
+
+        // 2. Batch rejection falls back to per-cookie seeding, saving all valid cookies
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(SyncMutex::new(Vec::<String>::new()));
+        let accepted_srv = accepted.clone();
+        let rpc_calls = Arc::new(SyncMutex::new(0usize));
+        let calls_srv = rpc_calls.clone();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                if method == "Storage.setCookies" {
+                    *calls_srv.lock() += 1;
+                    let arr = req
+                        .pointer("/params/cookies")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let has_poison = arr
+                        .iter()
+                        .any(|c| c.get("name").and_then(|v| v.as_str()) == Some("poison_cookie"));
+                    if has_poison {
+                        let resp = json!({
+                            "id": id,
+                            "error": { "code": -32602, "message": "Invalid cookie fields" }
+                        });
+                        ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                        continue;
+                    }
+                    for c in &arr {
+                        if let Some(n) = c.get("name").and_then(|v| v.as_str()) {
+                            accepted_srv.lock().push(n.to_string());
+                        }
+                    }
+                }
+                let resp = json!({ "id": id, "result": {} });
+                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/fallback-cookies");
+        let client = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let jar = vec![
+            crate::StoredCookie {
+                domain: ".host.example".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: 0,
+                name: "good_one".into(),
+                value: "v1".into(),
+                same_site: Some("None".into()),
+            },
+            crate::StoredCookie {
+                domain: ".host.example".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: false,
+                http_only: false,
+                expires: 0,
+                name: "poison_cookie".into(),
+                value: "rejected-by-cdp".into(),
+                same_site: None,
+            },
+            crate::StoredCookie {
+                domain: "::1".into(),
+                include_subdomains: false,
+                path: "/".into(),
+                secure: false,
+                http_only: false,
+                expires: 0,
+                name: "good_ipv6".into(),
+                value: "v2".into(),
+                same_site: None,
+            },
+            // Invalid semicolon cookie must be filtered BEFORE even hitting CDP
+            crate::StoredCookie {
+                domain: ".host.example".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                http_only: false,
+                expires: 0,
+                name: "semi_bad".into(),
+                value: "a;b=c".into(),
+                same_site: None,
+            },
+        ];
+
+        client.storage_set_cookies(&jar).await.unwrap();
+        assert_eq!(*rpc_calls.lock(), 4, "1 failed batch + 3 individual retries");
+        assert_eq!(
+            *accepted.lock(),
+            vec!["good_one".to_string(), "good_ipv6".to_string()],
+            "per-cookie fallback must preserve every valid cookie when one entry fails"
+        );
+
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn storage_set_cookies_propagates_cdp_timeout_immediately_without_fallback_loop() {
+        use futures::{SinkExt, StreamExt};
+        use parking_lot::Mutex as SyncMutex;
+
+        let mk_jar = |n: usize| -> Vec<crate::StoredCookie> {
+            (0..n)
+                .map(|i| crate::StoredCookie {
+                    domain: ".host.example".into(),
+                    include_subdomains: true,
+                    path: "/".into(),
+                    secure: true,
+                    http_only: true,
+                    expires: 0,
+                    name: format!("c{i}"),
+                    value: format!("v{i}"),
+                    same_site: Some("Lax".into()),
+                })
+                .collect()
+        };
+
+        // 1. Batch Storage.setCookies times out: MUST return Err(CdpTimeout) immediately after 1 RPC!
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let calls1 = Arc::new(SyncMutex::new(0usize));
+        let calls1_srv = calls1.clone();
+        tokio::spawn(async move {
+            let (tcp, _) = listener1.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                if req["method"].as_str() == Some("Storage.setCookies") {
+                    *calls1_srv.lock() += 1;
+                    // Never reply to simulate hung browser
+                }
+            }
+        });
+        let client1 = CdpClient::connect(
+            &format!("ws://127.0.0.1:{port1}/devtools/browser/batch-timeout"),
+            Some(port1),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+        let err1 = client1
+            .storage_set_cookies_with_timeouts(
+                &mk_jar(10),
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err1, CaptureError::CdpTimeout(_)),
+            "expected CdpTimeout propagated immediately, got: {err1:?}"
+        );
+        assert_eq!(
+            *calls1.lock(),
+            1,
+            "batch timeout must NEVER enter O(N) per-cookie fallback loop"
+        );
+        client1.close().await;
+
+        // 2. Batch fails with CdpProtocol, 1st fallback cookie succeeds, 2nd times out:
+        //    MUST abort immediately returning Err(CdpTimeout) without attempting cookies 3..10!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let calls2 = Arc::new(SyncMutex::new(0usize));
+        let calls2_srv = calls2.clone();
+        tokio::spawn(async move {
+            let (tcp, _) = listener2.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                if req["method"].as_str() == Some("Storage.setCookies") {
+                    let n = {
+                        let mut g = calls2_srv.lock();
+                        *g += 1;
+                        *g
+                    };
+                    if n == 1 {
+                        // Batch protocol error -> triggers fallback
+                        let resp = json!({
+                            "id": id,
+                            "error": { "code": -32602, "message": "Invalid cookie" }
+                        });
+                        ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                    } else if n == 2 {
+                        // 1st individual cookie succeeds
+                        let resp = json!({ "id": id, "result": {} });
+                        ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                    }
+                    // 2nd individual cookie (call #3) hangs -> times out
+                }
+            }
+        });
+        let client2 = CdpClient::connect(
+            &format!("ws://127.0.0.1:{port2}/devtools/browser/fallback-timeout"),
+            Some(port2),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+        let err2 = client2
+            .storage_set_cookies_with_timeouts(
+                &mk_jar(10),
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err2, CaptureError::CdpTimeout(_)),
+            "per-cookie fallback timeout must abort returning CdpTimeout, got: {err2:?}"
+        );
+        assert_eq!(
+            *calls2.lock(),
+            3,
+            "fallback loop must abort immediately on first CdpTimeout (1 batch + 1 ok + 1 timeout)"
+        );
+        client2.close().await;
     }
 }

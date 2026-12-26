@@ -155,7 +155,7 @@ jobs:
             throw "Could not parse workspace version from Cargo.toml"
           }
           $Ver = $Matches[1]
-          cargo build -p aether-app
+          cargo build --locked -p aether-app
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
           $PrevEap = $ErrorActionPreference
           try {

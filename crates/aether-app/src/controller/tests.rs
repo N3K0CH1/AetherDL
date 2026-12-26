@@ -16,22 +16,28 @@ use aether_i18n::Translator;
 use slint::{Model, ModelRc, SharedString, VecModel};
 
 use super::downloads::{
-    apply_multi_select_click, prune_multi_selection, sort_downloads_filtered,
-    step_grabber_keyboard_nav, step_keyboard_focus,
+    apply_multi_select_click, prune_keyboard_focus, prune_multi_selection,
+    sort_downloads_filtered, step_grabber_keyboard_nav, step_keyboard_focus,
+    visible_keyboard_focus_id,
 };
 use super::grabber::{
     complete_thumbnail_fetch, decode_thumbnail_rgba, grabber_item_matches_search,
     select_thumbnail_urls_bounded, try_reserve_thumbnail_fetch, visible_grabber_ready_ids,
     visible_grabber_selected_ready_ids, LruCache, THUMB_CACHE_CAPACITY, THUMB_FAILED_TTL,
 };
-use super::window::{clamp_restored_geometry, position_visible_on_monitors, RestoredGeometry};
-use super::{
-    build_universe_stars, compute_sha_verify_state, compute_shift_range, download_row_eq,
-    enqueue_toast, extract_display_host, flush_db_channel, format_torrent_engine_status,
-    grabbed_row_eq, quota_row_eq, resolve_pw_modal_state, resolve_sha256_completion_ui,
-    sync_download_rows_in_place, sync_grabbed_rows_in_place, sync_quota_rows_in_place, DbJob,
-    Sha256JobSnapshot, SparklineKey, UiState, UiToast, MAX_ACTIVE_TOASTS, MAX_EPHEMERAL_TOASTS,
+use super::window::{
+    clamp_restored_geometry, mark_gpu_hidden_for_tray, position_visible_on_monitors,
+    prepare_gpu_restore_rebind, GpuRestoreTextures, RestoredGeometry,
 };
+use super::{
+    build_universe_stars, check_speed_record_milestone, compute_sha_verify_state,
+    compute_shift_range, download_row_eq, enqueue_toast, extract_display_host, flush_db_channel,
+    format_torrent_engine_status, grabbed_row_eq, quota_row_eq, resolve_pw_modal_state,
+    resolve_sha256_completion_ui, sync_download_rows_in_place, sync_grabbed_rows_in_place,
+    sync_quota_rows_in_place, DbJob, MotionGpuTexCache, Sha256JobSnapshot, SparklineKey, UiState,
+    UiToast, MAX_ACTIVE_TOASTS, MAX_EPHEMERAL_TOASTS,
+};
+use crate::gpu_renderer::GpuSharedState;
 use crate::{ChunkBarData, DownloadRow, GrabbedRow, QuotaRow};
 
 fn mk_toast(id: &str, kind: &str, title: &str, msg: &str, persistent: bool) -> UiToast {
@@ -1209,4 +1215,215 @@ fn build_universe_stars_marks_only_single_largest_record_star() {
         .map(|(_, id)| id.as_str())
         .collect();
     assert_eq!(record_stars, vec!["d3"]);
+}
+
+#[test]
+fn stale_keyboard_focus_is_pruned_and_ignored_when_hidden() {
+    let visible_vec = vec!["vis-1".to_string(), "vis-2".to_string()];
+    let visible_set: HashSet<&str> = visible_vec.iter().map(String::as_str).collect();
+
+    // Visible focus stays intact and passes visible_keyboard_focus_id guard.
+    let mut focus = Some("vis-2".to_string());
+    assert!(!prune_keyboard_focus(&mut focus, &visible_set));
+    assert_eq!(
+        visible_keyboard_focus_id(focus.clone(), &visible_vec).as_deref(),
+        Some("vis-2")
+    );
+
+    // Filtered-out / hidden item is rejected by visible_keyboard_focus_id and pruned to None.
+    let mut stale = Some("hidden-by-filter".to_string());
+    assert_eq!(visible_keyboard_focus_id(stale.clone(), &visible_vec), None);
+    assert!(prune_keyboard_focus(&mut stale, &visible_set));
+    assert_eq!(stale, None);
+    assert!(!prune_keyboard_focus(&mut stale, &visible_set));
+}
+
+#[test]
+fn speed_record_milestone_does_not_ratchet_on_smooth_tcp_ramp_up() {
+    const MIB: f64 = 1024.0 * 1024.0;
+
+    // 1. Cold start: sub-15 MiB/s establishes baseline without celebrating.
+    let mut celebrated = 0.0;
+    for mb in [4.0, 8.0, 12.0, 15.0] {
+        assert!(!check_speed_record_milestone(&mut celebrated, mb * MIB));
+    }
+    assert!((celebrated - 15.0 * MIB).abs() < 1.0);
+
+    // 2. Smooth 0.5 MiB/s TCP ramp from 16 MiB/s up to 100 MiB/s MUST trigger celebrations
+    //    (each +5% step) instead of silently ratcheting `celebrated` every tick.
+    let mut triggers = 0usize;
+    let mut speed_mb = 16.0;
+    while speed_mb <= 100.0 {
+        if check_speed_record_milestone(&mut celebrated, speed_mb * MIB) {
+            triggers += 1;
+        }
+        speed_mb += 0.5;
+    }
+    assert!(
+        triggers >= 20,
+        "smooth TCP ramp from 16 -> 100 MiB/s must fire repeated +5% milestones (got {triggers})"
+    );
+    assert!(celebrated >= 95.0 * MIB);
+
+    // 3. Restarting with a persisted 50 MiB/s record does not celebrate at 50..52 MiB/s,
+    //    and DOES celebrate once crossing 52.5 MiB/s via small 0.5 MiB/s increments!
+    let mut persisted_rec = 50.0 * MIB;
+    assert!(!check_speed_record_milestone(&mut persisted_rec, 50.0 * MIB));
+    assert!(!check_speed_record_milestone(&mut persisted_rec, 51.0 * MIB));
+    assert!(!check_speed_record_milestone(&mut persisted_rec, 52.0 * MIB));
+    assert!(!check_speed_record_milestone(&mut persisted_rec, 52.5 * MIB));
+    assert!(
+        (persisted_rec - 50.0 * MIB).abs() < 1.0,
+        "sub-5% ticks must NOT ratchet persisted baseline"
+    );
+    assert!(check_speed_record_milestone(&mut persisted_rec, 53.0 * MIB));
+    assert!((persisted_rec - 53.0 * MIB).abs() < 1.0);
+}
+
+#[test]
+fn hide_to_tray_bumps_gl_epoch_and_rebinds_gpu_textures_when_context_stays_alive() {
+    // Simulate Windows / X11 / macOS where `window.hide()` keeps the OpenGL context alive
+    // (`active_gpu == true`) without firing `RenderingTeardown` or recreating texture IDs.
+    let core = (10, 512, 512);
+    let wave = (11, 1280, 220);
+    let star = (12, 1463, 295);
+    let mut g = GpuSharedState {
+        active_gpu: true,
+        gl_epoch: 1,
+        core_tex: Some(core),
+        waveform_tex: Some(wave),
+        starmap_tex: Some(star),
+        bound_starmap_tex_id: star.0,
+        ..GpuSharedState::default()
+    };
+    let mut timer_cache = MotionGpuTexCache {
+        gl_epoch: 1,
+        core: Some(core),
+        waveform: Some(wave),
+        starmap: Some(star),
+    };
+
+    // 1. `hide_to_tray()` clears `bound_starmap_tex_id` and advances `gl_epoch`.
+    mark_gpu_hidden_for_tray(&mut g);
+    assert_eq!(g.bound_starmap_tex_id, 0);
+    assert_eq!(g.gl_epoch, 2);
+    assert!(g.active_gpu);
+    assert_eq!(g.core_tex, Some(core));
+    assert_eq!(g.waveform_tex, Some(wave));
+    assert_eq!(g.starmap_tex, Some(star));
+
+    // 2. `show_and_focus_window()` synchronously rebinds live GPU FBO textures and restores
+    //    `bound_starmap_tex_id` even without `RenderingTeardown` / `RenderingSetup`.
+    let restored = prepare_gpu_restore_rebind(&mut g)
+        .expect("active_gpu == true must return live GPU textures for synchronous rebind");
+    assert_eq!(
+        restored,
+        GpuRestoreTextures {
+            core: Some(core),
+            waveform: Some(wave),
+            starmap: Some(star),
+        }
+    );
+    assert_eq!(g.bound_starmap_tex_id, star.0);
+
+    // 3. The bumped `gl_epoch` also invalidates `start_motion_timer`'s local caches even though
+    //    the numeric GL texture handles `(10, 11, 12)` did not change.
+    assert!(timer_cache.advance_epoch(g.gl_epoch, g.active_gpu));
+    assert_eq!(timer_cache.gl_epoch, 2);
+    assert_eq!(timer_cache.core, None);
+    assert_eq!(timer_cache.waveform, None);
+    assert_eq!(timer_cache.starmap, None);
+    // Steady-state tick at the same epoch must not invalidate caches again.
+    timer_cache.core = Some(core);
+    timer_cache.waveform = Some(wave);
+    timer_cache.starmap = Some(star);
+    assert!(!timer_cache.advance_epoch(g.gl_epoch, g.active_gpu));
+    assert_eq!(timer_cache.core, Some(core));
+
+    // 4. Zero starmap handle must not overwrite `bound_starmap_tex_id` with an invalid handle.
+    g.bound_starmap_tex_id = 0;
+    g.starmap_tex = Some((0, 0, 0));
+    assert!(prepare_gpu_restore_rebind(&mut g).is_some());
+    assert_eq!(g.bound_starmap_tex_id, 0);
+
+    // 5. After `RenderingTeardown` (Wayland) or in software fallback (`active_gpu == false`),
+    //    `prepare_gpu_restore_rebind` returns `None` so software rendering runs instead.
+    g.active_gpu = false;
+    g.core_tex = None;
+    g.waveform_tex = None;
+    g.starmap_tex = None;
+    assert_eq!(prepare_gpu_restore_rebind(&mut g), None);
+}
+
+#[test]
+fn hover_and_unhover_history_star_preserves_universe_search_highlights() {
+    let mk_done = |id: &str, filename: &str| {
+        let mut d = DownloadItem::new(
+            format!("https://example.com/{filename}"),
+            filename.into(),
+            "/tmp".into(),
+        );
+        d.id = id.into();
+        d.status = DownloadStatus::Completed;
+        d.total_bytes = 10 * 1024 * 1024;
+        d.downloaded_bytes = d.total_bytes;
+        d
+    };
+    let snap = EngineSnapshot {
+        downloads: vec![
+            mk_done("d1", "alpha_episode_01.mkv"),
+            mk_done("d2", "alpha_episode_02.mkv"),
+            mk_done("d3", "beta_archive.zip"),
+        ],
+        ..EngineSnapshot::default()
+    };
+    let mut st = UiState::new(
+        "en",
+        snap,
+        GrabberSnapshot::default(),
+        Vec::new(),
+        ProxySummary::default(),
+    );
+    st.hist_search = "alpha".into();
+
+    // Baseline search active: both search-matched stars highlighted, non-match dimmed.
+    let stars0 = st.compute_universe_stars();
+    assert_eq!(stars0.len(), 3);
+    assert!(stars0[0].highlighted && !stars0[0].dimmed);
+    assert!(stars0[1].highlighted && !stars0[1].dimmed);
+    assert!(!stars0[2].highlighted && stars0[2].dimmed);
+
+    // Hovering one search-matched card ("d1") MUST keep the other search-matched star ("d2")
+    // highlighted too!
+    assert!(st.set_hovered_history_star("d1"));
+    assert!(!st.set_hovered_history_star("d1"));
+    let stars_hover_match = st.compute_universe_stars();
+    assert!(stars_hover_match[0].highlighted && !stars_hover_match[0].dimmed);
+    assert!(stars_hover_match[1].highlighted && !stars_hover_match[1].dimmed);
+    assert!(!stars_hover_match[2].highlighted && stars_hover_match[2].dimmed);
+
+    // Hovering a non-matching card ("d3") highlights "d3" while preserving highlights on "d1" & "d2".
+    assert!(st.set_hovered_history_star("d3"));
+    let stars_hover_other = st.compute_universe_stars();
+    assert!(stars_hover_other[0].highlighted && !stars_hover_other[0].dimmed);
+    assert!(stars_hover_other[1].highlighted && !stars_hover_other[1].dimmed);
+    assert!(stars_hover_other[2].highlighted && stars_hover_other[2].dimmed);
+
+    // Unhovering ("") MUST preserve highlights on all search-matched stars ("d1" & "d2")!
+    assert!(st.set_hovered_history_star(""));
+    assert!(!st.set_hovered_history_star(""));
+    let stars_unhover = st.compute_universe_stars();
+    assert!(stars_unhover[0].highlighted && !stars_unhover[0].dimmed);
+    assert!(stars_unhover[1].highlighted && !stars_unhover[1].dimmed);
+    assert!(!stars_unhover[2].highlighted && stars_unhover[2].dimmed);
+
+    // Clearing search restores hover-only highlighting.
+    st.hist_search.clear();
+    let stars_cleared = st.compute_universe_stars();
+    assert!(stars_cleared.iter().all(|s| !s.highlighted && !s.dimmed));
+    assert!(st.set_hovered_history_star("d2"));
+    let stars_hover_only = st.compute_universe_stars();
+    assert!(!stars_hover_only[0].highlighted);
+    assert!(stars_hover_only[1].highlighted);
+    assert!(!stars_hover_only[2].highlighted);
 }

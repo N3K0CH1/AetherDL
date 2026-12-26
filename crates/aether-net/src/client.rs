@@ -1311,17 +1311,133 @@ pub(crate) fn decompress_bytes_bounded_chain(
 }
 
 const MAX_DEFLATE_PROBE_BUF: usize = 64 * 1024;
+const MAX_DECOMPRESS_SINGLE_PUSH_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+struct DecompressBombError(String);
+
+impl fmt::Display for DecompressBombError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DecompressBombError {}
+
+/// Bounded `std::io::Write` sink placed inside every streaming HTTP decoder layer so
+/// decompression bombs abort immediately mid-write before unbounded memory allocation.
+struct BoundedDecompressSink {
+    buf: Vec<u8>,
+    total_out: u64,
+    call_out: u64,
+    max_total_out: u64,
+    max_call_out: u64,
+    bomb_triggered: Option<String>,
+}
+
+impl BoundedDecompressSink {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            total_out: 0,
+            call_out: 0,
+            max_total_out: u64::MAX,
+            max_call_out: MAX_DECOMPRESS_SINGLE_PUSH_BYTES,
+            bomb_triggered: None,
+        }
+    }
+
+    fn prepare_call(&mut self, max_total_out: u64, max_call_out: u64) {
+        self.max_total_out = max_total_out;
+        self.max_call_out = max_call_out;
+        self.call_out = 0;
+        self.bomb_triggered = None;
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    fn clear_buf(&mut self) {
+        self.buf.clear();
+    }
+
+    fn take_bomb_error(&mut self) -> Option<String> {
+        self.bomb_triggered.take()
+    }
+}
+
+impl std::io::Write for BoundedDecompressSink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let next_total = self.total_out.saturating_add(data.len() as u64);
+        let next_call = self.call_out.saturating_add(data.len() as u64);
+        if next_total > self.max_total_out {
+            let msg = format!(
+                "Aborted HTTP decompression bomb ({next_total} bytes decoded exceeds safe limit {} bytes)",
+                self.max_total_out
+            );
+            self.bomb_triggered = Some(msg.clone());
+            return Err(std::io::Error::other(DecompressBombError(msg)));
+        }
+        if next_call > self.max_call_out {
+            let msg = format!(
+                "Aborted HTTP decompression bomb (single chunk expanded to {next_call} bytes, exceeding {} byte per-push cap)",
+                self.max_call_out
+            );
+            self.bomb_triggered = Some(msg.clone());
+            return Err(std::io::Error::other(DecompressBombError(msg)));
+        }
+        self.buf.extend_from_slice(data);
+        self.total_out = next_total;
+        self.call_out = next_call;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn map_codec_io_err(
+    err: std::io::Error,
+    sink: &mut BoundedDecompressSink,
+    ctx: &str,
+) -> NetError {
+    if let Some(msg) = sink.take_bomb_error() {
+        sink.clear_buf();
+        return NetError::DecompressionBomb(msg);
+    }
+    if let Some(inner) = err.get_ref() {
+        if let Some(bomb) = inner.downcast_ref::<DecompressBombError>() {
+            sink.clear_buf();
+            return NetError::DecompressionBomb(bomb.0.clone());
+        }
+        let mut src = inner.source();
+        while let Some(s) = src {
+            if let Some(bomb) = s.downcast_ref::<DecompressBombError>() {
+                sink.clear_buf();
+                return NetError::DecompressionBomb(bomb.0.clone());
+            }
+            src = s.source();
+        }
+    }
+    sink.clear_buf();
+    NetError::Other(format!("{ctx}: {err}"))
+}
 
 enum StreamDecoderInner {
-    Gzip(Box<flate2::write::MultiGzDecoder<Vec<u8>>>),
+    Gzip(Box<flate2::write::MultiGzDecoder<BoundedDecompressSink>>),
     DeflateZlib {
-        dec: Box<flate2::write::ZlibDecoder<Vec<u8>>>,
+        dec: Box<flate2::write::ZlibDecoder<BoundedDecompressSink>>,
         initial_buf: Vec<u8>,
         seen_output: bool,
     },
-    DeflateRaw(Box<flate2::write::DeflateDecoder<Vec<u8>>>),
-    Zstd(Box<zstd::stream::write::Decoder<'static, Vec<u8>>>),
-    Brotli(Box<brotli::DecompressorWriter<Vec<u8>>>),
+    DeflateRaw(Box<flate2::write::DeflateDecoder<BoundedDecompressSink>>),
+    Zstd(Box<zstd::stream::write::Decoder<'static, BoundedDecompressSink>>),
+    Brotli(Box<brotli::DecompressorWriter<BoundedDecompressSink>>),
 }
 
 impl StreamDecoderInner {
@@ -1329,34 +1445,54 @@ impl StreamDecoderInner {
         match kind {
             ContentEncodingKind::Identity => Ok(None),
             ContentEncodingKind::Gzip => Ok(Some(Self::Gzip(Box::new(
-                flate2::write::MultiGzDecoder::new(Vec::new()),
+                flate2::write::MultiGzDecoder::new(BoundedDecompressSink::new()),
             )))),
             ContentEncodingKind::Deflate => Ok(Some(Self::DeflateZlib {
-                dec: Box::new(flate2::write::ZlibDecoder::new(Vec::new())),
+                dec: Box::new(flate2::write::ZlibDecoder::new(BoundedDecompressSink::new())),
                 initial_buf: Vec::new(),
                 seen_output: false,
             })),
             ContentEncodingKind::Zstd => {
-                let dec = zstd::stream::write::Decoder::new(Vec::new())
+                let dec = zstd::stream::write::Decoder::new(BoundedDecompressSink::new())
                     .map_err(|e| NetError::Other(format!("Failed to init zstd decoder: {e}")))?;
                 Ok(Some(Self::Zstd(Box::new(dec))))
             }
             ContentEncodingKind::Brotli => Ok(Some(Self::Brotli(Box::new(
-                brotli::DecompressorWriter::new(Vec::new(), 4096),
+                brotli::DecompressorWriter::new(BoundedDecompressSink::new(), 4096),
             )))),
         }
     }
 
-    fn push(&mut self, input: &[u8], out: &mut Vec<u8>) -> NetResult<()> {
+    fn prepare_call(&mut self, max_total_out: u64, max_call_out: u64) {
+        match self {
+            Self::Gzip(dec) => dec.get_mut().prepare_call(max_total_out, max_call_out),
+            Self::DeflateZlib { dec, .. } => {
+                dec.get_mut().prepare_call(max_total_out, max_call_out);
+            }
+            Self::DeflateRaw(dec) => dec.get_mut().prepare_call(max_total_out, max_call_out),
+            Self::Zstd(dec) => dec.get_mut().prepare_call(max_total_out, max_call_out),
+            Self::Brotli(dec) => dec.get_mut().prepare_call(max_total_out, max_call_out),
+        }
+    }
+
+    fn push(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        max_total_out: u64,
+        max_call_out: u64,
+    ) -> NetResult<()> {
         if input.is_empty() {
             return Ok(());
         }
+        self.prepare_call(max_total_out, max_call_out);
         match self {
             Self::Gzip(dec) => {
-                dec.write_all(input)
-                    .map_err(|e| NetError::Other(format!("Gzip stream decode error: {e}")))?;
-                out.extend_from_slice(dec.get_ref());
-                dec.get_mut().clear();
+                if let Err(e) = dec.write_all(input) {
+                    return Err(map_codec_io_err(e, dec.get_mut(), "Gzip stream decode error"));
+                }
+                out.extend_from_slice(dec.get_ref().as_slice());
+                dec.get_mut().clear_buf();
                 Ok(())
             }
             Self::DeflateZlib {
@@ -1374,59 +1510,94 @@ impl StreamDecoderInner {
                 }
                 match dec.write_all(input) {
                     Ok(()) => {
-                        if !dec.get_ref().is_empty() {
+                        if !dec.get_ref().as_slice().is_empty() {
                             *seen_output = true;
                             initial_buf.clear();
                             initial_buf.shrink_to_fit();
-                            out.extend_from_slice(dec.get_ref());
-                            dec.get_mut().clear();
+                            out.extend_from_slice(dec.get_ref().as_slice());
+                            dec.get_mut().clear_buf();
                         }
                         Ok(())
                     }
-                    Err(_) if can_fallback => {
-                        let mut raw = Box::new(flate2::write::DeflateDecoder::new(Vec::new()));
-                        raw.write_all(initial_buf).map_err(|e| {
-                            NetError::Other(format!("Deflate stream decode error: {e}"))
-                        })?;
-                        out.extend_from_slice(raw.get_ref());
-                        raw.get_mut().clear();
-                        *self = Self::DeflateRaw(raw);
-                        Ok(())
+                    Err(e) => {
+                        if let Some(bomb_msg) = dec.get_mut().take_bomb_error() {
+                            dec.get_mut().clear_buf();
+                            return Err(NetError::DecompressionBomb(bomb_msg));
+                        }
+                        if can_fallback {
+                            let mut raw_sink = BoundedDecompressSink::new();
+                            raw_sink.prepare_call(max_total_out, max_call_out);
+                            let mut raw = Box::new(flate2::write::DeflateDecoder::new(raw_sink));
+                            if let Err(re) = raw.write_all(initial_buf) {
+                                return Err(map_codec_io_err(
+                                    re,
+                                    raw.get_mut(),
+                                    "Deflate stream decode error",
+                                ));
+                            }
+                            out.extend_from_slice(raw.get_ref().as_slice());
+                            raw.get_mut().clear_buf();
+                            *self = Self::DeflateRaw(raw);
+                            Ok(())
+                        } else {
+                            Err(map_codec_io_err(
+                                e,
+                                dec.get_mut(),
+                                "Deflate stream decode error",
+                            ))
+                        }
                     }
-                    Err(e) => Err(NetError::Other(format!("Deflate stream decode error: {e}"))),
                 }
             }
             Self::DeflateRaw(dec) => {
-                dec.write_all(input)
-                    .map_err(|e| NetError::Other(format!("Deflate stream decode error: {e}")))?;
-                out.extend_from_slice(dec.get_ref());
-                dec.get_mut().clear();
+                if let Err(e) = dec.write_all(input) {
+                    return Err(map_codec_io_err(
+                        e,
+                        dec.get_mut(),
+                        "Deflate stream decode error",
+                    ));
+                }
+                out.extend_from_slice(dec.get_ref().as_slice());
+                dec.get_mut().clear_buf();
                 Ok(())
             }
             Self::Zstd(dec) => {
-                dec.write_all(input)
-                    .map_err(|e| NetError::Other(format!("Zstd stream decode error: {e}")))?;
-                out.extend_from_slice(dec.get_ref());
-                dec.get_mut().clear();
+                if let Err(e) = dec.write_all(input) {
+                    return Err(map_codec_io_err(e, dec.get_mut(), "Zstd stream decode error"));
+                }
+                out.extend_from_slice(dec.get_ref().as_slice());
+                dec.get_mut().clear_buf();
                 Ok(())
             }
             Self::Brotli(dec) => {
-                dec.write_all(input)
-                    .map_err(|e| NetError::Other(format!("Brotli stream decode error: {e}")))?;
-                out.extend_from_slice(dec.get_ref());
-                dec.get_mut().clear();
+                if let Err(e) = dec.write_all(input) {
+                    return Err(map_codec_io_err(
+                        e,
+                        dec.get_mut(),
+                        "Brotli stream decode error",
+                    ));
+                }
+                out.extend_from_slice(dec.get_ref().as_slice());
+                dec.get_mut().clear_buf();
                 Ok(())
             }
         }
     }
 
-    fn finish(&mut self, out: &mut Vec<u8>) -> NetResult<()> {
+    fn finish(
+        &mut self,
+        out: &mut Vec<u8>,
+        max_total_out: u64,
+        max_call_out: u64,
+    ) -> NetResult<()> {
+        self.prepare_call(max_total_out, max_call_out);
         match self {
             Self::Gzip(dec) => {
-                dec.try_finish()
-                    .map_err(|e| NetError::Other(format!("Gzip stream finish error: {e}")))?;
-                out.extend_from_slice(dec.get_ref());
-                dec.get_mut().clear();
+                if let Err(e) = dec.try_finish() {
+                    return Err(map_codec_io_err(e, dec.get_mut(), "Gzip stream finish error"));
+                }
+                out.extend_from_slice(dec.get_ref().as_slice());
+                dec.get_mut().clear_buf();
                 Ok(())
             }
             Self::DeflateZlib {
@@ -1435,45 +1606,77 @@ impl StreamDecoderInner {
                 seen_output,
             } => match dec.try_finish() {
                 Ok(()) => {
-                    out.extend_from_slice(dec.get_ref());
-                    dec.get_mut().clear();
+                    out.extend_from_slice(dec.get_ref().as_slice());
+                    dec.get_mut().clear_buf();
                     initial_buf.clear();
                     Ok(())
                 }
-                Err(_) if !*seen_output && !initial_buf.is_empty() => {
-                    let mut raw = Box::new(flate2::write::DeflateDecoder::new(Vec::new()));
-                    raw.write_all(initial_buf).map_err(|e| {
-                        NetError::Other(format!("Deflate stream finish error: {e}"))
-                    })?;
-                    raw.try_finish().map_err(|e| {
-                        NetError::Other(format!("Deflate stream finish error: {e}"))
-                    })?;
-                    out.extend_from_slice(raw.get_ref());
-                    raw.get_mut().clear();
-                    *self = Self::DeflateRaw(raw);
-                    Ok(())
+                Err(e) => {
+                    if let Some(bomb_msg) = dec.get_mut().take_bomb_error() {
+                        dec.get_mut().clear_buf();
+                        return Err(NetError::DecompressionBomb(bomb_msg));
+                    }
+                    if !*seen_output && !initial_buf.is_empty() {
+                        let mut raw_sink = BoundedDecompressSink::new();
+                        raw_sink.prepare_call(max_total_out, max_call_out);
+                        let mut raw = Box::new(flate2::write::DeflateDecoder::new(raw_sink));
+                        if let Err(re) = raw.write_all(initial_buf) {
+                            return Err(map_codec_io_err(
+                                re,
+                                raw.get_mut(),
+                                "Deflate stream finish error",
+                            ));
+                        }
+                        if let Err(re) = raw.try_finish() {
+                            return Err(map_codec_io_err(
+                                re,
+                                raw.get_mut(),
+                                "Deflate stream finish error",
+                            ));
+                        }
+                        out.extend_from_slice(raw.get_ref().as_slice());
+                        raw.get_mut().clear_buf();
+                        *self = Self::DeflateRaw(raw);
+                        Ok(())
+                    } else {
+                        Err(map_codec_io_err(
+                            e,
+                            dec.get_mut(),
+                            "Deflate stream finish error",
+                        ))
+                    }
                 }
-                Err(e) => Err(NetError::Other(format!("Deflate stream finish error: {e}"))),
             },
             Self::DeflateRaw(dec) => {
-                dec.try_finish()
-                    .map_err(|e| NetError::Other(format!("Deflate stream finish error: {e}")))?;
-                out.extend_from_slice(dec.get_ref());
-                dec.get_mut().clear();
+                if let Err(e) = dec.try_finish() {
+                    return Err(map_codec_io_err(
+                        e,
+                        dec.get_mut(),
+                        "Deflate stream finish error",
+                    ));
+                }
+                out.extend_from_slice(dec.get_ref().as_slice());
+                dec.get_mut().clear_buf();
                 Ok(())
             }
             Self::Zstd(dec) => {
-                dec.flush()
-                    .map_err(|e| NetError::Other(format!("Zstd stream finish error: {e}")))?;
-                out.extend_from_slice(dec.get_ref());
-                dec.get_mut().clear();
+                if let Err(e) = dec.do_finish() {
+                    return Err(map_codec_io_err(e, dec.get_mut(), "Zstd stream finish error"));
+                }
+                out.extend_from_slice(dec.get_ref().as_slice());
+                dec.get_mut().clear_buf();
                 Ok(())
             }
             Self::Brotli(dec) => {
-                dec.close()
-                    .map_err(|e| NetError::Other(format!("Brotli stream finish error: {e}")))?;
-                out.extend_from_slice(dec.get_ref());
-                dec.get_mut().clear();
+                if let Err(e) = dec.close() {
+                    return Err(map_codec_io_err(
+                        e,
+                        dec.get_mut(),
+                        "Brotli stream finish error",
+                    ));
+                }
+                out.extend_from_slice(dec.get_ref().as_slice());
+                dec.get_mut().clear_buf();
                 Ok(())
             }
         }
@@ -1482,7 +1685,8 @@ impl StreamDecoderInner {
 
 /// Streaming decompressor for residual single- or multi-layer `Content-Encoding` responses
 /// (`gzip`, `x-gzip`, `deflate` zlib/raw, `zstd`, `br`) applied right-to-left (outermost first),
-/// with built-in decompression-bomb expansion ratio protection.
+/// with built-in decompression-bomb expansion ratio protection enforced mid-write inside every
+/// codec layer.
 pub(crate) struct StreamDecompressor {
     /// Decoders stored in decode order (outermost wire encoding first -> innermost last).
     layers: Vec<StreamDecoderInner>,
@@ -1530,6 +1734,14 @@ impl StreamDecompressor {
         !self.layers.is_empty()
     }
 
+    /// Maximum cumulative bytes any decoder layer may emit given current wire bytes received.
+    /// Matches `decoded >= ratio_floor_bytes && decoded > compressed_in.max(1) * max_ratio`.
+    fn current_max_total_out(&self) -> u64 {
+        let wire = self.compressed_in.max(1);
+        let ratio_cap = wire.saturating_mul(self.max_ratio);
+        self.ratio_floor_bytes.saturating_sub(1).max(ratio_cap)
+    }
+
     fn check_expansion_ratio(&self) -> NetResult<()> {
         if !self.is_active() || self.decompressed_out < self.ratio_floor_bytes {
             return Ok(());
@@ -1554,9 +1766,11 @@ impl StreamDecompressor {
             return Ok(());
         }
         self.compressed_in = self.compressed_in.saturating_add(input.len() as u64);
+        let max_total = self.current_max_total_out();
+        let max_call = MAX_DECOMPRESS_SINGLE_PUSH_BYTES;
         if self.layers.len() == 1 {
             let before = out.len();
-            self.layers[0].push(input, out)?;
+            self.layers[0].push(input, out, max_total, max_call)?;
             self.decompressed_out = self
                 .decompressed_out
                 .saturating_add((out.len() - before) as u64);
@@ -1565,13 +1779,13 @@ impl StreamDecompressor {
 
         let mut stage_in = Vec::new();
         let mut stage_out = Vec::new();
-        self.layers[0].push(input, &mut stage_in)?;
+        self.layers[0].push(input, &mut stage_in, max_total, max_call)?;
         for layer in &mut self.layers[1..] {
             if stage_in.is_empty() {
                 break;
             }
             stage_out.clear();
-            layer.push(&stage_in, &mut stage_out)?;
+            layer.push(&stage_in, &mut stage_out, max_total, max_call)?;
             std::mem::swap(&mut stage_in, &mut stage_out);
             if (stage_in.len() as u64) >= self.ratio_floor_bytes {
                 let wire = self.compressed_in.max(1);
@@ -1595,9 +1809,11 @@ impl StreamDecompressor {
         if self.layers.is_empty() {
             return Ok(());
         }
+        let max_total = self.current_max_total_out();
+        let max_call = MAX_DECOMPRESS_SINGLE_PUSH_BYTES;
         if self.layers.len() == 1 {
             let before = out.len();
-            self.layers[0].finish(out)?;
+            self.layers[0].finish(out, max_total, max_call)?;
             self.decompressed_out = self
                 .decompressed_out
                 .saturating_add((out.len() - before) as u64);
@@ -1610,9 +1826,9 @@ impl StreamDecompressor {
         for idx in 0..total_layers {
             next_buf.clear();
             if !pending.is_empty() {
-                self.layers[idx].push(&pending, &mut next_buf)?;
+                self.layers[idx].push(&pending, &mut next_buf, max_total, max_call)?;
             }
-            self.layers[idx].finish(&mut next_buf)?;
+            self.layers[idx].finish(&mut next_buf, max_total, max_call)?;
             std::mem::swap(&mut pending, &mut next_buf);
             if (pending.len() as u64) >= self.ratio_floor_bytes {
                 let wire = self.compressed_in.max(1);
@@ -4735,6 +4951,86 @@ mod tests {
         assert!(
             err.to_string().contains("decompression bomb"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn stream_decompressor_bounded_sink_aborts_single_push_bomb_and_stacked_layers_mid_write() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        // 1. Single-chunk 8 MiB gzip bomb fed all at once MUST abort mid-write at 256 KiB
+        //    without allocating 8 MiB or writing partial bomb bytes to `out`!
+        let zeros = vec![0u8; 8 * 1024 * 1024];
+        let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+        gz.write_all(&zeros).unwrap();
+        let single_bomb = gz.finish().unwrap();
+
+        let mut dec = StreamDecompressor::new(ContentEncodingKind::Gzip)
+            .unwrap()
+            .with_bomb_limits(256 * 1024, 20);
+        let mut out = Vec::new();
+        let err = dec
+            .push(&single_bomb, &mut out)
+            .expect_err("single-push gzip bomb MUST abort mid-write");
+        assert!(matches!(err, NetError::DecompressionBomb(_)), "got: {err:?}");
+        assert!(
+            out.is_empty(),
+            "aborted single-push bomb must not append partial bytes to caller output"
+        );
+
+        // 2. Stacked 2-layer gzip bomb (`gzip, gzip`) fed in one push MUST abort mid-write!
+        let mut gz2 = GzEncoder::new(Vec::new(), Compression::best());
+        gz2.write_all(&single_bomb).unwrap();
+        let double_bomb = gz2.finish().unwrap();
+
+        let mut dec2 = StreamDecompressor::from_chain(&[
+            ContentEncodingKind::Gzip,
+            ContentEncodingKind::Gzip,
+        ])
+        .unwrap()
+        .with_bomb_limits(256 * 1024, 20);
+        let mut out2 = Vec::new();
+        let err2 = dec2
+            .push(&double_bomb, &mut out2)
+            .and_then(|()| dec2.finish(&mut out2))
+            .expect_err("stacked 2-layer gzip bomb MUST abort mid-write");
+        assert!(matches!(err2, NetError::DecompressionBomb(_)), "got: {err2:?}");
+        assert!(out2.is_empty());
+
+        // 3. Zlib bomb MUST NOT fall back to DeflateRaw when BoundedDecompressSink triggers!
+        let mut zl = flate2::write::ZlibEncoder::new(Vec::new(), Compression::best());
+        zl.write_all(&zeros).unwrap();
+        let zl_bomb = zl.finish().unwrap();
+        let mut dec_zl = StreamDecompressor::new(ContentEncodingKind::Deflate)
+            .unwrap()
+            .with_bomb_limits(256 * 1024, 20);
+        let mut out_zl = Vec::new();
+        let err_zl = dec_zl
+            .push(&zl_bomb, &mut out_zl)
+            .expect_err("zlib bomb must abort as DecompressionBomb without raw fallback");
+        assert!(matches!(err_zl, NetError::DecompressionBomb(_)), "got: {err_zl:?}");
+        assert!(out_zl.is_empty());
+    }
+
+    #[test]
+    fn stream_decompressor_zstd_finish_rejects_truncated_frame() {
+        let plain = b"AetherDL truncated zstd frame integrity test payload 0123456789!".repeat(64);
+        let full_zst = zstd::stream::encode_all(&plain[..], 3).unwrap();
+        assert!(full_zst.len() > 20);
+        // Truncate midway through the compressed zstd frame (missing frame footer / blocks)
+        let truncated = &full_zst[..full_zst.len() / 2];
+
+        let mut dec = StreamDecompressor::new(ContentEncodingKind::Zstd).unwrap();
+        let mut out = Vec::new();
+        let _ = dec.push(truncated, &mut out);
+        let err = dec
+            .finish(&mut out)
+            .expect_err("truncated zstd frame MUST fail in StreamDecompressor::finish()");
+        assert!(
+            err.to_string().contains("Zstd stream finish error"),
+            "unexpected truncated zstd error: {err}"
         );
     }
 

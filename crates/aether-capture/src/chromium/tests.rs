@@ -491,10 +491,8 @@ mod extra_chromium_tests {
         assert!(headless_args.contains(&"--window-size=1040,760".to_string()));
         assert!(headless_args.contains(&"--proxy-server=http://127.0.0.1:8888".to_string()));
         assert!(
-            !headless_args
-                .iter()
-                .any(|a| a.starts_with("--proxy-bypass-list=")),
-            "remote session must not bypass proxy for loopback"
+            headless_args.contains(&"--proxy-bypass-list=<-loopback>".to_string()),
+            "remote proxied session must emit --proxy-bypass-list=<-loopback>"
         );
         assert!(headless_args.contains(&"--headless=new".to_string()));
 
@@ -1035,7 +1033,7 @@ mod extra_chromium_tests {
             inner.pid = Some(999999);
             inner.cdp = Some(cdp.clone());
             inner.relay = relay1;
-            inner.active_proxy_sig = sig1.clone();
+            inner.active_proxy_sig = (sig1.0.clone(), sig1.1.clone(), sig1.2.clone(), false);
             inner.active_upstream_proxy_sig = up1.clone();
         }
 
@@ -1360,7 +1358,9 @@ mod extra_chromium_tests {
             inner.context.orig_url = "https://host.example/file".into();
         }
 
-        // Legitimate newly opened secondary tabs (`about:blank`, `about:srcdoc`) MUST be allowed
+        // Legitimate newly opened secondary tabs (`about:blank`, `about:srcdoc`) MUST stay alive
+        // inside `grace_popup_targets` (NOT killed, and NOT prematurely elevated into
+        // `allowed_page_targets` / `allowed_target_sessions` until an explicit non-blank allowed URL).
         for (tid, sid, url) in [
             ("TAB-BLANK", "SID-BLANK", "about:blank"),
             ("TAB-BLANK-UPPER", "SID-BLANK-UPPER", "ABOUT:BLANK"),
@@ -1374,13 +1374,32 @@ mod extra_chromium_tests {
             .await;
             let inner = mgr.shared.inner.lock();
             assert!(
-                inner.allowed_page_targets.contains(tid),
-                "{url} secondary tab must be allowed, not killed"
+                inner.grace_popup_targets.contains_key(tid),
+                "{url} secondary tab must route through grace_popup_targets, not be killed"
             );
+            assert!(
+                !inner.allowed_page_targets.contains(tid),
+                "{url} secondary tab must NOT be eagerly elevated into allowed_page_targets"
+            );
+            assert!(
+                !inner.allowed_target_sessions.contains_key(tid),
+                "{url} secondary tab must NOT be eagerly elevated into allowed_target_sessions"
+            );
+        }
+        // Once an explicit non-blank allowed URL attaches, it promotes cleanly into allowed sets
+        mgr.on_target_attached(&json!({
+            "sessionId": "SID-BLANK",
+            "targetInfo": { "type": "page", "targetId": "TAB-BLANK", "url": "https://dl.host.example/step2" }
+        }))
+        .await;
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(inner.allowed_page_targets.contains("TAB-BLANK"));
             assert_eq!(
-                inner.allowed_target_sessions.get(tid).map(String::as_str),
-                Some(sid)
+                inner.allowed_target_sessions.get("TAB-BLANK").map(String::as_str),
+                Some("SID-BLANK")
             );
+            assert!(!inner.grace_popup_targets.contains_key("TAB-BLANK"));
         }
 
         // Dangerous schemes and internal SSRF targets MUST still be killed
@@ -4689,6 +4708,837 @@ mod phase2c_tests {
             "handoff-cancelled download must not be inserted into live_downloads"
         );
 
+        cdp.close().await;
+    }
+
+    #[tokio::test]
+    async fn third_party_binary_popup_routes_to_grace_reaps_html_and_never_elevates_to_allowed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let closed_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ct_srv = closed_targets.clone();
+        let cancelled_downloads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cd_srv = cancelled_downloads.clone();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0);
+                let method = req["method"].as_str().unwrap_or("");
+                match method {
+                    "Target.closeTarget" => {
+                        if let Some(tid) = req["params"]["targetId"].as_str() {
+                            ct_srv.lock().push(tid.to_string());
+                        }
+                    }
+                    "Browser.cancelDownload" => {
+                        if let Some(g) = req["params"]["guid"].as_str() {
+                            cd_srv.lock().push(g.to_string());
+                        }
+                    }
+                    "Target.attachToTarget" => {
+                        let resp = json!({ "id": id, "result": { "sessionId": "SID-ATTACHED" } });
+                        let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                        continue;
+                    }
+                    _ => {}
+                }
+                let resp = json!({ "id": id, "result": {} });
+                let _ = ws.send(Message::Text(resp.to_string().into())).await;
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/popup-hijack");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.session_seq = 1;
+            inner.primary_target_id = "MAIN-1".into();
+            inner.context.orig_url = "https://1fichier.com/?abc123".into();
+        }
+
+        // 1. Third-party .zip popup first attaches as about:blank (stays in grace, never allowed),
+        //    then navigates to untrusted .zip
+        mgr.on_target_attached(&json!({
+            "sessionId": "SID-EVIL",
+            "targetInfo": { "type": "page", "targetId": "TAB-EVIL", "url": "about:blank" }
+        }))
+        .await;
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(!inner.allowed_page_targets.contains("TAB-EVIL"));
+            assert!(!inner.allowed_target_sessions.contains_key("TAB-EVIL"));
+            assert!(inner.grace_popup_targets.contains_key("TAB-EVIL"));
+            assert!(inner.is_subframe("TAB-EVIL"));
+        }
+
+        mgr.on_target_changed(&json!({
+            "targetInfo": { "type": "page", "targetId": "TAB-EVIL", "url": "https://untrusted-popup.example/bait.zip" }
+        }))
+        .await;
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(
+                !inner.allowed_page_targets.contains("TAB-EVIL"),
+                "third-party .zip popup MUST NOT remain in allowed_page_targets"
+            );
+            assert!(
+                !inner.allowed_target_sessions.contains_key("TAB-EVIL"),
+                "third-party .zip popup MUST NOT remain in allowed_target_sessions"
+            );
+            assert!(
+                inner.grace_popup_targets.contains_key("TAB-EVIL"),
+                "third-party .zip popup must route through grace_popup_targets"
+            );
+            assert!(
+                inner.is_subframe("TAB-EVIL"),
+                "third-party .zip popup must be gated as subframe"
+            );
+        }
+
+        // 2. Third-party .exe popup attaching directly with URL must never enter allowed_page_targets
+        mgr.on_target_attached(&json!({
+            "sessionId": "SID-EXE",
+            "targetInfo": { "type": "page", "targetId": "TAB-EXE", "url": "https://evil-dropper.example/setup.exe" }
+        }))
+        .await;
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(!inner.allowed_page_targets.contains("TAB-EXE"));
+            assert!(!inner.allowed_target_sessions.contains_key("TAB-EXE"));
+        }
+        // Attempting Browser.downloadWillBegin from untrusted third-party popup is blocked by is_subframe
+        mgr.on_download_will_begin(&json!({
+            "guid": "G-EVIL-EXE",
+            "frameId": "TAB-EVIL",
+            "url": "https://untrusted-popup.example/bait.exe",
+            "suggestedFilename": "bait.exe"
+        }))
+        .await;
+        assert!(
+            cancelled_downloads.lock().contains(&"G-EVIL-EXE".to_string()),
+            "untrusted third-party popup download must be cancelled by subframe guard"
+        );
+
+        // 3. When TAB-EVIL serves HTML despite .zip URL, HTML-reaping guard immediately kills it
+        mgr.on_fetch_request_paused(
+            &json!({
+                "requestId": "REQ-HTML-BAIT",
+                "frameId": "TAB-EVIL",
+                "resourceType": "Document",
+                "responseStatusCode": 200,
+                "responseHeaders": [
+                    { "name": "Content-Type", "value": "text/html; charset=utf-8" }
+                ],
+                "request": {
+                    "url": "https://untrusted-popup.example/bait.zip",
+                    "method": "GET",
+                    "headers": {}
+                }
+            }),
+            None,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            closed_targets.lock().contains(&"TAB-EVIL".to_string()),
+            "HTML response on third-party grace popup MUST immediately close target"
+        );
+        assert!(!mgr.shared.inner.lock().grace_popup_targets.contains_key("TAB-EVIL"));
+
+        // 4. Same-family Step-2 navigation IS allowed into allowed_page_targets
+        mgr.on_target_changed(&json!({
+            "targetInfo": { "type": "page", "targetId": "TAB-STEP2", "url": "https://dl.1fichier.com/step2" }
+        }))
+        .await;
+        assert!(
+            mgr.shared.inner.lock().allowed_page_targets.contains("TAB-STEP2"),
+            "same-family navigation must enter allowed_page_targets"
+        );
+
+        cdp.close().await;
+    }
+
+    #[tokio::test]
+    async fn active_proxy_sig_distinguishes_remote_vs_loopback_on_same_proxy_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/proxy-loopback-sig");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.pid = Some(999_998);
+            inner.cdp = Some(cdp.clone());
+            // Active remote session using proxy http://127.0.0.1:8888 (target_is_loopback = false)
+            inner.active_proxy_sig = (
+                "http://127.0.0.1:8888".into(),
+                String::new(),
+                String::new(),
+                false,
+            );
+            inner.headless_mode = false;
+            inner.in_flight_download_begins.insert("G-STREAM".into());
+        }
+
+        // Loopback session using the exact same proxy URL MUST detect proxy_diff and return ProxyRouteBusy
+        let mut req = CaptureSessionRequest::new("http://127.0.0.1:8080/local.bin");
+        req.hidden_first = false;
+        req.chromium_proxy_endpoint = Some(("http://127.0.0.1:8888".into(), String::new(), String::new()));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let fake_spec = CaptureBrowserSpec {
+            id: "chrome".into(),
+            name: "Chrome".into(),
+            short_name: "Chrome".into(),
+            kind: CaptureBrowserKind::Native,
+            available: true,
+            path: "/bin/true".into(),
+            command: vec!["/bin/true".into()],
+            flatpak_id: String::new(),
+            recommended: false,
+            active: true,
+            note: String::new(),
+        };
+        let err = mgr
+            .open_url_with_spec(
+                req,
+                tx,
+                OpenUrlLaunchSpec {
+                    my_cancel_gen: 0,
+                    expected_session_seq: None,
+                    initial_state: "probing",
+                    browser_spec: fake_spec,
+                    capture_root_override: None,
+                    navigate_url_override: None,
+                    seed_cookies: Vec::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CaptureError::ProxyRouteBusy(_)),
+            "loopback vs remote on same proxy must NOT share Chromium process; got {err:?}"
+        );
+
+        mgr.shared.inner.lock().pid = None;
+        mgr.shared.inner.lock().in_flight_download_begins.clear();
+        mgr.terminate_proc(None).await;
+        cdp.close().await;
+    }
+
+    #[test]
+    fn sub_target_eval_transient_errors_tolerate_retries_and_evict_configured_targets_on_threshold_or_terminal() {
+        let mgr = CaptureSessionManager::new();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.allowed_page_targets.insert("SUB-1".into());
+            inner
+                .allowed_target_sessions
+                .insert("SUB-1".into(), "SID-1".into());
+            inner.configured_targets.insert("SUB-1".into());
+        }
+
+        let transient_iw = CaptureError::IsolatedWorldUnavailable(
+            "Page.createIsolatedWorld failed: frame navigating".into(),
+        );
+        let transient_to = CaptureError::CdpTimeout("Runtime.evaluate".into());
+
+        // 1st and 2nd transient errors MUST NOT evict SUB-1
+        assert!(!mgr.record_sub_target_eval_error("SUB-1", "SID-1", &transient_iw));
+        assert!(!mgr.record_sub_target_eval_error("SUB-1", "SID-1", &transient_to));
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(inner.allowed_target_sessions.contains_key("SUB-1"));
+            assert!(inner.configured_targets.contains("SUB-1"));
+        }
+
+        // Stale session ID MUST be ignored without incrementing failure count or evicting SUB-1
+        assert!(!mgr.record_sub_target_eval_error("SUB-1", "SID-STALE", &transient_iw));
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(inner.allowed_target_sessions.contains_key("SUB-1"));
+            assert_eq!(inner.sub_target_eval_failures.get("SUB-1").copied(), Some(2));
+        }
+
+        // Success resets failure counter so 2 more transient errors still do not evict
+        mgr.clear_sub_target_eval_failures("SUB-1", "SID-1");
+        assert!(!mgr.record_sub_target_eval_error("SUB-1", "SID-1", &transient_iw));
+        assert!(!mgr.record_sub_target_eval_error("SUB-1", "SID-1", &transient_to));
+        assert!(mgr
+            .shared
+            .inner
+            .lock()
+            .allowed_target_sessions
+            .contains_key("SUB-1"));
+
+        // 3rd consecutive transient error evicts BOTH allowed_target_sessions and configured_targets
+        assert!(mgr.record_sub_target_eval_error("SUB-1", "SID-1", &transient_iw));
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(!inner.allowed_target_sessions.contains_key("SUB-1"));
+            assert!(
+                !inner.configured_targets.contains("SUB-1"),
+                "evicted sub-target must also be removed from configured_targets so it can re-bind"
+            );
+            assert!(!inner.sub_target_eval_failures.contains_key("SUB-1"));
+        }
+
+        // Terminal error with stale session ID MUST NOT evict active SUB-2
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner
+                .allowed_target_sessions
+                .insert("SUB-2".into(), "SID-2".into());
+            inner.configured_targets.insert("SUB-2".into());
+        }
+        let terminal = CaptureError::IsolatedWorldUnavailable(
+            "Page.getFrameTree failed: CDP protocol error: {\"code\":-32001,\"message\":\"Session with given id not found\"}"
+                .into(),
+        );
+        assert!(!mgr.record_sub_target_eval_error("SUB-2", "SID-OLD", &terminal));
+        assert_eq!(
+            mgr.shared
+                .inner
+                .lock()
+                .allowed_target_sessions
+                .get("SUB-2")
+                .map(String::as_str),
+            Some("SID-2")
+        );
+
+        // Terminal error with matching session ID evicts immediately on first occurrence
+        assert!(mgr.record_sub_target_eval_error("SUB-2", "SID-2", &terminal));
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(!inner.allowed_target_sessions.contains_key("SUB-2"));
+            assert!(!inner.configured_targets.contains("SUB-2"));
+        }
+    }
+
+    #[tokio::test]
+    async fn blank_popup_target_never_bypasses_subframe_gating_or_repromotes_on_delayed_attach() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let failed_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let fr_srv = failed_reqs.clone();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0);
+                let method = req["method"].as_str().unwrap_or("");
+                if method == "Fetch.failRequest"
+                    && let Some(rid) = req["params"]["requestId"].as_str()
+                {
+                    fr_srv.lock().push(rid.to_string());
+                }
+                let resp = if method == "Target.attachToTarget" {
+                    json!({ "id": id, "result": { "sessionId": "SID-PROMOTED" } })
+                } else {
+                    json!({ "id": id, "result": {} })
+                };
+                let _ = ws.send(Message::Text(resp.to_string().into())).await;
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/blank-ordering");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.event_tx = Some(tx);
+            inner.session_seq = 1;
+            inner.primary_target_id = "MAIN-1".into();
+            inner.context.orig_url = "https://1fichier.com/?abc123".into();
+            inner.current_url = "https://1fichier.com/?abc123".into();
+        }
+
+        // Simulate real Chromium ordering:
+        // 1. Target.attachedToTarget(url="about:blank") arrives BEFORE targetInfoChanged
+        mgr.on_target_attached(&json!({
+            "sessionId": "SID-POP",
+            "targetInfo": { "type": "page", "targetId": "TAB-POP", "url": "about:blank" }
+        }))
+        .await;
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(!inner.allowed_page_targets.contains("TAB-POP"));
+            assert!(!inner.allowed_target_sessions.contains_key("TAB-POP"));
+            assert!(inner.grace_popup_targets.contains_key("TAB-POP"));
+            assert!(inner.is_subframe("TAB-POP"));
+        }
+
+        // 2. Fetch.requestPaused (Request stage) for https://evil.example/dl/bait.zip
+        mgr.on_fetch_request_paused(
+            &json!({
+                "requestId": "REQ-EVIL-1",
+                "frameId": "TAB-POP",
+                "resourceType": "Document",
+                "request": {
+                    "url": "https://evil.example/dl/bait.zip",
+                    "method": "GET",
+                    "headers": {}
+                }
+            }),
+            None,
+        )
+        .await;
+        assert!(
+            !mgr.shared.inner.lock().preintercept_claimed,
+            "blank third-party popup MUST NOT claim pre-intercept at Request stage"
+        );
+        assert!(rx.try_recv().is_err());
+
+        // 3. Fetch.requestPaused (Response stage) for https://evil.example/dl/bait.zip
+        //    MUST abort immediately with Fetch.failRequest even though TAB-POP is in grace_popup_targets!
+        mgr.on_fetch_request_paused(
+            &json!({
+                "requestId": "REQ-EVIL-RESP",
+                "frameId": "TAB-POP",
+                "resourceType": "Document",
+                "responseStatusCode": 200,
+                "responseHeaders": [
+                    { "name": "Content-Type", "value": "application/zip" },
+                    { "name": "Content-Disposition", "value": "attachment; filename=\"bait.zip\"" }
+                ],
+                "request": {
+                    "url": "https://evil.example/dl/bait.zip",
+                    "method": "GET",
+                    "headers": {}
+                }
+            }),
+            None,
+        )
+        .await;
+        assert!(!mgr.shared.inner.lock().preintercept_claimed);
+        assert!(
+            failed_reqs.lock().contains(&"REQ-EVIL-RESP".to_string()),
+            "untrusted download response on grace popup MUST be aborted via Fetch.failRequest immediately"
+        );
+        assert!(rx.try_recv().is_err());
+
+        // 4. Target.targetInfoChanged demotes/keeps TAB-POP in grace; a delayed Target.attachedToTarget
+        //    carrying "about:blank" MUST NEVER re-promote TAB-POP into allowed_page_targets!
+        mgr.on_target_changed(&json!({
+            "targetInfo": { "type": "page", "targetId": "TAB-POP", "url": "https://evil.example/dl/bait.zip" }
+        }))
+        .await;
+        mgr.on_target_attached(&json!({
+            "sessionId": "SID-POP-DELAYED",
+            "targetInfo": { "type": "page", "targetId": "TAB-POP", "url": "about:blank" }
+        }))
+        .await;
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(!inner.allowed_page_targets.contains("TAB-POP"));
+            assert!(!inner.allowed_target_sessions.contains_key("TAB-POP"));
+            assert!(inner.grace_popup_targets.contains_key("TAB-POP"));
+        }
+
+        // 5. Target.targetCreated with url="about:blank" ALSO routes to grace until explicit allowed URL
+        mgr.on_target_changed(&json!({
+            "targetInfo": { "type": "page", "targetId": "TAB-LEGIT", "url": "about:blank" }
+        }))
+        .await;
+        assert!(!mgr.shared.inner.lock().allowed_page_targets.contains("TAB-LEGIT"));
+        assert!(mgr.shared.inner.lock().grace_popup_targets.contains_key("TAB-LEGIT"));
+
+        mgr.on_target_changed(&json!({
+            "targetInfo": { "type": "page", "targetId": "TAB-LEGIT", "url": "https://dl.1fichier.com/step2" }
+        }))
+        .await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(inner.allowed_page_targets.contains("TAB-LEGIT"));
+            assert!(!inner.grace_popup_targets.contains_key("TAB-LEGIT"));
+            assert_eq!(
+                inner.allowed_target_sessions.get("TAB-LEGIT").map(String::as_str),
+                Some("SID-PROMOTED")
+            );
+        }
+
+        cdp.close().await;
+    }
+
+    #[tokio::test]
+    async fn flow_assistant_rejects_evicted_or_untrusted_sub_target_promotion_and_click() {
+        // 1. Direct unit checks on try_promote_sub_target_probe
+        let mgr = CaptureSessionManager::new();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.session_seq = 5;
+            inner.primary_target_id = "MAIN-1".into();
+            inner.primary_session_id = "SID-MAIN".into();
+            inner.context.orig_url = "https://1fichier.com/?abc".into();
+            inner.current_url = "https://1fichier.com/?abc".into();
+            inner.allowed_page_targets.insert("SUB-1".into());
+            inner
+                .allowed_target_sessions
+                .insert("SUB-1".into(), "SID-SUB".into());
+        }
+
+        // Empty, about:blank, third-party, ad, and SSRF URLs MUST be rejected
+        for bad_url in [
+            "",
+            "about:blank",
+            "https://evil.example/step2",
+            "https://cdn.popads.net/click",
+            "http://127.0.0.1:8080/admin",
+        ] {
+            assert!(
+                !mgr.try_promote_sub_target_probe(5, "SUB-1", "SID-SUB", bad_url),
+                "must reject untrusted sub_url {bad_url:?}"
+            );
+            assert_eq!(mgr.shared.inner.lock().primary_target_id, "MAIN-1");
+        }
+
+        // Wrong seq, mismatched sid, or evicted target MUST be rejected even with allowed URL
+        assert!(!mgr.try_promote_sub_target_probe(4, "SUB-1", "SID-SUB", "https://dl.1fichier.com/step2"));
+        assert!(!mgr.try_promote_sub_target_probe(5, "SUB-1", "SID-WRONG", "https://dl.1fichier.com/step2"));
+        mgr.shared.inner.lock().allowed_page_targets.remove("SUB-1");
+        assert!(!mgr.try_promote_sub_target_probe(5, "SUB-1", "SID-SUB", "https://dl.1fichier.com/step2"));
+        assert_eq!(mgr.shared.inner.lock().primary_target_id, "MAIN-1");
+
+        // 2. End-to-end flow_assistant_loop tick: evicted mid-eval OR untrusted-URL sub_tid
+        //    MUST NEVER promote to primary_target_id or dispatch Input.dispatchMouseEvent!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mouse_events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let me_srv = mouse_events.clone();
+        let sub_eval_done = Arc::new(Notify::new());
+        let sub_done_srv = sub_eval_done.clone();
+
+        let mgr_evict = mgr.clone();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0);
+                let method = req["method"].as_str().unwrap_or("");
+                let sid = req.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+                let resp = match method {
+                    "Page.getFrameTree" => json!({
+                        "id": id,
+                        "result": { "frameTree": { "frame": { "id": format!("F-{sid}") } } }
+                    }),
+                    "Page.createIsolatedWorld" => json!({
+                        "id": id,
+                        "result": { "executionContextId": 42 }
+                    }),
+                    "Runtime.evaluate" => {
+                        if sid == "SID-MAIN" {
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "result": {
+                                        "type": "string",
+                                        "value": json!({
+                                            "state": "idle",
+                                            "url": "https://1fichier.com/?abc"
+                                        }).to_string()
+                                    }
+                                }
+                            })
+                        } else if sid == "SID-EVICTED" {
+                            // Simulate TOCTOU eviction while eval_isolated is in flight!
+                            {
+                                let mut inner = mgr_evict.shared.inner.lock();
+                                inner.allowed_page_targets.remove("SUB-EVICTED");
+                                inner.allowed_target_sessions.remove("SUB-EVICTED");
+                            }
+                            sub_done_srv.notify_waiters();
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "result": {
+                                        "type": "string",
+                                        "value": json!({
+                                            "state": "cdp_click",
+                                            "x": 120,
+                                            "y": 140,
+                                            "url": "https://dl.1fichier.com/step2"
+                                        }).to_string()
+                                    }
+                                }
+                            })
+                        } else {
+                            // SUB-UNTRUSTED stays in allowed map but reports untrusted domain
+                            sub_done_srv.notify_waiters();
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "result": {
+                                        "type": "string",
+                                        "value": json!({
+                                            "state": "cdp_click",
+                                            "x": 120,
+                                            "y": 140,
+                                            "url": "https://evil.example/clickjack"
+                                        }).to_string()
+                                    }
+                                }
+                            })
+                        }
+                    }
+                    "Input.dispatchMouseEvent" => {
+                        me_srv.lock().push(sid.to_string());
+                        json!({ "id": id, "result": {} })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(resp.to_string().into())).await;
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/flow-toctou");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+        let stop = Arc::new(Notify::new());
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.session_seq = 6;
+            inner.primary_target_id = "MAIN-1".into();
+            inner.primary_session_id = "SID-MAIN".into();
+            inner.context.auto_advance = true;
+            inner.next_poll_interval = Duration::from_millis(450);
+            inner.allowed_page_targets.insert("SUB-EVICTED".into());
+            inner
+                .allowed_target_sessions
+                .insert("SUB-EVICTED".into(), "SID-EVICTED".into());
+            inner.allowed_page_targets.insert("SUB-UNTRUSTED".into());
+            inner
+                .allowed_target_sessions
+                .insert("SUB-UNTRUSTED".into(), "SID-UNTRUSTED".into());
+            inner.flow_stop = stop.clone();
+        }
+
+        mgr.spawn_flow_assistant(6, stop.clone());
+        tokio::time::timeout(Duration::from_secs(2), sub_eval_done.notified())
+            .await
+            .expect("flow assistant tick must evaluate sub targets");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        stop.notify_waiters();
+
+        {
+            let inner = mgr.shared.inner.lock();
+            assert_eq!(
+                inner.primary_target_id, "MAIN-1",
+                "evicted/untrusted sub-target must NEVER promote to primary_target_id"
+            );
+            assert_eq!(inner.flow_step_count, 0, "must NOT execute flow click step");
+        }
+        assert!(
+            mouse_events.lock().is_empty(),
+            "evicted/untrusted sub-target must NEVER dispatch CdpClick mouse events"
+        );
+        cdp.close().await;
+    }
+
+    #[tokio::test]
+    async fn navigate_existing_closes_old_target_and_cleans_tracking_when_navigate_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let closed_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ct_srv = closed_targets.clone();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0);
+                let method = req["method"].as_str().unwrap_or("");
+                let sid = req.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+                let resp = match method {
+                    "Page.navigate" if sid == "SID-OLD" => json!({
+                        "id": id,
+                        "error": { "code": -32000, "message": "Target crashed" }
+                    }),
+                    "Target.createTarget" => json!({
+                        "id": id,
+                        "result": { "targetId": "TID-NEW" }
+                    }),
+                    "Target.attachToTarget" => json!({
+                        "id": id,
+                        "result": { "sessionId": "SID-NEW" }
+                    }),
+                    "Target.closeTarget" => {
+                        if let Some(t) = req["params"]["targetId"].as_str() {
+                            ct_srv.lock().push(t.to_string());
+                        }
+                        json!({ "id": id, "result": {} })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(resp.to_string().into())).await;
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/nav-existing");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.headless_mode = true;
+            inner.primary_target_id = "TID-OLD".into();
+            inner.primary_session_id = "SID-OLD".into();
+            inner.allowed_page_targets.insert("TID-OLD".into());
+            inner.configured_targets.insert("TID-OLD".into());
+            inner.visited_primary_targets.insert("TID-OLD".into());
+        }
+
+        assert!(mgr.navigate_existing("https://example.com/file", false).await);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        assert!(
+            closed_targets.lock().contains(&"TID-OLD".to_string()),
+            "navigate_existing must close old target TID-OLD after creating TID-NEW"
+        );
+        {
+            let inner = mgr.shared.inner.lock();
+            assert_eq!(inner.primary_target_id, "TID-NEW");
+            assert_eq!(inner.primary_session_id, "SID-NEW");
+            assert!(!inner.allowed_page_targets.contains("TID-OLD"));
+            assert!(!inner.configured_targets.contains("TID-OLD"));
+            assert!(inner.allowed_page_targets.contains("TID-NEW"));
+        }
+        cdp.close().await;
+    }
+
+    #[tokio::test]
+    async fn single_slot_contention_retry_failure_resets_activity_from_streaming_to_probing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let resp = match method {
+                    "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/slot-fail-probing");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.event_tx = Some(tx);
+            inner.session_seq = 1;
+            inner.context.orig_url = "https://fileq.net/retryfail".into();
+            inner.context.auto_advance = false;
+            inner.last_activity.active = true;
+            inner.last_activity.state = "streaming".into();
+        }
+
+        let ctx = mgr.shared.inner.lock().context.clone();
+        let mgr_task = mgr.clone();
+        let handle = tokio::spawn(async move {
+            mgr_task
+                .handle_preintercept_download(
+                    "https://s2.fileq.net/d/1234567890ab/retryfail.zip".into(),
+                    HashMap::new(),
+                    ctx,
+                    "https://fileq.net/retryfail".into(),
+                    DEFAULT_CAPTURE_USER_AGENT.into(),
+                    1,
+                    0,
+                    "REQ-SLOT-FAIL".into(),
+                    true,
+                    Some(CdpResponseClassification {
+                        is_download: true,
+                        filename: "retryfail.zip".into(),
+                        content_length: 1024 * 1024,
+                        supports_range: true,
+                    }),
+                    None,
+                )
+                .await;
+        });
+
+        let mut saw_probing = false;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .ok()
+            .flatten()
+        {
+            match ev {
+                CaptureEvent::PreInterceptDownload { verdict_tx, .. } => {
+                    let _ = verdict_tx.send(PreInterceptVerdict::SlotContention {
+                        reason: "HTTP 503 slot busy".into(),
+                    });
+                }
+                CaptureEvent::PreInterceptRetry {
+                    verdict_tx: Some(vtx),
+                    ..
+                } => {
+                    let _ = vtx.send(PreInterceptVerdict::Rejected {
+                        reason: "token expired".into(),
+                    });
+                }
+                CaptureEvent::Activity(act) if act.active && act.state == "probing" => {
+                    saw_probing = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        handle.await.unwrap();
+        assert!(
+            saw_probing,
+            "failed single-slot contention retry must emit probing activity so UI is not stuck in streaming"
+        );
+        assert_eq!(mgr.shared.inner.lock().last_activity.state, "probing");
         cdp.close().await;
     }
 }

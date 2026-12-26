@@ -12,6 +12,7 @@ import { GlassSurface, GlassButton, GlowButton, GlassChip, VectorIcon, TooltipSt
 
 export component FocusModeOverlay inherits Rectangle {
     in property <bool> open: false;
+    in property <bool> modal-above: false;
     in property <string> speed-text: "0 B/s";
     in property <string> peak-text: "";
     in property <string> queue-eta-text: "";
@@ -36,19 +37,38 @@ export component FocusModeOverlay inherits Rectangle {
     callback toggle-maximize;
     callback close-window;
 
+    property <bool> compact-h: root.height < 740px;
+
+    changed open => {
+        if (!root.open) {
+            single-click-timer.running = false;
+        }
+    }
+
+    changed modal-above => {
+        if (root.modal-above) {
+            single-click-timer.running = false;
+        }
+    }
+
     // Pure Layer 1 GPU optical caustic atmosphere shines edge-to-edge when active
     background: Theme.gpu-atmosphere-active ? transparent : Theme.bg-base;
+
+    // Absorb all background clicks so workspace underneath is strictly isolated
+    TouchArea {
+        enabled: root.open;
+    }
 
     VerticalLayout {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
-        padding-left: 24px;
-        padding-right: 24px;
-        padding-top: 18px;
-        padding-bottom: 22px;
-        spacing: 12px;
+        padding-left: root.compact-h ? 16px : 24px;
+        padding-right: root.compact-h ? 16px : 24px;
+        padding-top: root.compact-h ? 10px : 18px;
+        padding-bottom: root.compact-h ? 12px : 22px;
+        spacing: root.compact-h ? 6px : 12px;
 
         // ── Top Ambient Header Bar (Draggable + Frameless Window Controls) ─
         Rectangle {
@@ -137,7 +157,7 @@ export component FocusModeOverlay inherits Rectangle {
                         GlassButton {
                             text: Theme.dark-mode ? Tr.focus-theme-light : Tr.focus-theme-dark;
                             compact: true;
-                            in-overlay: true;
+                            in-overlay: root.open && !root.modal-above;
                             clicked => { root.toggle-theme(); }
                         }
                     }
@@ -148,7 +168,7 @@ export component FocusModeOverlay inherits Rectangle {
                             text: Tr.focus-exit-btn;
                             tone: "cyan";
                             compact: true;
-                            in-overlay: true;
+                            in-overlay: root.open && !root.modal-above;
                             clicked => { root.close-focus(); }
                         }
                     }
@@ -227,15 +247,28 @@ export component FocusModeOverlay inherits Rectangle {
                                                 : "M5 5h14v14H5z";
                                         }
                                         f-max-ta := TouchArea {
+                                            property <string> tip: Theme.is-maximized ? Tr.win-restore : Tr.win-maximize;
+                                            property <string> last-shown-tooltip: "";
                                             mouse-cursor: pointer;
-                                            changed has-hover => {
-                                                if (self.has-hover) {
-                                                    TooltipState.show(Theme.is-maximized ? Tr.win-restore : Tr.win-maximize, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
-                                                } else {
-                                                    TooltipState.hide-if(Theme.is-maximized ? Tr.win-restore : Tr.win-maximize);
+                                            changed tip => {
+                                                if (self.has-hover && self.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == self.last-shown-tooltip && self.tip != "") {
+                                                    self.last-shown-tooltip = self.tip;
+                                                    TooltipState.show(self.tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                                } else if (self.last-shown-tooltip != "") {
+                                                    TooltipState.hide-if(self.last-shown-tooltip);
+                                                    self.last-shown-tooltip = "";
                                                 }
                                             }
-                                            clicked => { TooltipState.hide(); root.toggle-maximize(); }
+                                            changed has-hover => {
+                                                if (self.has-hover) {
+                                                    self.last-shown-tooltip = self.tip;
+                                                    TooltipState.show(self.tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                                } else {
+                                                    TooltipState.hide-if(self.last-shown-tooltip);
+                                                    self.last-shown-tooltip = "";
+                                                }
+                                            }
+                                            clicked => { TooltipState.hide(); self.last-shown-tooltip = ""; root.toggle-maximize(); }
                                         }
                                     }
                                 }
@@ -247,7 +280,9 @@ export component FocusModeOverlay inherits Rectangle {
                                         height: 24px;
                                         border-radius: 12px;
                                         transform-scale: f-cls-ta.pressed ? 0.90 : 1.0;
-                                        background: f-cls-ta.pressed ? #be123c : (f-cls-ta.has-hover ? Theme.accent-rose : transparent);
+                                        background: Theme.high-contrast
+                                            ? (f-cls-ta.pressed ? #7f1d1d : (f-cls-ta.has-hover ? #991b1b : transparent))
+                                            : (f-cls-ta.pressed ? #be123c : (f-cls-ta.has-hover ? #e11d48 : transparent));
                                         animate background { duration: 100ms; }
                                         animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                                         accessible-role: button;
@@ -280,17 +315,19 @@ export component FocusModeOverlay inherits Rectangle {
         }
 
         // Top breathing spacer
-        Rectangle { vertical-stretch: 1; min-height: 4px; }
+        Rectangle { vertical-stretch: 1; min-height: root.compact-h ? 0px : 4px; }
 
         // ── Centerpiece Stage: Raymarched Core + Velocity Readout + Waveform ──
         VerticalLayout {
-            spacing: 10px;
+            spacing: root.compact-h ? 5px : 10px;
             alignment: center;
 
             HorizontalLayout {
                 alignment: center;
                 orb-focus := Rectangle {
-                    width: clamp(root.height * 0.33, 210px, 286px);
+                    width: root.compact-h
+                        ? clamp(root.height * 0.25, 132px, 180px)
+                        : clamp(root.height * 0.33, 210px, 286px);
                     height: self.width;
                     Image {
                         x: 0px;
@@ -301,17 +338,51 @@ export component FocusModeOverlay inherits Rectangle {
                         image-fit: contain;
                         accessible-role: none;
                     }
+                    single-click-timer := Timer {
+                        interval: 240ms;
+                        running: false;
+                        triggered => {
+                            self.running = false;
+                            if (root.open && !root.modal-above) {
+                                root.close-focus();
+                            }
+                        }
+                    }
                     TouchArea {
+                        property <string> tip: Tr.focus-core-tooltip;
+                        property <string> last-shown-tooltip: "";
                         mouse-cursor: pointer;
+                        changed tip => {
+                            if (self.has-hover && self.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == self.last-shown-tooltip && self.tip != "") {
+                                self.last-shown-tooltip = self.tip;
+                                TooltipState.show(self.tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                            } else if (self.last-shown-tooltip != "") {
+                                TooltipState.hide-if(self.last-shown-tooltip);
+                                self.last-shown-tooltip = "";
+                            }
+                        }
                         changed has-hover => {
                             if (self.has-hover) {
-                                TooltipState.show(Tr.horizon-core-tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                self.last-shown-tooltip = self.tip;
+                                TooltipState.show(self.tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
                             } else {
-                                TooltipState.hide-if(Tr.horizon-core-tooltip);
+                                TooltipState.hide-if(self.last-shown-tooltip);
+                                self.last-shown-tooltip = "";
+                            }
+                        }
+                        clicked => {
+                            TooltipState.hide();
+                            self.last-shown-tooltip = "";
+                            if (single-click-timer.running) {
+                                single-click-timer.restart();
+                            } else {
+                                single-click-timer.running = true;
                             }
                         }
                         double-clicked => {
+                            single-click-timer.running = false;
                             TooltipState.hide();
+                            self.last-shown-tooltip = "";
                             if (root.active-count > 0) {
                                 root.pause-all();
                             } else {
@@ -337,10 +408,10 @@ export component FocusModeOverlay inherits Rectangle {
             Text {
                 text: root.speed-text;
                 font-family: Theme.font-display;
-                font-size: 64px;
+                font-size: root.compact-h ? 44px : 64px;
                 font-weight: 700;
-                letter-spacing: -2.4px;
-                color: root.speed-record-active ? Theme.gold-record-grad : Theme.text-primary;
+                letter-spacing: root.compact-h ? -1.6px : -2.4px;
+                color: root.speed-record-active ? (Theme.high-contrast ? Theme.accent-gold : Theme.gold-record-grad) : Theme.text-primary;
                 horizontal-alignment: center;
             }
 
@@ -375,10 +446,10 @@ export component FocusModeOverlay inherits Rectangle {
             // Dedicated Velocity Waveform Strip (clean vertical rhythm, zero text overlap)
             HorizontalLayout {
                 alignment: center;
-                padding-top: 4px;
+                padding-top: root.compact-h ? 0px : 4px;
                 Rectangle {
                     width: min(860px, root.width - 96px);
-                    height: 68px;
+                    height: root.compact-h ? 42px : 68px;
                     Image {
                         x: 0px;
                         y: 0px;
@@ -394,7 +465,7 @@ export component FocusModeOverlay inherits Rectangle {
             // Orbiting Satellite Legend (maps active downloads 1:1 to their satellite colors)
             if root.active-downloads.length > 0: HorizontalLayout {
                 alignment: center;
-                padding-top: 2px;
+                padding-top: root.compact-h ? 0px : 2px;
                 Rectangle {
                     width: min(920px, root.width - 72px);
                     height: sat-flex.preferred-height;
@@ -451,11 +522,24 @@ export component FocusModeOverlay inherits Rectangle {
                             }
 
                             sat-ta := TouchArea {
+                                property <string> tip: sat-tip;
+                                property <string> last-shown-tooltip: "";
+                                changed tip => {
+                                    if (self.has-hover && self.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == self.last-shown-tooltip && self.tip != "") {
+                                        self.last-shown-tooltip = self.tip;
+                                        TooltipState.show(self.tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                    } else if (self.last-shown-tooltip != "") {
+                                        TooltipState.hide-if(self.last-shown-tooltip);
+                                        self.last-shown-tooltip = "";
+                                    }
+                                }
                                 changed has-hover => {
                                     if (self.has-hover) {
-                                        TooltipState.show(sat-tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                        self.last-shown-tooltip = self.tip;
+                                        TooltipState.show(self.tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
                                     } else {
-                                        TooltipState.hide-if(sat-tip);
+                                        TooltipState.hide-if(self.last-shown-tooltip);
+                                        self.last-shown-tooltip = "";
                                     }
                                 }
                             }
@@ -466,7 +550,7 @@ export component FocusModeOverlay inherits Rectangle {
         }
 
         // Bottom breathing spacer
-        Rectangle { vertical-stretch: 1; min-height: 6px; }
+        Rectangle { vertical-stretch: 1; min-height: root.compact-h ? 2px : 6px; }
 
         // ── Bottom Frosted Floating Playback Pill (strictly centered in X & Y) ─
         HorizontalLayout {
@@ -493,7 +577,7 @@ export component FocusModeOverlay inherits Rectangle {
                         GlassButton {
                             text: Tr.focus-freeze-all;
                             compact: true;
-                            in-overlay: true;
+                            in-overlay: root.open && !root.modal-above;
                             clicked => { root.pause-all(); }
                         }
                     }
@@ -503,7 +587,7 @@ export component FocusModeOverlay inherits Rectangle {
                         GlowButton {
                             text: Tr.focus-ignite-queue;
                             compact: true;
-                            in-overlay: true;
+                            in-overlay: root.open && !root.modal-above;
                             clicked => { root.start-all(); }
                         }
                     }
@@ -514,7 +598,7 @@ export component FocusModeOverlay inherits Rectangle {
                             text: Tr.focus-return-workspace;
                             tone: "cyan";
                             compact: true;
-                            in-overlay: true;
+                            in-overlay: root.open && !root.modal-above;
                             clicked => { root.close-focus(); }
                         }
                     }

@@ -760,13 +760,15 @@ async fn update_ytdlp_with_bin(
                 norm
             }
         }
-    } else if !route.is_direct {
-        return Err(NetError::ProxyRequired(
-            "Proxy route required for yt-dlp update but proxy_url is empty".into(),
-        ));
     } else {
         String::new()
     };
+
+    if !route.is_direct && effective_proxy_arg.is_empty() {
+        return Err(NetError::ProxyRequired(
+            "Proxy route required for yt-dlp update but proxy_url is empty".into(),
+        ));
+    }
 
     let mut args: Vec<String> = vec!["-U".into(), "--no-color".into()];
     let mut _proxy_cfg_guard: Option<TempYtdlpConfigGuard> = None;
@@ -1981,5 +1983,28 @@ mod tests {
             "installer download must not request gzip/br/zstd compression, saw Accept-Encoding={:?}",
             captured[0]
         );
+    }
+
+    #[tokio::test]
+    async fn update_ytdlp_always_proxy_rejects_blank_or_whitespace_proxy_url() {
+        let dir = tempdir().unwrap();
+        let fake_bin = dir.path().join("yt-dlp-should-not-run");
+        std::fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        for raw_proxy in [Some("   ".to_string()), Some(String::new()), None] {
+            let route = RouteSpec {
+                is_direct: false,
+                proxy_url: raw_proxy.clone(),
+                ..RouteSpec::direct()
+            };
+            let err = update_ytdlp_with_bin(&route, &cancel, Some(&fake_bin))
+                .await
+                .expect_err("non-direct route with blank/empty proxy_url must fail closed");
+            assert!(
+                matches!(err, NetError::ProxyRequired(_)),
+                "expected NetError::ProxyRequired for proxy_url={raw_proxy:?}, got: {err:?}"
+            );
+        }
     }
 }

@@ -10,12 +10,12 @@ Powered by a **3-Layer OpenGL GPU Pipeline**, **Rust 1.101 + Slint 1.19**, 32-ch
 <br />
 
 [![Latest Release](https://img.shields.io/github/v/release/N3K0CH1/AetherDL?style=for-the-badge&label=Release&color=22d3ee&labelColor=090b12)](https://github.com/N3K0CH1/AetherDL/releases/latest)
-[![CI Tests](https://img.shields.io/github/actions/workflow/status/N3K0CH1/AetherDL/ci.yml?branch=main&style=for-the-badge&label=CI%20%E2%80%A2%20652%20Tests&labelColor=090b12)](https://github.com/N3K0CH1/AetherDL/actions/workflows/ci.yml)
+[![CI Tests](https://img.shields.io/github/actions/workflow/status/N3K0CH1/AetherDL/ci.yml?branch=main&style=for-the-badge&label=CI%20%E2%80%A2%20725%20Tests&labelColor=090b12)](https://github.com/N3K0CH1/AetherDL/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0--or--later-818cf8?style=for-the-badge&labelColor=090b12)](#license)
 [![Platform: Linux](https://img.shields.io/badge/Linux-Native%20Rust%20%E2%80%A2%20Slint-34d399?style=for-the-badge&logo=linux&logoColor=white&labelColor=090b12)](#cli-distros)
 [![Platform: Windows](https://img.shields.io/badge/Windows%2010%2F11-Native%20Rust%20%E2%80%A2%20Slint-0ea5e9?style=for-the-badge&logo=windows11&logoColor=white&labelColor=090b12)](#quick-install)
 [![Rust 1.101 + OpenGL](https://img.shields.io/badge/Rust%201.101-Slint%20%2B%20OpenGL-f472b6?style=for-the-badge&logo=rust&logoColor=white&labelColor=090b12)](#faq)
-[![12 Languages](https://img.shields.io/badge/i18n-12%20Languages%20%E2%80%A2%209%2C396%20Strings-a855f7?style=for-the-badge&labelColor=090b12)](#languages)
+[![12 Languages](https://img.shields.io/badge/i18n-12%20Languages%20%E2%80%A2%209%2C432%20Strings-a855f7?style=for-the-badge&labelColor=090b12)](#languages)
 
 **[Quick Install](#quick-install)** •
 **[What's New in v3.0](#whats-new-v3)** •
@@ -34,10 +34,10 @@ Powered by a **3-Layer OpenGL GPU Pipeline**, **Rust 1.101 + Slint 1.19**, 32-ch
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-dark.webp" />
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.webp" />
-  <img src="docs/screenshots/hero-dark.webp" alt="AetherDL v3.0.2 Optical Kinetic Glass workspace with Prism Monogram icon, raymarched Aether Core Horizon, live velocity waveform, inline Capture Assistant mission card, borderless multi-chunk rows, and 4-lane Transfer Inspector" width="100%" />
+  <img src="docs/screenshots/hero-dark.webp" alt="AetherDL v3.0.3 Optical Kinetic Glass workspace with Prism Monogram icon, raymarched Aether Core Horizon, live velocity waveform, inline Capture Assistant mission card, borderless multi-chunk rows, and 4-lane Transfer Inspector" width="100%" />
 </picture>
 
-<sub>Adapts live to your GitHub theme: <strong>Obsidian Studio</strong> 🌙 in dark mode and <strong>Porcelain Paper</strong> ☀️ in light mode. Native <strong>Rust 1.101 + Slint 1.19 + OpenGL</strong> on Linux &amp; Windows, <strong>v3.0.2</strong>.</sub>
+<sub>Adapts live to your GitHub theme: <strong>Obsidian Studio</strong> 🌙 in dark mode and <strong>Porcelain Paper</strong> ☀️ in light mode. Native <strong>Rust 1.101 + Slint 1.19 + OpenGL</strong> on Linux &amp; Windows, <strong>v3.0.3</strong>.</sub>
 
 </div>
 
@@ -47,7 +47,7 @@ Powered by a **3-Layer OpenGL GPU Pipeline**, **Rust 1.101 + Slint 1.19**, 32-ch
 
 ## ✨ Optical Kinetic Glass — What's New in v3.0
 
-AetherDL v3.0 (now at **v3.0.2** with the **Prism Monogram** optical liquid-glass icon suite and native Slint 1.19 `WindowMoveArea` + `resize-border-width` frameless input handling) is a ground-up visual, kinetic, and performance landmark — pairing a **3-Layer OpenGL GPU Renderer** (with automatic `tiny-skia` software fallback) with a re-engineered maximum-throughput download core:
+AetherDL v3.0 (now at **v3.0.3** with the **Prism Monogram** optical liquid-glass icon suite and native Slint 1.19 `WindowMoveArea` + `resize-border-width` frameless input handling) is a ground-up visual, kinetic, and performance landmark — pairing a **3-Layer OpenGL GPU Renderer** (with automatic `tiny-skia` software fallback) with a re-engineered maximum-throughput download core:
 
 <table>
 <tr>
@@ -72,7 +72,7 @@ AetherDL v3.0 (now at **v3.0.2** with the **Prism Monogram** optical liquid-glas
 <td colspan="2" valign="top">
 
 ### ⚡ v3.0 Maximum-Throughput Engine & Deep Security Polish
-**Shared Pooled HTTP/1.1 Sockets + Global TLS 1.3 Session Ticket Cache** • **Adaptive HTTP/2 Receive Windows** (lifting single-stream high-BDP speeds past 60 MiB/s) • **256 KiB HTTP/1 Read Buffers** • **Double-Buffered Async `pwrite` Disk Pipeline** (sockets never stall waiting on disk flush) • **Hoisted Hot-Loop Timers** (zero per-packet timer churn at gigabit speeds) • **MEGA Parallel Tail Rescue & `opt-level = 3` CTR/Brotli** • **Strong `ETag` Mutation Protection Across All Modes** • **Lying-Header ZIP/7z/TAR Bomb Enforcement** • **Unicode RLO Filename Spoof Immunity** • **Subresource SSRF & SOCKS5 DNS-Leak Protection in Capture Browser** • **653 / 653 Dual-OS Verified Tests**
+**Shared Pooled HTTP/1.1 Sockets + Global TLS 1.3 Session Ticket Cache** • **Adaptive HTTP/2 Receive Windows** (lifting single-stream high-BDP speeds past 60 MiB/s) • **256 KiB HTTP/1 Read Buffers** • **Double-Buffered Async `pwrite` Disk Pipeline** (sockets never stall waiting on disk flush) • **Hoisted Hot-Loop Timers** (zero per-packet timer churn at gigabit speeds) • **MEGA Parallel Tail Rescue & `opt-level = 3` CTR/Brotli** • **Strong `ETag` Mutation Protection Across All Modes** • **Lying-Header ZIP/7z/TAR Bomb Enforcement** • **Unicode RLO Filename Spoof Immunity** • **Subresource SSRF & SOCKS5 DNS-Leak Protection in Capture Browser** • **725 / 725 Dual-OS Verified Tests**
 
 </td>
 </tr>
@@ -86,7 +86,7 @@ AetherDL v3.0 (now at **v3.0.2** with the **Prism Monogram** optical liquid-glas
 
 <div align="center">
 
-<img src="docs/screenshots/showcase-reel.webp" alt="AetherDL v3.0.2 live 60fps GPU showcase reel showing Living Sanctuary, queue ignition, Champagne Gold speed record shockwave, hectic failure alert, Focus Mode, reactive Universe Star Map, Host Quotas, and Obsidian to Porcelain Light crossfade" width="100%" />
+<img src="docs/screenshots/showcase-reel.webp" alt="AetherDL v3.0.3 live 60fps GPU showcase reel showing Living Sanctuary, queue ignition, Champagne Gold speed record shockwave, hectic failure alert, Focus Mode, reactive Universe Star Map, Host Quotas, and Obsidian to Porcelain Light crossfade" width="100%" />
 
 <sub>Captured live on <strong>AMD Radeon RX 9070 XT</strong> (`OpenGL 4.6 Core` + `Slint 1.19 FemtoVG`): <em>Living Sanctuary → Queue Ignition &amp; Capture Mission Card → Champagne Gold Speed Record → Failure Alert &amp; Hectic Orb → Focus Mode (`F`) → Live Reactive Universe Star Map → Host Quotas → Fluid Obsidian → Porcelain Paper Dissolve</em>.</sub>
 
@@ -103,19 +103,19 @@ AetherDL v3.0 (now at **v3.0.2** with the **Prism Monogram** optical liquid-glas
 > **One command, single native binary.** Built on `ubuntu-22.04` (glibc 2.35+) for broad distro compatibility, installs to `~/.local/share/aether-dl` (zero Python, GTK, or WebKitGTK required), preserves your existing `aether.db` from v1.8.x / v2.x, and registers desktop + `magnet:` / `.torrent` handlers.
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.2/AetherDL-3.0.2-linux-installer.run && chmod +x AetherDL-3.0.2-linux-installer.run && ./AetherDL-3.0.2-linux-installer.run
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.3/AetherDL-3.0.3-linux-installer.run && chmod +x AetherDL-3.0.3-linux-installer.run && ./AetherDL-3.0.3-linux-installer.run
 ```
 
 ### 🪟 Windows 10 / 11 (x64 — No Admin / UAC Required)
 
 > **Standalone native installer or portable ZIP.** Single compiled **Rust 1.101 + Slint 1.19** executable with zero Python or WebView2 runtime overhead, native `ITaskbarList3` taskbar progress, Start Menu & AUMID toast icon integration, single-instance CLI forwarding, and `magnet:` / `.torrent` associations.
 
-- **Installer (`.exe`):** [**`AetherDL-3.0.2-windows-x64-setup.exe`**](https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.2/AetherDL-3.0.2-windows-x64-setup.exe) *(installs per-user to `%LOCALAPPDATA%\Programs\AetherDL`, preserves `%LOCALAPPDATA%\aether-dl\aether.db` & downloads on upgrade/uninstall)*
-- **Portable (`.zip`):** [**`AetherDL-3.0.2-windows-x64-portable.zip`**](https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.2/AetherDL-3.0.2-windows-x64-portable.zip) *(extract anywhere and run `AetherDL.exe`)*
+- **Installer (`.exe`):** [**`AetherDL-3.0.3-windows-x64-setup.exe`**](https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.3/AetherDL-3.0.3-windows-x64-setup.exe) *(installs per-user to `%LOCALAPPDATA%\Programs\AetherDL`, preserves `%LOCALAPPDATA%\aether-dl\aether.db` & downloads on upgrade/uninstall)*
+- **Portable (`.zip`):** [**`AetherDL-3.0.3-windows-x64-portable.zip`**](https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.3/AetherDL-3.0.3-windows-x64-portable.zip) *(extract anywhere and run `AetherDL.exe`)*
 
 ```powershell
 # PowerShell one-liner to download & launch the Windows installer:
-Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.2/AetherDL-3.0.2-windows-x64-setup.exe" -OutFile "AetherDL-3.0.2-windows-x64-setup.exe"; .\AetherDL-3.0.2-windows-x64-setup.exe
+Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.3/AetherDL-3.0.3-windows-x64-setup.exe" -OutFile "AetherDL-3.0.3-windows-x64-setup.exe"; .\AetherDL-3.0.3-windows-x64-setup.exe
 ```
 
 <table>
@@ -147,9 +147,9 @@ App launcher / Start Menu entry, single-instance CLI, and `magnet:` / `.torrent`
 <br />
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.2/AetherDL-3.0.2-linux.tar.gz
-tar -xzf AetherDL-3.0.2-linux.tar.gz
-cd AetherDL-3.0.2-linux
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.3/AetherDL-3.0.3-linux.tar.gz
+tar -xzf AetherDL-3.0.3-linux.tar.gz
+cd AetherDL-3.0.3-linux
 ./install.sh            # ./install.sh --check verifies optional companion tools
 ```
 
@@ -162,15 +162,15 @@ cd AetherDL-3.0.2-linux
 
 **Linux:**
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.2/SHA256SUMS-linux.txt
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.3/SHA256SUMS-linux.txt
 sha256sum -c --ignore-missing SHA256SUMS-linux.txt
 ```
 
 **Windows (PowerShell):**
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.2/SHA256SUMS-windows.txt" -OutFile "SHA256SUMS-windows.txt"
+Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v3.0.3/SHA256SUMS-windows.txt" -OutFile "SHA256SUMS-windows.txt"
 Get-Content .\SHA256SUMS-windows.txt
-Get-FileHash .\AetherDL-3.0.2-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\AetherDL-3.0.3-windows-x64-setup.exe -Algorithm SHA256
 ```
 
 </details>
@@ -213,7 +213,7 @@ pwsh -File scripts/build-windows.ps1     # builds dist/*-portable.zip, dist/*-se
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/focus-dark.webp" />
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/focus-light.webp" />
-  <img src="docs/screenshots/focus-dark.webp" alt="AetherDL v3.0.2 Focus Mode Bandwidth Aquarium with Prism Monogram header, monumental raymarched Aether Core, Space Grotesk speed readout, velocity ribbon, and active satellite pills" width="100%" />
+  <img src="docs/screenshots/focus-dark.webp" alt="AetherDL v3.0.3 Focus Mode Bandwidth Aquarium with Prism Monogram header, monumental raymarched Aether Core, Space Grotesk speed readout, velocity ribbon, and active satellite pills" width="100%" />
 </picture>
 <sub>Press <code>F</code> anywhere to enter <strong>Focus Mode</strong> — follows your GitHub theme (<strong>Obsidian Studio</strong> dark / <strong>Porcelain Paper</strong> crystal paperweight light).</sub>
 </div>
@@ -536,11 +536,11 @@ Debrid services such as Real-Debrid and AllDebrid **flag accounts used from many
 </details>
 
 <details>
-<summary><strong>How is the codebase organized? (Modular v3.0.2 Rust 1.101 + Slint 1.19 Workspace)</strong></summary>
+<summary><strong>How is the codebase organized? (Modular v3.0.3 Rust 1.101 + Slint 1.19 Workspace)</strong></summary>
 
 <br />
 
-AetherDL v3.0.2 is a clean 7-crate **Rust 2024 (1.101+) + Slint 1.19** workspace:
+AetherDL v3.0.3 is a clean 7-crate **Rust 2024 (1.101+) + Slint 1.19** workspace:
 
 - **`crates/aether-core/`** (`models.rs`, `security.rs`, `platform.rs`, `fs_io.rs`, `database.rs`, `quotas.rs`, `proxy.rs`): Shared models, SSRF / Unicode Bidi / credential-redaction primitives, cross-platform IPC/Win32 Job Objects/FreeDesktop helpers, lock-free `pwrite`/`OVERLAPPED`/`F_PREALLOCATE` disk I/O, transactional SQLite WAL database with `0o600` sidecar hardening & persistent lifetime telemetry stats, 39-host quota tracker, and unified proxy pool (`LocalSocksHttpRelay`, dual-stack IPv4/IPv6, concurrent local discovery).
 - **`crates/aether-i18n/`** (`lib.rs`, `locales/*.json`): Embedded 12-language localization catalog (**783 keys × 12 languages = 9,396 verified strings**, lazy per-locale loading) with OS locale auto-detection.
@@ -556,7 +556,7 @@ AetherDL v3.0.2 is a clean 7-crate **Rust 2024 (1.101+) + Slint 1.19** workspace
 
 ## 🧪 Testing & Contributing
 
-AetherDL ships with a zero-warning dual-OS Rust test suite (**652 automated tests** including the Node.js capture JS security suite) verified in CI on both **Ubuntu Linux** and **Microsoft Windows** (`cargo clippy --locked --workspace --all-targets -- -D warnings` with `#![deny(clippy::significant_drop_in_scrutinee)]` + `cargo nextest run --locked --workspace --no-fail-fast`).
+AetherDL ships with a zero-warning dual-OS Rust test suite (**725 automated tests** including the Node.js capture JS security suite) verified in CI on both **Ubuntu Linux** and **Microsoft Windows** (`cargo clippy --locked --workspace --all-targets -- -D warnings` with `#![deny(clippy::significant_drop_in_scrutinee)]` + `cargo nextest run --locked --workspace --no-fail-fast`).
 
 ```bash
 bash -n run.sh install-desktop.sh scripts/build-release.sh

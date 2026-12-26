@@ -2194,12 +2194,16 @@ impl AetherEngine {
             let is_reorderable = |status: DownloadStatus| {
                 matches!(status, DownloadStatus::Queued | DownloadStatus::Paused)
             };
-            if !map.get(id).is_some_and(|d| is_reorderable(d.status)) {
+            let Some(target_status) = map
+                .get(id)
+                .map(|d| d.status)
+                .filter(|&s| is_reorderable(s))
+            else {
                 return false;
-            }
+            };
             let mut order: Vec<(String, i32, f64)> = map
                 .values()
-                .filter(|d| is_reorderable(d.status))
+                .filter(|d| d.status == target_status)
                 .map(|d| (d.id.clone(), d.priority, d.created_at))
                 .collect();
             if order.len() < 2 {
@@ -6351,7 +6355,7 @@ mod tests {
             engine.downloads.write().insert(done.id.clone(), done);
         }
 
-        // Seed 2 queued/paused items at priority = 0
+        // Seed 2 queued items at priority = 0
         let mut q1 = DownloadItem::new(
             "https://example.com/q1.bin".into(),
             "q1.bin".into(),
@@ -6364,7 +6368,7 @@ mod tests {
             "q2.bin".into(),
             dl_dir.to_string_lossy().into_owned(),
         );
-        q2.status = DownloadStatus::Paused;
+        q2.status = DownloadStatus::Queued;
         q2.created_at = 200.0;
         let (id1, id2) = (q1.id.clone(), q2.id.clone());
         for it in [&q1, &q2] {
@@ -6422,6 +6426,58 @@ mod tests {
                 "new download must stay above old Completed history items (fresh={fresh_pos}, hist={hist_pos})"
             );
         }
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn swap_download_order_does_not_interleave_paused_and_queued_items() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("swap_status_scope.db")).unwrap();
+
+        let mk = |name: &str, status: DownloadStatus, created_at: f64| {
+            let mut it = DownloadItem::new(
+                format!("https://example.com/{name}"),
+                name.into(),
+                dl_dir.to_string_lossy().into_owned(),
+            );
+            it.status = status;
+            it.priority = 0;
+            it.created_at = created_at;
+            it
+        };
+        let q1 = mk("q1.bin", DownloadStatus::Queued, 100.0);
+        let p1 = mk("p1.bin", DownloadStatus::Paused, 150.0);
+        let q2 = mk("q2.bin", DownloadStatus::Queued, 200.0);
+        let (id_q1, id_p1, id_q2) = (q1.id.clone(), p1.id.clone(), q2.id.clone());
+        for it in [&q1, &p1, &q2] {
+            engine.db.upsert_download(it, true).unwrap();
+            engine.downloads.write().insert(it.id.clone(), it.clone());
+        }
+
+        // Moving Q2 up across an interleaved Paused item P1 MUST immediately swap Q2 ahead of Q1
+        // in a single step and MUST NEVER inflate P1's priority!
+        assert!(engine.move_download_up(&id_q2));
+        {
+            let map = engine.downloads.read();
+            let prio_q2 = map.get(&id_q2).unwrap().priority;
+            let prio_q1 = map.get(&id_q1).unwrap().priority;
+            let prio_p1 = map.get(&id_p1).unwrap().priority;
+            assert!(
+                prio_q2 > prio_q1,
+                "Q2 must immediately outrank Q1 after a single move_download_up (q2={prio_q2}, q1={prio_q1})"
+            );
+            assert_eq!(
+                prio_p1, 0,
+                "Paused item P1's priority must never be inflated by Queued reordering"
+            );
+        }
+
+        // Sole Paused item P1 cannot reorder against Queued items.
+        assert!(!engine.move_download_up(&id_p1));
+        assert!(!engine.move_download_down(&id_p1));
 
         engine.shutdown().await;
     }

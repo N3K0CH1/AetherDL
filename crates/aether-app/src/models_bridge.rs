@@ -1796,12 +1796,21 @@ pub fn compute_settings_search_matches(query: &str, tr: Translator) -> SettingsS
 
     SettingsSearchMatches {
         appearance: matches_card(
-            "appearance interface language locale i18n english deutsch spanish french theme dark obsidian light pearl glow intensity neon aura card density comfortable compact desktop notifications live speed sparkline graph system tray close to tray minimize to tray background",
+            "appearance interface language locale i18n english deutsch spanish french theme dark obsidian light pearl porcelain spectrum prism aurora ember mint mono high contrast wcag aaa glow intensity neon aura card density comfortable compact desktop notifications live speed sparkline graph system tray close to tray minimize to tray background",
             &[
                 "settings.appearance.title",
                 "settings.language.title",
                 "settings.theme.dark",
                 "settings.theme.light",
+                "settings.spectrum.title",
+                "settings.spectrum.desc",
+                "settings.spectrum.prism",
+                "settings.spectrum.aurora",
+                "settings.spectrum.ember",
+                "settings.spectrum.mint",
+                "settings.spectrum.mono",
+                "settings.high_contrast.title",
+                "settings.high_contrast.desc",
                 "menu.view.glow",
                 "menu.view.density",
                 "settings.notifications.title",
@@ -2307,13 +2316,48 @@ mod tests {
         assert!(compute_settings_search_matches("alldebrid", en).debrid);
         assert!(compute_settings_search_matches("github releases", en).updater);
 
-        // Localized German search matches translated titles
+        // v3 Appearance controls (Porcelain, Energy Spectrum presets, High Contrast WCAG AAA)
+        for kw in [
+            "porcelain",
+            "spectrum",
+            "prism",
+            "aurora",
+            "ember",
+            "mint",
+            "mono",
+            "high contrast",
+            "wcag aaa",
+        ] {
+            let m = compute_settings_search_matches(kw, en);
+            assert!(
+                m.appearance,
+                "v3 Appearance query '{kw}' should match Appearance settings card"
+            );
+            assert!(
+                !m.storage && !m.torrent,
+                "v3 Appearance query '{kw}' should not match unrelated cards"
+            );
+        }
+
+        // Localized German search matches translated titles (including v3 spectrum/high contrast)
         let de = Translator::new("de");
         let de_title = de.t_or("settings.appearance.title", "Erscheinungsbild");
         let first_word = de_title.split_whitespace().next().unwrap_or("Erscheinungsbild");
         assert!(
             compute_settings_search_matches(first_word, de).appearance,
             "Localized German query '{first_word}' should match Appearance card"
+        );
+        let de_hc_title = de.t_or("settings.high_contrast.title", "Hoher Kontrast");
+        let first_hc = de_hc_title.split_whitespace().next().unwrap_or("Hoher");
+        assert!(
+            compute_settings_search_matches(first_hc, de).appearance,
+            "Localized German High Contrast query '{first_hc}' should match Appearance card"
+        );
+        let de_spec_title = de.t_or("settings.spectrum.title", "Energiespektrum");
+        let first_spec = de_spec_title.split_whitespace().next().unwrap_or("Energiespektrum");
+        assert!(
+            compute_settings_search_matches(first_spec, de).appearance,
+            "Localized German Spectrum query '{first_spec}' should match Appearance card"
         );
         let de_storage_title = de.t_or("settings.storage.title", "Speicher");
         let first_storage = de_storage_title.split_whitespace().next().unwrap_or("Speicher");

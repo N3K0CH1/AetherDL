@@ -80,9 +80,38 @@ pub fn is_public_suffix(raw_host: &str) -> bool {
 }
 
 const WIN32_RESERVED_DEVICES: &[&str] = &[
-    "con", "prn", "aux", "nul", "conin$", "conout$", "com1", "com2", "com3", "com4", "com5",
-    "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7",
-    "lpt8", "lpt9",
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    "conin$",
+    "conout$",
+    "com0",
+    "com1",
+    "com2",
+    "com3",
+    "com4",
+    "com5",
+    "com6",
+    "com7",
+    "com8",
+    "com9",
+    "com\u{00B9}",
+    "com\u{00B2}",
+    "com\u{00B3}",
+    "lpt0",
+    "lpt1",
+    "lpt2",
+    "lpt3",
+    "lpt4",
+    "lpt5",
+    "lpt6",
+    "lpt7",
+    "lpt8",
+    "lpt9",
+    "lpt\u{00B9}",
+    "lpt\u{00B2}",
+    "lpt\u{00B3}",
 ];
 
 /// Normalize Unicode IDNA dot separators (`\u{3002}`, `\u{ff0e}`, `\u{ff61}`) and trim trailing dots.
@@ -225,7 +254,18 @@ fn is_loopback_host_normalized(host: &str) -> bool {
     if host.is_empty() {
         return false;
     }
-    if host == "localhost" || host.ends_with(".localhost") || host == "localhost.localdomain" {
+    if matches!(
+        host,
+        "localhost"
+            | "localhost.localdomain"
+            | "localhost4"
+            | "localhost4.localdomain4"
+            | "localhost6"
+            | "localhost6.localdomain6"
+            | "ip6-localhost"
+            | "ip6-loopback"
+    ) || host.ends_with(".localhost")
+    {
         return true;
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
@@ -248,6 +288,7 @@ fn is_internal_host_normalized(host: &str) -> bool {
     }
     if is_loopback_host_normalized(host)
         || host == "metadata.google.internal"
+        || host == "metadata.goog"
         || host == "metadata"
         || host.ends_with(".internal")
         || host.ends_with(".local")
@@ -289,6 +330,13 @@ pub fn is_loopback_host(raw_host: &str) -> bool {
 
 /// Return true if a hostname or IP literal resolves syntactically to any internal/private/metadata network.
 pub fn is_internal_host(raw_host: &str) -> bool {
+    if raw_host.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '/' | '\\' | '@' | '?' | '#')
+    }) {
+        return true;
+    }
     let host = normalize_host_dots(raw_host);
     if host.is_empty() {
         return true;
@@ -554,7 +602,9 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-fn is_win32_reserved_device_name(name: &str) -> bool {
+/// Return true if `name` has a Win32 reserved device stem (`CON`, `NUL`, `COM0`..`COM9`,
+/// `COM¹`..`COM³`, `LPT0`..`LPT9`, `LPT¹`..`LPT³`, `CONIN$`, `CONOUT$`, etc.).
+pub fn is_win32_reserved_device_name(name: &str) -> bool {
     let stem_lower = name
         .split('.')
         .next()
@@ -942,5 +992,104 @@ mod tests {
         assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
         assert!(!constant_time_eq(b"short", b"longer"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn is_internal_host_fails_closed_on_nul_control_and_delimiter_chars() {
+        for bad in [
+            "127.0.0.1\0.example.com",
+            "169.254.169.254\0.example.com",
+            "::1\0",
+            "[::1\0]",
+            "example.com\0",
+            "example.com\r\n",
+            "example\x07.com",
+            "example\t.com",
+            "example .com",
+            " example.com",
+            "127.0.0.1@example.com",
+            "example.com/path",
+            "example.com\\path",
+            "example.com?query",
+            "example.com#frag",
+        ] {
+            assert!(
+                is_internal_host(bad),
+                "is_internal_host must fail closed for malformed host: {bad:?}"
+            );
+        }
+        assert!(!is_internal_host("example.com"));
+        assert!(!is_internal_host("1.1.1.1"));
+        assert!(!is_internal_host("[2606:4700:4700::1111]"));
+    }
+
+    #[test]
+    fn filename_sanitization_blocks_extended_win32_com0_lpt0_and_superscript_devices() {
+        for name in [
+            "COM0",
+            "com0.txt",
+            "LPT0",
+            "lpt0 .zip",
+            "COM\u{00B9}",
+            "com\u{00B9}.bin",
+            "COM\u{00B2}.tar.gz",
+            "COM\u{00B3} .log",
+            "LPT\u{00B9}",
+            "lpt\u{00B2}.dat",
+            "LPT\u{00B3}.iso",
+        ] {
+            assert_eq!(
+                sanitize_filename(name),
+                format!("_{name}"),
+                "expected Win32 reserved device prefix for {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssrf_classifier_blocks_linux_loopback_aliases_and_metadata_goog() {
+        let loopback_aliases = [
+            "localhost4",
+            "localhost4.localdomain4",
+            "localhost6",
+            "localhost6.localdomain6",
+            "ip6-localhost",
+            "ip6-loopback",
+        ];
+        for host in loopback_aliases {
+            assert!(
+                is_loopback_host(host),
+                "expected loopback alias to match is_loopback_host: {host}"
+            );
+            assert!(
+                is_internal_host(host),
+                "expected loopback alias to be blocked by is_internal_host: {host}"
+            );
+            assert!(
+                is_internal_host(&format!("{host}.")),
+                "expected trailing-dot loopback alias to be blocked: {host}."
+            );
+            assert!(
+                is_internal_url(&format!("http://{host}/secret")),
+                "expected loopback alias URL to be blocked: {host}"
+            );
+        }
+
+        assert!(
+            is_internal_host("metadata.goog"),
+            "expected metadata.goog to be blocked by is_internal_host"
+        );
+        assert!(
+            is_internal_host("METADATA.GOOG."),
+            "expected uppercase/trailing-dot metadata.goog to be blocked"
+        );
+        assert!(
+            is_internal_url("http://metadata.goog/computeMetadata/v1/"),
+            "expected metadata.goog URL to be blocked"
+        );
+        assert!(
+            !is_loopback_host("metadata.goog"),
+            "metadata.goog is internal cloud metadata, not a loopback alias"
+        );
     }
 }

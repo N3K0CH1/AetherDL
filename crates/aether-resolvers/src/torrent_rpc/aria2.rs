@@ -22,7 +22,10 @@ use parking_lot::Mutex as SyncMutex;
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::bencode::{parse_torrent_bytes, validate_magnet_uri, DEFAULT_PUBLIC_TRACKERS};
+use crate::bencode::{
+    parse_torrent_bytes, translate_logical_file_indices, validate_magnet_uri,
+    DEFAULT_PUBLIC_TRACKERS,
+};
 use crate::torrent_native::{NativeTorrentConfig, TorrentLiveStats};
 
 use super::{
@@ -209,6 +212,13 @@ impl Aria2State {
             require_encryption: false,
         }
     }
+
+    fn reset_state_locked(&mut self) {
+        self.rpc_url.clear();
+        self.secret.clear();
+        self.client = None;
+        self.require_encryption = false;
+    }
 }
 
 /// Manages isolated loopback-only `aria2c` JSON-RPC 2.0 daemons (separate public and
@@ -230,7 +240,7 @@ impl Drop for Aria2Rpc {
     fn drop(&mut self) {
         for st in [self.state.get_mut(), self.private_state.get_mut()] {
             stop_child(&mut st.proc);
-            st.client = None;
+            st.reset_state_locked();
             if let Some(dir) = st.tmp_dir.take() {
                 let _ = safe_rmtree(&dir);
             }
@@ -341,11 +351,42 @@ impl Aria2Rpc {
             return Ok(());
         }
         #[cfg(test)]
-        if st.client.is_some() && !st.rpc_url.is_empty() {
+        if st.proc.is_none() && st.client.is_some() && !st.rpc_url.is_empty() {
             if cfg.require_encryption && !st.require_encryption {
                 Self::upgrade_encryption_locked(&mut st).await?;
             }
             return Ok(());
+        }
+        stop_child_async(&mut st.proc).await;
+        st.reset_state_locked();
+        let mut dead_gids: HashSet<String> = {
+            let mut priv_map = self.gid_is_private.lock();
+            let dead: HashSet<String> = priv_map
+                .iter()
+                .filter(|&(_, &v)| v == effective_private)
+                .map(|(k, _)| k.clone())
+                .collect();
+            priv_map.retain(|_, &mut v| v != effective_private);
+            dead
+        };
+        if !dead_gids.is_empty() {
+            let mut aliases = self.gid_alias.lock();
+            loop {
+                let before = dead_gids.len();
+                for (k, v) in aliases.iter() {
+                    if dead_gids.contains(k) || dead_gids.contains(v) {
+                        dead_gids.insert(k.clone());
+                        dead_gids.insert(v.clone());
+                    }
+                }
+                if dead_gids.len() == before {
+                    break;
+                }
+            }
+            aliases.retain(|k, v| !dead_gids.contains(k) && !dead_gids.contains(v));
+        }
+        if let Some(old_dir) = st.tmp_dir.take() {
+            remove_dir_async(old_dir).await;
         }
         let aria_bin =
             find_binary("aria2c").ok_or_else(|| "aria2c is not installed.".to_string())?;
@@ -407,7 +448,7 @@ impl Aria2Rpc {
         while Instant::now() < deadline {
             if !child_is_alive(&mut st.proc) {
                 stop_child_async(&mut st.proc).await;
-                st.client = None;
+                st.reset_state_locked();
                 if let Some(dir) = st.tmp_dir.take() {
                     remove_dir_async(dir).await;
                 }
@@ -422,8 +463,7 @@ impl Aria2Rpc {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
         stop_child_async(&mut st.proc).await;
-        st.client = None;
-        st.require_encryption = false;
+        st.reset_state_locked();
         if let Some(dir) = st.tmp_dir.take() {
             remove_dir_async(dir).await;
         }
@@ -486,10 +526,13 @@ impl Aria2Rpc {
         cfg: &NativeTorrentConfig,
         only_files: Option<&[usize]>,
     ) -> Result<String, String> {
-        let _parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
+        let parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
         let (payload, is_priv) = prepare_rpc_torrent_bytes(raw, cfg);
+        let raw_only = only_files
+            .map(|logical| translate_logical_file_indices(&parsed, logical))
+            .transpose()?;
         let opts =
-            build_aria2_add_options_with_files(save_dir, cfg, is_priv, false, only_files)?;
+            build_aria2_add_options_with_files(save_dir, cfg, is_priv, false, raw_only.as_deref())?;
         self.ensure_running_for(cfg, is_priv).await?;
 
         let st = self.slot_for(is_priv).lock().await;
@@ -877,8 +920,7 @@ impl Aria2Rpc {
             let _ = Self::call_locked(&st, "aria2.shutdown", Vec::new()).await;
         }
         stop_child_async(&mut st.proc).await;
-        st.client = None;
-        st.require_encryption = false;
+        st.reset_state_locked();
         if let Some(dir) = st.tmp_dir.take() {
             remove_dir_async(dir).await;
         }

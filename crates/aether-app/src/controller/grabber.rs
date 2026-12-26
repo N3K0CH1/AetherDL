@@ -21,6 +21,7 @@ use futures::StreamExt;
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use tracing::debug;
 
+use super::downloads::prune_keyboard_focus;
 use super::{
     compute_shift_range, new_file_dialog, sync_grabbed_rows_in_place, ConfirmKey, CtxTarget,
     UiController, GRABBER_MODEL,
@@ -327,7 +328,7 @@ impl UiController {
     pub(super) fn refresh_grabber_view(self: &Arc<Self>, window: &AppWindow) {
         let settings = self.engine.get_settings();
         let tr = self.translator();
-        let (grab, collapsed, search, kb_focus_id, disk_free) = {
+        let (grab, collapsed, search, mut kb_focus_id, disk_free) = {
             let mut st = self.state.lock();
             if !st.collapsed_pkgs.is_empty() {
                 let st_ref = &mut *st;
@@ -420,6 +421,17 @@ impl UiController {
             kb_focus_id.as_deref(),
             tr,
         );
+        if kb_focus_id.is_some() {
+            let visible_grabber_ids: HashSet<&str> = rows
+                .iter()
+                .filter(|r| !r.is_pkg_header)
+                .map(|r| r.id.as_str())
+                .collect();
+            if prune_keyboard_focus(&mut kb_focus_id, &visible_grabber_ids) {
+                let mut st = self.state.lock();
+                prune_keyboard_focus(&mut st.grabber_kb_focus_id, &visible_grabber_ids);
+            }
+        }
 
         let selected_size_str = if selected_bytes > 0 {
             format_bytes(selected_bytes)

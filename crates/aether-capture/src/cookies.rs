@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::fs;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -35,7 +36,9 @@ use aether_core::fs_io::{
     enforce_private_permissions, safe_replace, safe_rmtree, safe_unlink, win_long_fs_path,
 };
 use aether_core::platform::app_data_dir;
-use aether_core::security::{cookie_domain_matches, cookie_path_matches, normalize_host_dots};
+use aether_core::security::{
+    cookie_domain_matches, cookie_path_matches, normalize_host_dots, parse_legacy_ipv4,
+};
 
 use crate::policy::user_home_dir;
 use crate::CaptureError;
@@ -85,6 +88,8 @@ pub struct StoredCookie {
     pub expires: i64,
     pub name: String,
     pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_site: Option<String>,
 }
 
 impl fmt::Debug for StoredCookie {
@@ -98,6 +103,7 @@ impl fmt::Debug for StoredCookie {
             .field("expires", &self.expires)
             .field("name", &self.name)
             .field("value", &"<redacted>")
+            .field("same_site", &self.same_site)
             .finish()
     }
 }
@@ -142,14 +148,18 @@ impl StoredCookie {
         cookie_path_matches(&self.path, req_path)
     }
 
-    /// Return a sanitized copy with control characters stripped and safe defaults normalized.
+    /// Return a sanitized copy with control characters stripped, IPv6 brackets preserved,
+    /// `__Host-` / `__Secure-` / `SameSite` invariants enforced, and safe defaults normalized.
     pub fn sanitized(&self) -> Option<Self> {
         let raw_dom = self.domain.trim();
         let raw_name = self.name.trim();
         if raw_dom.is_empty() || raw_name.is_empty() {
             return None;
         }
-        if has_forbidden_cookie_ctl(raw_dom) || has_forbidden_cookie_ctl(raw_name) {
+        if has_forbidden_cookie_ctl(raw_dom)
+            || has_forbidden_cookie_ctl(raw_name)
+            || raw_name.contains('=')
+        {
             return None;
         }
         let has_leading_dot = raw_dom.starts_with('.');
@@ -157,11 +167,24 @@ impl StoredCookie {
         if norm_dom.is_empty() {
             return None;
         }
-        let include_subdomains = self.include_subdomains || has_leading_dot;
-        let domain = if include_subdomains {
-            format!(".{norm_dom}")
+        let is_ipv6 = norm_dom.parse::<Ipv6Addr>().is_ok();
+        let is_ip = is_ipv6
+            || norm_dom.parse::<IpAddr>().is_ok()
+            || parse_legacy_ipv4(&norm_dom).is_some();
+        let include_subdomains = if is_ip {
+            false
+        } else {
+            self.include_subdomains || has_leading_dot
+        };
+        let host_formatted = if is_ipv6 {
+            format!("[{norm_dom}]")
         } else {
             norm_dom
+        };
+        let domain = if include_subdomains {
+            format!(".{host_formatted}")
+        } else {
+            host_formatted
         };
         let path_clean: String = self
             .path
@@ -175,11 +198,23 @@ impl StoredCookie {
         } else {
             format!("/{}", path_clean.trim())
         };
-        let value = sanitize_cookie_value(&self.value);
+        let name_low = raw_name.to_ascii_lowercase();
+        if name_low.starts_with("__host-") {
+            if !self.secure || path != "/" || include_subdomains {
+                return None;
+            }
+        } else if name_low.starts_with("__secure-") && !self.secure {
+            return None;
+        }
+        let value = sanitize_cookie_value(&self.value)?;
         let expires = if self.expires <= 0 {
             0
         } else {
             self.expires.min(MAX_COOKIE_EXPIRY_UNIX)
+        };
+        let same_site = match normalize_same_site(self.same_site.as_deref()) {
+            Some(s) if s == "None" && !self.secure => None,
+            other => other,
         };
         Some(Self {
             domain,
@@ -190,6 +225,7 @@ impl StoredCookie {
             expires,
             name: raw_name.to_string(),
             value,
+            same_site,
         })
     }
 }
@@ -199,18 +235,36 @@ fn has_forbidden_cookie_ctl(s: &str) -> bool {
         .any(|c| c.is_control() || matches!(c, '\t' | '\r' | '\n' | ';' | ' '))
 }
 
-fn sanitize_cookie_value(raw: &str) -> String {
-    raw.chars()
-        .filter_map(|c| {
-            if c == '\t' {
-                Some(' ')
-            } else if c.is_control() {
-                None
-            } else {
-                Some(c)
-            }
-        })
-        .collect()
+fn sanitize_cookie_value(raw: &str) -> Option<String> {
+    if raw.contains(';') {
+        return None;
+    }
+    Some(
+        raw.chars()
+            .filter_map(|c| {
+                if c == '\t' {
+                    Some(' ')
+                } else if c.is_control() {
+                    None
+                } else {
+                    Some(c)
+                }
+            })
+            .collect(),
+    )
+}
+
+fn normalize_same_site(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.eq_ignore_ascii_case("strict") {
+        Some("Strict".to_string())
+    } else if trimmed.eq_ignore_ascii_case("lax") {
+        Some("Lax".to_string())
+    } else if trimmed.eq_ignore_ascii_case("none") {
+        Some("None".to_string())
+    } else {
+        None
+    }
 }
 
 /// Parse a Netscape cookie expiry token (integer, float, or malformed/non-finite string) safely.
@@ -309,6 +363,7 @@ pub fn parse_netscape_cookies(raw: &str) -> Vec<StoredCookie> {
             expires,
             name: name.to_string(),
             value: value.to_string(),
+            same_site: None,
         };
         if let Some(clean) = candidate.sanitized() {
             out.push(clean);
@@ -1195,14 +1250,32 @@ impl Drop for TempSqliteCopy {
     }
 }
 
+fn sqlite_table_has_column(conn: &Connection, table: &str, col_name: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten()
+        .any(|name| name.eq_ignore_ascii_case(col_name))
+}
+
 /// Read cookies from a Firefox/LibreWolf/Waterfox `cookies.sqlite` file (copied to temp first).
 pub fn read_firefox_cookies_db(db_path: &Path) -> Result<Vec<StoredCookie>, CaptureError> {
     let copied = TempSqliteCopy::copy_from(db_path)?;
     let conn = Connection::open_with_flags(&copied.db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|e| CaptureError::Cookie(format!("SQLite open failed: {e}")))?;
 
+    let has_same_site = sqlite_table_has_column(&conn, "moz_cookies", "sameSite");
+    let query = if has_same_site {
+        "SELECT host, path, isSecure, isHttpOnly, expiry, name, value, sameSite FROM moz_cookies"
+    } else {
+        "SELECT host, path, isSecure, isHttpOnly, expiry, name, value, NULL FROM moz_cookies"
+    };
     let mut stmt = conn
-        .prepare("SELECT host, path, isSecure, isHttpOnly, expiry, name, value FROM moz_cookies")
+        .prepare(query)
         .map_err(|e| CaptureError::Cookie(format!("Firefox moz_cookies query failed: {e}")))?;
 
     let rows = stmt
@@ -1214,13 +1287,23 @@ pub fn read_firefox_cookies_db(db_path: &Path) -> Result<Vec<StoredCookie>, Capt
             let expiry_raw: i64 = row.get(4).unwrap_or(0);
             let name: String = row.get(5)?;
             let value: String = row.get(6)?;
-            Ok((host, path, is_secure, is_http_only, expiry_raw, name, value))
+            let same_site_raw: Option<i64> = row.get(7).ok();
+            Ok((
+                host,
+                path,
+                is_secure,
+                is_http_only,
+                expiry_raw,
+                name,
+                value,
+                same_site_raw,
+            ))
         })
         .map_err(|e| CaptureError::Cookie(format!("Firefox query iteration failed: {e}")))?;
 
     let mut out = Vec::new();
     for item in rows.flatten() {
-        let (host, path, is_secure, is_http_only, expiry_raw, name, value) = item;
+        let (host, path, is_secure, is_http_only, expiry_raw, name, value, same_site_raw) = item;
         // Handle both seconds and millisecond timestamps cleanly
         let expires = if expiry_raw <= 0 {
             0
@@ -1228,6 +1311,12 @@ pub fn read_firefox_cookies_db(db_path: &Path) -> Result<Vec<StoredCookie>, Capt
             (expiry_raw / 1000).min(MAX_COOKIE_EXPIRY_UNIX)
         } else {
             expiry_raw.min(MAX_COOKIE_EXPIRY_UNIX)
+        };
+        let same_site = match same_site_raw {
+            Some(0) if is_secure != 0 => Some("None".to_string()),
+            Some(1) => Some("Lax".to_string()),
+            Some(2) => Some("Strict".to_string()),
+            _ => None,
         };
         let ck = StoredCookie {
             include_subdomains: host.starts_with('.'),
@@ -1238,6 +1327,7 @@ pub fn read_firefox_cookies_db(db_path: &Path) -> Result<Vec<StoredCookie>, Capt
             expires,
             name,
             value,
+            same_site,
         };
         if let Some(clean) = ck.sanitized() {
             out.push(clean);
@@ -1848,10 +1938,14 @@ where
     let mut linux_v11_secret: Option<Option<Zeroizing<Vec<u8>>>> = None;
     let mut macos_v10_secret: Option<Option<Zeroizing<Vec<u8>>>> = None;
 
+    let has_samesite = sqlite_table_has_column(&conn, "cookies", "samesite");
+    let query = if has_samesite {
+        "SELECT host_key, path, is_secure, is_httponly, expires_utc, name, value, encrypted_value, samesite FROM cookies"
+    } else {
+        "SELECT host_key, path, is_secure, is_httponly, expires_utc, name, value, encrypted_value, NULL FROM cookies"
+    };
     let mut stmt = conn
-        .prepare(
-            "SELECT host_key, path, is_secure, is_httponly, expires_utc, name, value, encrypted_value FROM cookies",
-        )
+        .prepare(query)
         .map_err(|e| CaptureError::Cookie(format!("Chromium cookies query failed: {e}")))?;
 
     let rows = stmt
@@ -1864,6 +1958,7 @@ where
             let name: String = row.get(5)?;
             let value: String = row.get(6).unwrap_or_default();
             let encrypted: Vec<u8> = row.get(7).unwrap_or_default();
+            let same_site_raw: Option<i64> = row.get(8).ok();
             Ok((
                 host_key,
                 path,
@@ -1873,6 +1968,7 @@ where
                 name,
                 value,
                 encrypted,
+                same_site_raw,
             ))
         })
         .map_err(|e| CaptureError::Cookie(format!("Chromium query iteration failed: {e}")))?;
@@ -1886,7 +1982,17 @@ where
     let mut macos_secret_missing = false;
 
     for item in rows.flatten() {
-        let (host_key, path, is_secure, is_http_only, expires_utc, name, value, encrypted) = item;
+        let (
+            host_key,
+            path,
+            is_secure,
+            is_http_only,
+            expires_utc,
+            name,
+            value,
+            encrypted,
+            same_site_raw,
+        ) = item;
         if value.is_empty() && encrypted.starts_with(b"v20") {
             saw_v20 += 1;
             failed_decrypt += 1;
@@ -1942,6 +2048,12 @@ where
             failed_decrypt += 1;
             continue;
         };
+        let same_site = match same_site_raw {
+            Some(0) => Some("None".to_string()),
+            Some(1) => Some("Lax".to_string()),
+            Some(2) => Some("Strict".to_string()),
+            _ => None,
+        };
         let has_usable_value = !val.is_empty() || was_encrypted;
         let ck = StoredCookie {
             include_subdomains: host_key.starts_with('.'),
@@ -1952,6 +2064,7 @@ where
             expires: webkit_utc_to_unix(expires_utc),
             name,
             value: val,
+            same_site,
         };
         if let Some(clean) = ck.sanitized() {
             if has_usable_value {
@@ -2060,6 +2173,7 @@ mod tests {
             expires: 2_000_000_000,
             name: "auth".into(),
             value: "tok123".into(),
+            same_site: None,
         }];
         save_capture_cookies_at(&file, &input).unwrap();
         #[cfg(unix)]
@@ -2255,6 +2369,7 @@ mod tests {
             expires: 0,
             name: "session_id".into(),
             value: "SUPER_SECRET_COOKIE_TOKEN_987654".into(),
+            same_site: None,
         };
         let dbg = format!("{ck:?}");
         assert!(dbg.contains("session_id"), "cookie name should remain visible");
@@ -2524,6 +2639,7 @@ mod tests {
             expires: 0,
             name: "tok".into(),
             value: val.into(),
+            same_site: None,
         };
 
         // 1st call -> cache miss
@@ -2563,5 +2679,207 @@ mod tests {
         .unwrap();
         assert_eq!(c4[0].value, "v3");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn sanitized_enforces_semicolon_prefixes_ipv6_brackets_and_same_site() {
+        let base = StoredCookie {
+            domain: "example.com".into(),
+            include_subdomains: false,
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            expires: 0,
+            name: "tok".into(),
+            value: "abc".into(),
+            same_site: Some("none".into()),
+        };
+
+        // 1. Semicolon in cookie value and '=' in cookie name are rejected
+        let mut bad_semi = base.clone();
+        bad_semi.value = "abc; injected=1".into();
+        assert!(bad_semi.sanitized().is_none());
+
+        let mut bad_eq_name = base.clone();
+        bad_eq_name.name = "a=b".into();
+        assert!(bad_eq_name.sanitized().is_none());
+
+        // 2. __Host- invariants: requires secure, path == "/", and !include_subdomains
+        let mut host_ok = base.clone();
+        host_ok.name = "__Host-sid".into();
+        assert!(host_ok.sanitized().is_some());
+
+        let mut host_insecure = host_ok.clone();
+        host_insecure.secure = false;
+        assert!(host_insecure.sanitized().is_none());
+
+        let mut host_subpath = host_ok.clone();
+        host_subpath.path = "/sub".into();
+        assert!(host_subpath.sanitized().is_none());
+
+        let mut host_domain = host_ok.clone();
+        host_domain.include_subdomains = true;
+        assert!(host_domain.sanitized().is_none());
+
+        let mut host_leading_dot = host_ok.clone();
+        host_leading_dot.domain = ".example.com".into();
+        assert!(host_leading_dot.sanitized().is_none());
+
+        // 3. __Secure- invariant: requires secure
+        let mut sec_ok = base.clone();
+        sec_ok.name = "__Secure-auth".into();
+        sec_ok.path = "/dl".into();
+        sec_ok.include_subdomains = true;
+        assert!(sec_ok.sanitized().is_some());
+
+        let mut sec_insecure = sec_ok.clone();
+        sec_insecure.secure = false;
+        assert!(sec_insecure.sanitized().is_none());
+
+        // 4. IPv6 literals preserve brackets and force host-only
+        let mut v6 = base.clone();
+        v6.domain = "::1".into();
+        v6.include_subdomains = true;
+        let v6_clean = v6.sanitized().unwrap();
+        assert_eq!(v6_clean.domain, "[::1]");
+        assert!(!v6_clean.include_subdomains);
+        assert!(v6_clean.matches_url("https://[::1]:8443/dl", 1_700_000_000));
+
+        // 5. SameSite normalization and None-requires-Secure guard
+        let ss_none_sec = base.sanitized().unwrap();
+        assert_eq!(ss_none_sec.same_site.as_deref(), Some("None"));
+
+        let mut ss_none_insec = base.clone();
+        ss_none_insec.secure = false;
+        assert_eq!(ss_none_insec.sanitized().unwrap().same_site, None);
+
+        let mut ss_lax = base.clone();
+        ss_lax.same_site = Some("LAX".into());
+        assert_eq!(ss_lax.sanitized().unwrap().same_site.as_deref(), Some("Lax"));
+
+        // Serde backward compatibility: JSON without same_site deserializes to None
+        let legacy_json = serde_json::json!({
+            "domain": "example.com",
+            "include_subdomains": false,
+            "path": "/",
+            "secure": true,
+            "http_only": true,
+            "expires": 0,
+            "name": "legacy",
+            "value": "v"
+        });
+        let parsed: StoredCookie = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.same_site, None);
+    }
+
+    #[test]
+    fn sqlite_cookie_readers_preserve_samesite_and_stay_compatible_with_legacy_schemas() {
+        let dir = tempdir().unwrap();
+
+        // 1. Firefox DB with sameSite column
+        let ff_db = dir.path().join("firefox_cookies.sqlite");
+        {
+            let conn = Connection::open(&ff_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE moz_cookies (host TEXT, path TEXT, isSecure INTEGER, isHttpOnly INTEGER, expiry INTEGER, name TEXT, value TEXT, sameSite INTEGER);
+                 INSERT INTO moz_cookies VALUES ('.example.com', '/', 1, 1, 0, 'ss_none_sec', 'v1', 0);
+                 INSERT INTO moz_cookies VALUES ('.example.com', '/', 0, 0, 0, 'ss_none_insec', 'v2', 0);
+                 INSERT INTO moz_cookies VALUES ('.example.com', '/', 1, 0, 0, 'ss_lax', 'v3', 1);
+                 INSERT INTO moz_cookies VALUES ('.example.com', '/', 0, 1, 0, 'ss_strict', 'v4', 2);",
+            )
+            .unwrap();
+        }
+        let ff_cookies = read_firefox_cookies_db(&ff_db).unwrap();
+        let ff_ss = |name: &str| {
+            ff_cookies
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap()
+                .same_site
+                .clone()
+        };
+        assert_eq!(ff_ss("ss_none_sec").as_deref(), Some("None"));
+        assert_eq!(ff_ss("ss_none_insec"), None);
+        assert_eq!(ff_ss("ss_lax").as_deref(), Some("Lax"));
+        assert_eq!(ff_ss("ss_strict").as_deref(), Some("Strict"));
+
+        // 2. Legacy Firefox DB without sameSite column still loads cleanly
+        let ff_legacy = dir.path().join("firefox_legacy.sqlite");
+        {
+            let conn = Connection::open(&ff_legacy).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE moz_cookies (host TEXT, path TEXT, isSecure INTEGER, isHttpOnly INTEGER, expiry INTEGER, name TEXT, value TEXT);
+                 INSERT INTO moz_cookies VALUES ('.example.com', '/', 1, 1, 0, 'legacy_ff', 'ok');",
+            )
+            .unwrap();
+        }
+        let ff_leg_cookies = read_firefox_cookies_db(&ff_legacy).unwrap();
+        assert_eq!(ff_leg_cookies.len(), 1);
+        assert_eq!(ff_leg_cookies[0].name, "legacy_ff");
+        assert_eq!(ff_leg_cookies[0].same_site, None);
+
+        // 3. Chromium DB with samesite column
+        let chrome_def = COOKIE_BROWSER_DEFS
+            .iter()
+            .find(|d| d.id == "chrome")
+            .unwrap();
+        let ch_db = dir.path().join("chromium_cookies.sqlite");
+        {
+            let conn = Connection::open(&ch_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT, value TEXT);
+                 INSERT INTO meta VALUES ('version', '24');
+                 CREATE TABLE cookies (host_key TEXT, path TEXT, is_secure INTEGER, is_httponly INTEGER, expires_utc INTEGER, name TEXT, value TEXT, encrypted_value BLOB, samesite INTEGER);
+                 INSERT INTO cookies VALUES ('.example.com', '/', 1, 1, 0, 'ss_unspec', 'v0', X'', -1);
+                 INSERT INTO cookies VALUES ('.example.com', '/', 1, 1, 0, 'ss_none_sec', 'v1', X'', 0);
+                 INSERT INTO cookies VALUES ('.example.com', '/', 0, 0, 0, 'ss_none_insec', 'v2', X'', 0);
+                 INSERT INTO cookies VALUES ('.example.com', '/', 1, 0, 0, 'ss_lax', 'v3', X'', 1);
+                 INSERT INTO cookies VALUES ('.example.com', '/', 0, 1, 0, 'ss_strict', 'v4', X'', 2);",
+            )
+            .unwrap();
+        }
+        let ch_cookies = read_chromium_cookies_db_with_secret_loader(
+            &ch_db,
+            dir.path(),
+            chrome_def,
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        let ch_ss = |name: &str| {
+            ch_cookies
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap()
+                .same_site
+                .clone()
+        };
+        assert_eq!(ch_ss("ss_unspec"), None);
+        assert_eq!(ch_ss("ss_none_sec").as_deref(), Some("None"));
+        assert_eq!(ch_ss("ss_none_insec"), None);
+        assert_eq!(ch_ss("ss_lax").as_deref(), Some("Lax"));
+        assert_eq!(ch_ss("ss_strict").as_deref(), Some("Strict"));
+
+        // 4. Legacy Chromium DB without samesite column still loads cleanly
+        let ch_legacy = dir.path().join("chromium_legacy.sqlite");
+        {
+            let conn = Connection::open(&ch_legacy).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cookies (host_key TEXT, path TEXT, is_secure INTEGER, is_httponly INTEGER, expires_utc INTEGER, name TEXT, value TEXT, encrypted_value BLOB);
+                 INSERT INTO cookies VALUES ('.example.com', '/', 1, 1, 0, 'legacy_ch', 'ok', X'');",
+            )
+            .unwrap();
+        }
+        let ch_leg_cookies = read_chromium_cookies_db_with_secret_loader(
+            &ch_legacy,
+            dir.path(),
+            chrome_def,
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(ch_leg_cookies.len(), 1);
+        assert_eq!(ch_leg_cookies[0].name, "legacy_ch");
+        assert_eq!(ch_leg_cookies[0].same_site, None);
     }
 }

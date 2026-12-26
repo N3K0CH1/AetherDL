@@ -28,7 +28,7 @@ done
 BIN_PATH="$ROOT_DIR/target/release/aether-dl"
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "==> Building AetherDL v${APP_VERSION} (Rust + Slint release binary)..."
-  (cd "$ROOT_DIR" && cargo build --release -p aether-app)
+  (cd "$ROOT_DIR" && cargo build --locked --release -p aether-app)
 fi
 
 if [[ ! -x "$BIN_PATH" ]]; then

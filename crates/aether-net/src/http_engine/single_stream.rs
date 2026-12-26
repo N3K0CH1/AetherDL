@@ -35,10 +35,10 @@ use crate::{NetError, NetResult, HTTP_SLICE_MAX, MAX_CHUNK_RETRIES};
 
 use super::{
     build_request_headers, check_archive_encryption_and_notify, check_file_tail_encryption_async,
-    extract_user_agent, fire_verdict, make_pooled_client_for_url, read_html_snippet,
-    sleep_interruptible_notify, validate_refreshed_http_url, wait_for_stop_signal, wait_or_cancel,
-    HttpDownloadOptions, ProgressUpdate, SequentialWritePipeline, SharedTransferState,
-    StopOrTimeout, SOLO_STALL_TIMEOUT,
+    extract_user_agent, fire_verdict, http_last_modified_mismatch, make_pooled_client_for_url,
+    read_html_snippet, sleep_interruptible_notify, validate_refreshed_http_url,
+    wait_for_stop_signal, wait_or_cancel, HttpDownloadOptions, ProgressUpdate,
+    SequentialWritePipeline, SharedTransferState, StopOrTimeout, SOLO_STALL_TIMEOUT,
 };
 
 const MAX_CAPPED_RANGE_SLICES: u32 = 4096;
@@ -139,7 +139,7 @@ pub(super) async fn run_single_stream_http(
             return Err(NetError::Paused);
         }
 
-        let (known_total, known_etag, if_range_val, has_chunks_meta) = {
+        let (known_total, known_etag, known_last_modified, if_range_val, has_chunks_meta) = {
             let st = state.lock();
             if st.supports_range && !caller_no_range {
                 supports_range = true;
@@ -149,7 +149,13 @@ pub(super) async fn run_single_stream_http(
             } else {
                 st.last_modified.clone()
             };
-            (st.total_bytes, st.etag.clone(), ir, !st.chunks.is_empty())
+            (
+                st.total_bytes,
+                st.etag.clone(),
+                st.last_modified.clone(),
+                ir,
+                !st.chunks.is_empty(),
+            )
         };
 
         let mut existing = if force_no_range || caller_no_range || !supports_range || has_chunks_meta
@@ -498,17 +504,24 @@ pub(super) async fn run_single_stream_http(
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
 
-        // Strong ETag mismatch on resumed 206: never splice mismatched file versions!
-        if append_mode
+        // Strong ETag or Last-Modified mismatch on resumed 206: never splice mismatched file versions!
+        let etag_mismatch = append_mode
             && !known_etag.is_empty()
             && !resp_etag_early.is_empty()
-            && known_etag != resp_etag_early
-        {
+            && known_etag != resp_etag_early;
+        let lm_mismatch = append_mode
+            && (known_etag.is_empty() || resp_etag_early.is_empty())
+            && !known_last_modified.is_empty()
+            && !resp_lm_early.is_empty()
+            && http_last_modified_mismatch(&known_last_modified, &resp_lm_early);
+        if etag_mismatch || lm_mismatch {
             range_resets += 1;
             if range_resets > 3 {
-                return Err(NetError::Other(
-                    "Server repeatedly returned mismatched ETag on resumed HTTP 206".into(),
-                ));
+                return Err(NetError::Other(if etag_mismatch {
+                    "Server repeatedly returned mismatched ETag on resumed HTTP 206".into()
+                } else {
+                    "Server repeatedly returned mismatched Last-Modified on resumed HTTP 206".into()
+                }));
             }
             if safe_unlink_async(&part_path).await.is_err() {
                 force_no_range = true;
@@ -718,12 +731,13 @@ pub(super) async fn run_single_stream_http(
                 }
             };
             let Some(Some(item)) = next_item else {
-                if stream_err.is_none()
-                    && !should_stop()
-                    && is_encoded_stream
-                    && let Err(e) = decompressor.finish(&mut wbuf)
-                {
-                    stream_err = Some(e);
+                if stream_err.is_none() && !should_stop() && is_encoded_stream {
+                    decoded_scratch.clear();
+                    if let Err(e) = decompressor.finish(&mut decoded_scratch) {
+                        stream_err = Some(e);
+                    } else if !decoded_scratch.is_empty() {
+                        wbuf.extend_from_slice(&decoded_scratch);
+                    }
                 }
                 break;
             };
@@ -757,6 +771,9 @@ pub(super) async fn run_single_stream_http(
             opts.limiter
                 .consume_async(data_slice.len() as u64, should_stop)
                 .await;
+            last_data_at = tokio::time::Instant::now();
+            armed_deadline = last_data_at + SOLO_STALL_TIMEOUT;
+            stall_sleep.as_mut().reset(armed_deadline);
             if should_stop() {
                 break;
             }
@@ -841,17 +858,20 @@ pub(super) async fn run_single_stream_http(
             }
         }
 
-        if !enc_checked && !wbuf.is_empty() && head_buf.len() < 8192 {
+        let discard_wbuf = matches!(
+            stream_err,
+            Some(NetError::InsufficientDiskSpace(_) | NetError::DecompressionBomb(_))
+        );
+        if discard_wbuf {
+            wbuf.clear();
+        } else if !enc_checked && !wbuf.is_empty() && head_buf.len() < 8192 {
             let need = 8192usize.saturating_sub(head_buf.len());
             head_buf.extend_from_slice(&wbuf[..wbuf.len().min(need)]);
-        }
-        if matches!(stream_err, Some(NetError::InsufficientDiskSpace(_))) {
-            wbuf.clear();
         }
         let tail_committed = match writer.flush_all(&mut wbuf).await {
             Ok(n) => n,
             Err(flush_err) => {
-                if matches!(stream_err, Some(NetError::InsufficientDiskSpace(_))) {
+                if discard_wbuf {
                     0
                 } else {
                     return Err(flush_err);

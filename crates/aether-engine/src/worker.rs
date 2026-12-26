@@ -29,6 +29,7 @@ use aether_core::security::{is_loopback_url, sanitize_filename};
 use aether_net::adapters::{
     download_data_uri, download_ftp, download_ytdlp, FtpDownloadOptions, YtdlpOptions,
 };
+use aether_net::archives::{detect_archive_file_encryption, is_extractable_archive_name};
 use aether_net::http_engine::{
     download_http, wait_or_cancel, EncryptionDetectedCallback, HttpDownloadOptions,
     PreInterceptVerdict, ProgressCallback, ProgressUpdate, RefreshUrlCallback,
@@ -47,7 +48,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-use crate::archives_ctrl::{ExtractOutcome, PostExtractDecision};
+use crate::archives_ctrl::{path_has_extractable_archive, ExtractOutcome, PostExtractDecision};
 use crate::manager::{
     clean_route_label, normalized_filename_key, normalized_save_dir_key,
     normalized_save_dir_key_cached, unique_filename_avoiding_set, ActiveTaskGuard, AetherEngine,
@@ -139,6 +140,23 @@ pub(crate) struct LastQuotaState {
 
 pub(crate) type RotatingEarliestMap = HashMap<(String, String), (f64, f64, bool, String)>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostTransferAction {
+    /// Atomically transitioned to `DownloadStatus::Extracting` (and reclaimed `worker_run_ids`
+    /// if superseded by a non-cancelled Pause -> Resume); caller should proceed to
+    /// `maybe_extract_completed` and `finalize_post_extract_step`.
+    ProceedExtract,
+    /// Atomically transitioned to `DownloadStatus::Completed` (headers stripped, DB saved,
+    /// stats recorded, `DownloadsUpdated` + completion notification emitted, tokens cleaned).
+    /// When `probe_encryption` is `true`, caller should run a read-only post-lock
+    /// `detect_archive_file_encryption` check without mutating `status`.
+    AlreadyCompleted { probe_encryption: bool },
+    /// Graceful shutdown handled cleanly, or item was removed / already finalized.
+    DoneSilent,
+    /// Non-shutdown explicit cancellation.
+    Cancelled,
+}
+
 impl AetherEngine {
     /// Execute a single download worker from start to completion, pause, cancellation, or error.
     pub(crate) async fn run_download_worker(
@@ -174,7 +192,14 @@ impl AetherEngine {
             Err(NetError::Cancelled)
         } else if pause_token.load(Ordering::Acquire) {
             Err(NetError::Paused)
-        } else if !self.is_current_worker(&download_id, run_id) {
+        } else if !self.is_current_worker(&download_id, run_id)
+            || self.downloads.read().get(&download_id).is_some_and(|it| {
+                matches!(
+                    it.status,
+                    DownloadStatus::Completed | DownloadStatus::Extracting
+                )
+            })
+        {
             Ok(())
         } else {
             self.claim_io_owner(&download_id, run_id);
@@ -293,6 +318,13 @@ impl AetherEngine {
             map.get(download_id).cloned()
         }
         .ok_or(NetError::Cancelled)?;
+
+        if matches!(
+            init_item.status,
+            DownloadStatus::Completed | DownloadStatus::Extracting
+        ) {
+            return Ok(());
+        }
 
         let orig_url = init_item.url.clone();
         let engine = init_item.engine.to_ascii_lowercase();
@@ -513,8 +545,13 @@ impl AetherEngine {
                         .unwrap_or_else(|| cur_item.filename.clone());
                     {
                         let mut map = self.downloads.write();
-                        if self.is_current_worker(download_id, run_id)
-                            && let Some(it) = map.get_mut(download_id)
+                        if let Some(it) = map.get_mut(download_id)
+                            && self.can_commit_promoted_metadata_locked(
+                                download_id,
+                                run_id,
+                                cancel_token,
+                                it,
+                            )
                         {
                             it.filename = fname_final;
                             it.total_bytes = sz;
@@ -914,30 +951,29 @@ impl AetherEngine {
         }
 
         // Download phase finished!
-        // Load `cancel_token` before `shutting_down` so `shutdown()`'s
-        // `shutting_down=true -> cancel_token=true` ordering never misclassifies shutdown as cancel.
-        let cancelled = cancel_token.load(Ordering::Acquire);
-        let shutting_down = self.shutting_down.load(Ordering::Acquire);
-        if shutting_down {
-            self.finalize_transfer_complete_on_shutdown(download_id, run_id, final_path.as_deref());
-            return Ok(());
-        }
-        if cancelled {
-            return Err(NetError::Cancelled);
-        }
-        if !self.is_current_worker(download_id, run_id) {
-            return Ok(());
-        }
-
-        // Strip sensitive headers immediately upon transfer completion
-        {
-            let mut map = self.downloads.write();
-            if self.is_current_worker(download_id, run_id)
-                && let Some(it) = map.get_mut(download_id)
-            {
-                it.strip_sensitive_headers();
-                self.persist_download(it, false);
+        // Atomically transition to `Extracting` or `Completed` (and reclaim `worker_run_ids`
+        // for extraction if superseded by a non-cancelled Pause -> Resume) BEFORE releasing
+        // `downloads.write()` so no concurrent Pause -> Resume can drop completion or let a
+        // successor worker fail with stripped headers / overwrite the promoted file.
+        match self.commit_promoted_download_transition(
+            download_id,
+            run_id,
+            cancel_token,
+            cancel_notify,
+            final_path.as_deref(),
+        ) {
+            PostTransferAction::ProceedExtract => {}
+            PostTransferAction::AlreadyCompleted { probe_encryption } => {
+                if probe_encryption
+                    && let Some(ref fp) = final_path
+                {
+                    self.probe_completed_archive_encryption(download_id, fp, cancel_token)
+                        .await;
+                }
+                return Ok(());
             }
+            PostTransferAction::DoneSilent => return Ok(()),
+            PostTransferAction::Cancelled => return Err(NetError::Cancelled),
         }
 
         // Post-download auto-extraction (multi-part atomic barrier, non-fatal warnings)
@@ -1025,6 +1061,232 @@ impl AetherEngine {
             });
         }
         Ok(())
+    }
+
+    fn can_commit_promoted_metadata_locked(
+        &self,
+        download_id: &str,
+        run_id: u64,
+        cancel_token: &CancelToken,
+        item: &DownloadItem,
+    ) -> bool {
+        let cancelled = cancel_token.load(Ordering::Acquire);
+        let shutting_down = self.shutting_down.load(Ordering::Acquire);
+        (!cancelled || shutting_down)
+            && item.completed_at.is_none()
+            && !matches!(
+                item.status,
+                DownloadStatus::Completed | DownloadStatus::Extracting
+            )
+            && (self.is_current_worker(download_id, run_id)
+                || (self.is_io_owner(download_id, run_id)
+                    && self.worker_run_ids.lock().contains_key(download_id)))
+    }
+
+    /// Atomically commit post-promotion state (`Extracting` or `Completed`) under
+    /// `self.downloads.write()` once the transfer engine has promoted `.aetherpart -> final_path`.
+    /// Even if a non-cancelled Pause -> Resume superseded `worker_run_ids` right around file
+    /// promotion, this commits completion (or reclaims `worker_run_ids` for extraction) so any
+    /// queued successor exits cleanly as a no-op instead of failing with stripped headers or
+    /// overwriting the finished file.
+    pub(crate) fn commit_promoted_download_transition(
+        &self,
+        download_id: &str,
+        run_id: u64,
+        cancel_token: &CancelToken,
+        cancel_notify: &Arc<Notify>,
+        final_path: Option<&Path>,
+    ) -> PostTransferAction {
+        // Load `cancel_token` strictly BEFORE `shutting_down` so `shutdown()`'s
+        // `shutting_down=true -> cancel_token=true` ordering never misclassifies shutdown as cancel.
+        let cancelled_pre = cancel_token.load(Ordering::Acquire);
+        let shutting_down_pre = self.shutting_down.load(Ordering::Acquire);
+        if !shutting_down_pre && cancelled_pre {
+            return PostTransferAction::Cancelled;
+        }
+
+        let has_extractable = final_path.map(path_has_extractable_archive).unwrap_or(false);
+        let is_extractable_file = final_path.is_some_and(|p| {
+            fs::symlink_metadata(win_long_fs_path(p))
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                && p.file_name()
+                    .is_some_and(|n| is_extractable_archive_name(&n.to_string_lossy()))
+        });
+
+        let mut delegate_shutdown = false;
+        let (action, completed_record_bytes, notify_completed, emit_updated, cleanup_run_id) = {
+            let mut map = self.downloads.write();
+            let cancelled = cancel_token.load(Ordering::Acquire);
+            let shutting_down = self.shutting_down.load(Ordering::Acquire);
+            let is_current = self.is_current_worker(download_id, run_id);
+
+            if shutting_down {
+                if !is_current
+                    && self.worker_run_ids.lock().contains_key(download_id)
+                    && let Some(it) = map.get(download_id)
+                    && it.completed_at.is_none()
+                    && !matches!(
+                        it.status,
+                        DownloadStatus::Completed | DownloadStatus::Extracting
+                    )
+                {
+                    self.worker_run_ids
+                        .lock()
+                        .insert(download_id.to_string(), run_id);
+                }
+                delegate_shutdown = true;
+                (PostTransferAction::DoneSilent, None, None, false, None)
+            } else if cancelled {
+                (PostTransferAction::Cancelled, None, None, false, None)
+            } else if let Some(it) = map.get_mut(download_id)
+                && it.completed_at.is_none()
+                && !matches!(
+                    it.status,
+                    DownloadStatus::Completed | DownloadStatus::Extracting
+                )
+                && (is_current || self.worker_run_ids.lock().contains_key(download_id))
+            {
+                it.strip_sensitive_headers();
+                it.speed_bps = 0.0;
+                it.upload_bps = 0.0;
+                it.eta_seconds = 0;
+                it.sha256.clear();
+                it.error.clear();
+                if it.auto_extract && has_extractable {
+                    it.status = DownloadStatus::Extracting;
+                    self.persist_download(it, false);
+                    if !is_current {
+                        // Reclaim `worker_run_ids` and cancel handles so this finishing worker
+                        // owns extraction cleanly while any queued successor exits as a no-op!
+                        self.worker_run_ids
+                            .lock()
+                            .insert(download_id.to_string(), run_id);
+                        self.workers
+                            .lock()
+                            .insert(download_id.to_string(), Arc::clone(cancel_token));
+                        self.cancel_notifiers
+                            .lock()
+                            .insert(download_id.to_string(), Arc::clone(cancel_notify));
+                    }
+                    (PostTransferAction::ProceedExtract, None, None, true, None)
+                } else {
+                    it.status = DownloadStatus::Completed;
+                    it.completed_at = Some(unix_now_f64());
+                    let record_bytes = Some(it.total_bytes.max(it.downloaded_bytes));
+                    let probe_encryption = is_extractable_file && !it.password_protected;
+                    let completed_name = it.filename.clone();
+                    self.downloaded_ready_ids
+                        .lock()
+                        .insert(download_id.to_string());
+                    self.persist_download(it, false);
+                    let cleanup_rid = self.worker_run_ids.lock().get(download_id).copied();
+                    (
+                        PostTransferAction::AlreadyCompleted { probe_encryption },
+                        record_bytes,
+                        Some(completed_name),
+                        true,
+                        cleanup_rid,
+                    )
+                }
+            } else {
+                (PostTransferAction::DoneSilent, None, None, false, None)
+            }
+        };
+
+        if delegate_shutdown {
+            self.finalize_transfer_complete_on_shutdown(download_id, run_id, final_path);
+            return PostTransferAction::DoneSilent;
+        }
+        if let Some(rid) = cleanup_run_id {
+            self.cleanup_worker_tokens(download_id, rid);
+        }
+        if let Some(bytes) = completed_record_bytes {
+            self.record_completed_transfer_stats(bytes);
+        }
+        if emit_updated {
+            self.emit_downloads_updated(true);
+        }
+        if let Some(fname) = notify_completed {
+            self.emit_notification("Download Complete", fname);
+        }
+        action
+    }
+
+    /// Read-only post-completion archive encryption probe for non-auto-extract archive files.
+    /// Updates only `password_protected` (and emits `ArchivePasswordDetected`) on an already
+    /// `Completed` item without ever modifying `status` or resurrecting deleted items.
+    pub(crate) async fn probe_completed_archive_encryption(
+        self: &Arc<Self>,
+        download_id: &str,
+        final_path: &Path,
+        cancel_token: &CancelToken,
+    ) {
+        if cancel_token.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(expected_name) = final_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        let is_plain_archive_file = fs::symlink_metadata(win_long_fs_path(final_path))
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            && is_extractable_archive_name(&expected_name);
+        if !is_plain_archive_file {
+            return;
+        }
+        let should_probe = {
+            let map = self.downloads.read();
+            map.get(download_id).is_some_and(|it| {
+                it.status == DownloadStatus::Completed
+                    && (it.filename == expected_name
+                        || sanitize_filename(&it.filename) == expected_name)
+                    && !it.password_protected
+            })
+        };
+        if !should_probe {
+            return;
+        }
+
+        let enc_path = final_path.to_path_buf();
+        let is_enc = match self.runtime_handle() {
+            Some(rt) => rt
+                .spawn_blocking(move || detect_archive_file_encryption(&enc_path) == Some(true))
+                .await
+                .unwrap_or(false),
+            None => detect_archive_file_encryption(&enc_path) == Some(true),
+        };
+        if !is_enc
+            || cancel_token.load(Ordering::Acquire)
+            || self.shutting_down.load(Ordering::Acquire)
+        {
+            return;
+        }
+
+        let prompt_fname = {
+            let mut map = self.downloads.write();
+            if let Some(it) = map.get_mut(download_id)
+                && it.status == DownloadStatus::Completed
+                && (it.filename == expected_name
+                    || sanitize_filename(&it.filename) == expected_name)
+                && !it.password_protected
+            {
+                it.password_protected = true;
+                self.persist_download(it, false);
+                Some(it.filename.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(fname) = prompt_fname {
+            self.emit_downloads_updated(true);
+            self.emit(EngineEvent::ArchivePasswordDetected {
+                download_id: download_id.to_string(),
+                filename: fname,
+                is_completed: true,
+            });
+        }
     }
 
     // ── Per-Engine Execution Helpers ───────────────────────────────────────
@@ -1525,8 +1787,10 @@ impl AetherEngine {
         let mut orphaned_final: Option<PathBuf> = None;
         {
             let mut map = self.downloads.write();
-            if self.is_current_worker(download_id, run_id)
-                && let Some(it) = map.get_mut(download_id)
+            let cancelled = cancel_token.load(Ordering::Acquire);
+            let shutting_down = self.shutting_down.load(Ordering::Acquire);
+            if let Some(it) = map.get_mut(download_id)
+                && self.can_commit_promoted_metadata_locked(download_id, run_id, cancel_token, it)
             {
                 it.filename = outcome.filename.clone();
                 it.resolved_url = outcome.final_url.clone();
@@ -1538,7 +1802,7 @@ impl AetherEngine {
                 it.chunks.clear();
                 it.password_protected |= outcome.password_protected;
                 self.persist_download(it, false);
-            } else if cancel_token.load(Ordering::Acquire) && !map.contains_key(download_id) {
+            } else if cancelled && !shutting_down && !map.contains_key(download_id) {
                 // Item was cancelled & removed in the microsecond window between file promotion
                 // and DB recording — unlink the newly promoted file so it is not orphaned on disk.
                 orphaned_final = Some(outcome.final_path.clone());
@@ -1693,8 +1957,8 @@ impl AetherEngine {
 
         {
             let mut map = self.downloads.write();
-            if self.is_current_worker(download_id, run_id)
-                && let Some(it) = map.get_mut(download_id)
+            if let Some(it) = map.get_mut(download_id)
+                && self.can_commit_promoted_metadata_locked(download_id, run_id, cancel_token, it)
             {
                 it.filename = outcome.filename.clone();
                 it.total_bytes = outcome.total_bytes;
@@ -1809,8 +2073,8 @@ impl AetherEngine {
             .unwrap_or_else(|| item.filename.clone());
         {
             let mut map = self.downloads.write();
-            if self.is_current_worker(download_id, run_id)
-                && let Some(it) = map.get_mut(download_id)
+            if let Some(it) = map.get_mut(download_id)
+                && self.can_commit_promoted_metadata_locked(download_id, run_id, cancel_token, it)
             {
                 it.filename = final_name;
                 it.total_bytes = final_sz.max(it.total_bytes);
@@ -1931,8 +2195,8 @@ impl AetherEngine {
 
         {
             let mut map = self.downloads.write();
-            if self.is_current_worker(download_id, run_id)
-                && let Some(it) = map.get_mut(download_id)
+            if let Some(it) = map.get_mut(download_id)
+                && self.can_commit_promoted_metadata_locked(download_id, run_id, cancel_token, it)
             {
                 it.filename = outcome.filename.clone();
                 it.total_bytes = outcome.total_bytes;
@@ -2110,6 +2374,7 @@ impl AetherEngine {
             );
             gid = new_gid;
             self.torrent_gid_engines.lock().insert(gid.clone(), kind);
+            let mut persisted_gid = false;
             let removed_concurrently = {
                 let mut map = self.downloads.write();
                 match map.get_mut(download_id) {
@@ -2122,16 +2387,25 @@ impl AetherEngine {
                         {
                             it.torrent_gid = gid.clone();
                             self.persist_download(it, false);
+                            persisted_gid = true;
                         }
                         false
                     }
                     None => true,
                 }
             };
-            if removed_concurrently {
+            if removed_concurrently || !persisted_gid {
                 self.torrent_gid_engines.lock().remove(&gid);
                 let _ = self.torrents.remove(&gid, false).await;
-                return Err(NetError::Cancelled);
+                let cancelled = cancel_token.load(Ordering::Acquire);
+                let shutting_down = self.shutting_down.load(Ordering::Acquire);
+                return Err(if shutting_down {
+                    NetError::Paused
+                } else if removed_concurrently || cancelled {
+                    NetError::Cancelled
+                } else {
+                    NetError::Paused
+                });
             }
         }
 
@@ -2155,11 +2429,14 @@ impl AetherEngine {
                 return Err(NetError::Paused);
             }
             if cancelled {
+                // `gid` has already been persisted onto `it.torrent_gid`, so pause here and let
+                // `remove_downloads_internal` / `redownload_item` call `self.torrents.remove`
+                // with the authoritative `delete_files` flag after awaiting worker exit.
                 if self.is_current_worker(download_id, run_id)
                     || self.is_io_owner(download_id, run_id)
                     || !self.downloads.read().contains_key(download_id)
                 {
-                    let _ = self.torrents.remove(&gid, false).await;
+                    let _ = self.torrents.pause(&gid).await;
                 }
                 return Err(NetError::Cancelled);
             }
@@ -2349,12 +2626,26 @@ impl AetherEngine {
                     || stats.state == "complete";
 
                 if seed_done {
-                    if self.is_current_worker(download_id, run_id) {
-                        self.torrent_gid_engines.lock().remove(&gid);
-                        let _ = self.torrents.remove(&gid, false).await;
+                    let cancelled = cancel_token.load(Ordering::Acquire);
+                    let shutting_down = self.shutting_down.load(Ordering::Acquire);
+                    let can_finalize_seed = (!cancelled || shutting_down)
+                        && (self.is_current_worker(download_id, run_id)
+                            || (self.is_io_owner(download_id, run_id)
+                                && self.worker_run_ids.lock().contains_key(download_id)));
+                    if !can_finalize_seed {
+                        break;
+                    }
+                    self.torrent_gid_engines.lock().remove(&gid);
+                    let _ = self.torrents.remove(&gid, false).await;
+                    {
                         let mut map = self.downloads.write();
-                        if self.is_current_worker(download_id, run_id)
-                            && let Some(it) = map.get_mut(download_id)
+                        if let Some(it) = map.get_mut(download_id)
+                            && self.can_commit_promoted_metadata_locked(
+                                download_id,
+                                run_id,
+                                cancel_token,
+                                it,
+                            )
                         {
                             it.torrent_gid.clear();
                             it.uploaded_bytes = cum_ul_bytes;
@@ -2394,11 +2685,14 @@ impl AetherEngine {
                 return Err(NetError::Paused);
             }
             if cancelled {
+                // `gid` has already been persisted onto `it.torrent_gid`, so pause here and let
+                // `remove_downloads_internal` / `redownload_item` call `self.torrents.remove`
+                // with the authoritative `delete_files` flag after awaiting worker exit.
                 if self.is_current_worker(download_id, run_id)
                     || self.is_io_owner(download_id, run_id)
                     || !self.downloads.read().contains_key(download_id)
                 {
-                    let _ = self.torrents.remove(&gid, false).await;
+                    let _ = self.torrents.pause(&gid).await;
                 }
                 return Err(NetError::Cancelled);
             }
@@ -3704,8 +3998,10 @@ mod tests {
             "cancelled active worker MUST still satisfy is_io_owner until ActiveTaskGuard drops"
         );
 
-        // Pass the active GID into `execute_torrent_download`: with `is_io_owner` included
-        // in the cancel_token check, it MUST remove `gid` from `self.torrents` instead of leaking it.
+        // Pass the already-persisted active GID into `execute_torrent_download`: with `is_io_owner`
+        // retained across `cancel_all_tasks_for`, the cancelled worker MUST pause (NOT remove with
+        // `delete_files = false`) so `remove_downloads_internal` / `redownload_item` can remove the
+        // GID with the authoritative `delete_file` flag after awaiting worker exit.
         item.torrent_gid = gid.clone();
         let res = engine
             .execute_torrent_download(
@@ -3722,14 +4018,174 @@ mod tests {
         assert!(matches!(res, Err(NetError::Cancelled)));
         assert_eq!(
             engine.torrents.poll_stats(&gid).await.unwrap().state,
-            "removed",
-            "cancelled worker owning I/O must remove its torrent GID from self.torrents"
+            "paused",
+            "cancelled worker with persisted torrent GID must pause so caller can remove with delete_files"
+        );
+        let _ = engine.torrents.remove(&gid, false).await;
+        assert_eq!(
+            engine.torrents.poll_stats(&gid).await.unwrap().state,
+            "removed"
         );
 
         drop(guard);
         assert!(
             !engine.is_io_owner(&dl_id, reg.run_id),
             "ActiveTaskGuard::drop must release io_owner"
+        );
+
+        engine.shutdown().await;
+        purge_synthetic_test_torrent_persistence();
+    }
+
+    #[tokio::test]
+    async fn remove_download_delete_file_true_deletes_disk_files_for_active_torrent_worker() {
+        let _torrent_lock = torrent_test_lock().lock().await;
+        purge_synthetic_test_torrent_persistence();
+        use aether_resolvers::bencode::{bencode, BencodeValue};
+        use std::collections::BTreeMap;
+
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("remove_torrent_delete.db")).unwrap();
+        engine.set_runtime_handle(tokio::runtime::Handle::current());
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.torrent_engine = "native".into();
+                s.torrent_seed_ratio = 10.0;
+                s.torrent_seed_time_mins = 60;
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+
+        // Build a private multi-file `.torrent` whose on-disk files live at
+        // `dl_dir/nested_pack/file_a.bin` & `dl_dir/nested_pack/file_b.bin` while `info.name`
+        // (and thus `item.filename`) is `"MultiPackDisplayName"`. Because `dl_dir/MultiPackDisplayName`
+        // does not exist, ONLY `self.torrents.remove(&gid, true)` deletes the torrent's files on disk!
+        let mut f1 = BTreeMap::new();
+        f1.insert(b"length".to_vec(), BencodeValue::Int(16384));
+        f1.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::Bytes(b"nested_pack".to_vec()),
+                BencodeValue::Bytes(b"file_a.bin".to_vec()),
+            ]),
+        );
+        let mut f2 = BTreeMap::new();
+        f2.insert(b"length".to_vec(), BencodeValue::Int(16384));
+        f2.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::Bytes(b"nested_pack".to_vec()),
+                BencodeValue::Bytes(b"file_b.bin".to_vec()),
+            ]),
+        );
+        let mut info = BTreeMap::new();
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(f1), BencodeValue::Dict(f2)]),
+        );
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"MultiPackDisplayName".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        // Exact SHA-1 hashes of 16 KiB of 0x41 and 16 KiB of 0x42 so librqbit verifies & enters Seeding!
+        let piece_a = vec![0x41u8; 16384];
+        let piece_b = vec![0x42u8; 16384];
+        let mut pieces = Vec::with_capacity(40);
+        pieces.extend_from_slice(&[
+            125, 182, 123, 172, 238, 236, 179, 164, 32, 191, 55, 167, 190, 202, 74, 69, 24, 95,
+            143, 60,
+        ]);
+        pieces.extend_from_slice(&[
+            121, 153, 111, 191, 89, 10, 173, 157, 167, 206, 47, 224, 72, 8, 35, 51, 25, 19, 182,
+            240,
+        ]);
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
+        info.insert(b"private".to_vec(), BencodeValue::Int(1));
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(b"http://tracker.example.com:6969/announce".to_vec()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let raw_torrent = bencode(&BencodeValue::Dict(root));
+        let expected_gid = parse_torrent_bytes(&raw_torrent)
+            .unwrap()
+            .info_hash
+            .to_ascii_lowercase();
+
+        // Pre-populate the torrent files on disk so the torrent verifies and enters active/seeding.
+        let nested_dir = dl_dir.join("nested_pack");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let file_a = nested_dir.join("file_a.bin");
+        let file_b = nested_dir.join("file_b.bin");
+        fs::write(&file_a, &piece_a).unwrap();
+        fs::write(&file_b, &piece_b).unwrap();
+
+        let mut item = DownloadItem::new(
+            format!("magnet:?xt=urn:btih:{expected_gid}"),
+            "MultiPackDisplayName".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        item.engine = "torrent".into();
+        item.status = DownloadStatus::Downloading;
+        item.resolved_url = format!(
+            "torrent_b64:{}",
+            base64::engine::general_purpose::STANDARD.encode(&raw_torrent)
+        );
+        let dl_id = item.id.clone();
+        engine.db.upsert_download(&item, true).unwrap();
+        engine.downloads.write().insert(dl_id.clone(), item);
+
+        let reg = engine.register_worker_task(&dl_id);
+        let eng_w = Arc::clone(&engine);
+        let id_w = dl_id.clone();
+        let worker_handle = tokio::spawn(async move {
+            eng_w.run_download_worker(id_w, reg).await;
+        });
+
+        // Wait until the active worker persists `torrent_gid` and reaches Seeding.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let ready = engine.downloads.read().get(&dl_id).is_some_and(|it| {
+                !it.torrent_gid.is_empty() && it.status == DownloadStatus::Seeding
+            });
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            engine.downloads.read().get(&dl_id).unwrap().torrent_gid,
+            expected_gid,
+            "worker must persist torrent_gid before remove_download"
+        );
+        assert_eq!(
+            engine.downloads.read().get(&dl_id).unwrap().status,
+            DownloadStatus::Seeding,
+            "pre-populated multi-file torrent must be actively Seeding"
+        );
+        assert!(file_a.exists() && file_b.exists());
+
+        // Remove the active/seeding torrent with `delete_file = true`.
+        assert!(engine.remove_download(&dl_id, true).await);
+        tokio::time::timeout(Duration::from_secs(5), worker_handle)
+            .await
+            .expect("worker must exit promptly after remove_download")
+            .unwrap();
+
+        assert_eq!(
+            engine.torrents.poll_stats(&expected_gid).await.unwrap().state,
+            "removed",
+            "torrent GID must be removed from backend"
+        );
+        assert!(
+            !file_a.exists() && !file_b.exists(),
+            "remove_download(id, delete_file = true) MUST pass delete_files = true to torrent backend so on-disk files are deleted"
         );
 
         engine.shutdown().await;
@@ -5439,6 +5895,7 @@ mod tests {
                 expires: 0,
                 name: "cf_clearance".into(),
                 value: "fresh_capture_token".into(),
+                same_site: None,
             },
             StoredCookie {
                 domain: "dl.host.example".into(),
@@ -5449,6 +5906,7 @@ mod tests {
                 expires: 0,
                 name: "dl_slot".into(),
                 value: "slot_abc".into(),
+                same_site: None,
             },
         ];
         let browser_cks = vec![
@@ -5461,6 +5919,7 @@ mod tests {
                 expires: 0,
                 name: "cf_clearance".into(),
                 value: "stale_browser_token".into(),
+                same_site: None,
             },
             StoredCookie {
                 domain: ".host.example".into(),
@@ -5471,6 +5930,7 @@ mod tests {
                 expires: 0,
                 name: "account_session".into(),
                 value: "logged_in_user".into(),
+                same_site: None,
             },
         ];
 
@@ -5984,6 +6444,355 @@ mod tests {
             mega_used, 1500,
             "out-of-order progress callbacks must never double-count quota bytes"
         );
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn post_promotion_non_cancelled_supersession_completes_cleanly_and_successor_exits_noop() {
+        use std::io::{Cursor, Write as _};
+        use zip::write::SimpleFileOptions;
+        use zip::{AesMode, CompressionMethod, ZipWriter};
+
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("p3_e1_worker.db")).unwrap();
+        engine.set_runtime_handle(tokio::runtime::Handle::current());
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.auto_extract = false;
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+
+        let sensitive_headers = || {
+            let mut h = HashMap::new();
+            h.insert("Cookie".into(), "session=top-secret".into());
+            h.insert("Authorization".into(), "Bearer secret-jwt".into());
+            h.insert("Referer".into(), "https://example.com/files".into());
+            h
+        };
+
+        // 1. Standard worker promoted `.aetherpart -> final_path`, then Pause -> Resume bumped
+        //    `worker_run_ids` to `R2` and spawned `R2` waiting on `R1`'s exit barrier while
+        //    `R1.cancel_token` stayed false. `R1` MUST commit `Completed` cleanly and `R2` MUST
+        //    exit as a no-op without failing or overwriting `final_path`!
+        let payload = b"promoted-regular-download-payload";
+        let final_bin = dl_dir.join("promoted.bin");
+        fs::write(&final_bin, payload).unwrap();
+
+        let mut item = DownloadItem::new(
+            "http://127.0.0.1:1/unreachable-if-r2-runs.bin".into(),
+            "promoted.bin".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        item.status = DownloadStatus::Downloading;
+        item.total_bytes = payload.len() as u64;
+        item.downloaded_bytes = payload.len() as u64;
+        item.extra_headers = sensitive_headers();
+        let dl_id = item.id.clone();
+        engine.db.upsert_download(&item, true).unwrap();
+        engine.downloads.write().insert(dl_id.clone(), item);
+
+        let reg1 = engine.register_worker_task(&dl_id);
+        engine.claim_io_owner(&dl_id, reg1.run_id);
+        let mut guard1 = ActiveTaskGuard::worker(
+            Arc::clone(&engine),
+            dl_id.clone(),
+            reg1.run_id,
+            reg1.exit_guard,
+        );
+
+        // Concurrent Pause -> Force Start bumps `worker_run_ids` to `R2` and spawns `R2` behind `R1`.
+        assert!(engine.pause_download(&dl_id));
+        assert!(engine.force_start_download(&dl_id));
+        assert!(!engine.is_current_worker(&dl_id, reg1.run_id));
+        assert!(!reg1.cancel_token.load(Ordering::Acquire));
+
+        let action = engine.commit_promoted_download_transition(
+            &dl_id,
+            reg1.run_id,
+            &reg1.cancel_token,
+            &reg1.cancel_notify,
+            Some(&final_bin),
+        );
+        assert_eq!(
+            action,
+            PostTransferAction::AlreadyCompleted {
+                probe_encryption: false
+            }
+        );
+
+        guard1.mark_finished();
+        drop(guard1);
+
+        // Wait for successor `R2` to unblock and exit cleanly as a no-op.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !engine.active_tasks.lock().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            engine.active_tasks.lock().is_empty(),
+            "successor worker R2 must exit cleanly as a no-op"
+        );
+        assert!(!engine.worker_run_ids.lock().contains_key(&dl_id));
+        assert_eq!(fs::read(&final_bin).unwrap(), payload);
+
+        let mem_bin = engine.downloads.read().get(&dl_id).unwrap().clone();
+        assert_eq!(mem_bin.status, DownloadStatus::Completed);
+        assert!(mem_bin.completed_at.is_some());
+        assert!(mem_bin.error.is_empty());
+        assert!(!mem_bin.extra_headers.contains_key("Cookie"));
+        assert!(!mem_bin.extra_headers.contains_key("Authorization"));
+        assert_eq!(
+            mem_bin.extra_headers.get("Referer").map(String::as_str),
+            Some("https://example.com/files")
+        );
+        let db_bin = engine
+            .db
+            .load_downloads()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == dl_id)
+            .unwrap();
+        assert_eq!(db_bin.status, DownloadStatus::Completed);
+        assert!(db_bin.completed_at.is_some());
+
+        // 2. Auto-extract ZIP: Pause -> Resume supersedes `worker_run_ids` after promotion; `R1`
+        //    transitions atomically to `Extracting`, reclaims `worker_run_ids`, and any successor
+        //    hitting the `Extracting` early-exit guard MUST NOT clear `R1`'s `worker_run_ids`!
+        engine
+            .update_settings(|s| {
+                s.auto_extract = true;
+            })
+            .unwrap();
+        let mut zip_cur = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut zip_cur);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file("worker_extracted.txt", opts).unwrap();
+            zw.write_all(b"worker-post-promotion-extract-ok").unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = zip_cur.into_inner();
+        let final_zip = dl_dir.join("promoted_pack.zip");
+        fs::write(&final_zip, &zip_bytes).unwrap();
+
+        let mut zitem = DownloadItem::new(
+            "http://127.0.0.1:1/unreachable-zip.zip".into(),
+            "promoted_pack.zip".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        zitem.status = DownloadStatus::Downloading;
+        zitem.auto_extract = true;
+        zitem.total_bytes = zip_bytes.len() as u64;
+        zitem.downloaded_bytes = zip_bytes.len() as u64;
+        zitem.extra_headers = sensitive_headers();
+        let zip_id = zitem.id.clone();
+        engine.db.upsert_download(&zitem, true).unwrap();
+        engine.downloads.write().insert(zip_id.clone(), zitem);
+
+        let zreg1 = engine.register_worker_task(&zip_id);
+        engine.claim_io_owner(&zip_id, zreg1.run_id);
+        let mut zguard1 = ActiveTaskGuard::worker(
+            Arc::clone(&engine),
+            zip_id.clone(),
+            zreg1.run_id,
+            zreg1.exit_guard,
+        );
+
+        assert!(engine.pause_download(&zip_id));
+        assert!(engine.force_start_download(&zip_id));
+        assert!(!engine.is_current_worker(&zip_id, zreg1.run_id));
+
+        let zaction = engine.commit_promoted_download_transition(
+            &zip_id,
+            zreg1.run_id,
+            &zreg1.cancel_token,
+            &zreg1.cancel_notify,
+            Some(&final_zip),
+        );
+        assert_eq!(zaction, PostTransferAction::ProceedExtract);
+        assert_eq!(
+            engine.downloads.read().get(&zip_id).unwrap().status,
+            DownloadStatus::Extracting
+        );
+        assert!(
+            engine.is_current_worker(&zip_id, zreg1.run_id),
+            "R1 must reclaim worker_run_ids for post-promotion extraction"
+        );
+
+        // Verify an independent late worker entering `run_download_worker_inner` while `R1` owns
+        // `Extracting` exits cleanly as a no-op and preserves `R1` in `worker_run_ids`!
+        let stray_pause = Arc::new(AtomicBool::new(false));
+        let stray_cancel = Arc::new(AtomicBool::new(false));
+        let stray_pnotify = Arc::new(Notify::new());
+        let stray_cnotify = Arc::new(Notify::new());
+        let stray_res = engine
+            .run_download_worker_inner(
+                &zip_id,
+                zreg1.run_id + 999,
+                &stray_pause,
+                &stray_cancel,
+                &stray_pnotify,
+                &stray_cnotify,
+            )
+            .await;
+        assert!(stray_res.is_ok());
+        assert!(
+            engine.is_current_worker(&zip_id, zreg1.run_id),
+            "stray successor hitting Extracting guard must not clear R1's worker_run_ids"
+        );
+
+        let mut extract_outcome = engine
+            .maybe_extract_completed(&zip_id, zreg1.run_id, &final_zip, &zreg1.cancel_token)
+            .await
+            .expect("R1 extraction must succeed");
+        let dec = engine.finalize_post_extract_step(
+            &zip_id,
+            zreg1.run_id,
+            &zreg1.cancel_token,
+            &mut extract_outcome,
+        );
+        assert!(matches!(dec, PostExtractDecision::Completed(_)));
+
+        zguard1.mark_finished();
+        drop(zguard1);
+
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while !engine.active_tasks.lock().is_empty() && Instant::now() < deadline2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(engine.active_tasks.lock().is_empty());
+        assert!(!engine.worker_run_ids.lock().contains_key(&zip_id));
+
+        let mem_zip = engine.downloads.read().get(&zip_id).unwrap().clone();
+        assert_eq!(mem_zip.status, DownloadStatus::Completed);
+        assert!(mem_zip.completed_at.is_some());
+        assert!(mem_zip.error.is_empty());
+        assert!(!mem_zip.extracted_dir.is_empty());
+        assert_eq!(
+            fs::read(Path::new(&mem_zip.extracted_dir).join("worker_extracted.txt")).unwrap(),
+            b"worker-post-promotion-extract-ok"
+        );
+
+        // 3. Non-auto-extract encrypted ZIP: commits `Completed` atomically and read-only
+        //    `probe_completed_archive_encryption` updates `password_protected` without touching status.
+        engine
+            .update_settings(|s| {
+                s.auto_extract = false;
+            })
+            .unwrap();
+        let mut enc_cur = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut enc_cur);
+            let opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .with_aes_encryption(AesMode::Aes256, "hunter2");
+            zw.start_file("pw.txt", opts).unwrap();
+            zw.write_all(b"classified").unwrap();
+            zw.finish().unwrap();
+        }
+        let enc_bytes = enc_cur.into_inner();
+        let final_enc = dl_dir.join("worker_locked.zip");
+        fs::write(&final_enc, &enc_bytes).unwrap();
+
+        let mut eitem = DownloadItem::new(
+            "http://127.0.0.1:1/worker_locked.zip".into(),
+            "worker_locked.zip".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        eitem.status = DownloadStatus::Downloading;
+        eitem.auto_extract = false;
+        eitem.total_bytes = enc_bytes.len() as u64;
+        eitem.downloaded_bytes = enc_bytes.len() as u64;
+        let enc_id = eitem.id.clone();
+        engine.db.upsert_download(&eitem, true).unwrap();
+        engine.downloads.write().insert(enc_id.clone(), eitem);
+
+        let ereg = engine.register_worker_task(&enc_id);
+        let mut eguard = ActiveTaskGuard::worker(
+            Arc::clone(&engine),
+            enc_id.clone(),
+            ereg.run_id,
+            ereg.exit_guard,
+        );
+        let mut imp_rx = engine.subscribe_imperative();
+
+        let eaction = engine.commit_promoted_download_transition(
+            &enc_id,
+            ereg.run_id,
+            &ereg.cancel_token,
+            &ereg.cancel_notify,
+            Some(&final_enc),
+        );
+        assert_eq!(
+            eaction,
+            PostTransferAction::AlreadyCompleted {
+                probe_encryption: true
+            }
+        );
+        assert!(!engine.pause_download(&enc_id));
+        assert!(!engine.force_start_download(&enc_id));
+        engine
+            .probe_completed_archive_encryption(&enc_id, &final_enc, &ereg.cancel_token)
+            .await;
+        eguard.mark_finished();
+        drop(eguard);
+
+        let mem_enc = engine.downloads.read().get(&enc_id).unwrap().clone();
+        assert_eq!(mem_enc.status, DownloadStatus::Completed);
+        assert!(mem_enc.password_protected);
+        let mut saw_pw = false;
+        while let Ok(ev) = imp_rx.try_recv() {
+            if let EngineEvent::ArchivePasswordDetected {
+                download_id,
+                is_completed,
+                ..
+            } = ev
+                && download_id == enc_id
+                && is_completed
+            {
+                saw_pw = true;
+            }
+        }
+        assert!(saw_pw);
+
+        // 4. Concurrent removal before `commit_promoted_download_transition`: returns DoneSilent
+        //    and never resurrects the deleted item.
+        let mut ditem = DownloadItem::new(
+            "http://127.0.0.1:1/deleted.bin".into(),
+            "deleted.bin".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        ditem.status = DownloadStatus::Downloading;
+        let del_id = ditem.id.clone();
+        engine.db.upsert_download(&ditem, true).unwrap();
+        engine.downloads.write().insert(del_id.clone(), ditem);
+        let dreg = engine.register_worker_task(&del_id);
+        let mut dguard = ActiveTaskGuard::worker(
+            Arc::clone(&engine),
+            del_id.clone(),
+            dreg.run_id,
+            dreg.exit_guard,
+        );
+        engine.downloads.write().remove(&del_id);
+        assert_eq!(
+            engine.commit_promoted_download_transition(
+                &del_id,
+                dreg.run_id,
+                &dreg.cancel_token,
+                &dreg.cancel_notify,
+                None,
+            ),
+            PostTransferAction::DoneSilent
+        );
+        assert!(!engine.downloads.read().contains_key(&del_id));
+        dguard.mark_finished();
+        drop(dguard);
 
         engine.shutdown().await;
     }

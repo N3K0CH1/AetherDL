@@ -190,7 +190,7 @@ component DownloadRowItem inherits Rectangle {
                         text: Tr.dl-badge-live;
                         tone: "rose";
                         dot: true;
-                        pulse: true;
+                        pulse: item.status == "downloading";
                     }
 
                     if item.password-protected: GlassChip {
@@ -221,122 +221,148 @@ component DownloadRowItem inherits Rectangle {
                 property <bool> has-secondary-meta: !Theme.compact-density && (item.torrent-meta != "" || (root.pane-width < 640px && (item.status == "downloading" || item.status == "seeding")));
                 property <bool> pkg-on-secondary: has-secondary-meta && item.torrent-meta == "";
 
-                HorizontalLayout {
-                    spacing: 5px;
-                    alignment: start;
+                Rectangle {
+                    min-width: 0px;
+                    height: meta-row.preferred-height;
+                    clip: true;
 
-                    if !pkg-on-secondary && item.package-name != "": Text {
-                        text: item.package-name;
-                        font-size: 11px;
-                        font-weight: 500;
-                        color: Theme.text-secondary;
-                        vertical-alignment: center;
-                        min-width: 0px;
-                        max-width: 165px;
-                        overflow: elide;
-                    }
-
-                    if !pkg-on-secondary && item.package-name != "" && item.size-summary != "": Text {
-                        text: "·";
-                        font-size: 11px;
-                        color: Theme.text-muted;
-                        vertical-alignment: center;
-                    }
-
-                    if item.size-summary != "": Text {
-                        text: item.size-summary;
-                        font-size: 11px;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-secondary;
-                        vertical-alignment: center;
-                    }
-
-                    if item.eta-text != "" && item.status == "downloading": Text {
-                        text: "· ~" + item.eta-text;
-                        font-size: 11px;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-muted;
-                        vertical-alignment: center;
-                    }
-
-                    if item.route-label != "": HorizontalLayout {
-                        spacing: 4px;
+                    meta-row := HorizontalLayout {
+                        width: parent.width;
+                        spacing: 5px;
                         alignment: start;
-                        Text {
+
+                        if !pkg-on-secondary && item.package-name != "": Text {
+                            text: item.package-name;
+                            font-size: 11px;
+                            font-weight: 500;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            max-width: 165px;
+                            overflow: elide;
+                        }
+
+                        if !pkg-on-secondary && item.package-name != "" && item.size-summary != "": Text {
                             text: "·";
                             font-size: 11px;
                             color: Theme.text-muted;
                             vertical-alignment: center;
                         }
-                        VerticalLayout {
-                            alignment: center;
-                            VectorIcon {
-                                width: 11px;
-                                height: 11px;
-                                icon-stroke: 2.0px;
-                                icon-color: Theme.accent-indigo;
-                                commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
-                            }
-                        }
-                        Text {
-                            text: item.route-label;
+
+                        if item.size-summary != "": Text {
+                            text: item.size-summary;
                             font-size: 11px;
-                            font-weight: 600;
-                            color: Theme.accent-indigo;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-secondary;
                             vertical-alignment: center;
                             min-width: 0px;
-                            max-width: 185px;
+                            overflow: elide;
+                        }
+
+                        if item.eta-text != "" && item.status == "downloading": Text {
+                            text: "· ~" + item.eta-text;
+                            font-size: 11px;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+
+                        if item.route-label != "": HorizontalLayout {
+                            min-width: 0px;
+                            spacing: 4px;
+                            alignment: start;
+                            Text {
+                                text: "·";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                VectorIcon {
+                                    width: 11px;
+                                    height: 11px;
+                                    icon-stroke: 2.0px;
+                                    icon-color: Theme.accent-indigo;
+                                    commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
+                                }
+                            }
+                            Text {
+                                text: item.route-label;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Theme.accent-indigo;
+                                vertical-alignment: center;
+                                min-width: 0px;
+                                max-width: 185px;
+                                overflow: elide;
+                            }
+                        }
+
+                        if !has-secondary-meta && item.engine-label != "": Text {
+                            text: "· " + item.engine-label;
+                            font-size: 10.5px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+
+                        if !has-secondary-meta && item.bitrate-text != "": Text {
+                            text: "· " + item.bitrate-text;
+                            font-size: 10.5px;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            min-width: 0px;
                             overflow: elide;
                         }
                     }
-
-                    if !has-secondary-meta && item.engine-label != "": Text {
-                        text: "· " + item.engine-label;
-                        font-size: 10.5px;
-                        color: Theme.text-muted;
-                        vertical-alignment: center;
-                        min-width: 0px;
-                        overflow: elide;
-                    }
-
-                    if !has-secondary-meta && item.bitrate-text != "": Text {
-                        text: "· " + item.bitrate-text;
-                        font-size: 10.5px;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-muted;
-                        vertical-alignment: center;
-                    }
                 }
 
-                if has-secondary-meta && ((pkg-on-secondary && item.package-name != "") || item.torrent-meta != "" || item.engine-label != ""): HorizontalLayout {
-                    spacing: 5px;
-                    alignment: start;
+                if has-secondary-meta && ((pkg-on-secondary && item.package-name != "") || item.torrent-meta != "" || item.engine-label != ""): Rectangle {
+                    min-width: 0px;
+                    height: sec-meta-row.preferred-height;
+                    clip: true;
 
-                    if pkg-on-secondary && item.package-name != "": Text {
-                        text: item.package-name;
-                        font-size: 10.5px;
-                        font-weight: 500;
-                        color: Theme.text-secondary;
-                        vertical-alignment: center;
-                    }
+                    sec-meta-row := HorizontalLayout {
+                        width: parent.width;
+                        spacing: 5px;
+                        alignment: start;
 
-                    if item.torrent-meta != "": Text {
-                        text: item.torrent-meta;
-                        font-size: 10.5px;
-                        font-weight: 600;
-                        font-family: Theme.font-mono;
-                        color: item.status == "seeding" ? Theme.accent-emerald : Theme.text-secondary;
-                        vertical-alignment: center;
-                    }
+                        if pkg-on-secondary && item.package-name != "": Text {
+                            text: item.package-name;
+                            font-size: 10.5px;
+                            font-weight: 500;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
 
-                    if item.engine-label != "": Text {
-                        text: ((pkg-on-secondary && item.package-name != "") || item.torrent-meta != "" ? "· " : "") + item.engine-label;
-                        font-size: 10.5px;
-                        color: Theme.text-muted;
-                        vertical-alignment: center;
-                        min-width: 0px;
-                        horizontal-stretch: 1;
-                        overflow: elide;
+                        if item.torrent-meta != "": Text {
+                            text: item.torrent-meta;
+                            font-size: 10.5px;
+                            font-weight: 600;
+                            font-family: Theme.font-mono;
+                            color: item.status == "seeding" ? Theme.accent-emerald : Theme.text-secondary;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+
+                        if item.engine-label != "": Text {
+                            text: ((pkg-on-secondary && item.package-name != "") || item.torrent-meta != "" ? "· " : "") + item.engine-label;
+                            font-size: 10.5px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
                     }
                 }
 
@@ -551,6 +577,7 @@ component DownloadRowItem inherits Rectangle {
 // AETHER CORE HORIZON HERO (164px cinema band · collapses to 64px slim bar)
 // ═══════════════════════════════════════════════════════════════════════════
 component AetherCoreHorizon inherits GlassSurface {
+    in property <bool> is-active: true;
     in property <bool> show-graph: true;
     in property <bool> live: false;
     in property <bool> compact: false;
@@ -564,6 +591,7 @@ component AetherCoreHorizon inherits GlassSurface {
     in property <image> core-image;
     in property <image> sparkline;
     in property <length> pane-width: 1000px;
+    in property <length> window-height: 820px;
     in property <int> active-count: 0;
     in property <int> queued-count: 0;
     in property <int> failed-count: 0;
@@ -582,9 +610,30 @@ component AetherCoreHorizon inherits GlassSurface {
 
     property <bool> roomy: root.pane-width >= 720px;
     property <bool> error-alert: Theme.error-blend > 0.08 && !root.speed-record-active;
-    property <float> pulse: ((root.live || root.error-alert) && Theme.motion-enabled)
+    property <float> pulse: (root.live && Theme.motion-enabled)
         ? (0.5 + 0.5 * sin(mod(animation-tick() / 1400ms, 1.0) * 360deg))
         : 1.0;
+
+    changed is-active => {
+        if (!root.is-active) {
+            single-click-timer.running = false;
+        }
+    }
+
+    changed compact => {
+        single-click-timer.running = false;
+    }
+
+    single-click-timer := Timer {
+        interval: 240ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (root.is-active && !UiFocusState.overlay-active) {
+                root.core-clicked();
+            }
+        }
+    }
 
     accessible-role: groupbox;
     accessible-label: Tr.widget-live-throughput + " " + root.speed-text;
@@ -662,8 +711,19 @@ component AetherCoreHorizon inherits GlassSurface {
                                 TooltipState.hide-if(Tr.horizon-core-tooltip);
                             }
                         }
-                        clicked => { TooltipState.hide(); root.core-clicked(); }
-                        double-clicked => { TooltipState.hide(); root.core-double-clicked(); }
+                        clicked => {
+                            TooltipState.hide();
+                            if (single-click-timer.running) {
+                                single-click-timer.restart();
+                            } else {
+                                single-click-timer.running = true;
+                            }
+                        }
+                        double-clicked => {
+                            single-click-timer.running = false;
+                            TooltipState.hide();
+                            root.core-double-clicked();
+                        }
                     }
                 }
             }
@@ -706,7 +766,7 @@ component AetherCoreHorizon inherits GlassSurface {
                         icon-commands: "M15 3h6v6 M9 21H3v-6 M21 3l-7 7 M3 21l7-7";
                         clicked => { root.core-clicked(); }
                     }
-                    IconButton {
+                    if root.window-height >= 700px: IconButton {
                         btn-size: 28px;
                         tooltip: Tr.horizon-expand-tooltip;
                         icon-commands: "M6 9l6 6 6-6";
@@ -759,8 +819,19 @@ component AetherCoreHorizon inherits GlassSurface {
                                 TooltipState.hide-if(Tr.horizon-core-tooltip);
                             }
                         }
-                        clicked => { TooltipState.hide(); root.core-clicked(); }
-                        double-clicked => { TooltipState.hide(); root.core-double-clicked(); }
+                        clicked => {
+                            TooltipState.hide();
+                            if (single-click-timer.running) {
+                                single-click-timer.restart();
+                            } else {
+                                single-click-timer.running = true;
+                            }
+                        }
+                        double-clicked => {
+                            single-click-timer.running = false;
+                            TooltipState.hide();
+                            root.core-double-clicked();
+                        }
                     }
                 }
             }
@@ -813,7 +884,6 @@ component AetherCoreHorizon inherits GlassSurface {
                         text: root.failed-count + " " + Tr.dl-filter-failed;
                         tone: "rose";
                         dot: true;
-                        pulse: true;
                     }
                 }
 
@@ -824,7 +894,7 @@ component AetherCoreHorizon inherits GlassSurface {
                     font-size: root.roomy ? 48px : 38px;
                     font-weight: 700;
                     letter-spacing: -1.6px;
-                    color: root.speed-record-active ? Theme.gold-record-grad : Theme.text-primary;
+                    color: root.speed-record-active ? (Theme.high-contrast ? Theme.accent-gold : Theme.gold-record-grad) : Theme.text-primary;
                 }
 
                 // Secondary Precision Instrument Telemetry Row
@@ -932,7 +1002,7 @@ component CaptureMissionCard inherits GlassSurface {
     callback show-browser;
     callback cancel-capture;
 
-    property <bool> compact-rail: root.pane-width < 840px;
+    property <bool> compact-rail: root.pane-width < 860px;
     property <bool> is-gate: pill.state == "human_gate";
     property <bool> step-loaded: pill.progress >= 0.15;
     property <bool> step-verify: pill.progress >= 0.40 || is-gate;
@@ -943,9 +1013,9 @@ component CaptureMissionCard inherits GlassSurface {
     corner-radius: 13px;
     surface-bg: Theme.high-contrast
         ? Theme.card-bg
-        : (is-gate
-            ? Theme.accent-amber.with-alpha(Theme.dark-mode ? 0.14 : 0.10)
-            : Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.10 : 0.08));
+        : (Theme.dark-mode
+            ? (is-gate ? Theme.accent-amber.with-alpha(0.14) : Theme.accent-cyan.with-alpha(0.10))
+            : Theme.chip-bg(is-gate ? "amber" : "cyan"));
     surface-border: Theme.high-contrast
         ? Theme.border-strong
         : (is-gate ? Theme.accent-amber.with-alpha(0.50) : Theme.accent-cyan.with-alpha(0.42));
@@ -1084,6 +1154,7 @@ component CaptureMissionCard inherits GlassSurface {
 export component DownloadsView inherits VerticalLayout {
     in property <[DownloadRow]> downloads: [];
     in property <int> total-downloads-count: 0;
+    in property <bool> is-active-view: true;
     in property <string> status-filter: "all";
     in property <string> active-category: "all";
     in property <string> active-category-label: "";
@@ -1173,10 +1244,24 @@ export component DownloadsView inherits VerticalLayout {
         search-box.focus-input();
     }
 
-    property <bool> narrow-toolbar: root.failed-count > 0 ? (root.pane-width < 820px) : (root.pane-width < 760px);
+    property <bool> narrow-toolbar: root.failed-count > 0
+        ? (root.pane-width < (root.clear-done-armed ? 1040px : 980px))
+        : (root.pane-width < (root.clear-done-armed ? 930px : 880px));
     property <bool> show-sanctuary: downloads.length == 0 && total-downloads-count == 0;
     property <bool> auto-compact-hero: root.compact-hero || root.window-height < 700px;
     property <bool> has-queue-actions: root.failed-count > 0 || root.paused-count > 0 || root.queued-count > 0 || root.active-count > 0 || root.completed-count > 0;
+
+    changed is-active-view => {
+        if (!root.is-active-view) {
+            sanctuary-click-timer.running = false;
+        }
+    }
+
+    changed show-sanctuary => {
+        if (!root.show-sanctuary) {
+            sanctuary-click-timer.running = false;
+        }
+    }
 
     // Live exact geometric center of the active Aether Core Orb bound directly to element geometry
     out property <length> orb-abs-x: root.show-sanctuary
@@ -1219,6 +1304,7 @@ export component DownloadsView inherits VerticalLayout {
             spacing: 9px;
 
             horizon := AetherCoreHorizon {
+                is-active: root.is-active-view && !root.show-sanctuary;
                 show-graph: root.show-speed-graph;
                 live: root.live-active;
                 compact: root.auto-compact-hero;
@@ -1232,6 +1318,7 @@ export component DownloadsView inherits VerticalLayout {
                 core-image: root.core-image;
                 sparkline: root.live-sparkline;
                 pane-width: root.pane-width;
+                window-height: root.window-height;
                 active-count: root.active-count;
                 queued-count: root.queued-count;
                 failed-count: root.failed-count;
@@ -1374,7 +1461,7 @@ export component DownloadsView inherits VerticalLayout {
                         horizontal-stretch: 0;
                         DropdownCycleButton {
                             compact: true;
-                            width: 126px;
+                            width: 144px;
                             window-height: root.window-height;
                             align-right: true;
                             tooltip: Tr.dl-sort-title;
@@ -1400,6 +1487,7 @@ export component DownloadsView inherits VerticalLayout {
                         horizontal-stretch: 0;
                         GlassButton {
                             text: Tr.dl-retry-failed + " (" + root.failed-count + ")";
+                            tooltip: Tr.dl-retry-failed-title;
                             tone: "amber";
                             compact: true;
                             clicked => { root.retry-failed-all(); }
@@ -1411,6 +1499,7 @@ export component DownloadsView inherits VerticalLayout {
                         horizontal-stretch: 0;
                         GlassButton {
                             text: Tr.dl-start-all;
+                            tooltip: Tr.dl-start-all-title;
                             tone: "cyan";
                             compact: true;
                             clicked => { root.start-all(); }
@@ -1422,6 +1511,7 @@ export component DownloadsView inherits VerticalLayout {
                         horizontal-stretch: 0;
                         GlassButton {
                             text: Tr.dl-pause-all;
+                            tooltip: Tr.dl-pause-all-title;
                             compact: true;
                             clicked => { root.pause-all(); }
                         }
@@ -1447,18 +1537,21 @@ export component DownloadsView inherits VerticalLayout {
 
                     if root.failed-count > 0: GlassButton {
                         text: Tr.dl-retry-failed + " (" + root.failed-count + ")";
+                        tooltip: Tr.dl-retry-failed-title;
                         tone: "amber";
                         compact: true;
                         clicked => { root.retry-failed-all(); }
                     }
                     if root.paused-count > 0 || root.queued-count > 0: GlassButton {
                         text: Tr.dl-start-all;
+                        tooltip: Tr.dl-start-all-title;
                         tone: "cyan";
                         compact: true;
                         clicked => { root.start-all(); }
                     }
                     if root.active-count > 0: GlassButton {
                         text: Tr.dl-pause-all;
+                        tooltip: Tr.dl-pause-all-title;
                         compact: true;
                         clicked => { root.pause-all(); }
                     }
@@ -1475,8 +1568,8 @@ export component DownloadsView inherits VerticalLayout {
             if root.multi-selected-count > 0: GlassSurface {
                 height: 40px;
                 corner-radius: 12px;
-                surface-bg: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.22 : 0.12);
-                surface-border: Theme.accent-indigo.with-alpha(0.48);
+                surface-bg: Theme.high-contrast ? Theme.card-selected : Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.22 : 0.10);
+                surface-border: Theme.high-contrast ? Theme.border-strong : Theme.accent-indigo.with-alpha(0.48);
                 blur-amount: Theme.blur-overlay;
 
                 HorizontalLayout {
@@ -1490,7 +1583,7 @@ export component DownloadsView inherits VerticalLayout {
                         font-size: 12px;
                         font-weight: 700;
                         font-family: Theme.font-mono;
-                        color: Theme.accent-cyan;
+                        color: Theme.dark-mode ? Theme.accent-cyan : Theme.text-primary;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
@@ -1699,24 +1792,38 @@ export component DownloadsView inherits VerticalLayout {
             }
 
             VerticalLayout {
+                property <bool> compact-sanctuary: root.window-height < 660px;
                 x: (parent.width - min(560px, parent.width - 24px)) / 2;
-                y: max(root.capture-pill.active ? 68px : 12px, (parent.height - self.preferred-height) / 2 - 14px);
+                y: max(
+                    root.capture-pill.active ? (self.compact-sanctuary ? 60px : 68px) : 12px,
+                    (parent.height - self.preferred-height) / 2 - (self.compact-sanctuary ? 4px : 14px)
+                );
                 width: min(560px, parent.width - 24px);
-                spacing: 14px;
+                spacing: self.compact-sanctuary ? 10px : 14px;
                 alignment: center;
 
                 // Centered Sleeping Aether Core Orb (exact geometry bound directly to orb-abs-x/y!)
                 HorizontalLayout {
                     alignment: center;
                     sanctuary-orb := Rectangle {
-                        width: 196px;
-                        height: 196px;
+                        width: root.window-height < 660px ? 128px : 196px;
+                        height: self.width;
                         Image {
-                            width: 196px;
-                            height: 196px;
+                            width: parent.width;
+                            height: parent.height;
                             source: root.core-image;
                             image-fit: contain;
                             accessible-role: none;
+                        }
+                        sanctuary-click-timer := Timer {
+                            interval: 240ms;
+                            running: false;
+                            triggered => {
+                                self.running = false;
+                                if (root.is-active-view && root.show-sanctuary && !UiFocusState.overlay-active) {
+                                    root.focus-omnibar();
+                                }
+                            }
                         }
                         TouchArea {
                             mouse-cursor: pointer;
@@ -1727,8 +1834,19 @@ export component DownloadsView inherits VerticalLayout {
                                     TooltipState.hide-if(Tr.sanctuary-core-tooltip);
                                 }
                             }
-                            clicked => { TooltipState.hide(); root.focus-omnibar(); }
-                            double-clicked => { TooltipState.hide(); root.toggle-focus-mode(); }
+                            clicked => {
+                                TooltipState.hide();
+                                if (sanctuary-click-timer.running) {
+                                    sanctuary-click-timer.restart();
+                                } else {
+                                    sanctuary-click-timer.running = true;
+                                }
+                            }
+                            double-clicked => {
+                                sanctuary-click-timer.running = false;
+                                TooltipState.hide();
+                                root.toggle-focus-mode();
+                            }
                         }
                     }
                 }
@@ -1736,7 +1854,7 @@ export component DownloadsView inherits VerticalLayout {
                 Text {
                     text: Tr.dl-empty-ready-title;
                     font-family: Theme.font-display;
-                    font-size: 24px;
+                    font-size: root.window-height < 660px ? 20px : 24px;
                     font-weight: 700;
                     letter-spacing: -0.6px;
                     color: Theme.text-primary;
@@ -1751,8 +1869,9 @@ export component DownloadsView inherits VerticalLayout {
                     wrap: word-wrap;
                 }
 
-                HorizontalLayout {
-                    spacing: 8px;
+                FlexboxLayout {
+                    spacing-horizontal: 8px;
+                    spacing-vertical: 8px;
                     alignment: center;
 
                     GlowButton {
@@ -1845,7 +1964,10 @@ export component HistoryView inherits VerticalLayout {
         hist-search.focus-input();
     }
 
-    property <bool> narrow-toolbar: root.pane-width < 760px;
+    property <bool> narrow-toolbar: root.pane-width < (
+        (root.active-category != "all" ? 1120px : 1025px)
+        + (root.clear-history-armed ? 60px : 0px)
+    );
 
     spacing: 10px;
 
@@ -1951,7 +2073,7 @@ export component HistoryView inherits VerticalLayout {
                 horizontal-stretch: 0;
                 DropdownCycleButton {
                     compact: true;
-                    width: 118px;
+                    width: 132px;
                     window-height: root.window-height;
                     align-right: true;
                     tooltip: Tr.dl-sort-title;
@@ -2026,7 +2148,7 @@ export component HistoryView inherits VerticalLayout {
 
             DropdownCycleButton {
                 compact: true;
-                width: 120px;
+                width: 132px;
                 window-height: root.window-height;
                 tooltip: Tr.dl-sort-title;
                 current-value: root.sort-mode;
@@ -2058,8 +2180,8 @@ export component HistoryView inherits VerticalLayout {
     if root.multi-selected-count > 0: GlassSurface {
         height: 40px;
         corner-radius: 12px;
-        surface-bg: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.22 : 0.12);
-        surface-border: Theme.accent-indigo.with-alpha(0.48);
+        surface-bg: Theme.high-contrast ? Theme.card-selected : Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.22 : 0.10);
+        surface-border: Theme.high-contrast ? Theme.border-strong : Theme.accent-indigo.with-alpha(0.48);
         blur-amount: Theme.blur-overlay;
 
         HorizontalLayout {
@@ -2073,7 +2195,7 @@ export component HistoryView inherits VerticalLayout {
                 font-size: 12px;
                 font-weight: 700;
                 font-family: Theme.font-mono;
-                color: Theme.accent-cyan;
+                color: Theme.dark-mode ? Theme.accent-cyan : Theme.text-primary;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
             }
@@ -2345,9 +2467,13 @@ export component HistoryView inherits VerticalLayout {
                     animate grasp { duration: 300ms; easing: cubic-bezier(0.34, 1.38, 0.64, 1.0); }
 
                     border-radius: 11px;
+                    accessible-role: list-item;
+                    accessible-label: item.filename;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: is-sel;
                     background: is-sel ? Theme.card-selected : (hta.has-hover ? Theme.card-hover : transparent);
-                    border-width: is-sel ? 1px : 0px;
-                    border-color: Theme.aurora-edge;
+                    border-width: item.is-kb-focused ? 1.5px : (is-sel ? 1px : 0px);
+                    border-color: item.is-kb-focused ? Theme.accent-cyan : (is-sel ? Theme.aurora-edge : transparent);
 
                     if grasp > 0.01: Rectangle {
                         property <length> mask-w: 3px + 44px * max(0.0, grasp);

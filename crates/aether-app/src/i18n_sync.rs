@@ -263,7 +263,7 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
     g.set_dl_card_password_chip(s_no_emoji("dl.card.password_chip", "Password"));
     g.set_dl_card_cancel_confirm(s("dl.card.cancel_confirm", "Cancel?"));
     g.set_dl_card_open(s("history.open_btn", "Open"));
-    g.set_dl_card_extracted(s("dl.card.open_extracted", "Open Extracted Folder"));
+    g.set_dl_card_extracted(s("dl.card.extracted", "Extracted"));
     g.set_dl_badge_live(s("dl.badge_live", "LIVE"));
     g.set_dl_badge_auto_extract(s("dl.badge_auto_extract", "Auto-Extract"));
     g.set_dl_batch_pause(s("dl.batch_pause", "Pause Selected"));
@@ -492,6 +492,7 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
     g.set_proxy_btn_scan_local(s("proxy.btn_scan_local", "Scan Local"));
     g.set_proxy_btn_scanning(s("proxy.btn_scanning", "Scanning…"));
     g.set_proxy_btn_test_all(s("proxy.btn_test_all", "Test All"));
+    g.set_proxy_btn_test_one(s("proxy.btn_test_one", "Test Proxy"));
     g.set_proxy_btn_testing(s("proxy.btn_testing", "Testing…"));
     g.set_proxy_btn_clear(s("proxy.btn_clear", "Clear All"));
     g.set_proxy_row_tor_isolate(s("proxy.row.tor_isolate", "Tor Stream Isolation"));
@@ -826,6 +827,10 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
     g.set_focus_exit_btn(s("focus.exit_btn", "Exit Focus (F)"));
     g.set_focus_enter_btn(s("focus.enter_btn", "Focus Mode (F)"));
     g.set_focus_tooltip(s("focus.tooltip", "Focus Mode — Aether Core Aquarium (F)"));
+    g.set_focus_core_tooltip(s(
+        "focus.core_tooltip",
+        "Click: Return to Workspace (F) · Double-click: Pause / Resume All",
+    ));
     g.set_focus_velocity_header(s("focus.velocity_header", "AETHER CORE · LIVE VELOCITY"));
     g.set_focus_record_header(s("focus.record_header", "PERSONAL SPEED RECORD"));
     g.set_focus_active_suffix(s("focus.active_suffix", "ACTIVE"));

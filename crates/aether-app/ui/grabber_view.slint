@@ -166,7 +166,7 @@ component StagedItemCard inherits GlassCard {
     callback restore-key-focus;
 
     property <bool> is-error: item.status == "error";
-    property <bool> compact-media-row: root.pane-width < 840px;
+    property <bool> compact-media-row: root.pane-width < (item.is-live ? 1120px : 1040px);
     property <string> synced-id: item.id;
     property <string> synced-filename: item.filename;
     property <string> edit-item-id: "";
@@ -195,7 +195,7 @@ component StagedItemCard inherits GlassCard {
     hovered: sta.has-hover;
     // The checkbox already tells "picked"; un-picked rows gently recede while preserving AA/AAA contrast
     selected: false;
-    opacity: Theme.high-contrast ? 1.0 : (item.selected || is-error ? 1.0 : 0.78);
+    opacity: Theme.high-contrast ? 1.0 : (item.selected || is-error ? 1.0 : 0.88);
     kb-focused: item.is-kb-focused;
     show-accent: is-error;
     accent-color: Theme.accent-rose;
@@ -374,7 +374,7 @@ component StagedItemCard inherits GlassCard {
                         text: Tr.via-prefix + item.route-label;
                         tone: "cyan";
                         elide-text: true;
-                        max-width: 190px;
+                        max-width: 140px;
                     }
 
                     if item.engine != "": GlassChip {
@@ -643,7 +643,11 @@ export component GrabberView inherits VerticalLayout {
         grab-search.focus-input();
     }
 
-    property <bool> narrow-toolbar: root.pane-width < 760px;
+    property <bool> narrow-toolbar: (root.error-count > 0 && root.analyzing-count > 0)
+        ? (root.pane-width < 1250px)
+        : ((root.error-count > 0 || root.analyzing-count > 0)
+            ? (root.pane-width < 1130px)
+            : (root.pane-width < 860px));
 
     spacing: 10px;
 
@@ -692,8 +696,8 @@ export component GrabberView inherits VerticalLayout {
                 horizontal-stretch: 0;
                 DropdownCycleButton {
                     compact: true;
-                    width: 138px;
-                    popup-min-width: 178px;
+                    width: 156px;
+                    popup-min-width: 232px;
                     window-height: root.window-height;
                     align-right: true;
                     tooltip: Tr.grabber-batch-fmt-title;
@@ -774,8 +778,8 @@ export component GrabberView inherits VerticalLayout {
             DropdownCycleButton {
                 horizontal-stretch: 0;
                 compact: true;
-                width: 138px;
-                popup-min-width: 178px;
+                width: 156px;
+                popup-min-width: 232px;
                 window-height: root.window-height;
                 tooltip: Tr.grabber-batch-fmt-title;
                 a11y-label: Tr.grabber-batch-fmt-title;

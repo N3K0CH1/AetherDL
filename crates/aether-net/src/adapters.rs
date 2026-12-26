@@ -37,7 +37,7 @@ use aether_core::proxy::{normalize_proxy_url, LocalSocksHttpRelay};
 use aether_core::security::{
     is_internal_host, is_internal_ip, is_loopback_url, redact_proxy_secrets, sanitize_filename,
 };
-use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use percent_encoding::percent_decode_str;
 use rustls::pki_types::ServerName;
@@ -94,13 +94,17 @@ pub fn download_data_uri(
         return Err(NetError::Other("Malformed data: URI missing comma".into()));
     };
 
-    let is_b64 = header.to_ascii_lowercase().contains(";base64");
+    // RFC 2397: `;base64` must be the final `;`-delimited token in the mediatype header.
+    let is_b64 = header
+        .rsplit_once(';')
+        .is_some_and(|(_, last)| last.trim().eq_ignore_ascii_case("base64"));
     let raw: Vec<u8> = if is_b64 {
         let decoded_pct = percent_decode_str(payload).decode_utf8_lossy();
         let cleaned: String = decoded_pct.chars().filter(|c| !c.is_whitespace()).collect();
-        STANDARD
-            .decode(cleaned.as_bytes())
-            .or_else(|_| URL_SAFE.decode(cleaned.as_bytes()))
+        let unpadded = cleaned.trim_end_matches('=');
+        STANDARD_NO_PAD
+            .decode(unpadded.as_bytes())
+            .or_else(|_| URL_SAFE_NO_PAD.decode(unpadded.as_bytes()))
             .map_err(|e| NetError::Other(format!("Invalid base64 in data: URI: {e}")))?
     } else {
         percent_decode_str(payload).collect()
@@ -611,10 +615,11 @@ impl FtpControl {
         let (retr_code, retr_msg) = self.send_cmd(&format!("RETR {remote_path}")).await?;
         if retr_code != 150 && retr_code != 125 {
             if use_rest {
-                // Retry without REST if server rejected ranged RETR
+                // Retry without REST if server rejected ranged RETR: clear server-side REST marker!
                 drop(data_tcp);
                 *existing = 0;
                 use_rest = false;
+                let _ = self.send_cmd("REST 0").await;
                 data_tcp = self.open_passive_tcp().await?;
                 let (rc2, rm2) = self.send_cmd(&format!("RETR {remote_path}")).await?;
                 if rc2 != 150 && rc2 != 125 {
@@ -1091,13 +1096,6 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
                 biased;
                 _ = &mut stop_fut => break None,
                 r = data_stream.read(&mut recv_buf[..read_cap]) => {
-                    let now_t = tokio::time::Instant::now();
-                    last_data_at = now_t;
-                    let next_dl = now_t + stall_limit;
-                    if next_dl.saturating_duration_since(armed_deadline) >= Duration::from_millis(250) {
-                        armed_deadline = next_dl;
-                        stall_sleep.as_mut().reset(armed_deadline);
-                    }
                     break Some(Ok(r));
                 }
                 _ = &mut stall_sleep => {
@@ -1139,6 +1137,9 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
         };
 
         opts.limiter.consume_async(n as u64, should_stop).await;
+        last_data_at = tokio::time::Instant::now();
+        armed_deadline = last_data_at + stall_limit;
+        stall_sleep.as_mut().reset(armed_deadline);
         if should_stop() {
             break;
         }
@@ -1790,6 +1791,19 @@ pub fn sanitize_ytdlp_output_stem(filename: &str) -> String {
 /// Download media using `yt-dlp` with structured progress parsing, cooperative process-tree
 /// cancellation, DVR fallback, and cookie-less retry fallback.
 pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
+    let target_url = opts.url.trim();
+    let parsed_target_url = Url::parse(target_url)
+        .map_err(|e| NetError::Other(format!("Invalid yt-dlp URL: {e}")))?;
+    if !matches!(
+        parsed_target_url.scheme().to_ascii_lowercase().as_str(),
+        "http" | "https"
+    ) {
+        return Err(NetError::Other(format!(
+            "Unsupported yt-dlp URL scheme '{}' (only http/https allowed)",
+            parsed_target_url.scheme()
+        )));
+    }
+
     let ytdlp_bin = opts
         .ytdlp_bin_override
         .clone()
@@ -1833,7 +1847,7 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
     }
 
     let mut _relay_guard: Option<LocalSocksHttpRelay> = None;
-    let effective_proxy_arg: String = if is_loopback_url(&opts.url) {
+    let effective_proxy_arg: String = if is_loopback_url(target_url) {
         // Explicitly pass `--proxy ""` on loopback bypass so env proxies are never used.
         String::new()
     } else if let Some(ref raw_proxy) = opts.route.proxy_url {
@@ -1891,6 +1905,12 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
         String::new()
     };
 
+    if !opts.route.is_direct && effective_proxy_arg.is_empty() && !is_loopback_url(target_url) {
+        return Err(NetError::ProxyRequired(
+            "Proxy route required for yt-dlp download but proxy_url is empty".into(),
+        ));
+    }
+
     let run_once = |use_cookies: bool, use_live_from_start: bool| {
         let ytdlp_bin = ytdlp_bin.clone();
         let ffmpeg_bin = ffmpeg_bin.clone();
@@ -1918,8 +1938,7 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                 "download:AETHER_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info._filename)s".into(),
                 "--print".into(),
                 "after_move:AETHER_FILE:%(filepath)s".into(),
-                "-f".into(),
-                format_arg,
+                format!("--format={format_arg}"),
                 "-o".into(),
                 outtmpl,
             ];
@@ -1997,7 +2016,7 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                     && let Some(ref local) = opts.route.local_address
                 {
                     let clean = local.trim();
-                    if !clean.is_empty() && !is_loopback_url(&opts.url) {
+                    if !clean.is_empty() && !is_loopback_url(target_url) {
                         args.push("--source-address".into());
                         args.push(clean.to_string());
                     }
@@ -2012,7 +2031,7 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
             }
 
             args.push("--".into());
-            args.push(opts.url.clone());
+            args.push(target_url.to_string());
 
             let mut cmd = tokio::process::Command::new(&ytdlp_bin);
             for var in AMBIENT_PROXY_ENV_VARS {
@@ -3351,7 +3370,7 @@ mod tests {
                                 format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
                             let _ = reader.get_mut().write_all(resp.as_bytes()).await;
                         } else if cmd.starts_with("REST ") {
-                            saw_rest = true;
+                            saw_rest = cmd != "REST 0";
                             let _ = reader.get_mut().write_all(b"350 Restarting\r\n").await;
                         } else if let Some(path) = cmd.strip_prefix("RETR ") {
                             if path.contains("pause_450") {
@@ -4044,5 +4063,273 @@ mod tests {
 
         assert!(out.password_protected);
         assert!(enc_seen.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn data_uri_rfc2397_final_base64_token_and_unpadded_decoding() {
+        let dir = tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Unpadded base64 (`SGVsbG8` = "Hello", normally padded `SGVsbG8=`) and uppercase `;BASE64`
+        let p_unpad = download_data_uri(
+            "data:text/plain;charset=utf-8;BASE64,SGVsbG8",
+            dir.path(),
+            "unpad.txt",
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&p_unpad).unwrap(), "Hello");
+
+        // 2. Padded base64 still decodes identically after stripping trailing `=`
+        let p_pad = download_data_uri(
+            "data:text/plain;base64,SGVsbG8=",
+            dir.path(),
+            "pad.txt",
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&p_pad).unwrap(), "Hello");
+
+        // 3. `;base64` NOT in final token position (e.g. `;base64;charset=utf-8` or `;base64extra`)
+        //    MUST be treated as percent-encoded literal text per RFC 2397!
+        let p_mid = download_data_uri(
+            "data:text/plain;base64;charset=utf-8,hello%20raw",
+            dir.path(),
+            "mid.txt",
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&p_mid).unwrap(), "hello raw");
+
+        let p_extra = download_data_uri(
+            "data:text/plain;base64extra,plain%21",
+            dir.path(),
+            "extra.txt",
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&p_extra).unwrap(), "plain!");
+    }
+
+    #[tokio::test]
+    async fn ftp_open_transfer_stream_sends_rest_0_before_non_ranged_retr_retry() {
+        let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctl_port = ctl_listener.local_addr().unwrap().port();
+        let seen_cmds = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen_cmds);
+
+        tokio::spawn(async move {
+            if let Ok((mut ctl, _)) = ctl_listener.accept().await {
+                let _ = ctl.write_all(b"220 Mock FTP Ready\r\n").await;
+                let mut reader = BufReader::new(ctl);
+                let mut data_listener: Option<TcpListener> = None;
+                let mut retr_calls = 0u32;
+
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim().to_string();
+                    seen_srv.lock().push(cmd.clone());
+                    let upper = cmd.to_ascii_uppercase();
+                    if upper.starts_with("USER ") {
+                        let _ = reader.get_mut().write_all(b"331 OK\r\n").await;
+                    } else if upper.starts_with("PASS ") {
+                        let _ = reader.get_mut().write_all(b"230 OK\r\n").await;
+                    } else if upper == "TYPE I" {
+                        let _ = reader.get_mut().write_all(b"200 OK\r\n").await;
+                    } else if upper == "EPSV" {
+                        let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let dp = dl.local_addr().unwrap().port();
+                        data_listener = Some(dl);
+                        let r = format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
+                        let _ = reader.get_mut().write_all(r.as_bytes()).await;
+                    } else if upper.starts_with("REST ") {
+                        let _ = reader.get_mut().write_all(b"350 Restarting\r\n").await;
+                    } else if upper.starts_with("RETR ") {
+                        retr_calls += 1;
+                        if retr_calls == 1 {
+                            // Reject first ranged RETR so open_transfer_stream falls back to non-ranged
+                            let _ = reader
+                                .get_mut()
+                                .write_all(b"550 Ranged RETR rejected\r\n")
+                                .await;
+                        } else {
+                            let _ = reader.get_mut().write_all(b"150 Sending full\r\n").await;
+                            if let Some(dl) = data_listener.take()
+                                && let Ok((mut ds, _)) = dl.accept().await
+                            {
+                                let _ = ds.write_all(b"FULL-PAYLOAD").await;
+                                let _ = ds.shutdown().await;
+                            }
+                            let _ = reader.get_mut().write_all(b"226 Done\r\n").await;
+                            break;
+                        }
+                    } else if upper == "QUIT" {
+                        let _ = reader.get_mut().write_all(b"221 Bye\r\n").await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let parsed = Url::parse(&format!("ftp://127.0.0.1:{ctl_port}/pub/file.bin")).unwrap();
+        let mut ctl = FtpControl::connect(&parsed).await.unwrap();
+        let mut existing = 1024u64;
+        let (_stream, use_rest) = ctl
+            .open_transfer_stream("/pub/file.bin", &mut existing)
+            .await
+            .unwrap();
+        assert!(!use_rest);
+        assert_eq!(existing, 0);
+
+        let cmds = seen_cmds.lock().clone();
+        let rest_1024_pos = cmds
+            .iter()
+            .position(|c| c == "REST 1024")
+            .expect("expected initial REST 1024");
+        let rest_0_pos = cmds
+            .iter()
+            .position(|c| c == "REST 0")
+            .expect("expected REST 0 before non-ranged RETR retry");
+        let second_retr_pos = cmds
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.starts_with("RETR "))
+            .nth(1)
+            .map(|(i, _)| i)
+            .expect("expected second RETR");
+        assert!(
+            rest_1024_pos < rest_0_pos && rest_0_pos < second_retr_pos,
+            "REST 0 must be sent between failed ranged RETR and second RETR, got: {cmds:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ytdlp_enforces_proxy_required_scheme_validation_and_equals_format_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let args_log = dir.path().join("ytdlp_fmt_args.txt");
+        let out_file = dir.path().join("clip.mp4");
+        let mock_bin = dir.path().join("mock-yt-dlp-fmt");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '<%s>\\n' \"$@\" > '{}'\n\
+             printf 'OK' > '{}'\n\
+             echo 'AETHER_FILE:{}'\n\
+             exit 0\n",
+            args_log.display(),
+            out_file.display(),
+            out_file.display()
+        );
+        fs::write(&mock_bin, script).unwrap();
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Non-http/https scheme MUST be rejected upfront
+        for bad_url in ["file:///etc/passwd", "ftp://example.com/v.mp4", "-v"] {
+            let err = download_ytdlp(YtdlpOptions {
+                url: bad_url.into(),
+                save_dir: dir.path().to_path_buf(),
+                filename: "clip.mp4".into(),
+                format_id: "best".into(),
+                ydl_format_spec: String::new(),
+                container: "auto".into(),
+                codec: "auto".into(),
+                is_live: false,
+                live_from_start: false,
+                cookies_browser: "none".into(),
+                cookies_file: String::new(),
+                route: RouteSpec::direct(),
+                chunks_per_download: 1,
+                speed_limit_kbps: 0,
+                known_total_bytes: 0,
+                pause_token: Arc::new(AtomicBool::new(false)),
+                cancel_token: Arc::new(AtomicBool::new(false)),
+                pause_notify: None,
+                cancel_notify: None,
+                on_progress: None,
+                ytdlp_bin_override: Some(mock_bin.clone()),
+            })
+            .await
+            .expect_err("non-http/https URL must fail");
+            assert!(
+                err.to_string().contains("scheme") || err.to_string().contains("Invalid yt-dlp URL"),
+                "unexpected error for {bad_url}: {err}"
+            );
+        }
+
+        // 2. Non-direct route with missing proxy_url on non-loopback URL MUST fail closed with ProxyRequired
+        let mut missing_proxy = RouteSpec::direct();
+        missing_proxy.is_direct = false;
+        missing_proxy.proxy_url = None;
+        let err_px = download_ytdlp(YtdlpOptions {
+            url: "https://example.com/watch?v=1".into(),
+            save_dir: dir.path().to_path_buf(),
+            filename: "clip.mp4".into(),
+            format_id: "best".into(),
+            ydl_format_spec: String::new(),
+            container: "auto".into(),
+            codec: "auto".into(),
+            is_live: false,
+            live_from_start: false,
+            cookies_browser: "none".into(),
+            cookies_file: String::new(),
+            route: missing_proxy,
+            chunks_per_download: 1,
+            speed_limit_kbps: 0,
+            known_total_bytes: 0,
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
+            on_progress: None,
+            ytdlp_bin_override: Some(mock_bin.clone()),
+        })
+        .await
+        .expect_err("non-direct route without proxy_url must fail closed");
+        assert!(
+            matches!(err_px, NetError::ProxyRequired(_)),
+            "expected ProxyRequired, got: {err_px:?}"
+        );
+
+        // 3. Format spec MUST be passed as single `--format=<spec>` arg (never `-f` + `<spec>`)
+        let res = download_ytdlp(YtdlpOptions {
+            url: "https://example.com/watch?v=ok".into(),
+            save_dir: dir.path().to_path_buf(),
+            filename: "clip.mp4".into(),
+            format_id: "best".into(),
+            ydl_format_spec: "-exec-test".into(),
+            container: "auto".into(),
+            codec: "auto".into(),
+            is_live: false,
+            live_from_start: false,
+            cookies_browser: "none".into(),
+            cookies_file: String::new(),
+            route: RouteSpec::direct(),
+            chunks_per_download: 1,
+            speed_limit_kbps: 0,
+            known_total_bytes: 0,
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
+            on_progress: None,
+            ytdlp_bin_override: Some(mock_bin),
+        })
+        .await
+        .unwrap();
+        assert_eq!(res, out_file);
+        let argv = fs::read_to_string(&args_log).unwrap();
+        assert!(
+            argv.contains("<--format="),
+            "yt-dlp must receive --format=<spec> single arg, got:\n{argv}"
+        );
+        assert!(
+            !argv.contains("<-f>\n"),
+            "yt-dlp must never receive separate -f flag, got:\n{argv}"
+        );
     }
 }

@@ -75,9 +75,9 @@ export global Theme {
         : (dark-mode ? Tokens.obs-inset-bg : Tokens.por-inset-bg);
     out property <color> input-bg:      high-contrast ? (dark-mode ? #080a10 : #ffffff)
         : (dark-mode ? Tokens.obs-input-bg : Tokens.por-input-bg);
-    out property <color> pill-bg:       high-contrast ? (dark-mode ? #141824 : #e2e8f0)
+    out property <color> pill-bg:       high-contrast ? (dark-mode ? #141824 : #f1f5f9)
         : (dark-mode ? Tokens.obs-pill-bg : Tokens.por-pill-bg);
-    out property <color> pill-hover:    high-contrast ? (dark-mode ? #22293d : #cbd5e1)
+    out property <color> pill-hover:    high-contrast ? (dark-mode ? #22293d : #e2e8f0)
         : (dark-mode ? Tokens.obs-pill-hover : Tokens.por-pill-hover);
     out property <color> dropdown-bg:   high-contrast ? (dark-mode ? #0a0d14 : #ffffff)
         : (dark-mode ? Tokens.obs-dropdown-bg : Tokens.por-dropdown-bg);
@@ -105,19 +105,19 @@ export global Theme {
     // ── Anti-Flat Optical Glass Button & Input Gradients ──────────────────
     out property <brush> btn-glass-grad: high-contrast
         ? (dark-mode ? @linear-gradient(180deg, #141824 0%, #141824 100%)
-                     : @linear-gradient(180deg, #e2e8f0 0%, #e2e8f0 100%))
+                     : @linear-gradient(180deg, #f1f5f9 0%, #f1f5f9 100%))
         : (dark-mode
             ? @linear-gradient(180deg, rgba(255, 255, 255, 0.088) 0%, rgba(255, 255, 255, 0.036) 100%)
             : @linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(242, 239, 231, 0.92) 100%));
     out property <brush> btn-glass-hover-grad: high-contrast
         ? (dark-mode ? @linear-gradient(180deg, #22293d 0%, #22293d 100%)
-                     : @linear-gradient(180deg, #cbd5e1 0%, #cbd5e1 100%))
+                     : @linear-gradient(180deg, #e2e8f0 0%, #e2e8f0 100%))
         : (dark-mode
             ? @linear-gradient(180deg, rgba(255, 255, 255, 0.145) 0%, rgba(255, 255, 255, 0.068) 100%)
             : @linear-gradient(180deg, #ffffff 0%, #f5f2ea 100%));
     out property <brush> btn-glass-pressed-grad: high-contrast
         ? (dark-mode ? @linear-gradient(180deg, #1b2234 0%, #1b2234 100%)
-                     : @linear-gradient(180deg, #cbd5e1 0%, #cbd5e1 100%))
+                     : @linear-gradient(180deg, #e2e8f0 0%, #e2e8f0 100%))
         : (dark-mode
             ? @linear-gradient(180deg, rgba(255, 255, 255, 0.035) 0%, rgba(255, 255, 255, 0.075) 100%)
             : @linear-gradient(180deg, #eae6dc 0%, #f4f1e8 100%));
@@ -150,33 +150,36 @@ export global Theme {
         accent-cyan.with-alpha(dark-mode ? 0.16 : 0.10) 0%,
         accent-indigo.with-alpha(dark-mode ? 0.16 : 0.10) 100%);
 
-    // ── Accent Variant Energy Stops (3-stop Aether Prism, Gold stays scarce) ─
-    out property <color> accent-cyan:
-        accent-variant == "aurora" ? (dark-mode ? #34d399 : #059669) :
-        accent-variant == "ember"  ? (dark-mode ? #fb7185 : #e11d48) :
-        accent-variant == "mint"   ? (dark-mode ? #2dd4bf : #0d9488) :
-        accent-variant == "mono"   ? (dark-mode ? #e2e8f0 : #334155) :
-                                     (dark-mode ? Tokens.prism-cyan-dark : Tokens.prism-cyan-light);
-    out property <color> accent-indigo:
-        accent-variant == "aurora" ? (dark-mode ? #22d3ee : #0891b2) :
-        accent-variant == "ember"  ? (dark-mode ? #e879f9 : #a21caf) :
-        accent-variant == "mint"   ? (dark-mode ? #38bdf8 : #0284c7) :
-        accent-variant == "mono"   ? (dark-mode ? #94a3b8 : #475569) :
-                                     (dark-mode ? Tokens.prism-indigo-dark : Tokens.prism-indigo-light);
-    out property <color> accent-pink:
-        accent-variant == "aurora" ? (dark-mode ? #6366f1 : #4f46e5) :
-        accent-variant == "ember"  ? (dark-mode ? #f97316 : #c2410c) :
-        accent-variant == "mint"   ? (dark-mode ? #34d399 : #059669) :
-        accent-variant == "mono"   ? (dark-mode ? #cbd5e1 : #64748b) :
-                                     (dark-mode ? Tokens.prism-orchid-dark : Tokens.prism-orchid-light);
+    // ── Accent Variant Energy Stops (3-stop Aether Prism, Gold stays scarce, WCAG AAA in High Contrast) ─
+    out property <color> accent-cyan: high-contrast
+        ? (dark-mode ? #67e8f9 : #0c4a6e)
+        : (accent-variant == "aurora" ? (dark-mode ? #34d399 : #047857) :
+           accent-variant == "ember"  ? (dark-mode ? #fb7185 : #be123c) :
+           accent-variant == "mint"   ? (dark-mode ? #2dd4bf : #0f766e) :
+           accent-variant == "mono"   ? (dark-mode ? #e2e8f0 : #334155) :
+                                        (dark-mode ? Tokens.prism-cyan-dark : Tokens.prism-cyan-light));
+    out property <color> accent-indigo: high-contrast
+        ? (dark-mode ? #a5b4fc : #312e81)
+        : (accent-variant == "aurora" ? (dark-mode ? #22d3ee : #0e7490) :
+           accent-variant == "ember"  ? (dark-mode ? #e879f9 : #a21caf) :
+           accent-variant == "mint"   ? (dark-mode ? #38bdf8 : #0369a1) :
+           accent-variant == "mono"   ? (dark-mode ? #94a3b8 : #475569) :
+                                        (dark-mode ? Tokens.prism-indigo-dark : Tokens.prism-indigo-light));
+    out property <color> accent-pink: high-contrast
+        ? (dark-mode ? #f5d0fe : #701a75)
+        : (accent-variant == "aurora" ? (dark-mode ? #818cf8 : #4f46e5) :
+           accent-variant == "ember"  ? (dark-mode ? #f97316 : #a34a08) :
+           accent-variant == "mint"   ? (dark-mode ? #34d399 : #047857) :
+           accent-variant == "mono"   ? (dark-mode ? #cbd5e1 : #475569) :
+                                        (dark-mode ? Tokens.prism-orchid-dark : Tokens.prism-orchid-light));
 
-    // ── Semantic Accents + Scarce Champagne Gold ──────────────────────────
-    out property <color> accent-emerald: dark-mode ? Tokens.emerald-dark : Tokens.emerald-light;
-    out property <color> accent-amber:   dark-mode ? Tokens.amber-dark   : Tokens.amber-light;
-    out property <color> accent-rose:    dark-mode ? Tokens.rose-dark    : Tokens.rose-light;
-    out property <color> accent-purple:  dark-mode ? Tokens.purple-dark  : Tokens.purple-light;
-    out property <color> accent-gold:    dark-mode ? Tokens.gold-dark    : Tokens.gold-light;
-    out property <color> accent-gold-hi: dark-mode ? Tokens.gold-hi-dark : Tokens.gold-hi-light;
+    // ── Semantic Accents + Scarce Champagne Gold (WCAG AAA >= 7:1 in High Contrast) ──
+    out property <color> accent-emerald: high-contrast ? (dark-mode ? #6ee7b7 : #064e3b) : (dark-mode ? Tokens.emerald-dark : Tokens.emerald-light);
+    out property <color> accent-amber:   high-contrast ? (dark-mode ? #fcd34d : #78350f) : (dark-mode ? Tokens.amber-dark   : Tokens.amber-light);
+    out property <color> accent-rose:    high-contrast ? (dark-mode ? #fda4af : #881337) : (dark-mode ? Tokens.rose-dark    : Tokens.rose-light);
+    out property <color> accent-purple:  high-contrast ? (dark-mode ? #d8b4fe : #581c87) : (dark-mode ? Tokens.purple-dark  : Tokens.purple-light);
+    out property <color> accent-gold:    high-contrast ? (dark-mode ? #fde047 : #713f12) : (dark-mode ? Tokens.gold-dark    : Tokens.gold-light);
+    out property <color> accent-gold-hi: high-contrast ? (dark-mode ? #fef08a : #713f12) : (dark-mode ? Tokens.gold-hi-dark : Tokens.gold-hi-light);
 
     out property <brush> aurora-grad: @linear-gradient(120deg,
         err-tint(accent-cyan, accent-rose, accent-rose, 0.52) 0%,
@@ -217,45 +220,45 @@ export global Theme {
 
     // ── CTA & Kinetic Progress Gradients (tracks Energy Spectrum + AAA High Contrast) ──
     out property <color> cta-start: err-tint(
-        high-contrast ? (dark-mode ? #0369a1 : #000000) :
-        accent-variant == "aurora" ? #059669 :
-        accent-variant == "ember"  ? #e11d48 :
-        accent-variant == "mint"   ? #0d9488 :
+        high-contrast ? (dark-mode ? #075985 : #000000) :
+        accent-variant == "aurora" ? #047857 :
+        accent-variant == "ember"  ? #be123c :
+        accent-variant == "mint"   ? #0f766e :
         accent-variant == "mono"   ? #334155 :
-                                     #0891b2,
-        #e11d48, #e11d48, 0.42);
+                                     #0e7490,
+        #be123c, #be123c, 0.42);
     out property <color> cta-mid: err-tint(
-        high-contrast ? (dark-mode ? #1d4ed8 : #0f172a) :
-        accent-variant == "aurora" ? #0891b2 :
-        accent-variant == "ember"  ? #c026d3 :
-        accent-variant == "mint"   ? #0284c7 :
+        high-contrast ? (dark-mode ? #1e3a8a : #0f172a) :
+        accent-variant == "aurora" ? #0e7490 :
+        accent-variant == "ember"  ? #a21caf :
+        accent-variant == "mint"   ? #0369a1 :
         accent-variant == "mono"   ? #475569 :
-                                     #4f46e5,
+                                     #4338ca,
         #be123c, #be123c, 0.42);
     out property <color> cta-end: err-tint(
-        high-contrast ? (dark-mode ? #1d4ed8 : #1e293b) :
-        accent-variant == "aurora" ? #4f46e5 :
-        accent-variant == "ember"  ? #ea580c :
-        accent-variant == "mint"   ? #059669 :
+        high-contrast ? (dark-mode ? #1e3a8a : #1e293b) :
+        accent-variant == "aurora" ? #4338ca :
+        accent-variant == "ember"  ? #a34a08 :
+        accent-variant == "mint"   ? #047857 :
         accent-variant == "mono"   ? #1e293b :
-                                     #9333ea,
-        #f43f5e, #e11d48, 0.42);
+                                     #7e22ce,
+        #be123c, #be123c, 0.42);
     out property <brush> cta-gradient: high-contrast
         ? (dark-mode
-            ? @linear-gradient(122deg, #0369a1 0%, #1d4ed8 100%)
+            ? @linear-gradient(122deg, #075985 0%, #1e3a8a 100%)
             : @linear-gradient(122deg, #000000 0%, #1e293b 100%))
         : @linear-gradient(122deg, cta-start 0%, cta-mid 54%, cta-end 100%);
     out property <brush> cta-hover-grad: high-contrast
         ? (dark-mode
-            ? @linear-gradient(122deg, #0284c7 0%, #2563eb 100%)
+            ? @linear-gradient(122deg, #0c4a6e 0%, #1e40af 100%)
             : @linear-gradient(122deg, #1e293b 0%, #334155 100%))
         : @linear-gradient(122deg,
-            cta-start.brighter(0.12) 0%,
-            cta-mid.brighter(0.12) 54%,
-            cta-end.brighter(0.12) 100%);
+            cta-start.brighter(0.08) 0%,
+            cta-mid.brighter(0.08) 54%,
+            cta-end.brighter(0.08) 100%);
     out property <brush> cta-pressed-grad: high-contrast
         ? (dark-mode
-            ? @linear-gradient(122deg, #075985 0%, #1e40af 100%)
+            ? @linear-gradient(122deg, #082f49 0%, #172554 100%)
             : @linear-gradient(122deg, #000000 0%, #0f172a 100%))
         : @linear-gradient(122deg,
             cta-start.darker(0.16) 0%,
@@ -263,7 +266,7 @@ export global Theme {
             cta-end.darker(0.16) 100%);
     out property <brush> switch-checked-grad: high-contrast
         ? (dark-mode
-            ? @linear-gradient(90deg, #0284c7 0%, #0369a1 100%)
+            ? @linear-gradient(90deg, #075985 0%, #1e3a8a 100%)
             : @linear-gradient(90deg, #000000 0%, #1e293b 100%))
         : @linear-gradient(90deg, cta-start 0%, cta-mid 58%, cta-end 100%);
     out property <brush> progress-grad:  @linear-gradient(90deg, accent-cyan 0%, accent-indigo 55%, accent-pink 100%);
@@ -296,23 +299,25 @@ export global Theme {
 
     // ── Helper Functions ──────────────────────────────────────────────────
     public pure function badge-fg(tone: string) -> color {
-        if (dark-mode && (tone == "cyan" || tone == "amber" || tone == "gold"
-            || ((tone == "indigo" || tone == "neutral") && accent-variant != "prism"))) {
+        if (dark-mode && (high-contrast || tone == "cyan" || tone == "indigo" || tone == "neutral" || tone == "amber" || tone == "gold")) {
             return #08090d;
         }
         return #ffffff;
     }
 
     public pure function chip-bg(tone: string) -> color {
-        if (tone == "cyan")    { return accent-cyan.with-alpha(dark-mode ? 0.14 : 0.085); }
-        if (tone == "indigo")  { return accent-indigo.with-alpha(dark-mode ? 0.16 : 0.085); }
-        if (tone == "emerald") { return accent-emerald.with-alpha(dark-mode ? 0.14 : 0.085); }
-        if (tone == "amber")   { return accent-amber.with-alpha(dark-mode ? 0.15 : 0.09); }
-        if (tone == "rose")    { return accent-rose.with-alpha(dark-mode ? 0.16 : 0.085); }
-        if (tone == "purple")  { return accent-purple.with-alpha(dark-mode ? 0.16 : 0.085); }
-        if (tone == "pink")    { return accent-pink.with-alpha(dark-mode ? 0.15 : 0.085); }
-        if (tone == "gold")    { return accent-gold.with-alpha(dark-mode ? 0.18 : 0.12); }
-        return pill-bg;
+        if (high-contrast) {
+            return dark-mode ? #0b0e14 : #ffffff;
+        }
+        if (tone == "cyan")    { return dark-mode ? accent-cyan.mix(#0d111a, 0.14)    : accent-cyan.mix(#ffffff, 0.06); }
+        if (tone == "indigo")  { return dark-mode ? accent-indigo.mix(#0d111a, 0.14)  : accent-indigo.mix(#ffffff, 0.06); }
+        if (tone == "emerald") { return dark-mode ? accent-emerald.mix(#0d111a, 0.14) : accent-emerald.mix(#ffffff, 0.06); }
+        if (tone == "amber")   { return dark-mode ? accent-amber.mix(#0d111a, 0.14)   : accent-amber.mix(#ffffff, 0.06); }
+        if (tone == "rose")    { return dark-mode ? accent-rose.mix(#0d111a, 0.14)    : accent-rose.mix(#ffffff, 0.06); }
+        if (tone == "purple")  { return dark-mode ? accent-purple.mix(#0d111a, 0.14)  : accent-purple.mix(#ffffff, 0.06); }
+        if (tone == "pink")    { return dark-mode ? accent-pink.mix(#0d111a, 0.14)    : accent-pink.mix(#ffffff, 0.06); }
+        if (tone == "gold")    { return dark-mode ? accent-gold.mix(#0d111a, 0.16)    : accent-gold.mix(#ffffff, 0.09); }
+        return dark-mode ? #171c28 : #f3f1eb;
     }
 
     public pure function chip-fg(tone: string) -> color {
@@ -328,6 +333,17 @@ export global Theme {
     }
 
     public pure function chip-border(tone: string) -> color {
+        if (high-contrast) {
+            if (tone == "cyan")    { return accent-cyan; }
+            if (tone == "indigo")  { return accent-indigo; }
+            if (tone == "emerald") { return accent-emerald; }
+            if (tone == "amber")   { return accent-amber; }
+            if (tone == "rose")    { return accent-rose; }
+            if (tone == "purple")  { return accent-purple; }
+            if (tone == "pink")    { return accent-pink; }
+            if (tone == "gold")    { return accent-gold; }
+            return border-strong;
+        }
         if (tone == "cyan")    { return accent-cyan.with-alpha(dark-mode ? 0.34 : 0.22); }
         if (tone == "indigo")  { return accent-indigo.with-alpha(dark-mode ? 0.34 : 0.22); }
         if (tone == "emerald") { return accent-emerald.with-alpha(dark-mode ? 0.34 : 0.22); }
@@ -340,6 +356,15 @@ export global Theme {
     }
 
     public pure function category-color(cat: string) -> color {
+        if (high-contrast) {
+            if (cat == "video")    { return dark-mode ? #fda4af : #881337; }
+            if (cat == "audio")    { return dark-mode ? #d8b4fe : #581c87; }
+            if (cat == "archive")  { return dark-mode ? #93c5fd : #1e3a8a; }
+            if (cat == "software") { return dark-mode ? #67e8f9 : #0c4a6e; }
+            if (cat == "document") { return dark-mode ? #fde047 : #713f12; }
+            if (cat == "image")    { return dark-mode ? #6ee7b7 : #064e3b; }
+            return dark-mode ? #e2e8f0 : #1e293b;
+        }
         if (cat == "video")    { return dark-mode ? Tokens.cat-video-dark    : Tokens.cat-video-light; }
         if (cat == "audio")    { return dark-mode ? Tokens.cat-audio-dark    : Tokens.cat-audio-light; }
         if (cat == "archive")  { return dark-mode ? Tokens.cat-archive-dark  : Tokens.cat-archive-light; }

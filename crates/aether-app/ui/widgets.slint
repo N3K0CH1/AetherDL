@@ -400,7 +400,10 @@ export component GlassChip inherits Rectangle {
         : 1.0;
 
     changed tooltip => {
-        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, ta.absolute-position.x + ta.width / 2, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
             TooltipState.hide-if(root.last-shown-tooltip);
             root.last-shown-tooltip = "";
         }
@@ -411,10 +414,10 @@ export component GlassChip inherits Rectangle {
     border-radius: Theme.radius-pill;
     transform-scale: (root.clickable && ta.pressed) ? 0.95 : 1.0;
     background: clickable && ta.has-hover
-        ? (Theme.dark-mode ? Theme.chip-bg(tone).brighter(0.20) : Theme.chip-bg(tone).darker(0.08))
+        ? (Theme.dark-mode ? Theme.chip-bg(tone).brighter(0.20) : Theme.chip-bg(tone).darker(0.03))
         : Theme.chip-bg(tone);
     border-width: 1px;
-    border-color: (clickable && ta.has-hover) ? Theme.chip-fg(tone).with-alpha(0.55) : Theme.chip-border(tone);
+    border-color: (clickable && ta.has-hover) ? (Theme.high-contrast ? Theme.chip-fg(tone) : Theme.chip-fg(tone).with-alpha(0.55)) : Theme.chip-border(tone);
     inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
     inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
     inner-shadow-color: Theme.dark-mode ? rgba(255, 255, 255, 0.10) : rgba(255, 255, 255, 0.65);
@@ -509,6 +512,7 @@ export component GlassChip inherits Rectangle {
                     mouse-cursor: pointer;
                     clicked => {
                         TooltipState.hide();
+                        root.last-shown-tooltip = "";
                         root.dismissed();
                     }
                 }
@@ -567,7 +571,10 @@ export component GlassButton inherits Rectangle {
     property <color> tone-base: Theme.chip-bg(tone);
 
     changed tooltip => {
-        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, ta.absolute-position.x + ta.width / 2, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
             TooltipState.hide-if(root.last-shown-tooltip);
             root.last-shown-tooltip = "";
         }
@@ -593,14 +600,16 @@ export component GlassButton inherits Rectangle {
             ? (Theme.high-contrast
                 ? (ta.pressed ? Theme.pill-hover : (ta.has-hover ? Theme.pill-hover : Theme.pill-bg))
                 : (ta.pressed
-                    ? @linear-gradient(180deg, root.tone-base.darker(0.14) 0%, root.tone-base.darker(0.05) 100%)
+                    ? @linear-gradient(180deg,
+                        Theme.dark-mode ? root.tone-base.darker(0.14) : root.tone-base.darker(0.04) 0%,
+                        Theme.dark-mode ? root.tone-base.darker(0.05) : root.tone-base.darker(0.02) 100%)
                     : (ta.has-hover
                         ? @linear-gradient(180deg,
-                            Theme.dark-mode ? root.tone-base.brighter(0.28) : root.tone-base.brighter(0.12) 0%,
-                            Theme.dark-mode ? root.tone-base.brighter(0.08) : root.tone-base.darker(0.08) 100%)
+                            Theme.dark-mode ? root.tone-base.brighter(0.28) : root.tone-base.brighter(0.04) 0%,
+                            Theme.dark-mode ? root.tone-base.brighter(0.08) : root.tone-base.darker(0.03) 100%)
                         : @linear-gradient(180deg,
-                            Theme.dark-mode ? root.tone-base.brighter(0.16) : root.tone-base.brighter(0.20) 0%,
-                            Theme.dark-mode ? root.tone-base.darker(0.08) : root.tone-base.darker(0.04) 100%))))
+                            Theme.dark-mode ? root.tone-base.brighter(0.16) : root.tone-base.brighter(0.06) 0%,
+                            Theme.dark-mode ? root.tone-base.darker(0.08) : root.tone-base.darker(0.02) 100%))))
             : (ta.pressed
                 ? Theme.btn-glass-pressed-grad
                 : (ta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad)));
@@ -608,9 +617,9 @@ export component GlassButton inherits Rectangle {
     border-color: fs.has-focus
         ? Theme.accent-cyan
         : (active
-            ? (ta.has-hover ? rgba(255, 255, 255, 0.42) : Theme.accent-cyan.with-alpha(0.55))
+            ? (Theme.high-contrast ? Theme.border-strong : (ta.has-hover ? rgba(255, 255, 255, 0.42) : Theme.accent-cyan.with-alpha(0.55)))
             : (tone != "neutral"
-                ? (ta.has-hover ? Theme.chip-fg(tone).with-alpha(0.58) : Theme.chip-border(tone))
+                ? (ta.has-hover ? (Theme.high-contrast ? Theme.chip-fg(tone) : Theme.chip-fg(tone).with-alpha(0.58)) : Theme.chip-border(tone))
                 : (ta.has-hover ? Theme.border-strong : Theme.border-card)));
     inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
     inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
@@ -636,10 +645,10 @@ export component GlassButton inherits Rectangle {
     // Glossy top highlight on the active (gradient) state
     if active && !Theme.high-contrast: Rectangle {
         width: 100%;
-        height: 55%;
+        height: 38%;
         y: 0px;
         border-radius: parent.border-radius;
-        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.0) 100%);
+        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.0) 100%);
     }
 
     fs := FocusScope {
@@ -676,6 +685,8 @@ export component GlassButton inherits Rectangle {
             font-weight: active ? 650 : 550;
             color: active ? Theme.text-on-accent : (tone != "neutral" ? Theme.chip-fg(tone) : Theme.text-primary);
             vertical-alignment: center;
+            min-width: 0px;
+            overflow: elide;
         }
 
         if badge != "": VerticalLayout {
@@ -685,7 +696,7 @@ export component GlassButton inherits Rectangle {
                 height: 17px;
                 min-width: 18px;
                 border-radius: 9px;
-                background: active ? rgba(255, 255, 255, 0.22) : Theme.pill-bg;
+                background: active ? rgba(0, 0, 0, 0.28) : Theme.pill-bg;
                 HorizontalLayout {
                     padding-left: 5px;
                     padding-right: 5px;
@@ -735,9 +746,13 @@ export component GlowButton inherits Rectangle {
     callback clicked;
 
     property <string> last-shown-tooltip: "";
+    property <color> fg-color: (root.warning-mode && !Theme.high-contrast) ? #090b10 : #ffffff;
 
     changed tooltip => {
-        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, ta.absolute-position.x + ta.width / 2, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
             TooltipState.hide-if(root.last-shown-tooltip);
             root.last-shown-tooltip = "";
         }
@@ -757,22 +772,26 @@ export component GlowButton inherits Rectangle {
     transform-scale: !root.enabled ? 1.0 : (ta.pressed ? 0.955 : (ta.has-hover ? 1.015 : 1.0));
     opacity: enabled ? (ta.pressed ? 0.94 : 1.0) : 0.48;
     background: warning-mode
-        ? (ta.pressed
-            ? @linear-gradient(122deg, #d97706 0%, #b45309 54%, #c2410c 100%)
-            : (ta.has-hover
-                ? @linear-gradient(122deg, #fbbf24 0%, #f59e0b 54%, #f97316 100%)
-                : @linear-gradient(122deg, #f59e0b 0%, #d97706 54%, #ea580c 100%)))
+        ? (Theme.high-contrast
+            ? (ta.pressed ? #631717 : (ta.has-hover ? #7f1d1d : #991b1b))
+            : (ta.pressed
+                ? @linear-gradient(122deg, #f59e0b 0%, #d97706 54%, #d97706 100%)
+                : (ta.has-hover
+                    ? @linear-gradient(122deg, #fde047 0%, #fbbf24 54%, #f59e0b 100%)
+                    : @linear-gradient(122deg, #fbbf24 0%, #f59e0b 54%, #f59e0b 100%))))
         : (ta.pressed
             ? Theme.cta-pressed-grad
             : (ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient));
     border-width: fs.has-focus ? 1.5px : 1px;
     border-color: fs.has-focus
         ? #ffffff
-        : (warning-mode
-            ? (ta.has-hover ? rgba(254, 243, 199, 0.80) : Theme.accent-amber.with-alpha(0.68))
-            : (ta.has-hover
-                ? (Theme.dark-mode ? rgba(255, 255, 255, 0.44) : rgba(255, 255, 255, 0.65))
-                : rgba(255, 255, 255, 0.26)));
+        : (Theme.high-contrast
+            ? Theme.border-strong
+            : (warning-mode
+                ? (ta.has-hover ? rgba(254, 243, 199, 0.85) : Theme.accent-amber.with-alpha(0.75))
+                : (ta.has-hover
+                    ? (Theme.dark-mode ? rgba(255, 255, 255, 0.44) : rgba(255, 255, 255, 0.65))
+                    : rgba(255, 255, 255, 0.26))));
     inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
     inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
     inner-shadow-color: Theme.high-contrast ? transparent : rgba(255, 255, 255, 0.34);
@@ -789,13 +808,13 @@ export component GlowButton inherits Rectangle {
     animate border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
     animate transform-scale { duration: 160ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
-    // Glossy glass highlight across the upper half of the CTA
+    // Glossy glass highlight across the upper rim of the CTA
     if !Theme.high-contrast: Rectangle {
         width: 100%;
-        height: 55%;
+        height: 38%;
         y: 0px;
         border-radius: parent.border-radius;
-        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.0) 100%);
+        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.0) 100%);
     }
 
     fs := FocusScope {
@@ -821,7 +840,7 @@ export component GlowButton inherits Rectangle {
             VectorIcon {
                 width: compact ? 12px : 14px;
                 height: compact ? 12px : 14px;
-                icon-color: #ffffff;
+                icon-color: root.fg-color;
                 commands: root.icon-commands;
             }
         }
@@ -830,8 +849,10 @@ export component GlowButton inherits Rectangle {
             text: root.text;
             font-size: compact ? 11.5px : 12.5px;
             font-weight: 650;
-            color: #ffffff;
+            color: root.fg-color;
             vertical-alignment: center;
+            min-width: 0px;
+            overflow: elide;
         }
     }
 
@@ -868,12 +889,16 @@ export component DangerButton inherits Rectangle {
     callback clicked;
 
     property <string> last-shown-tooltip: "";
+    property <color> rose-base: Theme.chip-bg("rose");
     property <float> armed-pulse: (root.armed && Theme.motion-enabled)
         ? (0.5 + 0.5 * sin(mod(animation-tick() / 1150ms, 1.0) * 360deg))
         : 1.0;
 
     changed tooltip => {
-        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, ta.absolute-position.x + ta.width / 2, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
             TooltipState.hide-if(root.last-shown-tooltip);
             root.last-shown-tooltip = "";
         }
@@ -892,24 +917,34 @@ export component DangerButton inherits Rectangle {
     transform-scale: !root.enabled ? 1.0 : (ta.pressed ? 0.96 : (ta.has-hover ? 1.015 : 1.0));
     opacity: enabled ? (ta.pressed ? 0.92 : 1.0) : 0.48;
     background: armed
-        ? (ta.pressed
-            ? @linear-gradient(135deg, #be123c 0%, #9f1239 100%)
-            : (ta.has-hover
-                ? @linear-gradient(135deg, #fb7185 0%, #f43f5e 48%, #e11d48 100%)
-                : @linear-gradient(135deg, #f43f5e 0%, #e11d48 52%, #be123c 100%)))
-        : (Theme.high-contrast
-            ? (ta.has-hover ? Theme.accent-rose.with-alpha(0.24) : Theme.pill-bg)
+        ? (Theme.high-contrast
+            ? (ta.pressed ? #631717 : (ta.has-hover ? #7f1d1d : #991b1b))
             : (ta.pressed
-                ? @linear-gradient(180deg, Theme.accent-rose.with-alpha(0.28) 0%, Theme.accent-rose.with-alpha(0.36) 100%)
+                ? @linear-gradient(135deg, #be123c 0%, #9f1239 100%)
                 : (ta.has-hover
-                    ? @linear-gradient(180deg, Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.28 : 0.18) 0%, Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.16 : 0.10) 100%)
-                    : @linear-gradient(180deg, Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.18 : 0.12) 0%, Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.09 : 0.06) 100%))));
+                    ? @linear-gradient(135deg, #e11d48 0%, #be123c 48%, #9f1239 100%)
+                    : @linear-gradient(135deg, #dc2626 0%, #be123c 52%, #9f1239 100%))))
+        : (Theme.high-contrast
+            ? (ta.pressed ? Theme.pill-bg : (ta.has-hover ? Theme.card-hover : Theme.input-bg))
+            : (ta.pressed
+                ? @linear-gradient(180deg,
+                    Theme.dark-mode ? root.rose-base.darker(0.14) : root.rose-base.darker(0.04) 0%,
+                    Theme.dark-mode ? root.rose-base.darker(0.05) : root.rose-base.darker(0.02) 100%)
+                : (ta.has-hover
+                    ? @linear-gradient(180deg,
+                        Theme.dark-mode ? root.rose-base.brighter(0.28) : root.rose-base.brighter(0.04) 0%,
+                        Theme.dark-mode ? root.rose-base.brighter(0.08) : root.rose-base.darker(0.03) 100%)
+                    : @linear-gradient(180deg,
+                        Theme.dark-mode ? root.rose-base.brighter(0.16) : root.rose-base.brighter(0.06) 0%,
+                        Theme.dark-mode ? root.rose-base.darker(0.08) : root.rose-base.darker(0.02) 100%))));
     border-width: fs.has-focus ? 1.5px : 1px;
     border-color: fs.has-focus
         ? Theme.accent-rose
-        : (armed
-            ? (ta.has-hover ? rgba(255, 255, 255, 0.55) : #fb7185)
-            : Theme.accent-rose.with-alpha(ta.has-hover ? 0.62 : 0.42));
+        : (Theme.high-contrast
+            ? (armed ? Theme.border-strong : Theme.accent-rose)
+            : (armed
+                ? (ta.has-hover ? rgba(255, 255, 255, 0.55) : #fb7185)
+                : Theme.accent-rose.with-alpha(ta.has-hover ? 0.62 : 0.42)));
     inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
     inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
     inner-shadow-color: Theme.high-contrast ? transparent
@@ -972,6 +1007,8 @@ export component DangerButton inherits Rectangle {
             font-weight: 650;
             color: armed ? #ffffff : Theme.accent-rose;
             vertical-alignment: center;
+            min-width: 0px;
+            overflow: elide;
         }
     }
 
@@ -1014,7 +1051,10 @@ export component IconButton inherits Rectangle {
     property <string> last-shown-tooltip: "";
 
     changed tooltip => {
-        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, ta.absolute-position.x + ta.width / 2, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
             TooltipState.hide-if(root.last-shown-tooltip);
             root.last-shown-tooltip = "";
         }
@@ -1134,7 +1174,10 @@ export component GlassSwitch inherits Rectangle {
     property <string> last-shown-tooltip: "";
 
     changed tooltip => {
-        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+        if (sw-ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, sw-ta.absolute-position.x + sw-ta.width / 2, sw-ta.absolute-position.y, sw-ta.height);
+        } else if (root.last-shown-tooltip != "") {
             TooltipState.hide-if(root.last-shown-tooltip);
             root.last-shown-tooltip = "";
         }
@@ -1193,8 +1236,10 @@ export component GlassSwitch inherits Rectangle {
         height: 15px;
         border-radius: 8px;
         background: #ffffff;
-        drop-shadow-blur: 4px;
-        drop-shadow-color: rgba(0, 0, 0, 0.30);
+        border-width: Theme.high-contrast ? 1px : 0px;
+        border-color: Theme.border-strong;
+        drop-shadow-blur: Theme.high-contrast ? 0px : 4px;
+        drop-shadow-color: Theme.high-contrast ? transparent : rgba(0, 0, 0, 0.30);
 
         animate x { duration: 210ms; easing: cubic-bezier(0.34, 1.45, 0.64, 1.0); }
         animate width { duration: 120ms; easing: ease-out; }
@@ -1633,7 +1678,7 @@ export component ProgressTrack inherits Rectangle {
     in property <length> track-height: 6px;
 
     property <float> clamped: clamp(progress, 0.0, 1.0);
-    property <float> pulse-phase: indeterminate ? mod(animation-tick() / 1600ms, 1.0) : 0.0;
+    property <float> pulse-phase: (indeterminate && Theme.motion-enabled) ? mod(animation-tick() / 1600ms, 1.0) : 0.5;
     // Light streak gliding across the filled portion while a transfer is live
     property <bool> shimmer-on: !indeterminate && active-glow && Theme.motion-enabled
         && clamped > 0.02 && clamped < 0.995;
@@ -1819,20 +1864,20 @@ export component SegmentButton inherits Rectangle {
         ? Theme.cta-gradient
         : (ta.pressed ? Theme.pill-hover : (ta.has-hover ? Theme.pill-bg : transparent));
     border-width: fs.has-focus ? 1.5px : (active ? 1px : 0px);
-    border-color: fs.has-focus ? Theme.accent-cyan : rgba(255, 255, 255, 0.22);
-    drop-shadow-blur: active ? (10px * Theme.glow-strength) : 0px;
-    drop-shadow-offset-y: active ? 2px : 0px;
-    drop-shadow-color: Theme.glow-cyan;
+    border-color: fs.has-focus ? Theme.accent-cyan : (Theme.high-contrast ? Theme.border-strong : rgba(255, 255, 255, 0.22));
+    drop-shadow-blur: (active && !Theme.high-contrast) ? (10px * Theme.glow-strength) : 0px;
+    drop-shadow-offset-y: (active && !Theme.high-contrast) ? 2px : 0px;
+    drop-shadow-color: Theme.high-contrast ? transparent : Theme.glow-cyan;
 
     animate drop-shadow-blur { duration: 140ms; }
     animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
-    if active: Rectangle {
+    if active && !Theme.high-contrast: Rectangle {
         width: 100%;
-        height: 55%;
+        height: 38%;
         y: 0px;
         border-radius: parent.border-radius;
-        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.0) 100%);
+        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.0) 100%);
     }
 
     fs := FocusScope {
@@ -1868,7 +1913,7 @@ export component SegmentButton inherits Rectangle {
                 min-width: 17px;
                 border-radius: 8px;
                 background: root.active
-                    ? rgba(255, 255, 255, 0.24)
+                    ? rgba(0, 0, 0, 0.28)
                     : (root.badge-tone == "rose" ? Theme.chip-bg("rose")
                         : (root.badge-tone == "amber" ? Theme.chip-bg("amber") : Theme.pill-hover));
                 HorizontalLayout {
@@ -1969,16 +2014,36 @@ export component ChunkStrip inherits Rectangle {
         }
 
         TouchArea {
+            property <string> tip: chunk-tip;
+            property <string> last-shown-tooltip: "";
+
+            changed tip => {
+                if (self.has-hover && self.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == self.last-shown-tooltip && self.tip != "") {
+                    self.last-shown-tooltip = self.tip;
+                    TooltipState.show(
+                        self.tip,
+                        self.absolute-position.x + self.width / 2,
+                        self.absolute-position.y,
+                        self.height
+                    );
+                } else if (self.last-shown-tooltip != "") {
+                    TooltipState.hide-if(self.last-shown-tooltip);
+                    self.last-shown-tooltip = "";
+                }
+            }
+
             changed has-hover => {
                 if (self.has-hover) {
+                    self.last-shown-tooltip = self.tip;
                     TooltipState.show(
-                        chunk-tip,
+                        self.tip,
                         self.absolute-position.x + self.width / 2,
                         self.absolute-position.y,
                         self.height
                     );
                 } else {
-                    TooltipState.hide-if(chunk-tip);
+                    TooltipState.hide-if(self.last-shown-tooltip);
+                    self.last-shown-tooltip = "";
                 }
             }
         }
@@ -2095,12 +2160,27 @@ export component DropdownCycleButton inherits Rectangle {
 
     property <string> shown-text: display-label != "" ? display-label : current-value;
     property <string> last-shown-tooltip: "";
-    property <length> popup-h: min(290px, root.options.length * 32px + 12px);
+    property <length> desired-popup-h: min(290px, root.options.length * 32px + 12px);
+    property <length> space-below: root.window-height > 0px
+        ? max(0px, root.window-height - (self.absolute-position.y + self.height + 8px))
+        : 290px;
+    property <length> space-above: root.window-height > 0px
+        ? max(0px, self.absolute-position.y - 8px)
+        : 290px;
     property <bool> flip-up: root.open-upward
-        || (root.window-height > 0px && root.absolute-position.y + root.height + root.popup-h + 16px > root.window-height);
+        || (root.window-height > 0px
+            && root.desired-popup-h > root.space-below
+            && root.space-above > root.space-below);
+    property <length> available-space: root.flip-up ? root.space-above : root.space-below;
+    property <length> popup-h: root.window-height > 0px
+        ? min(root.desired-popup-h, max(120px, root.available-space))
+        : root.desired-popup-h;
 
     changed tooltip => {
-        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "" && !popup.is-open) {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, ta.absolute-position.x + ta.width / 2, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
             TooltipState.hide-if(root.last-shown-tooltip);
             root.last-shown-tooltip = "";
         }

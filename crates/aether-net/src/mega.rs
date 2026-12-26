@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -21,12 +22,15 @@ use aether_core::fs_io::{
 use aether_core::models::{infer_category, ChunkState, GrabbedItem, RouteSpec};
 use aether_core::quotas::parse_retry_after_header;
 use aether_core::security::{
-    is_loopback_url, is_valid_remote_http_url, redact_proxy_secrets, sanitize_filename,
+    constant_time_eq, is_loopback_url, is_valid_remote_http_url, redact_proxy_secrets,
+    sanitize_filename,
 };
 use aes::Aes128;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use cipher::{BlockModeDecrypt, KeyInit, KeyIvInit, StreamCipher, StreamCipherSeek};
+use cipher::{
+    BlockCipherEncrypt, BlockModeDecrypt, KeyInit, KeyIvInit, StreamCipher, StreamCipherSeek,
+};
 use futures::StreamExt;
 use http::Method;
 use parking_lot::Mutex;
@@ -58,6 +62,9 @@ pub const MEGA_FOLDER_MAX_ITEMS: usize = 500;
 pub const MEGA_MULTI_CHUNK_THRESHOLD: u64 = 2 * 1024 * 1024;
 pub const MEGA_MAX_PARALLEL_WORKERS: usize = 6;
 pub const MEGA_MAX_BISECT_CHUNKS: usize = 48;
+const MAX_MEGA_API_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MEGA_MAC_CHUNK_STEP: usize = 128 * 1024;
+const MEGA_MAC_CHUNK_MAX: usize = 1024 * 1024;
 
 type Aes128Ctr = ctr::Ctr128BE<Aes128>;
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
@@ -188,8 +195,8 @@ pub fn mega_b64encode(data: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(data)
 }
 
-/// Split a 32-byte MEGA file key into `(16-byte AES-128 key, 8-byte IV nonce)`.
-pub fn split_file_key(raw_key: &[u8]) -> NetResult<([u8; 16], [u8; 8])> {
+/// Split a 32-byte MEGA file key into `(16-byte AES-128 key, 8-byte IV nonce, 8-byte condensed meta-MAC)`.
+pub fn split_file_key(raw_key: &[u8]) -> NetResult<([u8; 16], [u8; 8], [u8; 8])> {
     if raw_key.len() < 32 {
         return Err(NetError::MegaPermanent(
             "Invalid MEGA file key length (expected >= 32 bytes)".into(),
@@ -201,7 +208,200 @@ pub fn split_file_key(raw_key: &[u8]) -> NetResult<([u8; 16], [u8; 8])> {
     }
     let mut iv_nonce = [0u8; 8];
     iv_nonce.copy_from_slice(&raw_key[16..24]);
-    Ok((aes_key, iv_nonce))
+    let mut expected_mac = [0u8; 8];
+    expected_mac.copy_from_slice(&raw_key[24..32]);
+    Ok((aes_key, iv_nonce, expected_mac))
+}
+
+/// Construct a valid 32-byte MEGA URL file key from `(aes_key, iv_nonce, meta_mac)`.
+pub fn make_mega_raw_key(aes_key: &[u8; 16], iv_nonce: &[u8; 8], meta_mac: &[u8; 8]) -> [u8; 32] {
+    let mut raw = [0u8; 32];
+    for i in 0..8 {
+        raw[i] = aes_key[i] ^ iv_nonce[i];
+        raw[i + 8] = aes_key[i + 8] ^ meta_mac[i];
+    }
+    raw[16..24].copy_from_slice(iv_nonce);
+    raw[24..32].copy_from_slice(meta_mac);
+    raw
+}
+
+/// Streaming MEGA 64-bit condensed AES-128-CBC-MAC calculator.
+///
+/// Chunks follow the standard MEGA schedule: `128 KiB, 256 KiB, 384 KiB, 512 KiB, 640 KiB,
+/// 768 KiB, 896 KiB, 1 MiB, 1 MiB, ...`. Each chunk computes AES-128-CBC-MAC initialized with
+/// `[iv_nonce, iv_nonce]` (zero-padding a partial final 16-byte block). Chunk MACs are folded via
+/// AES-128-CBC with a zero IV into a 16-byte meta-MAC, then condensed by XORing `(m0^m1, m2^m3)`.
+pub struct MegaMacHasher {
+    cipher: Aes128,
+    iv_nonce: [u8; 8],
+    meta_mac: [u8; 16],
+    chunk_mac: [u8; 16],
+    cur_chunk_size: usize,
+    chunk_bytes: usize,
+    block_buf: [u8; 16],
+    block_len: usize,
+}
+
+impl Drop for MegaMacHasher {
+    fn drop(&mut self) {
+        self.iv_nonce.zeroize();
+        self.meta_mac.zeroize();
+        self.chunk_mac.zeroize();
+        self.block_buf.zeroize();
+    }
+}
+
+impl MegaMacHasher {
+    pub fn new(aes_key: &[u8; 16], iv_nonce: &[u8; 8]) -> Self {
+        Self {
+            cipher: Aes128::new(aes_key.into()),
+            iv_nonce: *iv_nonce,
+            meta_mac: [0u8; 16],
+            chunk_mac: [0u8; 16],
+            cur_chunk_size: MEGA_MAC_CHUNK_STEP,
+            chunk_bytes: 0,
+            block_buf: [0u8; 16],
+            block_len: 0,
+        }
+    }
+
+    #[inline]
+    fn absorb_block(&mut self, block: &[u8]) {
+        for (dst, &src) in self.chunk_mac.iter_mut().zip(block.iter()) {
+            *dst ^= src;
+        }
+        let mut blk = aes::Block::default();
+        blk.copy_from_slice(&self.chunk_mac);
+        self.cipher.encrypt_block(&mut blk);
+        self.chunk_mac.copy_from_slice(&blk);
+    }
+
+    #[inline]
+    fn fold_chunk_mac(&mut self) {
+        if self.block_len > 0 {
+            let len = self.block_len;
+            let partial = self.block_buf;
+            self.absorb_block(&partial[..len]);
+            self.block_len = 0;
+        }
+        for i in 0..16 {
+            self.meta_mac[i] ^= self.chunk_mac[i];
+        }
+        let mut blk = aes::Block::default();
+        blk.copy_from_slice(&self.meta_mac);
+        self.cipher.encrypt_block(&mut blk);
+        self.meta_mac.copy_from_slice(&blk);
+        self.chunk_bytes = 0;
+        if self.cur_chunk_size < MEGA_MAC_CHUNK_MAX {
+            self.cur_chunk_size += MEGA_MAC_CHUNK_STEP;
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            if self.chunk_bytes == 0 {
+                self.chunk_mac[..8].copy_from_slice(&self.iv_nonce);
+                self.chunk_mac[8..16].copy_from_slice(&self.iv_nonce);
+            }
+            let room = self.cur_chunk_size - self.chunk_bytes;
+            let take = data.len().min(room);
+            let mut slice = &data[..take];
+            data = &data[take..];
+
+            if self.block_len > 0 {
+                let need = 16 - self.block_len;
+                let fill = slice.len().min(need);
+                self.block_buf[self.block_len..self.block_len + fill]
+                    .copy_from_slice(&slice[..fill]);
+                self.block_len += fill;
+                slice = &slice[fill..];
+                if self.block_len == 16 {
+                    let full = self.block_buf;
+                    self.absorb_block(&full);
+                    self.block_len = 0;
+                }
+            }
+            let (full_blocks, rem) = slice.as_chunks::<16>();
+            for blk in full_blocks {
+                self.absorb_block(blk);
+            }
+            if !rem.is_empty() {
+                self.block_buf[..rem.len()].copy_from_slice(rem);
+                self.block_len = rem.len();
+            }
+
+            self.chunk_bytes += take;
+            if self.chunk_bytes == self.cur_chunk_size {
+                self.fold_chunk_mac();
+            }
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 8] {
+        if self.chunk_bytes > 0 {
+            self.fold_chunk_mac();
+        }
+        let mut condensed = [0u8; 8];
+        for i in 0..4 {
+            condensed[i] = self.meta_mac[i] ^ self.meta_mac[i + 4];
+            condensed[i + 4] = self.meta_mac[i + 8] ^ self.meta_mac[i + 12];
+        }
+        condensed
+    }
+}
+
+/// Compute MEGA's 64-bit condensed CBC-MAC over an in-memory plaintext slice.
+pub fn compute_mega_file_mac(data: &[u8], aes_key: &[u8; 16], iv_nonce: &[u8; 8]) -> [u8; 8] {
+    let mut hasher = MegaMacHasher::new(aes_key, iv_nonce);
+    hasher.update(data);
+    hasher.finalize()
+}
+
+/// Stream-verify a decrypted MEGA `.aetherpart` file against `expected_mac` via `spawn_blocking`,
+/// unlinking both `.aetherpart` and `.megasrc` and failing closed on any MAC mismatch.
+async fn verify_mega_part_mac_async(
+    part_path: &Path,
+    part_sidecar: &Path,
+    aes_key: &[u8; 16],
+    iv_nonce: &[u8; 8],
+    expected_mac: &[u8; 8],
+    cancel_token: &CancelToken,
+) -> NetResult<()> {
+    let long_p = win_long_fs_path(part_path);
+    let key_copy = Zeroizing::new(*aes_key);
+    let iv_copy = Zeroizing::new(*iv_nonce);
+    let cancel_bg = cancel_token.clone();
+    let computed = tokio::task::spawn_blocking(move || -> NetResult<[u8; 8]> {
+        let mut f = File::open(&long_p).map_err(|e| {
+            NetError::Other(format!("Failed to open MEGA part for MAC verification: {e}"))
+        })?;
+        let mut hasher = MegaMacHasher::new(&key_copy, &iv_copy);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            if cancel_bg.load(Ordering::Relaxed) {
+                return Err(NetError::Cancelled);
+            }
+            let n = f.read(&mut buf).map_err(|e| {
+                NetError::Other(format!("Failed reading MEGA part for MAC verification: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize())
+    })
+    .await
+    .map_err(|e| NetError::Other(format!("MEGA MAC verification task join error: {e}")))??;
+
+    if !constant_time_eq(&computed, expected_mac) {
+        let _ = safe_unlink_async(part_path).await;
+        let _ = safe_unlink_async(part_sidecar).await;
+        return Err(NetError::MegaPermanent(
+            "MEGA file integrity check failed (64-bit condensed CBC-MAC mismatch)".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Decrypt a MEGA node key using AES-128-ECB (input length must be a non-zero multiple of 16).
@@ -315,6 +515,13 @@ fn check_mega_api_code(code: i64) -> NetResult<()> {
             exact: false,
         });
     }
+    if code == -4 {
+        return Err(NetError::QuotaCooldown {
+            wait_seconds: 60.0,
+            exact: false,
+            reason: api_error_message(-4).into(),
+        });
+    }
     if matches!(code, -2 | -9 | -11 | -14 | -16) {
         return Err(NetError::MegaPermanent(api_error_message(code).into()));
     }
@@ -386,6 +593,22 @@ async fn mega_api_call(
             exact,
         });
     }
+    if status == 429 {
+        let mega_tl = resp
+            .headers()
+            .get("x-mega-time-left")
+            .and_then(|v| v.to_str().ok());
+        let retry_after = resp
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok());
+        let (wait_seconds, exact) = parse_retry_after_header(mega_tl, retry_after);
+        return Err(NetError::QuotaCooldown {
+            wait_seconds: if exact { wait_seconds } else { 300.0 },
+            exact,
+            reason: "MEGA API rate limit reached (HTTP 429)".into(),
+        });
+    }
     if status == 407 && cfg.proxy_url.is_some() {
         return Err(NetError::ProxyTransport(
             "HTTP 407 Proxy Authentication Required".into(),
@@ -395,7 +618,31 @@ async fn mega_api_call(
         return Err(NetError::Other(format!("MEGA API returned HTTP {status}")));
     }
 
-    resp.json::<Value>().await.map_err(|e| {
+    if let Some(clen) = resp
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && clen > MAX_MEGA_API_BODY_BYTES as u64
+    {
+        return Err(NetError::Other(format!(
+            "MEGA API response exceeded maximum size limit ({clen} > {MAX_MEGA_API_BODY_BYTES} bytes)"
+        )));
+    }
+
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| map_wreq_error(e, cfg.proxy_url.as_deref()))?;
+        if body.len().saturating_add(chunk.len()) > MAX_MEGA_API_BODY_BYTES {
+            return Err(NetError::Other(format!(
+                "MEGA API response exceeded maximum size limit ({MAX_MEGA_API_BODY_BYTES} bytes)"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    serde_json::from_slice::<Value>(&body).map_err(|e| {
         NetError::Other(format!(
             "Invalid JSON from MEGA API: {}",
             redact_proxy_secrets(&e.to_string(), &[])
@@ -411,12 +658,14 @@ pub struct MegaFileMeta {
     pub dl_url: String,
     pub aes_key: [u8; 16],
     pub iv_nonce: [u8; 8],
+    pub expected_mac: [u8; 8],
 }
 
 impl Drop for MegaFileMeta {
     fn drop(&mut self) {
         self.aes_key.zeroize();
         self.iv_nonce.zeroize();
+        self.expected_mac.zeroize();
     }
 }
 
@@ -428,7 +677,7 @@ pub async fn fetch_mega_file_download(
     route: &RouteSpec,
     api_url_override: Option<&str>,
 ) -> NetResult<MegaFileMeta> {
-    let (aes_key, iv_nonce) = split_file_key(raw_key)?;
+    let (aes_key, iv_nonce, expected_mac) = split_file_key(raw_key)?;
     let (req_obj, params): (Value, Vec<(&str, &str)>) = if !folder_id.is_empty() {
         (
             json!([{"a": "g", "g": 1, "n": file_id}]),
@@ -484,6 +733,7 @@ pub async fn fetch_mega_file_download(
         dl_url,
         aes_key,
         iv_nonce,
+        expected_mac,
     })
 }
 
@@ -670,7 +920,7 @@ fn decrypt_mega_folder_node(
         }
         let aes_k = Zeroizing::new(if is_file {
             match split_file_key(&dec_key) {
-                Ok((k, _)) => k,
+                Ok((k, _, _)) => k,
                 Err(_) => continue,
             }
         } else {
@@ -800,6 +1050,7 @@ fn should_fast_fail_mega_parallel(err: &NetError) -> bool {
     matches!(
         err,
         NetError::MegaQuotaExceeded { .. }
+            | NetError::QuotaCooldown { .. }
             | NetError::MegaPermanent(_)
             | NetError::DecompressionBomb(_)
             | NetError::InsufficientDiskSpace(_)
@@ -817,6 +1068,7 @@ fn should_fast_fail_mega_parallel(err: &NetError) -> bool {
 fn prioritize_mega_parallel_error(errors: &mut Vec<NetError>) -> Option<NetError> {
     for pred in [
         (|e: &NetError| matches!(e, NetError::MegaQuotaExceeded { .. })) as fn(&NetError) -> bool,
+        |e: &NetError| matches!(e, NetError::QuotaCooldown { .. }),
         |e: &NetError| matches!(e, NetError::InsufficientDiskSpace(_)),
         |e: &NetError| matches!(e, NetError::DecompressionBomb(_)),
         |e: &NetError| matches!(e, NetError::ProxyRequired(_)),
@@ -969,7 +1221,7 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
     }
 
     let mut url_is_fresh = false;
-    let (mut dl_url, mut total_size, aes_key, iv_nonce, initial_filename) = if (opts
+    let (mut dl_url, mut total_size, aes_key, iv_nonce, expected_mac, initial_filename) = if (opts
         .resolved_url
         .starts_with("http://")
         || opts.resolved_url.starts_with("https://"))
@@ -985,12 +1237,13 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
                 "Proxy route required for MEGA stream but proxy_url is empty".into(),
             ));
         }
-        let (k, iv) = split_file_key(&raw_key)?;
+        let (k, iv, mac) = split_file_key(&raw_key)?;
         (
             opts.resolved_url.clone(),
             opts.expected_size,
             Zeroizing::new(k),
             Zeroizing::new(iv),
+            Zeroizing::new(mac),
             sanitize_filename(&opts.filename),
         )
     } else {
@@ -1003,6 +1256,7 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
             meta.size,
             Zeroizing::new(meta.aes_key),
             Zeroizing::new(meta.iv_nonce),
+            Zeroizing::new(meta.expected_mac),
             meta.filename.clone(),
         )
     };
@@ -1117,6 +1371,15 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
         )
         .await;
         if win_long_fs_path(&part_path).exists() {
+            verify_mega_part_mac_async(
+                &part_path,
+                &part_sidecar,
+                &aes_key,
+                &iv_nonce,
+                &expected_mac,
+                &opts.cancel_token,
+            )
+            .await?;
             if win_long_fs_path(&target_path).exists() && part_path != target_path {
                 filename = unique_target_filename(&opts.save_dir, &filename);
                 target_path = opts.save_dir.join(&filename);
@@ -1166,7 +1429,7 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
             )
             .await
             {
-                Ok(true) => {
+                Ok(MegaParallelOutcome::Completed) => {
                     used_parallel = true;
                     if opts.cancel_token.load(Ordering::Relaxed) {
                         let err = NetError::Cancelled;
@@ -1184,6 +1447,15 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
                         &opts.on_encryption_detected,
                     )
                     .await;
+                    verify_mega_part_mac_async(
+                        &part_path,
+                        &part_sidecar,
+                        &aes_key,
+                        &iv_nonce,
+                        &expected_mac,
+                        &opts.cancel_token,
+                    )
+                    .await?;
                     if win_long_fs_path(&target_path).exists() && part_path != target_path {
                         filename = unique_target_filename(&opts.save_dir, &filename);
                         target_path = opts.save_dir.join(&filename);
@@ -1203,9 +1475,14 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
                         used_parallel,
                     });
                 }
-                Ok(false) => {
+                Ok(MegaParallelOutcome::Downshift) => {
                     // Clean downshift to single-stream (contiguous prefix already truncated!)
                     break;
+                }
+                Ok(MegaParallelOutcome::AbortNoFallback(e)) => {
+                    // Truncation failed while sparse preallocated tail holes remain:
+                    // leave `.megasrc` at `state=prealloc`, NEVER downshift to single-stream!
+                    return Err(e);
                 }
                 Err(e) if should_fast_fail_mega_parallel(&e) => {
                     cleanup_mega_sidecar_on_err(&e, &part_path, &part_sidecar).await;
@@ -1348,6 +1625,16 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
     )
     .await;
 
+    verify_mega_part_mac_async(
+        &part_path,
+        &part_sidecar,
+        &aes_key,
+        &iv_nonce,
+        &expected_mac,
+        &opts.cancel_token,
+    )
+    .await?;
+
     if win_long_fs_path(&target_path).exists() && part_path != target_path {
         filename = unique_target_filename(&opts.save_dir, &filename);
         target_path = opts.save_dir.join(&filename);
@@ -1360,8 +1647,8 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
     Ok(MegaDownloadOutcome {
         final_path: target_path,
         filename,
-        total_bytes: total_size,
-        downloaded_bytes: total_size,
+        total_bytes: final_check_sz,
+        downloaded_bytes: final_check_sz,
         password_protected: password_protected.load(Ordering::Relaxed),
         used_parallel,
     })
@@ -1374,6 +1661,32 @@ fn clamp_mega_workers(num_workers: usize, rem_total: u64) -> usize {
         return 0;
     }
     num_workers.clamp(1, rem_total.min(usize::MAX as u64) as usize)
+}
+
+enum MegaParallelOutcome {
+    Completed,
+    Downshift,
+    AbortNoFallback(NetError),
+}
+
+/// Truncate a preallocated MEGA `.aetherpart` back to its verified contiguous prefix `prefix`.
+/// If `file.set_len(prefix)` fails, keep `.megasrc` at `state=prealloc\ncontiguous={prefix}`
+/// and propagate the error so callers never downshift to single-stream over sparse tail holes.
+fn truncate_mega_part_to_prefix(
+    file: &File,
+    part_sidecar: &Path,
+    source_fp: &str,
+    prefix: u64,
+) -> NetResult<()> {
+    if let Err(e) = file.set_len(prefix) {
+        write_mega_sidecar_atomic(part_sidecar, source_fp, "prealloc", prefix);
+        return Err(NetError::Other(format!(
+            "Failed to truncate MEGA part file to contiguous prefix ({prefix} bytes): {e}"
+        )));
+    }
+    // BUG-1: Atomically mark sidecar `state=contiguous` AFTER truncating sparse tail holes!
+    write_mega_sidecar_atomic(part_sidecar, source_fp, "contiguous", prefix);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1389,11 +1702,11 @@ async fn run_mega_parallel(
     start_offset: u64,
     num_workers: usize,
     password_protected: &Arc<AtomicBool>,
-) -> NetResult<bool> {
+) -> NetResult<MegaParallelOutcome> {
     let base_offset = start_offset.min(total_size);
     let rem_total = total_size.saturating_sub(base_offset);
     if rem_total == 0 {
-        return Ok(true);
+        return Ok(MegaParallelOutcome::Completed);
     }
 
     let eff_workers = clamp_mega_workers(num_workers, rem_total);
@@ -1427,8 +1740,18 @@ async fn run_mega_parallel(
     write_mega_sidecar_atomic(part_sidecar, source_fp, "prealloc", base_offset);
 
     if let Err(e) = fast_preallocate_async(&file, total_size, false).await {
-        let _ = file.set_len(base_offset);
-        write_mega_sidecar_atomic(part_sidecar, source_fp, "contiguous", base_offset);
+        if let Err(trunc_err) =
+            truncate_mega_part_to_prefix(&file, part_sidecar, source_fp, base_offset)
+        {
+            if is_enospc(&e) {
+                return Ok(MegaParallelOutcome::AbortNoFallback(
+                    NetError::InsufficientDiskSpace(
+                        "Insufficient disk space preallocating MEGA download".into(),
+                    ),
+                ));
+            }
+            return Ok(MegaParallelOutcome::AbortNoFallback(trunc_err));
+        }
         if is_enospc(&e) {
             return Err(NetError::InsufficientDiskSpace(
                 "Insufficient disk space preallocating MEGA download".into(),
@@ -1447,12 +1770,10 @@ async fn run_mega_parallel(
         MEGA_MAX_BISECT_CHUNKS,
     ));
 
-    let truncate_to_prefix = |file: &File, coord: &ChunkPoolCoordinator| -> u64 {
+    let truncate_to_prefix = |file: &File, coord: &ChunkPoolCoordinator| -> NetResult<u64> {
         let snap = coord.snapshot_chunks();
         let prefix = contiguous_prefix(base_offset, &snap, total_size);
-        let _ = file.set_len(prefix);
-        // BUG-1: Atomically mark sidecar `state=contiguous` AFTER truncating sparse tail holes!
-        write_mega_sidecar_atomic(part_sidecar, source_fp, "contiguous", prefix);
+        truncate_mega_part_to_prefix(file, part_sidecar, source_fp, prefix)?;
         if let Some(ref cb) = opts.on_progress {
             cb(ProgressUpdate {
                 downloaded_bytes: prefix,
@@ -1462,7 +1783,7 @@ async fn run_mega_parallel(
                 chunks: Vec::new(),
             });
         }
-        prefix
+        Ok(prefix)
     };
 
     // PERF-1: Share ONE pooled `force_http1: true` `wreq::Client` across all MEGA workers
@@ -1477,7 +1798,9 @@ async fn run_mega_parallel(
     let shared_worker_client = match get_or_build_http_client(&cfg) {
         Ok(c) => c,
         Err(e) => {
-            truncate_to_prefix(&file, &coord);
+            if let Err(trunc_err) = truncate_to_prefix(&file, &coord) {
+                return Ok(MegaParallelOutcome::AbortNoFallback(trunc_err));
+            }
             return Err(e);
         }
     };
@@ -1867,6 +2190,10 @@ async fn run_mega_parallel(
                         }
 
                         limiter.consume_async(take as u64, w_stop).await;
+                        last_data_at = tokio::time::Instant::now();
+                        armed_deadline =
+                            last_data_at + dynamic_stall_timeout(coord.alive_worker_count());
+                        stall_sleep.as_mut().reset(armed_deadline);
                         if w_stop() {
                             break;
                         }
@@ -2092,19 +2419,27 @@ async fn run_mega_parallel(
         opts.pause_token.load(Ordering::Relaxed),
         downshift_ev.load(Ordering::Acquire),
     ) {
-        truncate_to_prefix(&file, &coord);
-        return exit_res;
+        if let Err(trunc_err) = truncate_to_prefix(&file, &coord) {
+            return Ok(MegaParallelOutcome::AbortNoFallback(trunc_err));
+        }
+        return match exit_res {
+            Ok(true) => Ok(MegaParallelOutcome::Completed),
+            Ok(false) => Ok(MegaParallelOutcome::Downshift),
+            Err(e) => Err(e),
+        };
     }
 
     let final_done = base_offset + coord.total_downloaded();
     if final_done < total_size {
-        truncate_to_prefix(&file, &coord);
+        if let Err(trunc_err) = truncate_to_prefix(&file, &coord) {
+            return Ok(MegaParallelOutcome::AbortNoFallback(trunc_err));
+        }
         return Err(NetError::Other(format!(
             "Incomplete MEGA parallel stream ({final_done} / {total_size} bytes)"
         )));
     }
     write_mega_sidecar_atomic(part_sidecar, source_fp, "contiguous", final_done);
-    Ok(true)
+    Ok(MegaParallelOutcome::Completed)
 }
 
 async fn run_mega_single_stream(
@@ -2229,6 +2564,24 @@ async fn run_mega_single_stream(
             return Err(NetError::MegaQuotaExceeded {
                 wait_seconds,
                 exact,
+            });
+        }
+        if status == 429 {
+            let mega_tl = rr
+                .response
+                .headers()
+                .get("x-mega-time-left")
+                .and_then(|v| v.to_str().ok());
+            let ra = rr
+                .response
+                .headers()
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok());
+            let (wait_seconds, exact) = parse_retry_after_header(mega_tl, ra);
+            return Err(NetError::QuotaCooldown {
+                wait_seconds: if exact { wait_seconds } else { 300.0 },
+                exact,
+                reason: "MEGA rate limit reached (HTTP 429)".into(),
             });
         }
         if status == 407 && cfg.proxy_url.is_some() {
@@ -2396,6 +2749,9 @@ async fn run_mega_single_stream(
             opts.limiter
                 .consume_async(enc_slice.len() as u64, should_stop)
                 .await;
+            last_data_at = tokio::time::Instant::now();
+            armed_deadline = last_data_at + SOLO_STALL_TIMEOUT;
+            stall_sleep.as_mut().reset(armed_deadline);
             if should_stop() {
                 break;
             }
@@ -2461,7 +2817,23 @@ async fn run_mega_single_stream(
             }
         }
 
-        let tail_committed = writer.flush_all(&mut plain_buf).await?;
+        let discard_plain_buf = matches!(
+            stream_err,
+            Some(NetError::InsufficientDiskSpace(_) | NetError::DecompressionBomb(_))
+        );
+        if discard_plain_buf {
+            plain_buf.clear();
+        }
+        let tail_committed = match writer.flush_all(&mut plain_buf).await {
+            Ok(n) => n,
+            Err(flush_err) => {
+                if discard_plain_buf {
+                    0
+                } else {
+                    return Err(flush_err);
+                }
+            }
+        };
         written = written.saturating_add(tail_committed);
         spare_buf = writer.into_spare_buf();
         if !head_done && head_buf.len() >= 64 {
@@ -2586,9 +2958,10 @@ mod tests {
             0xfe, 0x0f, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
             0x0d, 0x0e, 0x0f, 0x10,
         ];
-        let (aes_key, iv_nonce) = split_file_key(&raw_key).unwrap();
+        let (aes_key, iv_nonce, expected_mac) = split_file_key(&raw_key).unwrap();
         assert_eq!(aes_key[0], 0x10 ^ 0x01);
         assert_eq!(iv_nonce, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+        assert_eq!(expected_mac, [0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10]);
 
         // Encrypt + decrypt attribute JSON with AES-128-CBC (zero IV)
         let mut attr_plain = b"MEGA{\"n\":\"test_archive.7z\"}".to_vec();
@@ -2640,7 +3013,7 @@ mod tests {
             0xff, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
             0x0e, 0x0f, 0x10, 0x11,
         ];
-        let (aes_key, _) = split_file_key(&file_raw_key).unwrap();
+        let (aes_key, _, _) = split_file_key(&file_raw_key).unwrap();
 
         // Encrypt attribute JSON with `aes_key`
         let mut attr_plain = b"MEGA{\"n\":\"multi_k_ok.zip\"}".to_vec();
@@ -2689,8 +3062,12 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let raw_key = [0x33u8; 32];
-        let (aes_key, iv_nonce) = split_file_key(&raw_key).unwrap();
+        let payload_uniq = b"NEW-MEGA-CONTENT";
+        let aes_seed = [0x33u8; 16];
+        let iv_seed = [0x44u8; 8];
+        let mac_uniq = compute_mega_file_mac(payload_uniq, &aes_seed, &iv_seed);
+        let raw_key = make_mega_raw_key(&aes_seed, &iv_seed, &mac_uniq);
+        let (aes_key, iv_nonce, _) = split_file_key(&raw_key).unwrap();
         let key_b64 = mega_b64encode(&raw_key);
 
         // 1. Server that always returns mismatched Content-Range 206 -> MUST return Err, never Ok!
@@ -2870,13 +3247,16 @@ mod tests {
     async fn mega_early_complete_preserves_existing_target_and_honors_cancel_pause() {
         use tempfile::tempdir;
 
-        let raw_key = [0x55u8; 32];
+        let part_bytes = b"ALREADY-COMPLETE-MEGA-PART-BYTES";
+        let aes_seed = [0x55u8; 16];
+        let iv_seed = [0x66u8; 8];
+        let mac_early = compute_mega_file_mac(part_bytes, &aes_seed, &iv_seed);
+        let raw_key = make_mega_raw_key(&aes_seed, &iv_seed, &mac_early);
         let key_b64 = mega_b64encode(&raw_key);
         let dir = tempdir().unwrap();
 
         let existing_target = dir.path().join("done.bin");
         let existing_part = dir.path().join("done.bin.aetherpart");
-        let part_bytes = b"ALREADY-COMPLETE-MEGA-PART-BYTES";
         fs::write(&existing_target, b"PREEXISTING-MEGA-DEST").unwrap();
         fs::write(&existing_part, part_bytes).unwrap();
 
@@ -3696,12 +4076,18 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
-        let raw_key: [u8; 32] = [
-            0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe,
-            0x0f, 0x10, 0x05, 0x15, 0x25, 0x35, 0x45, 0x55, 0x65, 0x75, 0x85, 0x95, 0xa5, 0xb5,
-            0xc5, 0xd5, 0xe5, 0xf5,
+        // 64 KiB (< MEGA_MULTI_CHUNK_THRESHOLD = 2 MiB) so stream_mega_file takes single-stream directly
+        let plaintext: Vec<u8> = (0..(64 * 1024u32))
+            .map(|i| ((i.wrapping_mul(41) ^ 0x55) & 0xFF) as u8)
+            .collect();
+        let aes_seed: [u8; 16] = [
+            0x24, 0x27, 0x66, 0x61, 0x20, 0x23, 0xe2, 0xec, 0x2c, 0x2f, 0x6e, 0x69, 0x28, 0x2b,
+            0xea, 0xe5,
         ];
-        let (aes_key, iv_nonce) = split_file_key(&raw_key).unwrap();
+        let iv_seed: [u8; 8] = [0x05, 0x15, 0x25, 0x35, 0x45, 0x55, 0x65, 0x75];
+        let expected_mac = compute_mega_file_mac(&plaintext, &aes_seed, &iv_seed);
+        let raw_key = make_mega_raw_key(&aes_seed, &iv_seed, &expected_mac);
+        let (aes_key, iv_nonce, _) = split_file_key(&raw_key).unwrap();
         let key_b64 = mega_b64encode(&raw_key);
 
         // Encrypt attribute JSON for mock MEGA API response
@@ -3719,10 +4105,6 @@ mod tests {
         }
         let attr_b64 = mega_b64encode(&attr_ct);
 
-        // 64 KiB (< MEGA_MULTI_CHUNK_THRESHOLD = 2 MiB) so stream_mega_file takes single-stream directly
-        let plaintext: Vec<u8> = (0..(64 * 1024u32))
-            .map(|i| ((i.wrapping_mul(41) ^ 0x55) & 0xFF) as u8)
-            .collect();
         let mut enc_ctr = make_ctr_keystream(&aes_key, &iv_nonce, 0);
         let ciphertext = Arc::new(enc_ctr.decrypt_copy(&plaintext));
 
@@ -4161,8 +4543,25 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
-        let raw_key: [u8; 32] = [0x44u8; 32];
-        let (aes_key, iv_nonce) = split_file_key(&raw_key).unwrap();
+        // Build a 2.1 MiB synthetic 7z payload whose AES coder ID sits in the tail 64 KiB!
+        let total_len = 2_100_000usize;
+        let mut plain = vec![0x5Au8; total_len];
+        let next_hdr_offset = (total_len - 32 - 16) as u64;
+        let next_hdr_size = 16u64;
+        plain[0..6].copy_from_slice(b"7z\xbc\xaf\x27\x1c");
+        plain[12..20].copy_from_slice(&next_hdr_offset.to_le_bytes());
+        plain[20..28].copy_from_slice(&next_hdr_size.to_le_bytes());
+        let tail_hdr_pos = 32 + next_hdr_offset as usize;
+        plain[tail_hdr_pos] = 0x17; // EncodedHeader in tail
+        plain[tail_hdr_pos + 2] = 0x24; // coder flags (id_size = 4)
+        plain[tail_hdr_pos + 3..tail_hdr_pos + 7].copy_from_slice(&[0x06, 0xF1, 0x07, 0x01]);
+        let expected_sha = hex::encode(Sha256::digest(&plain));
+
+        let aes_seed = [0x44u8; 16];
+        let iv_seed = [0x77u8; 8];
+        let mac_par = compute_mega_file_mac(&plain, &aes_seed, &iv_seed);
+        let raw_key = make_mega_raw_key(&aes_seed, &iv_seed, &mac_par);
+        let (aes_key, iv_nonce, _) = split_file_key(&raw_key).unwrap();
         let key_b64 = mega_b64encode(&raw_key);
 
         let mut attr_plain = b"MEGA{\"n\":\"enc_tail.7z\"}".to_vec();
@@ -4178,20 +4577,6 @@ mod tests {
             chunk.copy_from_slice(&blk);
         }
         let attr_b64 = mega_b64encode(&attr_ct);
-
-        // Build a 2.1 MiB synthetic 7z payload whose AES coder ID sits in the tail 64 KiB!
-        let total_len = 2_100_000usize;
-        let mut plain = vec![0x5Au8; total_len];
-        let next_hdr_offset = (total_len - 32 - 16) as u64;
-        let next_hdr_size = 16u64;
-        plain[0..6].copy_from_slice(b"7z\xbc\xaf\x27\x1c");
-        plain[12..20].copy_from_slice(&next_hdr_offset.to_le_bytes());
-        plain[20..28].copy_from_slice(&next_hdr_size.to_le_bytes());
-        let tail_hdr_pos = 32 + next_hdr_offset as usize;
-        plain[tail_hdr_pos] = 0x17; // EncodedHeader in tail
-        plain[tail_hdr_pos + 2] = 0x24; // coder flags (id_size = 4)
-        plain[tail_hdr_pos + 3..tail_hdr_pos + 7].copy_from_slice(&[0x06, 0xF1, 0x07, 0x01]);
-        let expected_sha = hex::encode(Sha256::digest(&plain));
 
         let mut enc = make_ctr_keystream(&aes_key, &iv_nonce, 0);
         let ct = Arc::new(enc.decrypt_copy(&plain));
@@ -4405,8 +4790,11 @@ mod tests {
         let size = 64 * 1024usize;
         let plain_a = vec![0xAAu8; size];
         let plain_b: Vec<u8> = (0..size).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
-        let key_b_raw = [0x42u8; 32];
-        let (aes_b, iv_b) = split_file_key(&key_b_raw).unwrap();
+        let aes_b_seed = [0x42u8; 16];
+        let iv_b_seed = [0x24u8; 8];
+        let mac_b = compute_mega_file_mac(&plain_b, &aes_b_seed, &iv_b_seed);
+        let key_b_raw = make_mega_raw_key(&aes_b_seed, &iv_b_seed, &mac_b);
+        let (aes_b, iv_b, _) = split_file_key(&key_b_raw).unwrap();
         let mut enc_b = plain_b.clone();
         let mut iv16 = [0u8; 16];
         iv16[..8].copy_from_slice(&iv_b);
@@ -4492,8 +4880,11 @@ mod tests {
 
         let size = 32 * 1024usize;
         let plain: Vec<u8> = (0..size).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
-        let raw_key = [0x63u8; 32];
-        let (aes_k, iv_n) = split_file_key(&raw_key).unwrap();
+        let aes_seed = [0x63u8; 16];
+        let iv_seed = [0x36u8; 8];
+        let mac_ok = compute_mega_file_mac(&plain, &aes_seed, &iv_seed);
+        let raw_key = make_mega_raw_key(&aes_seed, &iv_seed, &mac_ok);
+        let (aes_k, iv_n, _) = split_file_key(&raw_key).unwrap();
         let mut enc = plain.clone();
         make_ctr_keystream(&aes_k, &iv_n, 0).apply_keystream(&mut enc);
         let key_b64 = mega_b64encode(&raw_key);
@@ -4624,5 +5015,287 @@ mod tests {
             matches!(err_px, NetError::ProxyRequired(_)),
             "expected ProxyRequired when non-direct route lacks proxy_url, got: {err_px:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn mega_cbc_mac_accepts_valid_multi_chunk_payload_and_rejects_one_bit_tamper() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Verify MegaMacHasher streaming equivalence across multiple chunk boundaries
+        //    (128K + 256K + 384K + partial block = 800,013 bytes) regardless of feed chunk size!
+        let aes_key: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let iv_nonce: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18];
+        let big_plain: Vec<u8> = (0..800_013usize)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8)
+            .collect();
+        let mac_oneshot = compute_mega_file_mac(&big_plain, &aes_key, &iv_nonce);
+        let mut streamed = MegaMacHasher::new(&aes_key, &iv_nonce);
+        for slice in big_plain.chunks(4093) {
+            streamed.update(slice);
+        }
+        assert_eq!(streamed.finalize(), mac_oneshot);
+        // Empty payload -> [0u8; 8]
+        assert_eq!(compute_mega_file_mac(&[], &aes_key, &iv_nonce), [0u8; 8]);
+        // Flipping 1 bit in plaintext MUST change condensed 64-bit MAC
+        let mut flipped = big_plain.clone();
+        flipped[500_000] ^= 0x01;
+        assert_ne!(
+            compute_mega_file_mac(&flipped, &aes_key, &iv_nonce),
+            mac_oneshot
+        );
+
+        // 2. End-to-end `stream_mega_file` accepts valid ciphertext AND rejects 1-bit tampered
+        //    ciphertext with `NetError::MegaPermanent` while unlinking `.aetherpart` & `.megasrc`!
+        let plain: Vec<u8> = (0..200_005usize)
+            .map(|i| ((i.wrapping_mul(29) + 17) & 0xFF) as u8)
+            .collect();
+        let expected_mac = compute_mega_file_mac(&plain, &aes_key, &iv_nonce);
+        let raw_key = make_mega_raw_key(&aes_key, &iv_nonce, &expected_mac);
+        let key_b64 = mega_b64encode(&raw_key);
+
+        let mut ct_valid = plain.clone();
+        make_ctr_keystream(&aes_key, &iv_nonce, 0).apply_keystream(&mut ct_valid);
+        let mut ct_tampered = ct_valid.clone();
+        ct_tampered[131_072 + 17] ^= 0x01; // 1-bit flip inside chunk 1 (past 128 KiB boundary!)
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ct_valid_srv = Arc::new(ct_valid);
+        let ct_tampered_srv = Arc::new(ct_tampered);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let cv = Arc::clone(&ct_valid_srv);
+                let ct = Arc::clone(&ct_tampered_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/tampered") { &ct } else { &cv };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ok = stream_mega_file(MegaDownloadOptions {
+            download_id: "mac-valid".into(),
+            url: format!("https://mega.nz/file/MacOk001#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/valid"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "mac_ok.bin".into(),
+            expected_size: plain.len() as u64,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some("http://127.0.0.1:9/cs".into()),
+            persisted_downloaded_bytes: None,
+        })
+        .await
+        .expect("valid MEGA CBC-MAC must succeed");
+        assert_eq!(fs::read(&ok.final_path).unwrap(), plain);
+
+        let dir_bad = tempfile::tempdir().unwrap();
+        let err = stream_mega_file(MegaDownloadOptions {
+            download_id: "mac-tampered".into(),
+            url: format!("https://mega.nz/file/MacBad01#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/tampered"),
+            save_dir: dir_bad.path().to_path_buf(),
+            filename: "mac_bad.bin".into(),
+            expected_size: plain.len() as u64,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some("http://127.0.0.1:9/cs".into()),
+            persisted_downloaded_bytes: None,
+        })
+        .await
+        .expect_err("1-bit tampered MEGA ciphertext MUST fail closed");
+        assert!(
+            matches!(err, NetError::MegaPermanent(ref m) if m.contains("CBC-MAC")),
+            "expected MegaPermanent CBC-MAC mismatch, got: {err:?}"
+        );
+        assert!(!dir_bad.path().join("mac_bad.bin").exists());
+        assert!(!dir_bad.path().join("mac_bad.bin.aetherpart").exists());
+        assert!(!dir_bad.path().join("mac_bad.bin.aetherpart.megasrc").exists());
+    }
+
+    #[test]
+    fn truncate_mega_part_to_prefix_fails_closed_and_keeps_prealloc_sidecar_on_set_len_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("trunc_fail.bin.aetherpart");
+        let sidecar = mega_part_sidecar_path(&part);
+        let fp = "deadbeef";
+        fs::write(&part, vec![0u8; 4096]).unwrap();
+        write_mega_sidecar_atomic(&sidecar, fp, "prealloc", 0);
+
+        // Open read-only so `file.set_len(1024)` deterministically returns an I/O error (EBADF/EINVAL)!
+        let ro_file = File::open(&part).unwrap();
+        let err = truncate_mega_part_to_prefix(&ro_file, &sidecar, fp, 1024)
+            .expect_err("set_len failure on read-only handle MUST propagate Err");
+        assert!(err.to_string().contains("truncate MEGA part file"), "got: {err}");
+
+        let sc_raw = fs::read_to_string(&sidecar).unwrap();
+        let sc = parse_mega_sidecar(&sc_raw).unwrap();
+        assert!(
+            sc.is_prealloc,
+            "sidecar MUST remain state=prealloc when set_len fails: {sc_raw}"
+        );
+        assert_eq!(sc.contiguous_bytes, Some(1024));
+
+        // Writable file succeeds and transitions sidecar to `state=contiguous`
+        let rw_file = OpenOptions::new().write(true).open(&part).unwrap();
+        truncate_mega_part_to_prefix(&rw_file, &sidecar, fp, 1024).unwrap();
+        assert_eq!(fs::metadata(&part).unwrap().len(), 1024);
+        let sc2 = parse_mega_sidecar(&fs::read_to_string(&sidecar).unwrap()).unwrap();
+        assert!(!sc2.is_prealloc);
+        assert_eq!(sc2.contiguous_bytes, Some(1024));
+    }
+
+    #[tokio::test]
+    async fn mega_rate_limit_429_and_code_minus_4_classify_as_quota_cooldown_and_cap_api_body() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        // 1. MEGA API code -4 (`ERATELIMIT`) -> NetError::QuotaCooldown
+        let err_m4 = check_mega_api_code(-4).expect_err("code -4 must fail");
+        assert!(
+            matches!(err_m4, NetError::QuotaCooldown { .. }),
+            "expected QuotaCooldown for MEGA API -4, got: {err_m4:?}"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let req = read_http_head(&mut sock).await;
+                    if req.contains("/cs_429") {
+                        let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.contains("/cs_big_clen") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            MAX_MEGA_API_BODY_BYTES + 1024
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.contains("/cs_big_chunked") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let chunk = vec![b' '; 256 * 1024];
+                        let chunk_hdr = format!("{:x}\r\n", chunk.len());
+                        // Send > 16 MiB (66 * 256 KiB = 16.5 MiB)
+                        for _ in 0..66 {
+                            if sock.write_all(chunk_hdr.as_bytes()).await.is_err()
+                                || sock.write_all(&chunk).await.is_err()
+                                || sock.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    } else if req.contains("/dl_429") {
+                        let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 75\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let raw_key = [0x12u8; 32];
+        let key_b64 = mega_b64encode(&raw_key);
+
+        // 2. HTTP 429 from MEGA API -> QuotaCooldown(45s, exact=true)
+        let err_api_429 = fetch_mega_file_download(
+            "RateId01",
+            &raw_key,
+            "",
+            &RouteSpec::direct(),
+            Some(&format!("http://127.0.0.1:{port}/cs_429")),
+        )
+        .await
+        .expect_err("HTTP 429 from MEGA API must return QuotaCooldown");
+        assert!(
+            matches!(
+                err_api_429,
+                NetError::QuotaCooldown {
+                    wait_seconds,
+                    exact: true,
+                    ..
+                } if (wait_seconds - 45.0).abs() < 0.01
+            ),
+            "expected QuotaCooldown(45s, exact=true), got: {err_api_429:?}"
+        );
+
+        // 3. HTTP 429 from MEGA single-stream -> QuotaCooldown(75s, exact=true)
+        let dir = tempfile::tempdir().unwrap();
+        let err_dl_429 = stream_mega_file(MegaDownloadOptions {
+            download_id: "mega-429-stream".into(),
+            url: format!("https://mega.nz/file/RateDl01#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/dl_429"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "rl.bin".into(),
+            expected_size: 4096,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs_429")),
+            persisted_downloaded_bytes: None,
+        })
+        .await
+        .expect_err("HTTP 429 from MEGA stream must return QuotaCooldown");
+        assert!(
+            matches!(
+                err_dl_429,
+                NetError::QuotaCooldown {
+                    wait_seconds,
+                    exact: true,
+                    ..
+                } if (wait_seconds - 75.0).abs() < 0.01
+            ),
+            "expected QuotaCooldown(75s, exact=true), got: {err_dl_429:?}"
+        );
+
+        // 4. Oversized MEGA API response (both Content-Length and chunked) rejected at 16 MiB cap
+        for ep in ["/cs_big_clen", "/cs_big_chunked"] {
+            let err_big = mega_api_call(
+                &json!([{"a": "g"}]),
+                &[],
+                &RouteSpec::direct(),
+                &format!("http://127.0.0.1:{port}{ep}"),
+            )
+            .await
+            .expect_err("oversized MEGA API response must fail closed");
+            assert!(
+                err_big.to_string().contains("maximum size limit"),
+                "unexpected oversized API error on {ep}: {err_big}"
+            );
+        }
     }
 }

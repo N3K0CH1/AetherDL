@@ -52,9 +52,9 @@ pub use bencode::{
     analyze_torrent_source, bdecode, bencode, enrich_magnet_trackers, fetch_magnet_torrent_bytes,
     inject_trackers_into_torrent, is_raw_torrent_private, load_torrent_b64_from_resolved,
     looks_like_private_magnet, normalize_infohash_hex, parse_magnet_url, parse_torrent_bytes,
-    save_torrent_bytes_to_disk, scrape_torrent_trackers, validate_magnet_uri, BencodeValue,
-    MagnetInfo, TorrentFileEntry, TorrentMetadataInfo, DEFAULT_PUBLIC_TRACKERS, MAX_BENCODE_DEPTH,
-    MAX_MAGNET_TORRENT_BYTES,
+    save_torrent_bytes_to_disk, scrape_torrent_trackers, translate_logical_file_indices,
+    validate_magnet_uri, BencodeValue, MagnetInfo, TorrentFileEntry, TorrentMetadataInfo,
+    DEFAULT_PUBLIC_TRACKERS, MAX_BENCODE_DEPTH, MAX_MAGNET_TORRENT_BYTES,
 };
 pub use debrid::{
     get_provider_domains, get_provider_domains_with_local_address, invalidate_domain_cache,
@@ -1518,6 +1518,7 @@ pub(crate) async fn resolve_generic_direct(
     let info = probe_resolved_direct(&client, eff_origin, direct_url, &hdrs, ctx).await?;
     if !info.is_html && info.status_code < 400 {
         let mut out_hdrs = extra_headers.clone();
+        out_hdrs.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
         if !info.resolved_cookie_header.is_empty() {
             out_hdrs.insert("Cookie".into(), info.resolved_cookie_header);
         }

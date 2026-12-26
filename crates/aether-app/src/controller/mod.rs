@@ -173,6 +173,7 @@ pub(super) struct UiState {
     pub(super) dl_sort: String,
     pub(super) hist_search: String,
     pub(super) hist_sort: String,
+    pub(super) hovered_history_star_id: String,
     pub(super) grab_search: String,
     pub(super) collapsed_pkgs: HashSet<String>,
     pub(super) quota_filter: String,
@@ -226,6 +227,7 @@ impl UiState {
             dl_sort: "queue".into(),
             hist_search: String::new(),
             hist_sort: "newest".into(),
+            hovered_history_star_id: String::new(),
             grab_search: String::new(),
             collapsed_pkgs: HashSet::new(),
             quota_filter: "all".into(),
@@ -350,6 +352,55 @@ impl UiState {
             .as_deref()
             .is_some_and(|id| self.is_sha_computing(id))
     }
+
+    /// Record the currently hovered Universe (History) card ID; returns `true` when changed.
+    pub(super) fn set_hovered_history_star(&mut self, id: &str) -> bool {
+        if self.hovered_history_star_id != id {
+            self.hovered_history_star_id.clear();
+            self.hovered_history_star_id.push_str(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Recompute Universe Constellation stars preserving active `hist_search` highlights and
+    /// combining them with `hovered_history_star_id`.
+    pub(super) fn compute_universe_stars(&self) -> Vec<UniverseStar> {
+        build_universe_stars(
+            &self.last_snapshot.downloads,
+            &self.hist_search,
+            &self.hovered_history_star_id,
+        )
+        .0
+    }
+}
+
+/// Local UI-thread cache of bound OpenGL FBO texture descriptors and `gl_epoch` tracked by
+/// `start_motion_timer`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct MotionGpuTexCache {
+    pub(super) gl_epoch: u64,
+    pub(super) core: Option<crate::gpu_renderer::GpuTexDesc>,
+    pub(super) waveform: Option<crate::gpu_renderer::GpuTexDesc>,
+    pub(super) starmap: Option<crate::gpu_renderer::GpuTexDesc>,
+}
+
+impl MotionGpuTexCache {
+    /// Detect `gl_epoch` changes (from `RenderingSetup`, `RenderingTeardown`, or `hide_to_tray`)
+    /// and invalidate cached descriptors while `gpu_active` so identical GL texture names rebind.
+    pub(super) fn advance_epoch(&mut self, gl_epoch: u64, gpu_active: bool) -> bool {
+        if gl_epoch == self.gl_epoch {
+            return false;
+        }
+        self.gl_epoch = gl_epoch;
+        if gpu_active {
+            self.core = None;
+            self.waveform = None;
+            self.starmap = None;
+        }
+        true
+    }
 }
 
 /// Extract a compact, safe display hostname (e.g. `fileq.net`, `mega.nz`, or `Magnet`) from a URL.
@@ -390,11 +441,9 @@ pub struct UiController {
     pub(super) thumb_sem: Arc<Semaphore>,
     pub(super) gpu_shared: Arc<Mutex<GpuSharedState>>,
     pub(crate) motion: Arc<Mutex<MotionEngine>>,
-    pub(super) session_record_bps: Mutex<f64>,
+    pub(super) celebrated_record_bps: Mutex<f64>,
     pub(super) record_flare_until: Mutex<Option<Instant>>,
     pub(super) last_completed_count: Mutex<Option<usize>>,
-    pub(super) hovered_star_id: Mutex<String>,
-    pub(super) star_ids: Mutex<Vec<String>>,
 }
 
 /// Build an `rfd::AsyncFileDialog` parented to the live `AppWindow` (when available) so
@@ -430,6 +479,7 @@ impl UiController {
     ) -> Arc<Self> {
         let settings = engine.get_settings();
         let snap = engine.snapshot();
+        let initial_record_bps = snap.peak_speed_bps;
         let grab = engine.grabber_snapshot();
         let (proxies, proxy_summary) = engine.proxies_snapshot();
         let capture_activity = engine.capture_status();
@@ -495,12 +545,44 @@ impl UiController {
             thumb_sem: Arc::new(Semaphore::new(grabber::THUMB_MAX_CONCURRENT)),
             gpu_shared,
             motion: Arc::new(Mutex::new(MotionEngine::new())),
-            session_record_bps: Mutex::new(0.0),
+            celebrated_record_bps: Mutex::new(initial_record_bps),
             record_flare_until: Mutex::new(None),
             last_completed_count: Mutex::new(None),
-            hovered_star_id: Mutex::new(String::new()),
-            star_ids: Mutex::new(Vec::new()),
         });
+
+        // Register synchronous GPU lifecycle hooks so RenderingTeardown drops every
+        // BorrowedOpenGLTexture before gl.delete_texture and RenderingSetup binds fresh FBO
+        // textures immediately before Frame 0 paints.
+        {
+            let weak_td = window.as_weak();
+            let shared_td = Arc::clone(&ctrl.gpu_shared);
+            let weak_su = window.as_weak();
+            let shared_su = Arc::clone(&ctrl.gpu_shared);
+            ctrl.gpu_shared.lock().set_lifecycle_hooks(
+                move || {
+                    shared_td.lock().bound_starmap_tex_id = 0;
+                    if let Some(w) = weak_td.upgrade() {
+                        w.set_core_image(slint::Image::default());
+                        w.set_sparkline_image(slint::Image::default());
+                        w.set_starmap_image(slint::Image::default());
+                    }
+                },
+                move |core_tex, wave_tex, star_tex| {
+                    if let Some(w) = weak_su.upgrade() {
+                        if let Some(ci) = borrowed_gl_image(core_tex) {
+                            w.set_core_image(ci);
+                        }
+                        if let Some(wi) = borrowed_gl_image(wave_tex) {
+                            w.set_sparkline_image(wi);
+                        }
+                        if let Some(si) = borrowed_gl_image(star_tex) {
+                            w.set_starmap_image(si);
+                            shared_su.lock().bound_starmap_tex_id = star_tex.0;
+                        }
+                    }
+                },
+            );
+        }
 
         // Apply initial i18n, Theme, Settings, and projections before wiring callbacks
         let tr = ctrl.translator();
@@ -525,7 +607,7 @@ impl UiController {
         ctrl.wire_settings(window);
         ctrl.wire_overlays_and_modals(window);
 
-        // Wire v3 Focus Mode & cursor parallax callbacks
+        // Wire v3 Focus Mode & star hover callbacks
         {
             let m = Arc::clone(&ctrl.motion);
             let w_weak = window.as_weak();
@@ -539,39 +621,12 @@ impl UiController {
             });
         }
         {
-            let m = Arc::clone(&ctrl.motion);
-            window.on_cursor_moved(move |nx, ny| {
-                m.lock().set_cursor(nx, ny);
-            });
-        }
-        {
             let c = Arc::clone(&ctrl);
             let w_weak = window.as_weak();
             window.on_hover_history_star(move |id| {
-                let id_str = id.to_string();
-                let changed = {
-                    let mut h = c.hovered_star_id.lock();
-                    if *h != id_str {
-                        *h = id_str.clone();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if changed {
-                    let ids = c.star_ids.lock().clone();
-                    {
-                        let mut m = c.motion.lock();
-                        for (idx, st) in m.scene.stars.iter_mut().enumerate() {
-                            if let Some(sid) = ids.get(idx) {
-                                st.highlighted = !id_str.is_empty() && sid == &id_str;
-                            }
-                        }
-                        m.wake();
-                    }
-                    if let Some(w) = w_weak.upgrade() {
-                        w.window().request_redraw();
-                    }
+                let changed = c.state.lock().set_hovered_history_star(id.as_str());
+                if changed && let Some(w) = w_weak.upgrade() {
+                    c.refresh_universe_stars(&w);
                 }
             });
         }
@@ -602,12 +657,9 @@ impl UiController {
         let weak = window.as_weak();
         let ctrl = Arc::clone(self);
         let last_tick = Rc::new(RefCell::new(Instant::now()));
-        let bound_core_tex: Rc<RefCell<Option<(u32, u32, u32)>>> = Rc::new(RefCell::new(None));
-        let bound_wave_tex: Rc<RefCell<Option<(u32, u32, u32)>>> = Rc::new(RefCell::new(None));
-        let bound_starmap_tex: Rc<RefCell<Option<(u32, u32, u32)>>> = Rc::new(RefCell::new(None));
-        let bound_gl_epoch = Rc::new(RefCell::new(0u64));
+        let gpu_cache = Rc::new(RefCell::new(MotionGpuTexCache::default()));
         let sw_counter = Rc::new(RefCell::new(0u32));
-        let last_visual_key = Rc::new(RefCell::new((true, false, 0u32, 2u32, false)));
+        let last_visual_key = Rc::new(RefCell::new((true, false, 0u32, 2u32, false, (0u32, 0u32))));
         let last_failure_count = Rc::new(RefCell::new(0i32));
 
         // Seed initial software Core & StarMap immediately so frame 0 is never blank
@@ -657,7 +709,14 @@ impl UiController {
                 let scale = w.window().scale_factor().max(0.5);
                 let sm_phys_w = (w.get_starmap_logical_w() * scale).round().clamp(320.0, 3840.0) as u32;
                 let sm_phys_h = (w.get_starmap_logical_h() * scale).round().clamp(120.0, 1024.0) as u32;
-                let vis_key = (dark, hc, accent_idx, tier, starmap_open);
+                let vis_key = (
+                    dark,
+                    hc,
+                    accent_idx,
+                    tier,
+                    starmap_open,
+                    if starmap_open { (sm_phys_w, sm_phys_h) } else { (0, 0) },
+                );
                 let vis_changed = {
                     let mut prev = last_visual_key.borrow_mut();
                     if *prev != vis_key {
@@ -682,7 +741,7 @@ impl UiController {
                     w.set_speed_record_active(false);
                 }
 
-                let (scene_snap, frozen) = {
+                let (scene_snap, frozen, scene_dirty) = {
                     let orb_center = [w.get_orb_center_x(), w.get_orb_center_y()];
                     let err_toast_cnt = ctrl
                         .state
@@ -723,8 +782,10 @@ impl UiController {
                         m.wake();
                     }
                     m.tick(dt);
-                    (m.scene.clone(), m.is_idle_frozen())
+                    let dirty = m.take_scene_dirty();
+                    (m.scene.clone(), m.is_idle_frozen(), dirty)
                 };
+                let needs_frame = vis_changed || scene_dirty;
 
                 let next_err_ui = if hc { 0.0 } else { scene_snap.error_blend };
                 let cur_err_ui = theme.get_error_blend();
@@ -754,57 +815,46 @@ impl UiController {
                     theme.set_gpu_atmosphere_active(want_gpu_atmo);
                 }
 
-                let gl_epoch_changed = {
-                    let mut prev = bound_gl_epoch.borrow_mut();
-                    if gl_epoch != *prev {
-                        *prev = gl_epoch;
-                        true
-                    } else {
-                        false
-                    }
-                };
+                let gl_epoch_changed = gpu_cache.borrow_mut().advance_epoch(gl_epoch, gpu_active);
 
                 if gpu_active {
-                    if gl_epoch_changed {
-                        *bound_core_tex.borrow_mut() = None;
-                        *bound_wave_tex.borrow_mut() = None;
-                        *bound_starmap_tex.borrow_mut() = None;
-                    }
                     let mut rebound = false;
-                    if core_tex.is_some()
-                        && *bound_core_tex.borrow() != core_tex
-                        && let Some(ci) = core_tex.and_then(borrowed_gl_image)
-                    {
+                    let (need_core, need_wave, need_star) = {
+                        let c = gpu_cache.borrow();
+                        (
+                            core_tex.is_some() && c.core != core_tex,
+                            wave_tex.is_some() && c.waveform != wave_tex,
+                            star_tex.is_some() && c.starmap != star_tex,
+                        )
+                    };
+                    if need_core && let Some(ci) = core_tex.and_then(borrowed_gl_image) {
                         w.set_core_image(ci);
-                        *bound_core_tex.borrow_mut() = core_tex;
+                        gpu_cache.borrow_mut().core = core_tex;
                         rebound = true;
                     }
-                    if wave_tex.is_some()
-                        && *bound_wave_tex.borrow() != wave_tex
-                        && let Some(wi) = wave_tex.and_then(borrowed_gl_image)
-                    {
+                    if need_wave && let Some(wi) = wave_tex.and_then(borrowed_gl_image) {
                         w.set_sparkline_image(wi);
-                        *bound_wave_tex.borrow_mut() = wave_tex;
+                        gpu_cache.borrow_mut().waveform = wave_tex;
                         rebound = true;
                     }
-                    if star_tex.is_some()
-                        && *bound_starmap_tex.borrow() != star_tex
-                        && let Some(si) = star_tex.and_then(borrowed_gl_image)
-                    {
+                    if need_star && let Some(si) = star_tex.and_then(borrowed_gl_image) {
                         w.set_starmap_image(si);
-                        *bound_starmap_tex.borrow_mut() = star_tex;
+                        gpu_cache.borrow_mut().starmap = star_tex;
                         if let Some((tex_id, _, _)) = star_tex {
                             ctrl.gpu_shared.lock().bound_starmap_tex_id = tex_id;
                         }
                         rebound = true;
                     }
-                    if rebound || !frozen || vis_changed {
+                    if rebound || !frozen || needs_frame {
                         w.window().request_redraw();
                     }
                 } else {
-                    let had_bound = bound_core_tex.borrow_mut().take().is_some()
-                        | bound_wave_tex.borrow_mut().take().is_some()
-                        | bound_starmap_tex.borrow_mut().take().is_some();
+                    let had_bound = {
+                        let mut c = gpu_cache.borrow_mut();
+                        c.core.take().is_some()
+                            | c.waveform.take().is_some()
+                            | c.starmap.take().is_some()
+                    };
                     if had_bound || gl_epoch_changed {
                         ctrl.gpu_shared.lock().bound_starmap_tex_id = 0;
                         ctrl.state.lock().last_sparkline_key = None;
@@ -820,11 +870,11 @@ impl UiController {
                             hc,
                         ));
                         w.window().request_redraw();
-                    } else if !frozen || vis_changed {
-                        // Software fallback updates at ~20fps when active (or immediately on theme/accent change)
+                    } else if !frozen || needs_frame {
+                        // Software fallback updates at ~20fps when active (or immediately on theme/accent/scene change)
                         let mut cnt = sw_counter.borrow_mut();
                         *cnt = cnt.wrapping_add(1);
-                        if vis_changed || *cnt % 3 == 0 {
+                        if needs_frame || *cnt % 3 == 0 {
                             w.set_core_image(render_core_software(&scene_snap, 256));
                             if starmap_open {
                                 w.set_starmap_image(render_starmap_software(&scene_snap, 1280, 256));
@@ -1465,6 +1515,11 @@ impl UiController {
         let pill = capture_activity_to_pill(&act, tr);
         {
             let mut m = self.motion.lock();
+            if m.scene.capture_active != pill.active
+                || (m.scene.capture_progress - pill.progress).abs() > 1e-3
+            {
+                m.mark_scene_dirty();
+            }
             m.scene.capture_active = pill.active;
             m.scene.capture_progress = pill.progress;
             m.wake();
@@ -1638,21 +1693,16 @@ impl UiController {
     }
 
     /// Recompute Universe Star Map spotlight/dim state immediately (e.g. while typing in
-    /// Universe search or pressing Escape to clear the search query, even when idle).
+    /// Universe search, hovering/unhovering a history card, or pressing Escape to clear search).
     pub(super) fn refresh_universe_stars(&self, window: &AppWindow) {
-        let hovered_id = self.hovered_star_id.lock().clone();
-        let (stars, star_id_list) = {
-            let st = self.state.lock();
-            let (s, ids, _, _, _) =
-                build_universe_stars(&st.last_snapshot.downloads, &st.hist_search, &hovered_id);
-            (s, ids)
-        };
-        *self.star_ids.lock() = star_id_list;
+        let stars = self.state.lock().compute_universe_stars();
         {
             let mut m = self.motion.lock();
-            m.scene.stars = stars;
+            m.scene.stars = stars.clone();
+            m.mark_scene_dirty();
             m.wake();
         }
+        self.gpu_shared.lock().scene.stars = stars;
         window.window().request_redraw();
     }
 
@@ -1787,7 +1837,6 @@ impl UiController {
             all_paused,
             satellites,
             stars,
-            star_id_list,
             biggest_bytes,
             total_done_bytes,
             completed_total_count,
@@ -1796,7 +1845,6 @@ impl UiController {
             capture_act,
             speed_samples_f32,
         ) = {
-            let hovered_id = self.hovered_star_id.lock().clone();
             let st = self.state.lock();
             let snap = &st.last_snapshot;
             let mut sum_done: u64 = 0;
@@ -1858,8 +1906,11 @@ impl UiController {
                     }
                 }
             }
-            let (st_stars, st_star_ids, biggest, completed_vol, comp_cnt) =
-                build_universe_stars(&snap.downloads, &st.hist_search, &hovered_id);
+            let (st_stars, _, biggest, completed_vol, comp_cnt) = build_universe_stars(
+                &snap.downloads,
+                &st.hist_search,
+                &st.hovered_history_star_id,
+            );
 
             let agg = if sum_tot > 0 {
                 (sum_done as f64 / sum_tot as f64).clamp(0.0, 1.0)
@@ -1885,7 +1936,6 @@ impl UiController {
                 active_count == 0 && paused_cnt > 0,
                 sats,
                 st_stars,
-                st_star_ids,
                 biggest,
                 completed_vol,
                 comp_cnt,
@@ -1895,19 +1945,12 @@ impl UiController {
                 samples_f32,
             )
         };
-        *self.star_ids.lock() = star_id_list;
 
-        // Trigger speed record gold moment when breaking previous record above 15 MB/s
-        let mut new_record = false;
-        {
-            let mut rec = self.session_record_bps.lock();
-            if peak_speed_bps > *rec {
-                if *rec > 15.0 * 1024.0 * 1024.0 && peak_speed_bps > *rec * 1.05 {
-                    new_record = true;
-                }
-                *rec = peak_speed_bps;
-            }
-        }
+        // Trigger speed record gold moment when breaking previous celebrated milestone above 15 MiB/s
+        let new_record = {
+            let mut rec = self.celebrated_record_bps.lock();
+            check_speed_record_milestone(&mut rec, peak_speed_bps)
+        };
         // Trigger supernova orb arc whenever a new transfer finishes — seeded on first snapshot
         // so a brand-new user's very first completed download (0 -> 1) fires Supernova!
         let just_completed = {
@@ -1922,13 +1965,27 @@ impl UiController {
             let rail_universe = [window.get_rail_universe_x(), window.get_rail_universe_y()];
             let mut m = self.motion.lock();
             m.set_orb_center(orb_center);
-            m.scene.active_downloads = active_count as u32;
+            let next_active = active_count as u32;
+            let next_peak = peak_speed_bps as f32;
+            let next_cap_prog = capture_activity_to_pill(&capture_act, tr).progress;
+            if m.scene.active_downloads != next_active
+                || m.scene.satellites != satellites
+                || m.scene.stars != stars
+                || m.scene.speed_samples != speed_samples_f32
+                || (m.scene.peak_speed_bps - next_peak).abs() > 1e-2
+                || m.scene.capture_active != capture_act.active
+                || (m.scene.capture_progress - next_cap_prog).abs() > 1e-3
+                || m.scene.paused_all != all_paused
+            {
+                m.mark_scene_dirty();
+            }
+            m.scene.active_downloads = next_active;
             m.scene.satellites = satellites;
             m.scene.stars = stars;
             m.scene.speed_samples = speed_samples_f32;
-            m.scene.peak_speed_bps = peak_speed_bps as f32;
+            m.scene.peak_speed_bps = next_peak;
             m.scene.capture_active = capture_act.active;
-            m.scene.capture_progress = capture_activity_to_pill(&capture_act, tr).progress;
+            m.scene.capture_progress = next_cap_prog;
             m.set_throughput_bps(total_speed_bps as f32, peak_speed_bps as f32);
             m.set_paused_all(all_paused);
             if new_record {
@@ -3504,6 +3561,32 @@ pub(super) fn resolve_sha256_completion_ui(
         }
     } else {
         (None, true)
+    }
+}
+
+pub(super) const SPEED_RECORD_MIN_BPS: f64 = 15.0 * 1024.0 * 1024.0;
+pub(super) const SPEED_RECORD_STEP_RATIO: f64 = 1.05;
+
+/// Check whether `peak_speed_bps` crosses the Champagne Gold speed-record milestone relative to
+/// `celebrated_record_bps`, without ratcheting `celebrated_record_bps` on sub-5% TCP ramp ticks.
+pub(super) fn check_speed_record_milestone(
+    celebrated_record_bps: &mut f64,
+    peak_speed_bps: f64,
+) -> bool {
+    if !peak_speed_bps.is_finite() || peak_speed_bps <= 0.0 {
+        return false;
+    }
+    if peak_speed_bps <= SPEED_RECORD_MIN_BPS {
+        if peak_speed_bps > *celebrated_record_bps {
+            *celebrated_record_bps = peak_speed_bps;
+        }
+        return false;
+    }
+    if peak_speed_bps > *celebrated_record_bps * SPEED_RECORD_STEP_RATIO {
+        *celebrated_record_bps = peak_speed_bps;
+        true
+    } else {
+        false
     }
 }
 

@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -181,7 +182,9 @@ impl Database {
 
     /// Open or create a SQLite database at `path` (migrates v1.x schemas seamlessly).
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(win_long_fs_path(parent))?;
             enforce_private_permissions(parent, true);
         }
@@ -201,10 +204,10 @@ impl Database {
 
         let conn = Connection::open(&long_path)
             .with_context(|| format!("failed to open SQLite DB at {}", path.display()))?;
+        let _ = conn.busy_timeout(Duration::from_millis(5000));
+        let _ = conn.execute_batch("PRAGMA journal_mode=WAL;");
         let _ = conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
-             PRAGMA busy_timeout=5000;
+            "PRAGMA synchronous=NORMAL;
              PRAGMA temp_store=MEMORY;
              PRAGMA cache_size=-8000;
              PRAGMA mmap_size=67108864;",
@@ -1669,5 +1672,28 @@ mod tests {
         assert_eq!(cds.len(), 1);
         assert!(!cds[0].3.contains("topSecret99"));
         assert!(cds[0].3.contains("http://***@1.2.3.4:8080"));
+    }
+
+    #[test]
+    fn database_open_sets_busy_timeout_and_pragmas() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("pragmas.db")).unwrap();
+        let conn = db.conn.lock();
+        let busy_timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
+        let synchronous: i64 = conn
+            .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1, "expected synchronous=NORMAL (1)");
+        let temp_store: i64 = conn
+            .query_row("PRAGMA temp_store;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(temp_store, 2, "expected temp_store=MEMORY (2)");
+        let cache_size: i64 = conn
+            .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cache_size, -8000);
     }
 }

@@ -40,8 +40,67 @@ use crate::{CaptureError, CaptureEvent};
 
 use super::{
     create_private_dir_all, is_internal_browser_url, CaptureSessionManager, CaptureSessionRequest,
-    LiveBrowserDownload, ManagerShared, OpenUrlLaunchSpec, SessionContext,
+    LiveBrowserDownload, ManagerShared, OpenUrlLaunchSpec, SessionContext, SessionInner,
 };
+
+fn clear_primary_target_tracking(
+    inner: &mut SessionInner,
+    fallback_tid: &str,
+) -> (String, Vec<String>) {
+    let cur_tid = std::mem::take(&mut inner.primary_target_id);
+    let cur_sid = std::mem::take(&mut inner.primary_session_id);
+    inner.primary_binding_target = None;
+    let mut evict_sids = Vec::new();
+    if !cur_sid.is_empty() {
+        inner.unwrap_flag_script_ids.remove(&cur_sid);
+        inner.guard_script_ids.remove(&cur_sid);
+        evict_sids.push(cur_sid);
+    }
+    for tid in [cur_tid.as_str(), fallback_tid] {
+        if !tid.is_empty() {
+            inner.allowed_page_targets.remove(tid);
+            if let Some(old_s) = inner.allowed_target_sessions.remove(tid) {
+                inner.unwrap_flag_script_ids.remove(&old_s);
+                inner.guard_script_ids.remove(&old_s);
+                evict_sids.push(old_s);
+            }
+            inner.sub_target_eval_failures.remove(tid);
+            inner.configured_targets.remove(tid);
+            inner.visited_primary_targets.remove(tid);
+            inner.grace_popup_targets.remove(tid);
+        }
+    }
+    let old_tid = if !cur_tid.is_empty() {
+        cur_tid
+    } else {
+        fallback_tid.to_string()
+    };
+    (old_tid, evict_sids)
+}
+
+struct CreatingPrimaryTargetGuard {
+    shared: Arc<ManagerShared>,
+}
+
+impl Drop for CreatingPrimaryTargetGuard {
+    fn drop(&mut self) {
+        self.shared.inner.lock().creating_primary_target = false;
+    }
+}
+
+struct PrimaryBindingTargetGuard {
+    shared: Arc<ManagerShared>,
+    target_id: String,
+}
+
+impl Drop for PrimaryBindingTargetGuard {
+    fn drop(&mut self) {
+        let mut inner = self.shared.inner.lock();
+        if inner.primary_binding_target.as_deref() == Some(self.target_id.as_str()) {
+            inner.primary_binding_target = None;
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Profile liveness, crash-state normalization, staging pruning & containment
@@ -469,9 +528,16 @@ impl CaptureSessionManager {
         }
 
         // Resolve Chromium proxy endpoint (reusing existing live SOCKS5h->HTTP relay if upstream matches)
-        let (mut desired_sig, mut pending_relay, desired_upstream_sig) =
+        let target_is_loopback = is_loopback_url(&orig_url);
+        let (desired_proxy_endpoint, mut pending_relay, desired_upstream_sig) =
             self.resolve_proxy_endpoint(&req).await?;
-        let (mut proxy_server_arg, mut auth_user, mut auth_pass) = desired_sig.clone();
+        let (mut proxy_server_arg, mut auth_user, mut auth_pass) = desired_proxy_endpoint;
+        let mut desired_sig = (
+            proxy_server_arg.clone(),
+            auth_user.clone(),
+            auth_pass.clone(),
+            !proxy_server_arg.trim().is_empty() && target_is_loopback,
+        );
 
         // Check if existing Chromium instance needs restart due to proxy or headless-mode mismatch
         let (need_restart_proxy, need_restart_mode) = {
@@ -584,6 +650,7 @@ impl CaptureSessionManager {
             inner.last_click_at = None;
             inner.last_post_at = None;
             inner.last_popup_blocked_at = None;
+            let stale_grace_tids: Vec<String> = inner.grace_popup_targets.keys().cloned().collect();
             inner.grace_popup_targets.clear();
             inner.current_url = nav_url.clone();
             inner.proxy_auth = (auth_user.clone(), auth_pass.clone());
@@ -604,14 +671,20 @@ impl CaptureSessionManager {
             }
 
             let primary_tid = inner.primary_target_id.clone();
-            let stale_tids: Vec<String> = inner
+            let mut stale_tids: Vec<String> = inner
                 .allowed_page_targets
                 .union(&inner.visited_primary_targets)
                 .filter(|t| !t.is_empty() && **t != primary_tid)
                 .cloned()
                 .collect();
+            for gt in stale_grace_tids {
+                if !gt.is_empty() && gt != primary_tid && !stale_tids.contains(&gt) {
+                    stale_tids.push(gt);
+                }
+            }
             inner.allowed_page_targets.clear();
             inner.allowed_target_sessions.clear();
+            inner.sub_target_eval_failures.clear();
             inner.visited_primary_targets.clear();
             if !primary_tid.is_empty() {
                 inner.allowed_page_targets.insert(primary_tid.clone());
@@ -671,7 +744,12 @@ impl CaptureSessionManager {
             proxy_server_arg = fresh_sig.0.clone();
             auth_user = fresh_sig.1.clone();
             auth_pass = fresh_sig.2.clone();
-            desired_sig = fresh_sig;
+            desired_sig = (
+                proxy_server_arg.clone(),
+                auth_user.clone(),
+                auth_pass.clone(),
+                !proxy_server_arg.trim().is_empty() && target_is_loopback,
+            );
             pending_relay = fresh_relay;
         }
 
@@ -727,7 +805,6 @@ impl CaptureSessionManager {
 
         let _ = safe_unlink(&launch_profile.join("DevToolsActivePort"));
 
-        let target_is_loopback = is_loopback_url(&orig_url);
         let chrome_args = match build_chromium_launch_args(
             &launch_profile,
             cdp_port,
@@ -966,8 +1043,29 @@ impl CaptureSessionManager {
             }
 
             if !self.navigate_existing(&nav_url, !eff_hidden).await {
+                let _create_guard = self.enter_creating_primary_target();
+                let (stale_tid, evict_sids) = {
+                    let mut inner = self.shared.inner.lock();
+                    clear_primary_target_tracking(&mut inner, "")
+                };
+                for s in &evict_sids {
+                    cdp.clear_isolated_world_cache(Some(s));
+                }
                 let new_tid = cdp.target_create_target("about:blank").await?;
                 self.bind_primary_target(&new_tid).await;
+                drop(_create_guard);
+                if !stale_tid.is_empty() && stale_tid != new_tid {
+                    {
+                        let mut inner = self.shared.inner.lock();
+                        inner.allowed_page_targets.remove(&stale_tid);
+                        inner.allowed_target_sessions.remove(&stale_tid);
+                        inner.sub_target_eval_failures.remove(&stale_tid);
+                        inner.configured_targets.remove(&stale_tid);
+                        inner.visited_primary_targets.remove(&stale_tid);
+                        inner.grace_popup_targets.remove(&stale_tid);
+                    }
+                    let _ = cdp.target_close_target(&stale_tid);
+                }
                 if eff_hidden {
                     self.hide_window_offscreen(&cdp, &new_tid).await;
                 }
@@ -1088,7 +1186,11 @@ impl CaptureSessionManager {
                     && inner.active_upstream_proxy_sig.as_deref() == Some(upstream_sig.as_str())
                     && !inner.active_proxy_sig.0.is_empty()
                 {
-                    Some(inner.active_proxy_sig.clone())
+                    Some((
+                        inner.active_proxy_sig.0.clone(),
+                        inner.active_proxy_sig.1.clone(),
+                        inner.active_proxy_sig.2.clone(),
+                    ))
                 } else {
                     None
                 }
@@ -1253,29 +1355,78 @@ impl CaptureSessionManager {
             .await;
     }
 
+    fn enter_creating_primary_target(&self) -> CreatingPrimaryTargetGuard {
+        self.shared.inner.lock().creating_primary_target = true;
+        CreatingPrimaryTargetGuard {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     pub(super) async fn bind_primary_target(&self, target_id: &str) {
-        let cdp = self.shared.inner.lock().cdp.clone();
-        let Some(client) = cdp else { return };
         if target_id.is_empty() {
             return;
         }
+        let client = {
+            let mut inner = self.shared.inner.lock();
+            if inner.primary_binding_target.as_deref() == Some(target_id)
+                || (inner.primary_target_id == target_id && !inner.primary_session_id.is_empty())
+            {
+                return;
+            }
+            let Some(cdp) = inner.cdp.clone() else {
+                return;
+            };
+            // Pre-claim `primary_target_id` and `primary_binding_target` BEFORE awaiting
+            // `Target.attachToTarget` so any concurrent `Target.attachedToTarget(url="about:blank")`
+            // or auto-adoption task recognizes this tab as primary and never attaches a duplicate
+            // flat CDP session.
+            inner.primary_binding_target = Some(target_id.to_string());
+            inner.primary_target_id = target_id.to_string();
+            inner.primary_session_id.clear();
+            inner.grace_popup_targets.remove(target_id);
+            inner.sub_target_eval_failures.remove(target_id);
+            cdp
+        };
+        let _bind_guard = PrimaryBindingTargetGuard {
+            shared: Arc::clone(&self.shared),
+            target_id: target_id.to_string(),
+        };
         match client.target_attach_to_target(target_id).await {
             Ok(sid) => {
-                {
+                let should_configure = {
                     let mut inner = self.shared.inner.lock();
-                    inner.primary_target_id = target_id.to_string();
-                    inner.primary_session_id = sid.clone();
-                    inner.allowed_page_targets.insert(target_id.to_string());
-                    inner.visited_primary_targets.insert(target_id.to_string());
-                    inner.configured_targets.insert(target_id.to_string());
+                    if inner.shut_down
+                        || !inner
+                            .cdp
+                            .as_ref()
+                            .is_some_and(|c| c.same_connection(&client))
+                        || (!inner.primary_target_id.is_empty()
+                            && inner.primary_target_id != target_id)
+                    {
+                        false
+                    } else {
+                        inner.primary_target_id = target_id.to_string();
+                        inner.primary_session_id = sid.clone();
+                        inner.allowed_page_targets.insert(target_id.to_string());
+                        inner.visited_primary_targets.insert(target_id.to_string());
+                        inner.configured_targets.insert(target_id.to_string());
+                        inner.grace_popup_targets.remove(target_id);
+                        inner.sub_target_eval_failures.remove(target_id);
+                        true
+                    }
+                };
+                if should_configure {
+                    self.configure_target_session(&client, &sid).await;
                 }
-                self.configure_target_session(&client, &sid).await;
             }
             Err(_) => {
                 let mut inner = self.shared.inner.lock();
-                inner.primary_target_id = target_id.to_string();
-                inner.allowed_page_targets.insert(target_id.to_string());
-                inner.visited_primary_targets.insert(target_id.to_string());
+                if inner.primary_target_id == target_id {
+                    inner.primary_target_id.clear();
+                    inner.primary_session_id.clear();
+                }
+                inner.grace_popup_targets.remove(target_id);
+                inner.sub_target_eval_failures.remove(target_id);
             }
         }
     }
@@ -1289,12 +1440,12 @@ impl CaptureSessionManager {
                     let mut inner = self.shared.inner.lock();
                     let in_allowed = inner.allowed_page_targets.contains(target_id);
                     let in_grace = inner.grace_popup_targets.contains_key(target_id);
-                    if in_allowed {
+                    if in_allowed && !in_grace {
                         inner
                             .allowed_target_sessions
                             .insert(target_id.to_string(), sid.clone());
                     }
-                    (in_allowed || in_grace, inner.window_hidden)
+                    (in_allowed || in_grace || inner.unwrap_mode, inner.window_hidden)
                 };
                 if !still_allowed {
                     return;
@@ -1312,8 +1463,8 @@ impl CaptureSessionManager {
         }
     }
 
-    async fn navigate_existing(&self, url: &str, focus: bool) -> bool {
-        let (cdp, mut sid, mut tid) = {
+    pub(super) async fn navigate_existing(&self, url: &str, focus: bool) -> bool {
+        let (cdp, mut sid, tid) = {
             let inner = self.shared.inner.lock();
             (
                 inner.cdp.clone(),
@@ -1329,27 +1480,45 @@ impl CaptureSessionManager {
             self.bind_primary_target(&tid).await;
             sid = self.shared.inner.lock().primary_session_id.clone();
         }
+        let old_tid = tid;
         if !sid.is_empty() {
             self.apply_unwrap_flag(&client, &sid).await;
             client.clear_isolated_world_cache(Some(&sid));
             if client.page_navigate(url, &sid).await.is_ok() {
                 if focus {
-                    self.restore_and_focus_window(&client, &tid, &sid, "probing")
+                    self.restore_and_focus_window(&client, &old_tid, &sid, "probing")
                         .await;
                 } else {
-                    self.hide_window_offscreen(&client, &tid).await;
+                    self.hide_window_offscreen(&client, &old_tid).await;
                 }
                 return true;
             }
+        }
+        // Hold `creating_primary_target` and clear primary/old-target tracking BEFORE
+        // `Target.createTarget("about:blank")` (even when `sid` was empty) so `targetCreated`
+        // events emitted mid-creation never auto-adopt the new tab into a racing duplicate bind.
+        let _create_guard = self.enter_creating_primary_target();
+        let (cleared_old_tid, evict_sids) = {
             let mut inner = self.shared.inner.lock();
-            inner.primary_session_id.clear();
-            inner.primary_target_id.clear();
-            tid.clear();
+            clear_primary_target_tracking(&mut inner, &old_tid)
+        };
+        for s in &evict_sids {
+            client.clear_isolated_world_cache(Some(s));
         }
         if let Ok(new_tid) = client.target_create_target("about:blank").await {
             self.bind_primary_target(&new_tid).await;
-            if !tid.is_empty() && tid != new_tid {
-                let _ = client.target_close_target(&tid);
+            drop(_create_guard);
+            if !cleared_old_tid.is_empty() && cleared_old_tid != new_tid {
+                {
+                    let mut inner = self.shared.inner.lock();
+                    inner.allowed_page_targets.remove(&cleared_old_tid);
+                    inner.allowed_target_sessions.remove(&cleared_old_tid);
+                    inner.sub_target_eval_failures.remove(&cleared_old_tid);
+                    inner.configured_targets.remove(&cleared_old_tid);
+                    inner.visited_primary_targets.remove(&cleared_old_tid);
+                    inner.grace_popup_targets.remove(&cleared_old_tid);
+                }
+                let _ = client.target_close_target(&cleared_old_tid);
             }
             let new_sid = self.shared.inner.lock().primary_session_id.clone();
             if focus {
@@ -1703,6 +1872,7 @@ impl CaptureSessionManager {
             inner.primary_session_id.clear();
             inner.allowed_page_targets.clear();
             inner.allowed_target_sessions.clear();
+            inner.sub_target_eval_failures.clear();
             inner.visited_primary_targets.clear();
             inner.configured_targets.clear();
             inner.grace_popup_targets.clear();
@@ -1715,7 +1885,7 @@ impl CaptureSessionManager {
             inner.browser_fetch_enabled = true;
             inner.last_post_at = None;
             inner.accept_language.clear();
-            inner.active_proxy_sig = (String::new(), String::new(), String::new());
+            inner.active_proxy_sig = (String::new(), String::new(), String::new(), false);
             inner.active_upstream_proxy_sig = None;
             inner.proxy_auth = (String::new(), String::new());
             inner.proxy_auth_attempted.clear();
@@ -2001,4 +2171,370 @@ fn spawn_windows_noactivate(
     }
     let handle = OwnedProcessHandle::new(pi.hProcess).map(SpawnedChild::WinHandle);
     Ok((pid, handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{SinkExt, StreamExt};
+    use parking_lot::Mutex;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[tokio::test]
+    async fn bind_primary_target_preclaims_primary_so_inflight_attached_event_never_marks_grace_or_kills_on_html()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let closed_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let continued_resps = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ct_srv = closed_targets.clone();
+        let cr_srv = continued_resps.clone();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0);
+                let method = req["method"].as_str().unwrap_or("");
+                match method {
+                    "Target.attachToTarget" => {
+                        let tid = req["params"]["targetId"].as_str().unwrap_or("");
+                        // Real Chromium delivers `Target.attachedToTarget(url="about:blank")`
+                        // BEFORE returning the `Target.attachToTarget` JSON-RPC response!
+                        let ev = json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "SID-PRIMARY",
+                                "targetInfo": {
+                                    "type": "page",
+                                    "targetId": tid,
+                                    "url": "about:blank"
+                                }
+                            }
+                        });
+                        let _ = ws.send(Message::Text(ev.to_string().into())).await;
+                        // Give the CDP event pump time to run `on_target_attached` while
+                        // `bind_primary_target` is still awaiting `target_attach_to_target`.
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let resp = json!({ "id": id, "result": { "sessionId": "SID-PRIMARY" } });
+                        let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                    }
+                    "Target.closeTarget" => {
+                        if let Some(t) = req["params"]["targetId"].as_str() {
+                            ct_srv.lock().push(t.to_string());
+                        }
+                        let resp = json!({ "id": id, "result": {} });
+                        let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                    }
+                    "Fetch.continueResponse" => {
+                        if let Some(r) = req["params"]["requestId"].as_str() {
+                            cr_srv.lock().push(r.to_string());
+                        }
+                        let resp = json!({ "id": id, "result": {} });
+                        let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                    }
+                    _ => {
+                        let resp = json!({ "id": id, "result": {} });
+                        let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                    }
+                }
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/p3-c1-cold-start");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.session_seq = 1;
+            inner.headless_mode = true;
+            inner.context.orig_url = "https://1fichier.com/?coldstart".into();
+        }
+        let event_rx = cdp.subscribe();
+        mgr.spawn_cdp_event_pump(cdp.clone(), event_rx);
+
+        // Cold start: primary_target_id is initially empty when bind_primary_target runs
+        mgr.bind_primary_target("TID-PRIMARY").await;
+
+        {
+            let inner = mgr.shared.inner.lock();
+            assert_eq!(inner.primary_target_id, "TID-PRIMARY");
+            assert_eq!(inner.primary_session_id, "SID-PRIMARY");
+            assert!(inner.allowed_page_targets.contains("TID-PRIMARY"));
+            assert!(
+                !inner.grace_popup_targets.contains_key("TID-PRIMARY"),
+                "cold-start primary target MUST NEVER be placed in grace_popup_targets"
+            );
+        }
+
+        // First HTML response on the primary tab MUST continue normally and NEVER close the tab
+        mgr.on_fetch_request_paused(
+            &json!({
+                "requestId": "REQ-PRIMARY-HTML",
+                "frameId": "TID-PRIMARY",
+                "resourceType": "Document",
+                "responseStatusCode": 200,
+                "responseHeaders": [
+                    { "name": "Content-Type", "value": "text/html; charset=utf-8" }
+                ],
+                "request": {
+                    "url": "https://1fichier.com/?coldstart",
+                    "method": "GET",
+                    "headers": {}
+                }
+            }),
+            None,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            !closed_targets.lock().contains(&"TID-PRIMARY".to_string()),
+            "primary tab MUST NOT be closed on cold-start HTML response"
+        );
+        assert!(
+            continued_resps
+                .lock()
+                .contains(&"REQ-PRIMARY-HTML".to_string()),
+            "primary tab HTML response must continue cleanly"
+        );
+
+        cdp.close().await;
+    }
+
+    #[tokio::test]
+    async fn bind_primary_target_clears_preexisting_grace_and_rolls_back_on_attach_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0);
+                let method = req["method"].as_str().unwrap_or("");
+                let resp = match method {
+                    "Target.attachToTarget" => {
+                        let tid = req["params"]["targetId"].as_str().unwrap_or("");
+                        if tid == "TID-FAIL" {
+                            json!({ "id": id, "error": { "code": -32000, "message": "No target" } })
+                        } else {
+                            json!({ "id": id, "result": { "sessionId": "SID-PRE" } })
+                        }
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(resp.to_string().into())).await;
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/p3-c1-rollback");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.headless_mode = true;
+            // Simulate an early auto-attach putting TID-PRE into grace_popup_targets before bind
+            inner
+                .grace_popup_targets
+                .insert("TID-PRE".into(), Instant::now() + Duration::from_secs(6));
+            inner.sub_target_eval_failures.insert("TID-PRE".into(), 2);
+        }
+
+        mgr.bind_primary_target("TID-PRE").await;
+        {
+            let inner = mgr.shared.inner.lock();
+            assert_eq!(inner.primary_target_id, "TID-PRE");
+            assert_eq!(inner.primary_session_id, "SID-PRE");
+            assert!(!inner.grace_popup_targets.contains_key("TID-PRE"));
+            assert!(!inner.sub_target_eval_failures.contains_key("TID-PRE"));
+        }
+
+        // Failed attach MUST roll back primary_target_id/primary_session_id
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner
+                .grace_popup_targets
+                .insert("TID-FAIL".into(), Instant::now() + Duration::from_secs(6));
+            inner.sub_target_eval_failures.insert("TID-FAIL".into(), 1);
+        }
+        mgr.bind_primary_target("TID-FAIL").await;
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(
+                inner.primary_target_id.is_empty(),
+                "failed attach must roll back primary_target_id"
+            );
+            assert!(
+                inner.primary_session_id.is_empty(),
+                "failed attach must roll back primary_session_id"
+            );
+            assert!(!inner.grace_popup_targets.contains_key("TID-FAIL"));
+            assert!(!inner.sub_target_eval_failures.contains_key("TID-FAIL"));
+        }
+
+        cdp.close().await;
+    }
+
+    #[tokio::test]
+    async fn navigate_existing_clears_old_primary_tracking_before_create_target_when_sid_empty() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let closed_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let saw_clean_state_on_create = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ct_srv = closed_targets.clone();
+        let clean_srv = saw_clean_state_on_create.clone();
+
+        let mgr = CaptureSessionManager::new();
+        let mgr_srv = mgr.clone();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0);
+                let method = req["method"].as_str().unwrap_or("");
+                let resp = match method {
+                    "Target.attachToTarget" => {
+                        let tid = req["params"]["targetId"].as_str().unwrap_or("");
+                        if tid == "TID-DEAD" {
+                            json!({ "id": id, "error": { "code": -32000, "message": "Target gone" } })
+                        } else {
+                            let ev = json!({
+                                "method": "Target.attachedToTarget",
+                                "params": {
+                                    "sessionId": "SID-FRESH",
+                                    "targetInfo": {
+                                        "type": "page",
+                                        "targetId": tid,
+                                        "url": "about:blank"
+                                    }
+                                }
+                            });
+                            let _ = ws.send(Message::Text(ev.to_string().into())).await;
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            json!({ "id": id, "result": { "sessionId": "SID-FRESH" } })
+                        }
+                    }
+                    "Target.createTarget" => {
+                        {
+                            let inner = mgr_srv.shared.inner.lock();
+                            let clean = inner.primary_target_id.is_empty()
+                                && inner.primary_session_id.is_empty()
+                                && !inner.allowed_page_targets.contains("TID-DEAD")
+                                && !inner.allowed_target_sessions.contains_key("TID-DEAD")
+                                && !inner.configured_targets.contains("TID-DEAD")
+                                && !inner.visited_primary_targets.contains("TID-DEAD")
+                                && !inner.grace_popup_targets.contains_key("TID-DEAD")
+                                && !inner.sub_target_eval_failures.contains_key("TID-DEAD")
+                                && !inner.unwrap_flag_script_ids.contains_key("SID-OLD-MAP")
+                                && !inner.guard_script_ids.contains_key("SID-OLD-MAP");
+                            clean_srv.store(clean, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        // Even if auto-attach fires BEFORE Target.createTarget returns,
+                        // bind_primary_target must still neutralize it completely.
+                        let ev = json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "SID-AUTO",
+                                "targetInfo": {
+                                    "type": "page",
+                                    "targetId": "TID-FRESH",
+                                    "url": "about:blank"
+                                }
+                            }
+                        });
+                        let _ = ws.send(Message::Text(ev.to_string().into())).await;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        json!({ "id": id, "result": { "targetId": "TID-FRESH" } })
+                    }
+                    "Target.closeTarget" => {
+                        if let Some(t) = req["params"]["targetId"].as_str() {
+                            ct_srv.lock().push(t.to_string());
+                        }
+                        json!({ "id": id, "result": {} })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(resp.to_string().into())).await;
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/p3-c1-nav-empty-sid");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.session_seq = 2;
+            inner.headless_mode = true;
+            inner.primary_target_id = "TID-DEAD".into();
+            inner.primary_session_id.clear();
+            inner.allowed_page_targets.insert("TID-DEAD".into());
+            inner
+                .allowed_target_sessions
+                .insert("TID-DEAD".into(), "SID-OLD-MAP".into());
+            inner
+                .unwrap_flag_script_ids
+                .insert("SID-OLD-MAP".into(), "1".into());
+            inner
+                .guard_script_ids
+                .insert("SID-OLD-MAP".into(), "2".into());
+            inner.configured_targets.insert("TID-DEAD".into());
+            inner.visited_primary_targets.insert("TID-DEAD".into());
+            inner
+                .grace_popup_targets
+                .insert("TID-DEAD".into(), Instant::now() + Duration::from_secs(6));
+            inner.sub_target_eval_failures.insert("TID-DEAD".into(), 2);
+        }
+        let event_rx = cdp.subscribe();
+        mgr.spawn_cdp_event_pump(cdp.clone(), event_rx);
+
+        assert!(
+            mgr.navigate_existing("https://example.com/file", false)
+                .await
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        assert!(
+            saw_clean_state_on_create.load(std::sync::atomic::Ordering::SeqCst),
+            "navigate_existing must clear all old primary tracking BEFORE Target.createTarget even when sid was empty"
+        );
+        assert!(
+            closed_targets.lock().contains(&"TID-DEAD".to_string()),
+            "stale dead primary target must still be closed after recreating target"
+        );
+        {
+            let inner = mgr.shared.inner.lock();
+            assert_eq!(inner.primary_target_id, "TID-FRESH");
+            assert_eq!(inner.primary_session_id, "SID-FRESH");
+            assert!(inner.allowed_page_targets.contains("TID-FRESH"));
+            assert!(
+                !inner.grace_popup_targets.contains_key("TID-FRESH"),
+                "recreated primary target must NOT remain in grace_popup_targets"
+            );
+            assert!(!inner.allowed_page_targets.contains("TID-DEAD"));
+        }
+
+        cdp.close().await;
+    }
 }

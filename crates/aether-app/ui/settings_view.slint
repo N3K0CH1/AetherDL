@@ -274,7 +274,8 @@ component SpectrumOptionButton inherits Rectangle {
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
 
-    horizontal-stretch: 1;
+    horizontal-stretch: 0;
+    min-width: sp-row.preferred-width;
     height: 29px;
     border-radius: 9px;
     transform-scale: sp-ta.pressed ? 0.96 : (sp-ta.has-hover ? 1.02 : 1.0);
@@ -300,10 +301,10 @@ component SpectrumOptionButton inherits Rectangle {
 
     if active && !Theme.high-contrast: Rectangle {
         width: 100%;
-        height: 55%;
+        height: 38%;
         y: 0px;
         border-radius: parent.border-radius;
-        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.0) 100%);
+        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.0) 100%);
     }
 
     sp-fs := FocusScope {
@@ -317,7 +318,7 @@ component SpectrumOptionButton inherits Rectangle {
         }
     }
 
-    HorizontalLayout {
+    sp-row := HorizontalLayout {
         padding-left: 7px;
         padding-right: 7px;
         spacing: 5px;
@@ -360,6 +361,7 @@ component SettingsLeftColumn inherits VerticalLayout {
     in-out property <SettingsState> settings;
     in property <image> core-image;
     in property <length> window-height: 0px;
+    in property <bool> is-active-view: false;
     in property <bool> show-appearance: true;
     in property <bool> show-speed: true;
     in property <bool> show-proxies: true;
@@ -504,7 +506,7 @@ component SettingsLeftColumn inherits VerticalLayout {
                     horizontal-stretch: 0;
                     DropdownCycleButton {
                         width: 202px;
-                        popup-min-width: 224px;
+                        popup-min-width: 252px;
                         window-height: root.window-height;
                         align-right: true;
                         current-value: root.settings.language;
@@ -586,7 +588,7 @@ component SettingsLeftColumn inherits VerticalLayout {
 
                         ProgressTrack {
                             progress: 0.72;
-                            active-glow: true;
+                            active-glow: root.is-active-view;
                             tone: "cyan";
                             track-height: 5px;
                         }
@@ -620,8 +622,10 @@ component SettingsLeftColumn inherits VerticalLayout {
                 spacing: 6px;
                 Text { text: Tr.settings-spectrum-title; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
                 Text { text: Tr.settings-spectrum-desc; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
-                HorizontalLayout {
-                    spacing: 6px;
+                FlexboxLayout {
+                    spacing-horizontal: 6px;
+                    spacing-vertical: 6px;
+                    alignment: start;
                     SpectrumOptionButton {
                         label: Tr.settings-spectrum-prism;
                         active: Theme.accent-variant == "prism";
@@ -994,7 +998,7 @@ component SettingsLeftColumn inherits VerticalLayout {
                                 alignment: center;
                                 IconButton {
                                     btn-size: 26px;
-                                    tooltip: Tr.proxy-btn-test-all;
+                                    tooltip: Tr.proxy-btn-test-one;
                                     icon-commands: "M22 12h-4l-3 9L9 3l-3 9H2";
                                     clicked => { root.test-single-proxy(px.id); }
                                 }
@@ -1240,7 +1244,7 @@ component SettingsLeftColumn inherits VerticalLayout {
                     horizontal-stretch: 0;
                     DropdownCycleButton {
                         width: 170px;
-                        popup-min-width: 210px;
+                        popup-min-width: 220px;
                         window-height: root.window-height;
                         align-right: true;
                         current-value: root.settings.default-quality;
@@ -1297,7 +1301,7 @@ component SettingsLeftColumn inherits VerticalLayout {
                     horizontal-stretch: 0;
                     DropdownCycleButton {
                         width: 170px;
-                        popup-min-width: 225px;
+                        popup-min-width: 320px;
                         window-height: root.window-height;
                         align-right: true;
                         current-value: root.settings.debrid-provider;
@@ -1399,7 +1403,7 @@ component SettingsRightColumn inherits VerticalLayout {
     in property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
     in-out property <bool> show-advanced-torrent: false;
     in property <string> updater-summary-text: "";
-    in property <string> app-version: "3.0.2";
+    in property <string> app-version: "3.0.3";
     in-out property <string> torrent-upload-input: "0";
     in-out property <string> torrent-seed-time-input: "0";
     in-out property <string> torrent-max-peers-input: "200";
@@ -1699,7 +1703,7 @@ component SettingsRightColumn inherits VerticalLayout {
                     horizontal-stretch: 0;
                     DropdownCycleButton {
                         width: 162px;
-                        popup-min-width: 196px;
+                        popup-min-width: 250px;
                         window-height: root.window-height;
                         align-right: true;
                         current-value: root.settings.capture-browser;
@@ -1868,7 +1872,7 @@ component SettingsRightColumn inherits VerticalLayout {
                     horizontal-stretch: 0;
                     DropdownCycleButton {
                         width: 162px;
-                        popup-min-width: 210px;
+                        popup-min-width: 250px;
                         window-height: root.window-height;
                         align-right: true;
                         current-value: root.settings.torrent-engine;
@@ -1933,7 +1937,7 @@ component SettingsRightColumn inherits VerticalLayout {
                     horizontal-stretch: 0;
                     DropdownCycleButton {
                         width: 162px;
-                        popup-min-width: 200px;
+                        popup-min-width: 232px;
                         window-height: root.window-height;
                         align-right: true;
                         current-value: root.settings.torrent-seed-ratio;
@@ -2140,9 +2144,10 @@ export component SettingsView inherits VerticalLayout {
     in property <image> core-image;
     in-out property <string> active-category: "all"; // all|interface|downloads|network|media|integrations
     in-out property <string> search-query: "";
-    in property <string> app-version: "3.0.2";
+    in property <string> app-version: "3.0.3";
     in property <length> pane-width: 1000px;
     in property <length> window-height: 0px;
+    in property <bool> is-active-view: false;
     out property <bool> search-has-focus: set-search-wide.has-focus || set-search-narrow.has-focus;
     out property <bool> any-input-focused:
         self.search-has-focus || left-col.any-input-focused || right-col.any-input-focused;
@@ -2438,6 +2443,7 @@ export component SettingsView inherits VerticalLayout {
                 settings <=> root.settings;
                 core-image: root.core-image;
                 window-height: root.window-height;
+                is-active-view: root.is-active-view;
                 show-appearance: root.show-appearance;
                 show-speed: root.show-speed;
                 show-proxies: root.show-proxies;

@@ -1765,6 +1765,8 @@ pub struct SingleInstancePayload {
     pub cwd: String,
     #[serde(default)]
     pub activation_token: Option<String>,
+    #[serde(default)]
+    pub nonce: String,
 }
 
 impl fmt::Debug for SingleInstancePayload {
@@ -1775,8 +1777,19 @@ impl fmt::Debug for SingleInstancePayload {
             .field("args", &self.args)
             .field("cwd", &self.cwd)
             .field("activation_token", &act)
+            .field("nonce", &"<redacted>")
             .finish()
     }
+}
+
+fn compute_ipc_ack(token: &str, nonce: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hasher.update(b":");
+    hasher.update(nonce.as_bytes());
+    format!("OK:{}", hex::encode(hasher.finalize()))
 }
 
 static PENDING_ACTIVATION_TOKEN: parking_lot::Mutex<Option<String>> =
@@ -1869,7 +1882,11 @@ fn handle_ipc_connection(
         && let Ok(payload) = serde_json::from_slice::<SingleInstancePayload>(&buf)
         && constant_time_eq(payload.token.as_bytes(), token.as_bytes())
     {
-        let _ = stream.write_all(b"OK");
+        let ack = compute_ipc_ack(token, &payload.nonce);
+        let _ = stream.write_all(ack.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        drop(stream);
         if let Some(act_tok) = payload
             .activation_token
             .as_deref()
@@ -2051,20 +2068,19 @@ impl SingleInstanceGuard {
         enforce_private_permissions(data_dir, true);
         let meta_path = data_dir.join("instance.json");
 
-        // Fast-path: hand off to an already-running primary instance
-        if try_forward_from_meta_file(&meta_path, args) {
-            return Ok(None);
-        }
-
-        // Acquire exclusive cross-process single-instance lock (closing simultaneous-launch races)
+        // Always acquire the kernel-enforced single-instance lock FIRST so stale `instance.json`
+        // metadata pointing to an unrelated/impostor listener cannot hijack or DoS startup.
+        // Only forward over IPC when another live instance holds the lock (with 0ms latency on
+        // attempt 0 before any retry sleep).
         #[cfg(unix)]
         let lock_file = {
             let lock_path = data_dir.join("instance.lock");
             let mut acquired = try_acquire_unix_instance_lock(&lock_path)?;
             if acquired.is_none() {
-                // Another instance is racing startup or running: retry forwarding up to ~800ms
-                for _ in 0..max_retries {
-                    std::thread::sleep(Duration::from_millis(40));
+                for attempt in 0..=max_retries {
+                    if attempt > 0 {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
                     if try_forward_from_meta_file(&meta_path, args) {
                         return Ok(None);
                     }
@@ -2092,10 +2108,12 @@ impl SingleInstanceGuard {
                 WindowsMutexResult::AlreadyExists => None,
             };
             if acquired.is_none() {
-                // Another instance holds the mutex; retry forwarding while it finishes binding IPC,
-                // and retry mutex acquisition in case the primary is shutting down.
-                for _ in 0..max_retries {
-                    std::thread::sleep(Duration::from_millis(40));
+                // Another instance holds the mutex; attempt immediate IPC handoff on iteration 0,
+                // then retry while it finishes binding IPC or exits.
+                for attempt in 0..=max_retries {
+                    if attempt > 0 {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
                     if try_forward_from_meta_file(&meta_path, args) {
                         return Ok(None);
                     }
@@ -2316,11 +2334,14 @@ fn try_forward_to_instance(meta: &InstanceMeta, args: &[String]) -> bool {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let expected_ack = compute_ipc_ack(&meta.token, &nonce);
     let payload = SingleInstancePayload {
         token: meta.token.clone(),
         args: args.to_vec(),
         cwd,
         activation_token,
+        nonce,
     };
     let Ok(bytes) = serde_json::to_vec(&payload) else {
         return false;
@@ -2329,8 +2350,8 @@ fn try_forward_to_instance(meta: &InstanceMeta, args: &[String]) -> bool {
         return false;
     }
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    let mut ack = [0u8; 8];
-    matches!(stream.read(&mut ack), Ok(n) if n >= 2 && &ack[..2] == b"OK")
+    let mut ack = vec![0u8; expected_ack.len()];
+    stream.read_exact(&mut ack).is_ok() && constant_time_eq(&ack, expected_ack.as_bytes())
 }
 
 fn resolve_forwarded_args(args: &[String], caller_cwd: &str) -> Vec<String> {
@@ -2486,10 +2507,12 @@ mod tests {
             args: vec!["https://example.com/a.zip".into()],
             cwd: "/tmp".into(),
             activation_token: Some("wayland-act-secret-999".into()),
+            nonce: "client-nonce-secret-777".into(),
         };
         let dbg_payload = format!("{payload:?}");
         assert!(!dbg_payload.contains("super-secret-ipc-token"));
         assert!(!dbg_payload.contains("wayland-act-secret-999"));
+        assert!(!dbg_payload.contains("client-nonce-secret-777"));
         assert!(dbg_payload.contains("<redacted>"));
     }
 
@@ -2929,5 +2952,172 @@ mod tests {
             Ok(None) => panic!("expected Err on failed handoff, got Ok(None)"),
         };
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_instance_ignores_stale_meta_impostor_when_lock_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_path = dir.path().join("instance.json");
+
+        // Start an impostor TCP listener on loopback returning naive `b"OK"`
+        let impostor_listener = bind_exclusive_loopback().unwrap();
+        let impostor_port = impostor_listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let contacted = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let contacted_bg = contacted.clone();
+        let impostor_thread = std::thread::spawn(move || {
+            while let Ok((mut s, _)) = impostor_listener.accept() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                contacted_bg.store(true, Ordering::Release);
+                let mut sink = Vec::new();
+                let _ = s.read_to_end(&mut sink);
+                let _ = s.write_all(b"OK");
+            }
+        });
+
+        // Write a stale `instance.json` pointing to the impostor while NO primary holds the flock
+        let stale_meta = InstanceMeta {
+            pid: 999_999,
+            port: impostor_port,
+            token: "stale-hijack-token".into(),
+        };
+        write_instance_meta_atomic(dir.path(), &meta_path, &stale_meta).unwrap();
+
+        // Must acquire the lock directly and ignore/overwrite the stale metadata without
+        // forwarding or leaking anything to the impostor.
+        let received = Arc::new((Mutex::new(Vec::<Vec<String>>::new()), Condvar::new()));
+        let rec_cb = received.clone();
+        let guard = SingleInstanceGuard::acquire_or_forward_in_dir(
+            dir.path(),
+            &["https://example.com/primary.zip".into()],
+            2,
+            move |args| {
+                let (lock, cv) = &*rec_cb;
+                lock.lock().unwrap().push(args);
+                cv.notify_all();
+            },
+        )
+        .unwrap()
+        .expect("must become primary when no process holds instance.lock");
+
+        assert!(
+            !contacted.load(Ordering::Acquire),
+            "must NOT connect to stale instance.json impostor when lock is free"
+        );
+        let written: InstanceMeta =
+            serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        assert_ne!(written.port, impostor_port);
+        assert_ne!(written.token, "stale-hijack-token");
+        assert_eq!(written.port, guard.port);
+
+        // Live handoff while primary holds the lock must succeed immediately on attempt 0
+        let t0 = Instant::now();
+        let secondary = SingleInstanceGuard::acquire_or_forward_in_dir(
+            dir.path(),
+            &["https://example.com/handed-off.zip".into()],
+            2,
+            |_| {},
+        )
+        .unwrap();
+        assert!(secondary.is_none(), "second instance must forward to live primary");
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "live handoff should succeed immediately without retry sleep"
+        );
+        {
+            let (lock, cv) = &*received;
+            let guard_vec = lock.lock().unwrap();
+            let (guard_vec, _) = cv
+                .wait_timeout_while(guard_vec, Duration::from_millis(500), |v| v.is_empty())
+                .unwrap();
+            assert_eq!(
+                guard_vec.as_slice(),
+                &[vec!["https://example.com/handed-off.zip".to_string()]]
+            );
+        }
+
+        drop(guard);
+        wake_ipc_listener_for_shutdown(impostor_port, &stop);
+        impostor_thread.join().unwrap();
+    }
+
+    #[test]
+    fn ipc_forwarding_rejects_unauthenticated_ok_and_accepts_authenticated_ack() {
+        // 1. Impostor returning unauthenticated `b"OK"` MUST be rejected
+        let fake_listener = bind_exclusive_loopback().unwrap();
+        let fake_port = fake_listener.local_addr().unwrap().port();
+        let fake_thread = std::thread::spawn(move || {
+            // Serve two forged replies: bare `b"OK"` and wrong-digest 67-byte `OK:<zeros>`
+            for reply in [b"OK".as_slice(), format!("OK:{}", "0".repeat(64)).as_bytes()] {
+                if let Ok((mut s, _)) = fake_listener.accept() {
+                    let mut req = Vec::new();
+                    let _ = s.read_to_end(&mut req);
+                    let _ = s.write_all(reply);
+                }
+            }
+        });
+
+        let fake_meta = InstanceMeta {
+            pid: std::process::id(),
+            port: fake_port,
+            token: "expected-secret-token".into(),
+        };
+        assert!(
+            !try_forward_to_instance(&fake_meta, &["https://example.com/a.zip".into()]),
+            "client must reject bare unauthenticated b\"OK\" response"
+        );
+        assert!(
+            !try_forward_to_instance(&fake_meta, &["https://example.com/b.zip".into()]),
+            "client must reject forged OK:<wrong-digest> response"
+        );
+        fake_thread.join().unwrap();
+
+        // 2. Real IPC listener returning authenticated `OK:<hex(SHA256(token || ":" || nonce))>` MUST succeed
+        let real_listener = bind_exclusive_loopback().unwrap();
+        let real_port = real_listener.local_addr().unwrap().port();
+        let real_token = "real-secret-token-xyz".to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let received = Arc::new((Mutex::new(Vec::<Vec<String>>::new()), Condvar::new()));
+        let rec_cb = received.clone();
+        let real_thread = spawn_ipc_listener_with_deadline(
+            real_listener,
+            real_token.clone(),
+            stop.clone(),
+            IPC_TOTAL_READ_DEADLINE,
+            move |args| {
+                let (lock, cv) = &*rec_cb;
+                lock.lock().unwrap().push(args);
+                cv.notify_all();
+            },
+        )
+        .unwrap();
+
+        let real_meta = InstanceMeta {
+            pid: std::process::id(),
+            port: real_port,
+            token: real_token,
+        };
+        assert!(
+            try_forward_to_instance(&real_meta, &["https://example.com/verified.zip".into()]),
+            "client must accept real authenticated IPC ACK"
+        );
+        {
+            let (lock, cv) = &*received;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cv
+                .wait_timeout_while(guard, Duration::from_millis(500), |v| v.is_empty())
+                .unwrap();
+            assert_eq!(
+                guard.as_slice(),
+                &[vec!["https://example.com/verified.zip".to_string()]]
+            );
+        }
+
+        wake_ipc_listener_for_shutdown(real_port, &stop);
+        real_thread.join().unwrap();
     }
 }

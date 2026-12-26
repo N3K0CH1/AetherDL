@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use aether_core::models::AppSettings;
 use slint::winit_030::WinitWindowAccessor;
-use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, PhysicalPosition};
+use slint::{CloseRequestResponse, ComponentHandle, Image, LogicalSize, PhysicalPosition};
 
 use super::{PendingWindowGeometry, UiController, ACTIVE_TRAY};
 use crate::{AppTray, AppWindow, Theme};
@@ -107,8 +107,9 @@ pub fn position_visible_on_monitors(
 }
 
 /// Apply persisted window geometry to `AppWindow` before entering the event loop.
-/// Size and maximized state are applied synchronously; persisted coordinates are validated
-/// against live monitor bounds asynchronously once the native winit window is realized.
+/// Size is applied synchronously; when persisted coordinates are present, monitor validation,
+/// `set_position()`, and (if maximized) `set_maximized(true)` run in order once the native winit
+/// window is realized so the window moves onto its target monitor BEFORE maximizing.
 pub fn restore_window_geometry(window: &AppWindow, settings: &AppSettings) {
     let Some(geom) = clamp_restored_geometry(
         settings.window_width,
@@ -124,7 +125,7 @@ pub fn restore_window_geometry(window: &AppWindow, settings: &AppSettings) {
         .window()
         .set_size(LogicalSize::new(geom.width as f32, geom.height as f32));
 
-    if geom.maximized {
+    if geom.maximized && geom.position.is_none() {
         window.window().set_maximized(true);
         window.global::<Theme>().set_is_maximized(true);
     }
@@ -132,11 +133,19 @@ pub fn restore_window_geometry(window: &AppWindow, settings: &AppSettings) {
     if let Some((px, py)) = geom.position {
         let weak = window.as_weak();
         let geom_w = geom.width;
+        let should_maximize = geom.maximized;
+        if should_maximize {
+            window.global::<Theme>().set_is_maximized(true);
+        }
         let _ = slint::spawn_local(async move {
             let Some(w) = weak.upgrade() else {
                 return;
             };
             let Ok(ww) = w.window().winit_window().await else {
+                if should_maximize {
+                    w.window().set_maximized(true);
+                    w.global::<Theme>().set_is_maximized(true);
+                }
                 return;
             };
             let should_position = if ww.outer_position().is_err() {
@@ -160,6 +169,10 @@ pub fn restore_window_geometry(window: &AppWindow, settings: &AppSettings) {
             if should_position {
                 w.window().set_position(PhysicalPosition::new(px, py));
             }
+            if should_maximize {
+                w.window().set_maximized(true);
+                w.global::<Theme>().set_is_maximized(true);
+            }
         });
     }
 }
@@ -176,6 +189,45 @@ fn focus_winit_window(ww: &slint::winit_030::winit::window::Window) {
             aether_core::platform::bring_hwnd_to_foreground(win32.hwnd.get());
         }
     }
+}
+
+/// Live OpenGL FBO texture descriptors snapped from `GpuSharedState` when restoring from tray
+/// while the GL context remained alive (`active_gpu == true`, e.g. Windows, X11, macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct GpuRestoreTextures {
+    pub(super) core: Option<crate::gpu_renderer::GpuTexDesc>,
+    pub(super) waveform: Option<crate::gpu_renderer::GpuTexDesc>,
+    pub(super) starmap: Option<crate::gpu_renderer::GpuTexDesc>,
+}
+
+/// Clear `bound_starmap_tex_id` and bump `gl_epoch` before hiding the window to tray so that
+/// platforms keeping the GL context alive across `hide()` (Windows, X11, macOS) still force
+/// `start_motion_timer` to invalidate its local texture cache and rebind after restore.
+pub(super) fn mark_gpu_hidden_for_tray(g: &mut crate::gpu_renderer::GpuSharedState) {
+    g.bound_starmap_tex_id = 0;
+    g.gl_epoch = g.gl_epoch.wrapping_add(1);
+}
+
+/// Snapshot live GPU FBO textures for synchronous rebind on tray restore when `active_gpu == true`
+/// (i.e., GL context stayed alive across `hide()` without `RenderingTeardown`), restoring
+/// `bound_starmap_tex_id` when a valid non-zero Star Map texture handle is present.
+/// Returns `None` when software rendering is active or GL was torn down.
+pub(super) fn prepare_gpu_restore_rebind(
+    g: &mut crate::gpu_renderer::GpuSharedState,
+) -> Option<GpuRestoreTextures> {
+    if !g.active_gpu {
+        return None;
+    }
+    if let Some((tex_id, _, _)) = g.starmap_tex
+        && tex_id != 0
+    {
+        g.bound_starmap_tex_id = tex_id;
+    }
+    Some(GpuRestoreTextures {
+        core: g.core_tex,
+        waveform: g.waveform_tex,
+        starmap: g.starmap_tex,
+    })
 }
 
 /// Explicitly hide and drop any active `AppTray` on the UI thread (prevents lingering ghost
@@ -289,6 +341,38 @@ impl UiController {
                 let was_hidden = !ctrl.window_visible.swap(true, Ordering::AcqRel);
                 if was_hidden {
                     ctrl.refresh_all_views(&w);
+                    let gpu_rebind = {
+                        let mut g = ctrl.gpu_shared.lock();
+                        prepare_gpu_restore_rebind(&mut g)
+                    };
+                    if let Some(textures) = gpu_rebind {
+                        if let Some(ci) = textures
+                            .core
+                            .and_then(crate::gpu_renderer::borrowed_gl_image)
+                        {
+                            w.set_core_image(ci);
+                        }
+                        if let Some(wi) = textures
+                            .waveform
+                            .and_then(crate::gpu_renderer::borrowed_gl_image)
+                        {
+                            w.set_sparkline_image(wi);
+                        }
+                        if let Some(si) = textures
+                            .starmap
+                            .and_then(crate::gpu_renderer::borrowed_gl_image)
+                        {
+                            w.set_starmap_image(si);
+                        }
+                    } else {
+                        let scene_now = ctrl.motion.lock().scene.clone();
+                        w.set_core_image(crate::software_canvas::render_core_software(
+                            &scene_now, 256,
+                        ));
+                        w.set_starmap_image(crate::software_canvas::render_starmap_software(
+                            &scene_now, 1280, 256,
+                        ));
+                    }
                 } else if realized.is_some() {
                     ctrl.refresh_telemetry_and_sparkline(&w);
                 }
@@ -330,6 +414,16 @@ impl UiController {
     pub(crate) fn hide_to_tray(&self, window: &AppWindow) {
         self.flush_pending_geometry();
         self.window_visible.store(false, Ordering::Release);
+        // Clear borrowed OpenGL texture handles BEFORE `window.hide()` triggers RenderingTeardown
+        // and bump `gl_epoch` so platforms keeping the GL context alive still resync on restore.
+        {
+            let mut g = self.gpu_shared.lock();
+            mark_gpu_hidden_for_tray(&mut g);
+        }
+        self.state.lock().last_sparkline_key = None;
+        window.set_core_image(Image::default());
+        window.set_sparkline_image(Image::default());
+        window.set_starmap_image(Image::default());
         let _ = window.hide();
     }
 

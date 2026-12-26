@@ -674,6 +674,24 @@ pub fn same_host_family(a: &str, b: &str) -> bool {
         && !AD_SLD_FALLBACK_TLDS.contains(&tld_b)
 }
 
+fn is_extra_internal_capture_host(raw_host: &str) -> bool {
+    let h = normalize_host_dots(raw_host);
+    matches!(
+        h.as_str(),
+        "localhost4"
+            | "localhost4.localdomain4"
+            | "localhost6"
+            | "localhost6.localdomain6"
+            | "ip6-localhost"
+            | "ip6-loopback"
+            | "metadata.goog"
+    ) || h.ends_with(".localhost4")
+        || h.ends_with(".localhost6")
+        || h.ends_with(".ip6-localhost")
+        || h.ends_with(".ip6-loopback")
+        || h.ends_with(".metadata.goog")
+}
+
 /// Validate a capture target URL strictly against the immutable original capture URL `orig_url`.
 /// Blocks non-http(s) schemes and internal/loopback/link-local/metadata SSRF targets unless `orig_url`
 /// itself was explicitly an internal URL.
@@ -698,14 +716,17 @@ pub fn validate_capture_target_url(orig_url: &str, target_url: &str) -> Result<U
     let Some(host) = parsed.host_str() else {
         return Err(CaptureError::InvalidUrl("URL missing hostname".into()));
     };
-    let target_is_internal = is_internal_host(host) || is_internal_url(clean);
+    let target_is_internal =
+        is_internal_host(host) || is_extra_internal_capture_host(host) || is_internal_url(clean);
     if target_is_internal {
         let orig_clean = orig_url.trim();
         let orig_explicitly_internal = !orig_clean.is_empty()
             && Url::parse(orig_clean)
                 .map(|u| {
                     matches!(u.scheme(), "http" | "https")
-                        && u.host_str().map(is_internal_host).unwrap_or(false)
+                        && u.host_str()
+                            .map(|h| is_internal_host(h) || is_extra_internal_capture_host(h))
+                            .unwrap_or(false)
                 })
                 .unwrap_or(false);
         if !orig_explicitly_internal {
@@ -962,7 +983,22 @@ pub fn is_allowed_subframe_download(
     if is_known_cdn_host(host) || is_known_file_host(target_url) {
         return true;
     }
-    same_host_family(orig_url, target_url)
+    if same_host_family(orig_url, target_url) {
+        return true;
+    }
+    // Allow verified public raw-IPv4 XFS storage-node downloads (/d/, /dl/, /cgi-bin/dl.cgi)
+    // while keeping internal/private IPs and arbitrary untrusted third-party domains blocked.
+    let norm_host = normalize_host_dots(host);
+    if norm_host.parse::<std::net::Ipv4Addr>().is_ok() && !is_internal_host(&norm_host) {
+        let path_low = parsed.path().to_ascii_lowercase();
+        if path_low.contains("/d/")
+            || path_low.contains("/dl/")
+            || path_low.contains("/cgi-bin/dl.cgi")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Allow same-site / host-alias redirects and human-verification/auth origins; block third-party ad popups.
@@ -2408,6 +2444,8 @@ pub fn build_chromium_launch_args(
         args.push(format!("--proxy-server={norm_proxy}"));
         if target_is_loopback {
             args.push("--proxy-bypass-list=localhost;127.0.0.1;[::1]".into());
+        } else {
+            args.push("--proxy-bypass-list=<-loopback>".into());
         }
         if let Some(resolver_rule) = socks_host_resolver_rule(trimmed_proxy, target_is_loopback) {
             args.push(format!("--host-resolver-rules={resolver_rule}"));
@@ -2431,31 +2469,92 @@ pub fn build_chromium_launch_args(
 /// Build CDP `Fetch.enable` parameters for Document + Other Request/Response, Ping Request,
 /// and resource-type-agnostic internal/metadata/non-HTTP subresource SSRF interception.
 pub fn build_cdp_fetch_enable_params(handle_auth: bool) -> serde_json::Value {
+    let mut patterns = vec![
+        serde_json::json!({"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}),
+        serde_json::json!({"urlPattern": "*", "resourceType": "Document", "requestStage": "Response"}),
+        serde_json::json!({"urlPattern": "*", "resourceType": "Other", "requestStage": "Request"}),
+        serde_json::json!({"urlPattern": "*", "resourceType": "Other", "requestStage": "Response"}),
+        serde_json::json!({"urlPattern": "*", "resourceType": "Ping", "requestStage": "Request"}),
+    ];
+
+    const STATIC_SSRF_PATTERNS: &[&str] = &[
+        "*://127.*/*",
+        "*://localhost/*",
+        "*://localhost:*/*",
+        "*://localhost.*/*",
+        "*://*.localhost/*",
+        "*://*.localhost:*/*",
+        "*://*.localhost.*/*",
+        "*://localhost.localdomain/*",
+        "*://localhost.localdomain:*/*",
+        "*://localhost.localdomain.*/*",
+        "*://localhost4/*",
+        "*://localhost4:*/*",
+        "*://localhost4.*/*",
+        "*://localhost6/*",
+        "*://localhost6:*/*",
+        "*://localhost6.*/*",
+        "*://ip6-localhost/*",
+        "*://ip6-localhost:*/*",
+        "*://ip6-localhost.*/*",
+        "*://ip6-loopback/*",
+        "*://ip6-loopback:*/*",
+        "*://ip6-loopback.*/*",
+        "*://*.local/*",
+        "*://*.local:*/*",
+        "*://*.local.*/*",
+        "*://*.internal/*",
+        "*://*.internal:*/*",
+        "*://*.internal.*/*",
+        "*://[::1]/*",
+        "*://[::1]:*/*",
+        "*://[::*/*",
+        "*://[0:*/*",
+        "*://[fc*/*",
+        "*://[fd*/*",
+        "*://[fe*/*",
+        "*://[ff*/*",
+        "*://[64:ff9b:*/*",
+        "*://[2002:*/*",
+        "*://[2001::*/*",
+        "*://[2001:0:*/*",
+        "*://[100::*/*",
+        "*://169.254.*/*",
+        "*://10.*/*",
+        "*://100.*/*",
+        "*://192.168.*/*",
+        "*://172.*/*",
+        "*://0.*/*",
+        "*://198.18.*/*",
+        "*://198.19.*/*",
+        "*://192.0.2.*/*",
+        "*://198.51.100.*/*",
+        "*://203.0.113.*/*",
+        "*://metadata/*",
+        "*://metadata:*/*",
+        "*://metadata.*/*",
+        "*://metadata.goog/*",
+        "*://metadata.goog:*/*",
+        "*://metadata.goog.*/*",
+        "*://metadata.google.internal/*",
+        "*://metadata.google.internal:*/*",
+        "*://metadata.google.internal.*/*",
+        "file://*",
+    ];
+
+    for pat in STATIC_SSRF_PATTERNS {
+        patterns.push(serde_json::json!({"urlPattern": pat, "requestStage": "Request"}));
+    }
+    // Multicast (224.0.0.0/4) and reserved/broadcast (240.0.0.0/4) IPv4 space
+    for first_octet in 224u8..=255u8 {
+        patterns.push(serde_json::json!({
+            "urlPattern": format!("*://{first_octet}.*/*"),
+            "requestStage": "Request"
+        }));
+    }
+
     let mut map = serde_json::Map::new();
-    map.insert(
-        "patterns".into(),
-        serde_json::json!([
-            {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"},
-            {"urlPattern": "*", "resourceType": "Document", "requestStage": "Response"},
-            {"urlPattern": "*", "resourceType": "Other", "requestStage": "Request"},
-            {"urlPattern": "*", "resourceType": "Other", "requestStage": "Response"},
-            {"urlPattern": "*", "resourceType": "Ping", "requestStage": "Request"},
-            {"urlPattern": "*://127.*/*", "requestStage": "Request"},
-            {"urlPattern": "*://localhost/*", "requestStage": "Request"},
-            {"urlPattern": "*://localhost:*/*", "requestStage": "Request"},
-            {"urlPattern": "*://*.localhost/*", "requestStage": "Request"},
-            {"urlPattern": "*://*.localhost:*/*", "requestStage": "Request"},
-            {"urlPattern": "*://[::1]/*", "requestStage": "Request"},
-            {"urlPattern": "*://[::1]:*/*", "requestStage": "Request"},
-            {"urlPattern": "*://169.254.*/*", "requestStage": "Request"},
-            {"urlPattern": "*://10.*/*", "requestStage": "Request"},
-            {"urlPattern": "*://192.168.*/*", "requestStage": "Request"},
-            {"urlPattern": "*://172.*/*", "requestStage": "Request"},
-            {"urlPattern": "*://0.*/*", "requestStage": "Request"},
-            {"urlPattern": "*://metadata.google.internal/*", "requestStage": "Request"},
-            {"urlPattern": "file://*", "requestStage": "Request"},
-        ]),
-    );
+    map.insert("patterns".into(), serde_json::Value::Array(patterns));
     if handle_auth {
         map.insert("handleAuthRequests".into(), serde_json::Value::Bool(true));
     }
@@ -2961,6 +3060,59 @@ mod tests {
             "",
             "text/html"
         ));
+        // Legitimate public raw-IPv4 XFS storage-node downloads -> allowed
+        for xfs_url in [
+            "https://185.199.108.153/d/abcdef123456/archive.zip",
+            "https://185.199.108.153/dl/token123/archive.zip",
+            "https://185.199.108.153/cgi-bin/dl.cgi/token123/archive.zip",
+        ] {
+            assert!(
+                is_allowed_subframe_download(
+                    orig,
+                    xfs_url,
+                    "attachment; filename=\"archive.zip\"",
+                    "application/zip"
+                ),
+                "public raw-IPv4 XFS storage node must be allowed: {xfs_url}"
+            );
+        }
+        // Public raw-IPv4 without XFS path OR serving HTML -> blocked
+        assert!(!is_allowed_subframe_download(
+            orig,
+            "https://185.199.108.153/malware.exe",
+            "attachment; filename=\"malware.exe\"",
+            "application/octet-stream"
+        ));
+        assert!(!is_allowed_subframe_download(
+            orig,
+            "https://185.199.108.153/d/abcdef123456/page.zip",
+            "",
+            "text/html; charset=utf-8"
+        ));
+        // Private/internal raw-IPv4 XFS paths -> strictly blocked
+        for internal_xfs in [
+            "http://127.0.0.1/d/abcdef123456/secret.zip",
+            "http://10.0.0.5/dl/token/secret.zip",
+            "http://192.168.1.1/cgi-bin/dl.cgi/token/secret.zip",
+            "http://169.254.169.254/d/meta/data.zip",
+        ] {
+            assert!(
+                !is_allowed_subframe_download(
+                    orig,
+                    internal_xfs,
+                    "attachment; filename=\"secret.zip\"",
+                    "application/zip"
+                ),
+                "internal raw-IPv4 XFS path must be blocked: {internal_xfs}"
+            );
+        }
+        // Arbitrary untrusted third-party domain even with /dl/ path -> strictly blocked
+        assert!(!is_allowed_subframe_download(
+            orig,
+            "https://evil.example/dl/bait.zip",
+            "attachment; filename=\"bait.zip\"",
+            "application/zip"
+        ));
     }
 
     #[test]
@@ -3038,6 +3190,53 @@ mod tests {
             "http://127.0.0.1:8080/file.zip",
             loopback_orig
         ));
+
+        // Expanded SSRF target classes: trailing-dot loopback/metadata, internal TLDs,
+        // non-[::1] internal/mapped IPv6, and CGNAT 100.64.0.0/10
+        for internal_target in [
+            "http://localhost./secret",
+            "http://localhost.:8080/secret",
+            "http://sub.localhost./secret",
+            "http://sub.localhost.:9000/secret",
+            "http://localhost.localdomain/secret",
+            "http://localhost.localdomain:8080/secret",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.google.internal:80/computeMetadata/v1/",
+            "http://metadata.google.internal./computeMetadata/v1/",
+            "http://printer.local/status",
+            "http://printer.local:631/status",
+            "http://svc.internal/api",
+            "http://svc.internal:8080/api",
+            "http://[::]/secret",
+            "http://[::1]:8080/secret",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[0:0:0:0:0:0:0:1]/secret",
+            "http://[0::1]:8080/secret",
+            "http://[fc00::1]/secret",
+            "http://[fd12:3456:789a::1]:8080/secret",
+            "http://[fe80::1]/secret",
+            "http://[fec0::1]/secret",
+            "http://100.64.0.1/secret",
+            "http://100.127.255.254:8080/secret",
+        ] {
+            assert!(
+                is_blocked_internal_capture_target(internal_target, remote_orig),
+                "expected internal SSRF target blocked for remote orig: {internal_target}"
+            );
+        }
+
+        // Public IPs outside CGNAT (100.63.x.x / 100.128.x.x) and public IPv4-mapped IPv6 stay allowed
+        for public_target in [
+            "https://100.63.0.1/file.zip",
+            "https://100.128.0.1/file.zip",
+            "https://172.67.1.1/file.zip",
+        ] {
+            assert!(
+                !is_blocked_internal_capture_target(public_target, remote_orig),
+                "expected public target allowed for remote orig: {public_target}"
+            );
+        }
     }
 
     #[test]
@@ -3294,7 +3493,7 @@ mod tests {
             .get("patterns")
             .and_then(|v| v.as_array())
             .expect("patterns array");
-        assert_eq!(patterns.len(), 19);
+        assert_eq!(patterns.len(), 99);
         assert!(
             patterns.contains(&json!({
                 "urlPattern": "*",
@@ -3317,13 +3516,64 @@ mod tests {
             "*://127.*/*",
             "*://localhost/*",
             "*://localhost:*/*",
+            "*://localhost.*/*",
+            "*://*.localhost/*",
+            "*://*.localhost:*/*",
+            "*://*.localhost.*/*",
+            "*://localhost.localdomain/*",
+            "*://localhost.localdomain:*/*",
+            "*://localhost.localdomain.*/*",
+            "*://localhost4/*",
+            "*://localhost4:*/*",
+            "*://localhost4.*/*",
+            "*://localhost6/*",
+            "*://localhost6:*/*",
+            "*://localhost6.*/*",
+            "*://ip6-localhost/*",
+            "*://ip6-localhost:*/*",
+            "*://ip6-localhost.*/*",
+            "*://ip6-loopback/*",
+            "*://ip6-loopback:*/*",
+            "*://ip6-loopback.*/*",
+            "*://*.local/*",
+            "*://*.local:*/*",
+            "*://*.local.*/*",
+            "*://*.internal/*",
+            "*://*.internal:*/*",
+            "*://*.internal.*/*",
             "*://[::1]/*",
             "*://[::1]:*/*",
+            "*://[::*/*",
+            "*://[0:*/*",
+            "*://[fc*/*",
+            "*://[fd*/*",
+            "*://[fe*/*",
+            "*://[ff*/*",
+            "*://[64:ff9b:*/*",
+            "*://[2002:*/*",
+            "*://[2001::*/*",
+            "*://[2001:0:*/*",
+            "*://[100::*/*",
             "*://169.254.*/*",
             "*://10.*/*",
+            "*://100.*/*",
             "*://192.168.*/*",
             "*://172.*/*",
             "*://0.*/*",
+            "*://198.18.*/*",
+            "*://198.19.*/*",
+            "*://192.0.2.*/*",
+            "*://198.51.100.*/*",
+            "*://203.0.113.*/*",
+            "*://metadata/*",
+            "*://metadata:*/*",
+            "*://metadata.*/*",
+            "*://metadata.goog/*",
+            "*://metadata.goog:*/*",
+            "*://metadata.goog.*/*",
+            "*://metadata.google.internal/*",
+            "*://metadata.google.internal:*/*",
+            "*://metadata.google.internal.*/*",
             "file://*",
         ] {
             assert!(
@@ -3332,6 +3582,50 @@ mod tests {
                     "requestStage": "Request"
                 })),
                 "Fetch.enable patterns must include resource-type-agnostic SSRF pattern {ssrf_pat}"
+            );
+        }
+        for first_octet in 224u8..=255u8 {
+            let pat = format!("*://{first_octet}.*/*");
+            assert!(
+                patterns.contains(&json!({
+                    "urlPattern": pat,
+                    "requestStage": "Request"
+                })),
+                "Fetch.enable patterns must include multicast/reserved IPv4 SSRF pattern {pat}"
+            );
+        }
+
+        // Verify parity with validate_capture_target_url / is_blocked_internal_capture_target
+        let remote_orig = "https://filehost.example/file/1";
+        for internal_target in [
+            "http://metadata/computeMetadata/v1/",
+            "http://metadata.goog/computeMetadata/v1/",
+            "http://localhost4:8080/api",
+            "http://localhost4.localdomain4/api",
+            "http://localhost6:8080/api",
+            "http://ip6-localhost/api",
+            "http://ip6-loopback/api",
+            "http://printer.local./status",
+            "http://svc.internal./secret",
+            "http://localhost.localdomain./admin",
+            "http://[64:ff9b::127.0.0.1]/secret",
+            "http://[2002:7f00:1::]/secret",
+            "http://[2001::1]/secret",
+            "http://[2001:0:1::1]/secret",
+            "http://[100::1]/secret",
+            "http://[ff02::1]/secret",
+            "http://198.18.0.1/bench",
+            "http://198.19.255.1/bench",
+            "http://192.0.2.1/doc",
+            "http://198.51.100.1/doc",
+            "http://203.0.113.1/doc",
+            "http://224.0.0.1/mcast",
+            "http://240.0.0.1/res",
+            "http://255.255.255.255/bcast",
+        ] {
+            assert!(
+                is_blocked_internal_capture_target(internal_target, remote_orig),
+                "internal target must be blocked from remote origin: {internal_target}"
             );
         }
 
@@ -3345,7 +3639,7 @@ mod tests {
                 .get("patterns")
                 .and_then(|v| v.as_array())
                 .map(Vec::len),
-            Some(19)
+            Some(99)
         );
     }
 
@@ -3388,7 +3682,7 @@ mod tests {
     fn chromium_launch_args_gate_loopback_bypass_add_socks_resolver_rules_and_reject_control_chars() {
         let prof = Path::new("/tmp/aether-prof");
 
-        // Remote target + HTTP proxy: MUST NOT emit --proxy-bypass-list
+        // Remote target + HTTP proxy: MUST explicitly opt out of Chromium 72+ implicit loopback bypass
         let remote_http = build_chromium_launch_args(
             prof,
             9222,
@@ -3402,10 +3696,8 @@ mod tests {
         .unwrap();
         assert!(remote_http.contains(&"--proxy-server=http://127.0.0.1:8888".to_string()));
         assert!(
-            !remote_http
-                .iter()
-                .any(|a| a.starts_with("--proxy-bypass-list=")),
-            "remote target must NOT bypass proxy for localhost/loopback: {remote_http:?}"
+            remote_http.contains(&"--proxy-bypass-list=<-loopback>".to_string()),
+            "remote proxied session MUST emit --proxy-bypass-list=<-loopback>: {remote_http:?}"
         );
         assert!(
             !remote_http
@@ -3414,7 +3706,26 @@ mod tests {
             "HTTP proxy should not add SOCKS host-resolver-rules: {remote_http:?}"
         );
 
-        // Loopback target + HTTP proxy: explicitly allows --proxy-bypass-list
+        // Direct (no proxy) session MUST NOT emit --proxy-bypass-list
+        let direct_remote = build_chromium_launch_args(
+            prof,
+            9222,
+            "",
+            false,
+            true,
+            true,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            !direct_remote
+                .iter()
+                .any(|a| a.starts_with("--proxy-bypass-list=")),
+            "direct session without proxy must not emit --proxy-bypass-list: {direct_remote:?}"
+        );
+
+        // Loopback target + HTTP proxy: explicitly allows loopback bypass list
         let local_http = build_chromium_launch_args(
             prof,
             9222,
@@ -3427,8 +3738,9 @@ mod tests {
         )
         .unwrap();
         assert!(local_http.contains(&"--proxy-bypass-list=localhost;127.0.0.1;[::1]".to_string()));
+        assert!(!local_http.contains(&"--proxy-bypass-list=<-loopback>".to_string()));
 
-        // Remote target + SOCKS5h proxy: normalizes scheme and adds --host-resolver-rules excluding proxy host
+        // Remote target + SOCKS5h proxy: normalizes scheme, adds --host-resolver-rules, and emits <-loopback>
         let socks5_remote = build_chromium_launch_args(
             prof,
             9222,
@@ -3445,9 +3757,8 @@ mod tests {
             &"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE proxy.example.net".to_string()
         ));
         assert!(
-            !socks5_remote
-                .iter()
-                .any(|a| a.starts_with("--proxy-bypass-list="))
+            socks5_remote.contains(&"--proxy-bypass-list=<-loopback>".to_string()),
+            "remote SOCKS5 session MUST emit --proxy-bypass-list=<-loopback>: {socks5_remote:?}"
         );
 
         // IPv6 bracketed SOCKS5 proxy host strips brackets in EXCLUDE rule

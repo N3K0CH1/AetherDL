@@ -536,6 +536,17 @@ impl ProxyManager {
         if dup {
             return Ok(false);
         }
+        if let Some(existing) = list.iter_mut().find(|p| p.id == entry.id) {
+            if existing.scheme == entry.scheme && existing.tor_isolate == entry.tor_isolate {
+                return Ok(false);
+            }
+            let mut updated = existing.clone();
+            updated.scheme = entry.scheme;
+            updated.tor_isolate = entry.tor_isolate;
+            self.db.upsert_proxy(&updated)?;
+            *existing = updated;
+            return Ok(true);
+        }
         self.db.upsert_proxy(&entry)?;
         list.push(entry);
         Ok(true)
@@ -2199,17 +2210,34 @@ fn parse_connect_host_port(target: &str) -> Result<(String, u16)> {
     let (h, p_str) = if target.starts_with('[') {
         let end = target.find(']').ok_or_else(|| anyhow!("bad IPv6 host"))?;
         let host = &target[1..end];
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(anyhow!("invalid bracketed IPv6 host"));
+        }
         let port = target[end + 1..]
             .strip_prefix(':')
             .ok_or_else(|| anyhow!("missing port"))?;
         (host, port)
     } else {
-        target
+        let (host, port) = target
             .rsplit_once(':')
-            .ok_or_else(|| anyhow!("missing port"))?
+            .ok_or_else(|| anyhow!("missing port"))?;
+        if host.contains(':') {
+            return Err(anyhow!("unbracketed colon in CONNECT host"));
+        }
+        (host, port)
     };
+    if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(anyhow!("invalid port"));
+    }
     let port: u16 = p_str.parse().map_err(|_| anyhow!("invalid port"))?;
-    if port == 0 || h.is_empty() {
+    if port == 0
+        || h.is_empty()
+        || h.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | '@' | '?' | '#' | '[' | ']')
+        })
+    {
         return Err(anyhow!("invalid CONNECT authority"));
     }
     Ok((h.to_string(), port))
@@ -3740,5 +3768,140 @@ mod tests {
             elapsed < Duration::from_millis(340),
             "concurrent probes should finish in ~1 timeout (180ms), took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn parse_connect_host_port_rejects_nul_control_delimiters_and_non_ipv6_brackets() {
+        for bad in [
+            "127.0.0.1\0.example.com:80",
+            "169.254.169.254\0.example.com:80",
+            "[::1\0]:80",
+            "[example.com]:80",
+            "[127.0.0.1]:80",
+            "[::1%eth0]:80",
+            "example.com\r\n:443",
+            "example\x07.com:443",
+            "example .com:443",
+            "example\t.com:443",
+            "example.com/path:443",
+            "example.com\\path:443",
+            "127.0.0.1@example.com:80",
+            "example.com?foo:443",
+            "example.com#bar:443",
+            "ex[ample].com:443",
+            "example].com:443",
+            "::1:80",
+            "example.com:+443",
+            "example.com:0",
+        ] {
+            assert!(
+                parse_connect_host_port(bad).is_err(),
+                "parse_connect_host_port must reject malformed authority: {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            parse_connect_host_port("example.com:443").unwrap(),
+            ("example.com".to_string(), 443)
+        );
+        assert_eq!(
+            parse_connect_host_port("[2606:4700:4700::1111]:443").unwrap(),
+            ("2606:4700:4700::1111".to_string(), 443)
+        );
+        assert_eq!(
+            parse_connect_host_port("[::1]:80").unwrap(),
+            ("::1".to_string(), 80)
+        );
+    }
+
+    #[test]
+    fn proxy_manager_updates_existing_id_in_place_without_duplicates_and_toggles_cleanly() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("clash_dedup.db")).unwrap());
+        let pm = ProxyManager::new(db.clone());
+
+        let initial = ProxyEntry {
+            id: "auto_clash_7890".into(),
+            label: "Clash Mixed (7890)".into(),
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port: 7890,
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            tor_isolate: false,
+            priority: 42,
+            last_ip: String::new(),
+            last_latency_ms: None,
+            last_ok_at: unix_now_f64(),
+            last_error: String::new(),
+            created_at: unix_now_f64(),
+        };
+        assert!(pm.add_or_skip_duplicate(initial).unwrap());
+
+        // Rediscovery detects the same `auto_clash_7890` speaking `socks5h` with default priority 5
+        let switched = ProxyEntry {
+            id: "auto_clash_7890".into(),
+            label: "Clash Mixed (7890)".into(),
+            scheme: "socks5h".into(),
+            host: "127.0.0.1".into(),
+            port: 7890,
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            tor_isolate: false,
+            priority: 5,
+            last_ip: String::new(),
+            last_latency_ms: None,
+            last_ok_at: unix_now_f64(),
+            last_error: String::new(),
+            created_at: unix_now_f64(),
+        };
+        assert!(pm.add_or_skip_duplicate(switched).unwrap());
+
+        let ui = pm.get_ui_list();
+        assert_eq!(ui.len(), 1, "must NOT push a duplicate ID into ProxyManager");
+        assert_eq!(ui[0].id, "auto_clash_7890");
+        assert_eq!(ui[0].scheme, "socks5h");
+        assert_eq!(ui[0].priority, 42, "must preserve user priority on scheme update");
+        assert!(ui[0].enabled);
+
+        // Toggling disables the single entry cleanly in memory and DB
+        pm.toggle_proxy("auto_clash_7890", false).unwrap();
+        let ui_disabled = pm.get_ui_list();
+        assert_eq!(ui_disabled.len(), 1);
+        assert!(!ui_disabled[0].enabled);
+        let summary = pm.get_summary(&AppSettings::default());
+        assert_eq!(summary.total_proxies, 1);
+        assert_eq!(summary.enabled_proxies, 0);
+
+        // A subsequent scheme switch while disabled MUST preserve `enabled = false` and `priority = 42`
+        let switched_back = ProxyEntry {
+            id: "auto_clash_7890".into(),
+            label: "Clash Mixed (7890)".into(),
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port: 7890,
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            tor_isolate: false,
+            priority: 5,
+            last_ip: String::new(),
+            last_latency_ms: None,
+            last_ok_at: unix_now_f64(),
+            last_error: String::new(),
+            created_at: unix_now_f64(),
+        };
+        assert!(pm.add_or_skip_duplicate(switched_back).unwrap());
+
+        // Reloading from SQLite confirms single persisted row with preserved user flags
+        let reloaded = ProxyManager::new(db);
+        let ui_reloaded = reloaded.get_ui_list();
+        assert_eq!(ui_reloaded.len(), 1);
+        assert_eq!(ui_reloaded[0].id, "auto_clash_7890");
+        assert_eq!(ui_reloaded[0].scheme, "http");
+        assert!(!ui_reloaded[0].enabled);
+        assert_eq!(ui_reloaded[0].priority, 42);
     }
 }

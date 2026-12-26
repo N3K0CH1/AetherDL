@@ -229,6 +229,11 @@ impl RtState {
             require_encryption: false,
         }
     }
+
+    fn reset_state_locked(&mut self) {
+        self.sock_path.clear();
+        self.require_encryption = false;
+    }
 }
 
 /// Isolated Unix-socket SCGI XML-RPC manager for `rtorrent` (`libtorrent-rakshasa`)
@@ -250,6 +255,7 @@ impl Drop for RtorrentScgi {
     fn drop(&mut self) {
         for st in [self.state.get_mut(), self.private_state.get_mut()] {
             stop_child(&mut st.proc);
+            st.reset_state_locked();
             if let Some(dir) = st.tmp_dir.take() {
                 let _ = safe_rmtree(&dir);
             }
@@ -408,11 +414,32 @@ impl RtorrentScgi {
             return Ok(());
         }
         #[cfg(test)]
-        if !st.sock_path.as_os_str().is_empty() && st.sock_path.exists() {
+        if st.proc.is_none() && !st.sock_path.as_os_str().is_empty() && st.sock_path.exists() {
             if eff_cfg.require_encryption && !st.require_encryption {
                 Self::upgrade_encryption_locked(&mut st).await?;
             }
             return Ok(());
+        }
+        stop_child_async(&mut st.proc).await;
+        st.reset_state_locked();
+        let dead_gids: Vec<String> = {
+            let mut priv_map = self.gid_is_private.lock();
+            let dead: Vec<String> = priv_map
+                .iter()
+                .filter(|&(_, &v)| v == effective_private)
+                .map(|(k, _)| k.clone())
+                .collect();
+            priv_map.retain(|_, &mut v| v != effective_private);
+            dead
+        };
+        if !dead_gids.is_empty() {
+            let mut save_map = self.gid_save_dir.lock();
+            for g in &dead_gids {
+                save_map.remove(g);
+            }
+        }
+        if let Some(old_dir) = st.tmp_dir.take() {
+            remove_dir_async(old_dir).await;
         }
         let rt_bin = find_binary("rtorrent")
             .ok_or_else(|| "rtorrent (libtorrent-rakshasa) is not installed.".to_string())?;
@@ -486,6 +513,7 @@ impl RtorrentScgi {
         while Instant::now() < deadline {
             if !child_is_alive(&mut st.proc) {
                 stop_child_async(&mut st.proc).await;
+                st.reset_state_locked();
                 if let Some(dir) = st.tmp_dir.take() {
                     remove_dir_async(dir).await;
                 }
@@ -501,6 +529,7 @@ impl RtorrentScgi {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         stop_child_async(&mut st.proc).await;
+        st.reset_state_locked();
         if let Some(dir) = st.tmp_dir.take() {
             remove_dir_async(dir).await;
         }
@@ -790,7 +819,7 @@ impl RtorrentScgi {
             let _ = Self::scgi_call(sock, "system.shutdown", Vec::new()).await;
         }
         stop_child_async(&mut st.proc).await;
-        st.require_encryption = false;
+        st.reset_state_locked();
         if let Some(dir) = st.tmp_dir.take() {
             remove_dir_async(dir).await;
         }

@@ -3597,6 +3597,7 @@ async fn mode_a_opens_independent_tcp_sockets_per_worker() {
 
 #[tokio::test]
 async fn mode_a_straggler_stall_timeout_yields_to_healthy_peer_and_persists_bisect() {
+    let _lock = straggler_timeout_test_lock().lock().await;
     struct StragglerGuard;
     impl Drop for StragglerGuard {
         fn drop(&mut self) {
@@ -4449,4 +4450,734 @@ async fn mode_c_fast_transfer_emits_final_on_progress_after_flush_all() {
         Some((payload.len() as u64, payload.len() as u64)),
         "final Mode C on_progress must report exact flushed written bytes"
     );
+}
+
+fn straggler_timeout_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[test]
+fn http_last_modified_mismatch_compares_http_dates_and_falls_back_to_strings() {
+    // Same instant in IMF-fixdate vs RFC 850 format MUST NOT mismatch
+    assert!(!http_last_modified_mismatch(
+        "Wed, 21 Oct 2015 07:28:00 GMT",
+        "Wednesday, 21-Oct-15 07:28:00 GMT"
+    ));
+    // Different timestamps MUST mismatch
+    assert!(http_last_modified_mismatch(
+        "Wed, 21 Oct 2015 07:28:00 GMT",
+        "Thu, 22 Oct 2015 07:28:00 GMT"
+    ));
+    // Empty side never mismatches
+    assert!(!http_last_modified_mismatch("", "Wed, 21 Oct 2015 07:28:00 GMT"));
+    assert!(!http_last_modified_mismatch("Wed, 21 Oct 2015 07:28:00 GMT", ""));
+    // Non-HTTP-date fallback to trimmed string equality
+    assert!(!http_last_modified_mismatch(" 2026-01-01 ", "2026-01-01"));
+    assert!(http_last_modified_mismatch("2026-01-01", "2026-01-02"));
+}
+
+#[tokio::test]
+async fn last_modified_mismatch_on_http_206_triggers_clean_restart_across_all_three_http_modes() {
+    const LM_V1: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+    const LM_V2: &str = "Thu, 22 Oct 2015 07:28:00 GMT";
+
+    // 1. Mode C (single_stream): resumed Range request receives HTTP 206 with changed Last-Modified
+    //    (and no ETag) -> must discard stale `.aetherpart` and restart cleanly with v2!
+    {
+        let v1 = vec![0x11u8; 64 * 1024];
+        let v2 = Arc::new(vec![0x22u8; 64 * 1024]);
+        let v2_srv = Arc::clone(&v2);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = Arc::clone(&v2_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut hdrs = HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    drop(reader);
+                    // Ignore If-Range on purpose to simulate a server that blindly serves 206
+                    // for the mutated v2 file with an updated Last-Modified header!
+                    if let Some(rv) = hdrs.get("range")
+                        && let Some(spec) = rv.strip_prefix("bytes=")
+                    {
+                        let (s_s, e_s) = spec.split_once('-').unwrap_or((spec, ""));
+                        let start: usize = s_s.parse().unwrap_or(0);
+                        let end: usize = if e_s.is_empty() {
+                            body.len() - 1
+                        } else {
+                            e_s.parse().unwrap_or(body.len() - 1).min(body.len() - 1)
+                        };
+                        let slice = &body[start..=end];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nLast-Modified: {LM_V2}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nLast-Modified: {LM_V2}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let part = dir.path().join("lm_mode_c.bin.aetherpart");
+        fs::write(&part, &v1[..16 * 1024]).unwrap();
+
+        let mut opts = HttpDownloadOptions::simple(
+            format!("http://127.0.0.1:{port}/file"),
+            dir.path().to_path_buf(),
+            "lm_mode_c.bin",
+        );
+        opts.desired_chunks = 1;
+        opts.supports_range = true;
+        opts.total_bytes = v1.len() as u64;
+        opts.last_modified = LM_V1.into();
+        let out = download_http(opts).await.unwrap();
+        assert_eq!(
+            fs::read(&out.final_path).unwrap(),
+            *v2,
+            "Mode C must restart cleanly on Last-Modified 206 mismatch instead of splicing v1+v2"
+        );
+        assert_eq!(out.last_modified, LM_V2);
+    }
+
+    // 2. Mode A (multi_chunk): worker 0 receives LM_V1 (v1), worker 1 receives LM_V2 (v2) on 206
+    //    (no ETag) -> must detect Last-Modified mismatch, discard spliced bytes, and finish pure v2!
+    {
+        let total = 2 * 1024 * 1024usize;
+        let v1 = Arc::new(vec![0x33u8; total]);
+        let v2 = Arc::new(vec![0x44u8; total]);
+        let mutated = Arc::new(AtomicBool::new(false));
+        let v1_srv = Arc::clone(&v1);
+        let v2_srv = Arc::clone(&v2);
+        let mut_srv = Arc::clone(&mutated);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let v1 = Arc::clone(&v1_srv);
+                let v2 = Arc::clone(&v2_srv);
+                let mut_flag = Arc::clone(&mut_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut hdrs = HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    drop(reader);
+                    let use_v2 = mut_flag.load(Ordering::Acquire);
+                    if let Some(rv) = hdrs.get("range")
+                        && let Some(spec) = rv.strip_prefix("bytes=")
+                    {
+                        let (s_s, e_s) = spec.split_once('-').unwrap_or((spec, ""));
+                        let start: usize = s_s.parse().unwrap_or(0);
+                        let end: usize = if e_s.is_empty() {
+                            total - 1
+                        } else {
+                            e_s.parse().unwrap_or(total - 1).min(total - 1)
+                        };
+                        let serve_v2 = use_v2 || start > 0;
+                        if serve_v2 {
+                            mut_flag.store(true, Ordering::Release);
+                        }
+                        let (body, lm) = if serve_v2 { (&v2, LM_V2) } else { (&v1, LM_V1) };
+                        let slice = &body[start..=end];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nLast-Modified: {lm}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        mut_flag.store(true, Ordering::Release);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nLast-Modified: {LM_V2}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&v2).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let mut opts = HttpDownloadOptions::simple(
+            format!("http://127.0.0.1:{port}/file"),
+            dir.path().to_path_buf(),
+            "lm_mode_a.bin",
+        );
+        opts.desired_chunks = 2;
+        opts.supports_range = true;
+        opts.total_bytes = total as u64;
+        opts.last_modified = LM_V1.into();
+        let out = download_http(opts).await.unwrap();
+        assert_eq!(
+            fs::read(&out.final_path).unwrap(),
+            *v2,
+            "Mode A must restart cleanly on Last-Modified 206 mismatch without splicing v1+v2"
+        );
+    }
+
+    // 3. Mode B (stream_first): Conn 0 receives 200 with LM_V1, background tail probe receives 206
+    //    with LM_V2 (no ETag) -> probe MUST reject split so Conn 0 finishes consistent v1!
+    {
+        let total = 2 * 1024 * 1024usize;
+        let v1 = Arc::new(vec![0x55u8; total]);
+        let v2 = Arc::new(vec![0x66u8; total]);
+        let v1_srv = Arc::clone(&v1);
+        let v2_srv = Arc::clone(&v2);
+        let probe_seen = Arc::new(AtomicBool::new(false));
+        let probe_srv = Arc::clone(&probe_seen);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let v1 = Arc::clone(&v1_srv);
+                let v2 = Arc::clone(&v2_srv);
+                let pflag = Arc::clone(&probe_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut hdrs = HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    drop(reader);
+                    if let Some(rv) = hdrs.get("range")
+                        && let Some(spec) = rv.strip_prefix("bytes=")
+                    {
+                        pflag.store(true, Ordering::Release);
+                        let (s_s, e_s) = spec.split_once('-').unwrap_or((spec, ""));
+                        let start: usize = s_s.parse().unwrap_or(0);
+                        let end: usize = if e_s.is_empty() {
+                            total - 1
+                        } else {
+                            e_s.parse().unwrap_or(total - 1).min(total - 1)
+                        };
+                        let slice = &v2[start..=end];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nLast-Modified: {LM_V2}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nLast-Modified: {LM_V1}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        for ch in v1.chunks(64 * 1024) {
+                            if sock.write_all(ch).await.is_err() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let mut opts = HttpDownloadOptions::simple(
+            format!("http://127.0.0.1:{port}/file"),
+            dir.path().to_path_buf(),
+            "lm_mode_b.bin",
+        );
+        opts.desired_chunks = 4;
+        opts.supports_range = false;
+        opts.total_bytes = 0; // Forces Mode B (Stream-First)
+        let out = download_http(opts).await.unwrap();
+        assert!(probe_seen.load(Ordering::Acquire), "expected Stream-First tail probe");
+        assert!(
+            !out.used_stream_first_split,
+            "Stream-First probe MUST reject split when Last-Modified mismatches on HTTP 206"
+        );
+        assert_eq!(
+            fs::read(&out.final_path).unwrap(),
+            *v1,
+            "Mode B must finish consistent v1 stream without splicing v2 probe bytes"
+        );
+    }
+}
+
+#[tokio::test]
+async fn throttled_token_bucket_resets_stall_timer_and_does_not_falsely_stall() {
+    let _lock = straggler_timeout_test_lock().lock().await;
+    struct StragglerGuard;
+    impl Drop for StragglerGuard {
+        fn drop(&mut self) {
+            TEST_STRAGGLER_TIMEOUT_MS.store(0, Ordering::Relaxed);
+        }
+    }
+    // Set straggler stall timeout to 200ms while throttling total bandwidth so each worker's
+    // `limiter.consume_async()` legitimately sleeps > 250ms between network reads!
+    TEST_STRAGGLER_TIMEOUT_MS.store(200, Ordering::Relaxed);
+    let _guard = StragglerGuard;
+
+    let total = 2 * 1024 * 1024usize;
+    let payload: Arc<Vec<u8>> = Arc::new((0..total).map(|i| ((i * 23 + 5) & 0xFF) as u8).collect());
+    let (url, _, _) = spawn_mock_http(MockServerCfg {
+        payload: Arc::clone(&payload),
+        etag: "\"throttled-ok\"".into(),
+        support_range: true,
+        content_disposition: None,
+        html_gate: false,
+        delay_chunk0_ms: 0,
+    })
+    .await;
+
+    let dir = tempdir().unwrap();
+    let mut opts = HttpDownloadOptions::simple(url, dir.path().to_path_buf(), "throttled.bin");
+    opts.desired_chunks = 2;
+    opts.supports_range = true;
+    opts.total_bytes = total as u64;
+    // 2.5 MiB/s with 2 workers -> ~800ms total download across many throttled sleeps > 200ms!
+    opts.limiter = Arc::new(TokenBucketLimiter::new(2_500_000));
+
+    let out = download_http(opts).await.expect("throttled multi-chunk must NOT falsely stall");
+    assert_eq!(fs::read(&out.final_path).unwrap(), *payload);
+}
+
+#[tokio::test]
+async fn http_decompression_bomb_discards_buffered_bytes_in_single_stream_and_stream_first() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    // 40 MiB of zeros compresses to ~40 KiB (~1000x > DEFAULT_DECOMPRESS_RATIO_FLOOR_BYTES=32MiB
+    // and > 1024x? Let's use 48 MiB -> ~48 KiB -> > 1024x and > 32 MiB floor!).
+    let bomb_wire = Arc::new({
+        let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+        let chunk = vec![0u8; 64 * 1024];
+        for _ in 0..768 {
+            // 48 MiB zeros -> ~48 KiB gzip (~1024x ratio, triggers BoundedDecompressSink at 32 MiB / ratio)
+            gz.write_all(&chunk).unwrap();
+        }
+        // Extra 8 MiB -> 56 MiB zeros (~56 KiB gzip -> >1024x guaranteed!)
+        for _ in 0..128 {
+            gz.write_all(&chunk).unwrap();
+        }
+        gz.finish().unwrap()
+    });
+    assert!(
+        (bomb_wire.len() as u64) * 1024 < 56 * 1024 * 1024,
+        "gzip bomb must exceed 1024x ratio (wire={})",
+        bomb_wire.len()
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let wire_srv = Arc::clone(&bomb_wire);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let body = Arc::clone(&wire_srv);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                }
+                drop(reader);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+
+    // 1. Mode C (single_stream, desired_chunks = 1)
+    let dir_c = tempdir().unwrap();
+    let mut opts_c = HttpDownloadOptions::simple(
+        format!("http://127.0.0.1:{port}/bomb_c"),
+        dir_c.path().to_path_buf(),
+        "bomb_c.bin",
+    );
+    opts_c.desired_chunks = 1;
+    let err_c = download_http(opts_c)
+        .await
+        .expect_err("Mode C must abort HTTP gzip decompression bomb");
+    assert!(
+        matches!(err_c, NetError::DecompressionBomb(_)),
+        "expected NetError::DecompressionBomb in Mode C, got: {err_c:?}"
+    );
+    assert!(!dir_c.path().join("bomb_c.bin").exists());
+    let part_c_len = fs::metadata(dir_c.path().join("bomb_c.bin.aetherpart"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert!(
+        part_c_len < 36 * 1024 * 1024,
+        "Mode C must discard buffered bomb bytes instead of flushing full 56 MiB (got {part_c_len})"
+    );
+
+    // 2. Mode B (stream_first, desired_chunks = 4, unknown total)
+    let dir_b = tempdir().unwrap();
+    let mut opts_b = HttpDownloadOptions::simple(
+        format!("http://127.0.0.1:{port}/bomb_b"),
+        dir_b.path().to_path_buf(),
+        "bomb_b.bin",
+    );
+    opts_b.desired_chunks = 4;
+    let err_b = download_http(opts_b)
+        .await
+        .expect_err("Mode B must abort HTTP gzip decompression bomb");
+    assert!(
+        matches!(err_b, NetError::DecompressionBomb(_)),
+        "expected NetError::DecompressionBomb in Mode B, got: {err_b:?}"
+    );
+    assert!(!dir_b.path().join("bomb_b.bin").exists());
+    let part_b_len = fs::metadata(dir_b.path().join("bomb_b.bin.aetherpart"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert!(
+        part_b_len < 36 * 1024 * 1024,
+        "Mode B must discard buffered bomb bytes instead of flushing full 56 MiB (got {part_b_len})"
+    );
+}
+
+#[tokio::test]
+async fn strong_etag_downgrade_or_omission_on_206_enforces_last_modified_across_modes() {
+    const ETAG_V1: &str = "\"strong-v1\"";
+    const WEAK_ETAG_V2: &str = "W/\"weak-v2\"";
+    const LM_V1: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+    const LM_V2: &str = "Thu, 22 Oct 2015 07:28:00 GMT";
+
+    // 1. Mode C (single_stream): initial had strong ETag + LM_V1; subsequent 206 downgrades to
+    //    weak ETag OR omits ETag while changing Last-Modified to LM_V2 -> MUST restart cleanly!
+    for (case_label, resp_etag_hdr) in [
+        ("weak_etag", format!("ETag: {WEAK_ETAG_V2}\r\n")),
+        ("omitted_etag", String::new()),
+    ] {
+        let v1 = vec![0x11u8; 64 * 1024];
+        let v2 = Arc::new(vec![0x22u8; 64 * 1024]);
+        let v2_srv = Arc::clone(&v2);
+        let etag_hdr_srv = Arc::new(resp_etag_hdr);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = Arc::clone(&v2_srv);
+                let eh = Arc::clone(&etag_hdr_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut hdrs = HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    drop(reader);
+                    if let Some(rv) = hdrs.get("range")
+                        && let Some(spec) = rv.strip_prefix("bytes=")
+                    {
+                        let (s_s, e_s) = spec.split_once('-').unwrap_or((spec, ""));
+                        let start: usize = s_s.parse().unwrap_or(0);
+                        let end: usize = if e_s.is_empty() {
+                            body.len() - 1
+                        } else {
+                            e_s.parse().unwrap_or(body.len() - 1).min(body.len() - 1)
+                        };
+                        let slice = &body[start..=end];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n{eh}Last-Modified: {LM_V2}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\n{eh}Last-Modified: {LM_V2}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let fname = format!("etag_downgrade_c_{case_label}.bin");
+        fs::write(dir.path().join(format!("{fname}.aetherpart")), &v1[..16 * 1024]).unwrap();
+
+        let mut opts = HttpDownloadOptions::simple(
+            format!("http://127.0.0.1:{port}/file"),
+            dir.path().to_path_buf(),
+            &fname,
+        );
+        opts.desired_chunks = 1;
+        opts.supports_range = true;
+        opts.total_bytes = v1.len() as u64;
+        opts.etag = ETAG_V1.into();
+        opts.last_modified = LM_V1.into();
+        let out = download_http(opts).await.unwrap();
+        assert_eq!(
+            fs::read(&out.final_path).unwrap(),
+            *v2,
+            "Mode C ({case_label}) must enforce Last-Modified when 206 omits or weakens ETag"
+        );
+        assert_eq!(out.last_modified, LM_V2);
+    }
+
+    // 2. Mode A (multi_chunk): initial strong ETag + LM_V1; worker 1 receives 206 with weak ETag
+    //    and LM_V2 -> MUST detect mismatch and restart cleanly to byte-exact v2!
+    {
+        let total = 2 * 1024 * 1024usize;
+        let v1 = Arc::new(vec![0x33u8; total]);
+        let v2 = Arc::new(vec![0x44u8; total]);
+        let mutated = Arc::new(AtomicBool::new(false));
+        let v1_srv = Arc::clone(&v1);
+        let v2_srv = Arc::clone(&v2);
+        let mut_srv = Arc::clone(&mutated);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let v1 = Arc::clone(&v1_srv);
+                let v2 = Arc::clone(&v2_srv);
+                let mut_flag = Arc::clone(&mut_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut hdrs = HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    drop(reader);
+                    let use_v2 = mut_flag.load(Ordering::Acquire);
+                    if let Some(rv) = hdrs.get("range")
+                        && let Some(spec) = rv.strip_prefix("bytes=")
+                    {
+                        let (s_s, e_s) = spec.split_once('-').unwrap_or((spec, ""));
+                        let start: usize = s_s.parse().unwrap_or(0);
+                        let end: usize = if e_s.is_empty() {
+                            total - 1
+                        } else {
+                            e_s.parse().unwrap_or(total - 1).min(total - 1)
+                        };
+                        let serve_v2 = use_v2 || start > 0;
+                        if serve_v2 {
+                            mut_flag.store(true, Ordering::Release);
+                        }
+                        let (body, etag_hdr, lm) = if serve_v2 {
+                            (&v2, format!("ETag: {WEAK_ETAG_V2}\r\n"), LM_V2)
+                        } else {
+                            (&v1, format!("ETag: {ETAG_V1}\r\n"), LM_V1)
+                        };
+                        let slice = &body[start..=end];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n{etag_hdr}Last-Modified: {lm}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        mut_flag.store(true, Ordering::Release);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: {WEAK_ETAG_V2}\r\nLast-Modified: {LM_V2}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&v2).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let mut opts = HttpDownloadOptions::simple(
+            format!("http://127.0.0.1:{port}/file"),
+            dir.path().to_path_buf(),
+            "etag_downgrade_a.bin",
+        );
+        opts.desired_chunks = 2;
+        opts.supports_range = true;
+        opts.total_bytes = total as u64;
+        opts.etag = ETAG_V1.into();
+        opts.last_modified = LM_V1.into();
+        let out = download_http(opts).await.unwrap();
+        assert_eq!(
+            fs::read(&out.final_path).unwrap(),
+            *v2,
+            "Mode A must restart cleanly when 206 weakens ETag and mismatches Last-Modified"
+        );
+    }
+
+    // 3. Mode B (stream_first): Conn 0 receives 200 with strong ETag + LM_V1; tail probe receives
+    //    206 with omitted ETag + LM_V2 -> probe MUST reject split so Conn 0 finishes consistent v1!
+    {
+        let total = 2 * 1024 * 1024usize;
+        let v1 = Arc::new(vec![0x55u8; total]);
+        let v2 = Arc::new(vec![0x66u8; total]);
+        let v1_srv = Arc::clone(&v1);
+        let v2_srv = Arc::clone(&v2);
+        let probe_seen = Arc::new(AtomicBool::new(false));
+        let probe_srv = Arc::clone(&probe_seen);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let v1 = Arc::clone(&v1_srv);
+                let v2 = Arc::clone(&v2_srv);
+                let pflag = Arc::clone(&probe_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut hdrs = HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    drop(reader);
+                    if let Some(rv) = hdrs.get("range")
+                        && let Some(spec) = rv.strip_prefix("bytes=")
+                    {
+                        pflag.store(true, Ordering::Release);
+                        let (s_s, e_s) = spec.split_once('-').unwrap_or((spec, ""));
+                        let start: usize = s_s.parse().unwrap_or(0);
+                        let end: usize = if e_s.is_empty() {
+                            total - 1
+                        } else {
+                            e_s.parse().unwrap_or(total - 1).min(total - 1)
+                        };
+                        let slice = &v2[start..=end];
+                        // Omit ETag on 206 while changing Last-Modified
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nLast-Modified: {LM_V2}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: {ETAG_V1}\r\nLast-Modified: {LM_V1}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        for ch in v1.chunks(64 * 1024) {
+                            if sock.write_all(ch).await.is_err() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let mut opts = HttpDownloadOptions::simple(
+            format!("http://127.0.0.1:{port}/file"),
+            dir.path().to_path_buf(),
+            "etag_downgrade_b.bin",
+        );
+        opts.desired_chunks = 4;
+        opts.supports_range = false;
+        opts.total_bytes = 0; // Forces Mode B (Stream-First)
+        let out = download_http(opts).await.unwrap();
+        assert!(probe_seen.load(Ordering::Acquire), "expected Stream-First tail probe");
+        assert!(
+            !out.used_stream_first_split,
+            "Stream-First probe MUST reject split when 206 omits ETag and mismatches Last-Modified"
+        );
+        assert_eq!(
+            fs::read(&out.final_path).unwrap(),
+            *v1,
+            "Mode B must finish consistent v1 stream without splicing v2 bytes"
+        );
+    }
 }

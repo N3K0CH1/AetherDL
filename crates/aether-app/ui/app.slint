@@ -52,7 +52,7 @@ export component AppWindow inherits Window {
     in-out property <string> active-view: "downloads"; // downloads|grabber|history|quotas|settings
     in-out property <string> active-category: "all";
     in property <string> active-category-label: "";
-    in property <string> app-version: "3.0.2";
+    in property <string> app-version: "3.0.3";
 
     // ── Titlebar & Live Throughput State ──────────────────────────────────
     in property <string> speed-text: "0 B/s";
@@ -283,7 +283,6 @@ export component AppWindow inherits Window {
     callback select-category(string);
     callback toggle-theme;
     callback toggle-focus-mode;
-    callback cursor-moved(float, float);
     callback open-command-palette;
     callback open-import-dialog;
     callback open-download-dir;
@@ -552,7 +551,13 @@ export component AppWindow inherits Window {
 
     // Docked Inspector requires >= 1220px so card metadata is never crushed on narrower windows
     property <bool> is-narrow: root.width < 1220px;
-    property <bool> any-modal-or-palette-open: root.active-modal != "none" || root.command-palette-open;
+    property <bool> any-modal-or-palette-open:
+        root.active-modal != "none"
+        || root.command-palette-open
+        || root.focus-mode
+        || root.telemetry-popover != "none"
+        || root.context-menu-open
+        || root.is-dragging-files;
 
     // Spatial tab index (0..4 matching vertical Sidebar order) for directional glides
     property <int> active-view-idx:
@@ -570,9 +575,9 @@ export component AppWindow inherits Window {
     animate raw-insp-dock-t { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
     property <float> insp-dock-t: Theme.motion-enabled ? self.raw-insp-dock-t : ((root.inspector-open && !root.is-narrow) ? 1.0 : 0.0);
 
-    property <float> raw-insp-drawer-t: (root.inspector-open && root.is-narrow) ? 1.0 : 0.0;
+    property <float> raw-insp-drawer-t: (root.inspector-open && root.is-narrow && !root.focus-mode) ? 1.0 : 0.0;
     animate raw-insp-drawer-t { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-    property <float> insp-drawer-t: Theme.motion-enabled ? self.raw-insp-drawer-t : ((root.inspector-open && root.is-narrow) ? 1.0 : 0.0);
+    property <float> insp-drawer-t: Theme.motion-enabled ? self.raw-insp-drawer-t : ((root.inspector-open && root.is-narrow && !root.focus-mode) ? 1.0 : 0.0);
 
     changed any-modal-or-palette-open => {
         UiFocusState.overlay-active = self.any-modal-or-palette-open;
@@ -585,6 +590,15 @@ export component AppWindow inherits Window {
     changed telemetry-popover => { TooltipState.hide(); }
     changed context-menu-open => { TooltipState.hide(); }
     changed inspector-open => { TooltipState.hide(); }
+    changed focus-mode => {
+        TooltipState.hide();
+        if (root.focus-mode) {
+            titlebar.close-all-menus();
+            root.context-menu-open = false;
+            root.telemetry-popover = "none";
+        }
+        root.restore-key-focus();
+    }
 
     changed is-narrow => {
         if (root.inspector-open) {
@@ -592,9 +606,9 @@ export component AppWindow inherits Window {
         }
     }
     property <length> pane-width: max(320px, root.width
-        - 88px
-        - (root.inspector-open && !root.is-narrow ? 332px : 0px)
-        - 24px);
+        - (Theme.is-maximized ? 12px : 20px)
+        - 78px
+        - (root.inspector-open && !root.is-narrow ? 330px : 0px));
 
     // ═══════════════════════════════════════════════════════════════════════
     // OPTICAL AMBIENT BACKDROP (Skipped when Layer 1 OpenGL Underlay is Active!)
@@ -648,22 +662,17 @@ export component AppWindow inherits Window {
         height: 100%;
 
         capture-key-pressed(ev) => {
-            // Complete 6-step Escape priority stack
+            // Complete Escape priority stack (overlays on top of Focus Mode dismiss first)
             if (ev.text == Key.Escape) {
                 TooltipState.hide();
                 // 0. If user is editing an inline LinkGrabber filename, let TextInput cancel & revert it!
                 if (root.focused-grabber-item-id != ""
+                    && !root.focus-mode
                     && root.active-modal == "none"
                     && !root.command-palette-open
                     && !root.context-menu-open
                     && root.telemetry-popover == "none") {
                     return reject;
-                }
-                // 0b. Exit Focus Mode (F) on Escape
-                if (root.focus-mode) {
-                    root.focus-mode = false;
-                    root.toggle-focus-mode();
-                    return accept;
                 }
                 // 1. Dismiss drag-and-drop overlay
                 if (root.is-dragging-files) {
@@ -703,12 +712,25 @@ export component AppWindow inherits Window {
                     root.active-modal = "none";
                     root.legal-doc-mode = "";
                     root.pw-modal-can-pause = false;
+                    root.pw-modal-input = "";
+                    key-scope.focus();
+                    return accept;
+                }
+                // 4b. Exit Focus Mode (F) on Escape (after any overlay on top of Focus Mode)
+                if (root.focus-mode) {
+                    root.focus-mode = false;
+                    root.toggle-focus-mode();
                     key-scope.focus();
                     return accept;
                 }
                 // 5. Let Rust clear active search or disarm armed 2-click confirmations
                 if (root.escape-pressed()) {
                     key-scope.focus();
+                    return accept;
+                }
+                // 5b. Blur any focused text input (Omnibar, search, Settings, error text)
+                if (root.any-text-input-focused()) {
+                    root.restore-key-focus();
                     return accept;
                 }
                 // 6. Close Inspector and clear inspected selection in Rust
@@ -746,17 +768,24 @@ export component AppWindow inherits Window {
                 return accept;
             }
 
-            // Gate all remaining global shortcuts behind closed modals, command palette, popovers & context menu
+            // Gate all remaining global shortcuts behind closed modals, command palette, popovers, context menu & titlebar menus
             if (root.active-modal == "none"
                 && !root.command-palette-open
                 && root.telemetry-popover == "none"
-                && !root.context-menu-open) {
-                // Function keys F5 / F6
+                && !root.context-menu-open
+                && !titlebar.has-open-menu()) {
+                // Function keys F5 / F6 (allowed in Focus Mode too)
                 if (ev.text == Key.F5) { root.start-all(); return accept; }
                 if (ev.text == Key.F6) { root.pause-all(); return accept; }
 
-                // Ctrl / Meta shortcuts
-                if (ev.modifiers.control || ev.modifiers.meta) {
+                // Ctrl+T theme toggle (allowed in Focus Mode too)
+                if ((ev.modifiers.control || ev.modifiers.meta) && (ev.text == "t" || ev.text == "T")) {
+                    root.toggle-theme();
+                    return accept;
+                }
+
+                // Workspace-only Ctrl / Meta shortcuts (isolated from Focus Mode)
+                if (!root.focus-mode && (ev.modifiers.control || ev.modifiers.meta)) {
                     if (ev.text == "1") { root.select-view("downloads"); return accept; }
                     if (ev.text == "2") { root.select-view("grabber");   return accept; }
                     if (ev.text == "3") { root.select-view("history");   return accept; }
@@ -788,7 +817,6 @@ export component AppWindow inherits Window {
                     if (ev.text == "i" || ev.text == "I") { root.open-import-dialog(); return accept; }
                     if (ev.text == "m" || ev.text == "M") { root.set-clipboard-monitor(!root.settings.clipboard-monitor); return accept; }
                     if (ev.text == "o" || ev.text == "O") { root.open-download-dir(); return accept; }
-                    if (ev.text == "t" || ev.text == "T") { root.toggle-theme(); return accept; }
                     if (ev.text == "f" || ev.text == "F") { root.focus-active-search(); return accept; }
                     if (ev.text == Key.Return && ev.modifiers.shift && root.omnibar-text != "") {
                         root.download-now(root.omnibar-text);
@@ -811,44 +839,47 @@ export component AppWindow inherits Window {
                 && root.active-modal == "none"
                 && !root.command-palette-open
                 && root.telemetry-popover == "none"
-                && !root.context-menu-open) {
+                && !root.context-menu-open
+                && !titlebar.has-open-menu()) {
                 if (ev.text == "f" || ev.text == "F") {
                     root.focus-mode = !root.focus-mode;
                     root.toggle-focus-mode();
                     return accept;
                 }
-                if ((ev.text == "h" || ev.text == "H") && root.active-view == "downloads") {
-                    root.compact-hero = !root.compact-hero;
-                    return accept;
-                }
-                if (ev.text == "?") {
-                    root.open-modal("shortcuts");
-                    return accept;
-                }
-                if (ev.text == "/") {
-                    root.focus-active-search();
-                    return accept;
-                }
-                if (root.active-view == "downloads" || root.active-view == "history" || root.active-view == "grabber") {
-                    if (ev.text == Key.UpArrow) {
-                        root.list-key-nav("up", ev.modifiers.shift);
+                if (!root.focus-mode) {
+                    if ((ev.text == "h" || ev.text == "H") && root.active-view == "downloads" && root.height >= 700px) {
+                        root.compact-hero = !root.compact-hero;
                         return accept;
                     }
-                    if (ev.text == Key.DownArrow) {
-                        root.list-key-nav("down", ev.modifiers.shift);
+                    if (ev.text == "?") {
+                        root.open-modal("shortcuts");
                         return accept;
                     }
-                    if (ev.text == Key.Return) {
-                        root.list-key-nav("enter", ev.modifiers.shift);
+                    if (ev.text == "/") {
+                        root.focus-active-search();
                         return accept;
                     }
-                    if (ev.text == " ") {
-                        root.list-key-nav("space", ev.modifiers.shift);
-                        return accept;
-                    }
-                    if (ev.text == Key.Delete) {
-                        root.list-key-nav("delete", ev.modifiers.shift);
-                        return accept;
+                    if (root.active-view == "downloads" || root.active-view == "history" || root.active-view == "grabber") {
+                        if (ev.text == Key.UpArrow) {
+                            root.list-key-nav("up", ev.modifiers.shift);
+                            return accept;
+                        }
+                        if (ev.text == Key.DownArrow) {
+                            root.list-key-nav("down", ev.modifiers.shift);
+                            return accept;
+                        }
+                        if (ev.text == Key.Return) {
+                            root.list-key-nav("enter", ev.modifiers.shift);
+                            return accept;
+                        }
+                        if (ev.text == " ") {
+                            root.list-key-nav("space", ev.modifiers.shift);
+                            return accept;
+                        }
+                        if (ev.text == Key.Delete) {
+                            root.list-key-nav("delete", ev.modifiers.shift);
+                            return accept;
+                        }
                     }
                 }
             }
@@ -878,8 +909,8 @@ export component AppWindow inherits Window {
 
             // ── Top 44px Custom Frameless Titlebar ────────────────────────
             titlebar := TitleBar {
-                compact-brand: root.width < 1020px;
-                compact-layout: root.width < (root.capture-pill.active && root.active-view != "downloads" ? 1120px : 980px);
+                compact-brand: root.width < 1130px;
+                compact-layout: root.width < (root.capture-pill.active && root.active-view != "downloads" ? 1360px : 1050px);
                 speed-text: root.speed-text;
                 active-status-text: root.active-status-text;
                 has-active-downloads: root.has-active-downloads;
@@ -959,7 +990,7 @@ export component AppWindow inherits Window {
             // ── Middle Workspace: Sidebar + Center Pane + Inspector ───────
             HorizontalLayout {
                 vertical-stretch: 1;
-                spacing: 10px;
+                spacing: 0px;
 
                 // Left Glass Sidebar (Lean v3 Optical Icon Rail)
                 sidebar := Sidebar {
@@ -971,6 +1002,7 @@ export component AppWindow inherits Window {
                     core-image: root.core-image;
                     clipboard-monitor: root.settings.clipboard-monitor;
                     focus-mode: root.focus-mode;
+                    has-active-work: root.has-active-downloads || root.analyzing-count > 0 || root.capture-pill.active;
 
                     open-command-palette => {
                         root.command-palette-open = true;
@@ -981,6 +1013,8 @@ export component AppWindow inherits Window {
                     toggle-clipboard(v)  => { root.set-clipboard-monitor(v); }
                     toggle-focus-mode    => { root.focus-mode = !root.focus-mode; root.toggle-focus-mode(); }
                 }
+
+                Rectangle { width: 10px; horizontal-stretch: 0; }
 
                 // Center Workspace Column (Smooth Collapsible Omnibar + Animated View Stage + Telemetry Bar)
                 VerticalLayout {
@@ -1048,6 +1082,7 @@ export component AppWindow inherits Window {
                             dl-view := DownloadsView {
                                 width: parent.width;
                                 height: parent.height;
+                            is-active-view: root.active-view == "downloads" && !root.focus-mode;
                             pane-width: root.pane-width;
                             window-height: root.height;
                             downloads: root.downloads;
@@ -1356,6 +1391,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                             pane-width: root.pane-width;
                             window-height: root.height;
+                            is-active-view: root.active-view == "settings" && !root.focus-mode;
                             app-version: root.app-version;
                             settings <=> root.settings;
                             core-image: root.core-image;
@@ -1489,7 +1525,7 @@ export component AppWindow inherits Window {
                         show-specular: false;
                         drop-shadow-blur: 0px;
 
-                        property <bool> compact-bar: root.pane-width < 760px;
+                        property <bool> compact-bar: root.pane-width < 820px;
 
                         HorizontalLayout {
                             padding-left: compact-bar ? 8px : 12px;
@@ -1507,7 +1543,7 @@ export component AppWindow inherits Window {
                                 alignment: start;
 
                                 // Free Disk
-                                if root.width >= 920px: Text {
+                                if root.pane-width >= 820px: Text {
                                     text: root.telemetry-disk-text;
                                     font-size: compact-bar ? 10px : 11px;
                                     font-family: Theme.font-mono;
@@ -1515,7 +1551,7 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                 }
 
-                                if root.width >= 920px: Text { text: "·"; font-size: compact-bar ? 10px : 11px; color: Theme.text-muted; vertical-alignment: center; }
+                                if root.pane-width >= 820px: Text { text: "·"; font-size: compact-bar ? 10px : 11px; color: Theme.text-muted; vertical-alignment: center; }
 
                                 // Slots (interactive popover trigger with hover rim, press scale & micro caret)
                                 Rectangle {
@@ -1632,13 +1668,18 @@ export component AppWindow inherits Window {
 
                                 if root.telemetry-proxy-text != "": Rectangle {
                                     horizontal-stretch: 0;
+                                    min-width: 0px;
+                                    max-width: compact-bar ? 120px : 170px;
                                     height: 22px;
                                     border-radius: 6px;
+                                    clip: true;
                                     background: px-ta.has-hover ? Theme.pill-hover : transparent;
                                     HorizontalLayout {
                                         padding-left: 3px;
                                         padding-right: 3px;
                                         Text {
+                                            min-width: 0px;
+                                            max-width: compact-bar ? 114px : 164px;
                                             text: root.telemetry-proxy-text;
                                             font-size: compact-bar ? 10px : 11px;
                                             font-weight: 600;
@@ -1665,9 +1706,9 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                if root.telemetry-debrid-text != "" && root.width >= 960px: Text { text: "·"; font-size: compact-bar ? 10px : 11px; color: Theme.text-muted; vertical-alignment: center; }
+                                if root.telemetry-debrid-text != "" && root.pane-width >= 910px: Text { text: "·"; font-size: compact-bar ? 10px : 11px; color: Theme.text-muted; vertical-alignment: center; }
 
-                                if root.telemetry-debrid-text != "" && root.width >= 960px: Rectangle {
+                                if root.telemetry-debrid-text != "" && root.pane-width >= 910px: Rectangle {
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
@@ -1723,7 +1764,7 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
-                                    background: cd-ta.has-hover ? Theme.accent-amber.with-alpha(0.16) : transparent;
+                                    background: cd-ta.has-hover ? (Theme.high-contrast ? Theme.pill-hover : Theme.accent-amber.with-alpha(0.16)) : transparent;
                                     HorizontalLayout {
                                         padding-left: compact-bar ? 3px : 5px;
                                         padding-right: compact-bar ? 3px : 5px;
@@ -1749,7 +1790,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                if root.width >= 1020px: Rectangle {
+                                if root.pane-width >= 1010px: Rectangle {
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
@@ -1775,15 +1816,15 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Right Collapsible Transfer Inspector (320px width matches TransferInspector)
+                // Right Collapsible Transfer Inspector (320px + 10px left gap animated smoothly, zero phantom gap when closed)
                 Rectangle {
                     horizontal-stretch: 0;
                     visible: root.insp-dock-t > 0.005;
-                    width: 320px * root.insp-dock-t;
+                    width: (320px + 10px) * root.insp-dock-t;
                     clip: true;
 
                     TransferInspector {
-                        x: (1.0 - root.insp-dock-t) * 28px;
+                        x: 10px + (1.0 - root.insp-dock-t) * 28px;
                         y: 0px;
                         width: 320px;
                         height: parent.height;
@@ -1844,7 +1885,7 @@ export component AppWindow inherits Window {
             clip: true;
 
             TouchArea {
-                enabled: root.inspector-open && root.is-narrow;
+                enabled: root.inspector-open && root.is-narrow && !root.focus-mode;
                 clicked => { root.inspector-open = false; root.close-inspector(); root.restore-key-focus(); }
             }
 
@@ -1897,6 +1938,11 @@ export component AppWindow inherits Window {
             width: 100%;
             height: 100%;
             open: root.focus-mode;
+            modal-above: root.active-modal != "none"
+                || root.command-palette-open
+                || root.telemetry-popover != "none"
+                || root.context-menu-open
+                || root.is-dragging-files;
             speed-text: root.speed-text;
             peak-text: root.peak-speed-text;
             queue-eta-text: root.queue-eta-text;
@@ -2012,7 +2058,7 @@ export component AppWindow inherits Window {
             legal-doc-title: root.legal-doc-title;
             legal-doc-text: root.legal-doc-text;
 
-            dismiss                    => { root.active-modal = "none"; root.legal-doc-mode = ""; root.pw-modal-can-pause = false; key-scope.focus(); }
+            dismiss                    => { root.active-modal = "none"; root.legal-doc-mode = ""; root.pw-modal-can-pause = false; root.pw-modal-input = ""; key-scope.focus(); }
             restore-key-focus          => { key-scope.focus(); }
             batch-pattern-changed(p)   => { root.batch-pattern-changed(p); }
             batch-send-grabber(p)      => { root.active-modal = "none"; key-scope.focus(); root.batch-send-grabber(p); }
@@ -2022,8 +2068,8 @@ export component AppWindow inherits Window {
             updater-install-item(n)    => { root.updater-install-item(n); }
             updater-open-releases      => { root.updater-open-releases(); }
             engines-open-updater       => { root.open-modal("updater"); }
-            pw-modal-submit(id, pw, s) => { root.active-modal = "none"; root.pw-modal-can-pause = false; key-scope.focus(); root.pw-modal-submit(id, pw, s); }
-            pw-modal-pause(id)         => { root.active-modal = "none"; root.pw-modal-can-pause = false; key-scope.focus(); root.pw-modal-pause(id); }
+            pw-modal-submit(id, pw, s) => { root.active-modal = "none"; root.pw-modal-can-pause = false; root.pw-modal-input = ""; key-scope.focus(); root.pw-modal-submit(id, pw, s); }
+            pw-modal-pause(id)         => { root.active-modal = "none"; root.pw-modal-can-pause = false; root.pw-modal-input = ""; key-scope.focus(); root.pw-modal-pause(id); }
             about-open-legal(doc)      => { root.legal-doc-mode = doc; root.about-open-legal(doc); }
         }
 

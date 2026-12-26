@@ -21,7 +21,9 @@ use parking_lot::Mutex as SyncMutex;
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::bencode::{parse_torrent_bytes, validate_magnet_uri};
+use crate::bencode::{
+    parse_torrent_bytes, translate_logical_file_indices, validate_magnet_uri,
+};
 use crate::torrent_native::{NativeTorrentConfig, TorrentLiveStats};
 
 use super::{
@@ -183,6 +185,15 @@ impl TrState {
             require_encryption: false,
         }
     }
+
+    fn reset_state_locked(&mut self) {
+        self.rpc_url.clear();
+        self.session_id.clear();
+        self.user.clear();
+        self.pass.clear();
+        self.client = None;
+        self.require_encryption = false;
+    }
 }
 
 /// Manages isolated, authenticated, loopback-only `transmission-daemon` RPC instances
@@ -203,7 +214,7 @@ impl Drop for TransmissionRpc {
     fn drop(&mut self) {
         for st in [self.state.get_mut(), self.private_state.get_mut()] {
             stop_child(&mut st.proc);
-            st.client = None;
+            st.reset_state_locked();
             if let Some(dir) = st.tmp_dir.take() {
                 let _ = safe_rmtree(&dir);
             }
@@ -328,11 +339,19 @@ impl TransmissionRpc {
             return Ok(());
         }
         #[cfg(test)]
-        if st.client.is_some() && !st.rpc_url.is_empty() {
+        if st.proc.is_none() && st.client.is_some() && !st.rpc_url.is_empty() {
             if eff_cfg.require_encryption && !st.require_encryption {
                 Self::upgrade_encryption_locked(&mut st).await?;
             }
             return Ok(());
+        }
+        stop_child_async(&mut st.proc).await;
+        st.reset_state_locked();
+        self.gid_is_private
+            .lock()
+            .retain(|_, &mut priv_flag| priv_flag != effective_private);
+        if let Some(old_dir) = st.tmp_dir.take() {
+            remove_dir_async(old_dir).await;
         }
         let tr_bin = find_binary("transmission-daemon")
             .ok_or_else(|| "transmission-daemon is not installed.".to_string())?;
@@ -394,7 +413,7 @@ impl TransmissionRpc {
         while Instant::now() < deadline {
             if !child_is_alive(&mut st.proc) {
                 stop_child_async(&mut st.proc).await;
-                st.client = None;
+                st.reset_state_locked();
                 if let Some(dir) = st.tmp_dir.take() {
                     remove_dir_async(dir).await;
                 }
@@ -409,8 +428,7 @@ impl TransmissionRpc {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         stop_child_async(&mut st.proc).await;
-        st.client = None;
-        st.require_encryption = false;
+        st.reset_state_locked();
         if let Some(dir) = st.tmp_dir.take() {
             remove_dir_async(dir).await;
         }
@@ -485,13 +503,16 @@ impl TransmissionRpc {
         let parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
         let (payload, is_priv) = prepare_rpc_torrent_bytes(raw, cfg);
         let b64_meta = B64_STD.encode(&payload);
+        let raw_only = only_files
+            .map(|logical| translate_logical_file_indices(&parsed, logical))
+            .transpose()?;
         let add_args = build_transmission_add_args_with_files(
             "metainfo",
             &b64_meta,
             save_dir,
             cfg,
-            only_files,
-            parsed.files.len(),
+            raw_only.as_deref(),
+            parsed.raw_file_count,
         )?;
         self.ensure_running_for(cfg, is_priv).await?;
         let mut st = self.slot_for(is_priv).lock().await;
@@ -707,8 +728,7 @@ impl TransmissionRpc {
     async fn shutdown_slot(slot: &AsyncMutex<TrState>) {
         let mut st = slot.lock().await;
         stop_child_async(&mut st.proc).await;
-        st.client = None;
-        st.require_encryption = false;
+        st.reset_state_locked();
         if let Some(dir) = st.tmp_dir.take() {
             remove_dir_async(dir).await;
         }

@@ -42,11 +42,11 @@ use crate::{
 use super::{
     build_post_redirect_headers, build_request_headers, check_archive_encryption_and_notify,
     check_file_tail_encryption_async, collect_stream_first_errors, dynamic_stall_timeout,
-    extract_user_agent, fire_verdict, is_strict_single_conn_host, make_worker_http1_client,
-    merge_stream_flush_error, read_html_snippet, resolve_stream_first_fatal_or_stop,
-    sleep_interruptible_notify, url_host, validate_refreshed_http_url, wait_for_stop_signal,
-    wait_or_cancel, HttpDownloadOptions, ProgressUpdate, RuntimeHostCapTable, SharedTransferState,
-    StopOrTimeout,
+    extract_user_agent, fire_verdict, http_last_modified_mismatch, is_strict_single_conn_host,
+    make_worker_http1_client, merge_stream_flush_error, read_html_snippet,
+    resolve_stream_first_fatal_or_stop, sleep_interruptible_notify, url_host,
+    validate_refreshed_http_url, wait_for_stop_signal, wait_or_cancel, HttpDownloadOptions,
+    ProgressUpdate, RuntimeHostCapTable, SharedTransferState, StopOrTimeout,
 };
 
 pub(super) enum StreamFirstHandoff {
@@ -840,10 +840,14 @@ pub(super) async fn run_stream_first_http(
                                 .unwrap_or_default();
                             let mismatch_w = {
                                 let mut st = state.lock();
-                                if !st.etag.is_empty()
+                                let etag_diff = !st.etag.is_empty()
                                     && !resp_etag_w.is_empty()
-                                    && st.etag != resp_etag_w
-                                {
+                                    && st.etag != resp_etag_w;
+                                let lm_diff = (st.etag.is_empty() || resp_etag_w.is_empty())
+                                    && !st.last_modified.is_empty()
+                                    && !resp_lm_w.is_empty()
+                                    && http_last_modified_mismatch(&st.last_modified, &resp_lm_w);
+                                if etag_diff || lm_diff {
                                     true
                                 } else {
                                     if st.etag.is_empty() && !resp_etag_w.is_empty() {
@@ -983,6 +987,10 @@ pub(super) async fn run_stream_first_http(
                                     break;
                                 }
                                 limiter.consume_async(take as u64, w_stop).await;
+                                last_data_w = tokio::time::Instant::now();
+                                armed_dl_w = last_data_w
+                                    + dynamic_stall_timeout(coord.alive_worker_count());
+                                stall_sleep_w.as_mut().reset(armed_dl_w);
                                 if w_stop() {
                                     break;
                                 }
@@ -1306,10 +1314,14 @@ pub(super) async fn run_stream_first_http(
                             .unwrap_or_default();
                         let etag_ok = {
                             let mut st = state.lock();
-                            if !st.etag.is_empty()
+                            let etag_diff = !st.etag.is_empty()
                                 && !resp_etag_p.is_empty()
-                                && st.etag != resp_etag_p
-                            {
+                                && st.etag != resp_etag_p;
+                            let lm_diff = (st.etag.is_empty() || resp_etag_p.is_empty())
+                                && !st.last_modified.is_empty()
+                                && !resp_lm_p.is_empty()
+                                && http_last_modified_mismatch(&st.last_modified, &resp_lm_p);
+                            if etag_diff || lm_diff {
                                 probe_etag_mismatch = true;
                                 false
                             } else {
@@ -1508,6 +1520,9 @@ pub(super) async fn run_stream_first_http(
                         break;
                     }
                     limiter.consume_async(take as u64, p_stop).await;
+                    last_data_p = tokio::time::Instant::now();
+                    armed_dl_p = last_data_p + dynamic_stall_timeout(coord.alive_worker_count());
+                    stall_sleep_p.as_mut().reset(armed_dl_p);
                     if p_stop() {
                         break;
                     }
@@ -1679,12 +1694,13 @@ pub(super) async fn run_stream_first_http(
                 }
             };
             let Some(Some(item)) = next_item else {
-                if conn0_err.is_none()
-                    && !worker_stop()
-                    && is_encoded_stream
-                    && let Err(e) = decompressor.finish(&mut wbuf0)
-                {
-                    conn0_err = Some(e);
+                if conn0_err.is_none() && !worker_stop() && is_encoded_stream {
+                    decoded_scratch.clear();
+                    if let Err(e) = decompressor.finish(&mut decoded_scratch) {
+                        conn0_err = Some(e);
+                    } else if !decoded_scratch.is_empty() {
+                        wbuf0.extend_from_slice(&decoded_scratch);
+                    }
                 }
                 break;
             };
@@ -1737,6 +1753,9 @@ pub(super) async fn run_stream_first_http(
             }
 
             opts.limiter.consume_async(take as u64, worker_stop).await;
+            last_data0 = tokio::time::Instant::now();
+            armed_dl0 = last_data0 + dynamic_stall_timeout(coord.alive_worker_count());
+            stall_sleep0.as_mut().reset(armed_dl0);
             if worker_stop() {
                 break;
             }
@@ -1835,7 +1854,15 @@ pub(super) async fn run_stream_first_http(
                 }
             }
         }
-        // Always drain in-flight write + flush residual wbuf0 WITH head inspection callback (BUG-5)!
+        // Always drain in-flight write + flush residual wbuf0 WITH head inspection callback (BUG-5),
+        // but discard wbuf0 before flushing when aborting on DecompressionBomb or InsufficientDiskSpace!
+        let discard_wbuf0 = matches!(
+            conn0_err,
+            Some(NetError::InsufficientDiskSpace(_) | NetError::DecompressionBomb(_))
+        );
+        if discard_wbuf0 {
+            wbuf0.clear();
+        }
         if conn0_flush_err.is_none() {
             match pipe0
                 .flush_all(&mut wbuf0, Some(&meter), Some(&mut head0_cb))
@@ -1848,7 +1875,9 @@ pub(super) async fn run_stream_first_http(
                 Err(e) => {
                     abort_ev.store(true, Ordering::Release);
                     coord.notify_all();
-                    conn0_flush_err = Some(e);
+                    if !discard_wbuf0 {
+                        conn0_flush_err = Some(e);
+                    }
                 }
             }
         }

@@ -174,6 +174,16 @@ impl QbState {
             require_encryption: false,
         }
     }
+
+    fn reset_state_locked(&mut self) {
+        self.port = 0;
+        self.base_url.clear();
+        self.user.clear();
+        self.pass.clear();
+        self.jar = ManagedCookieJar::new();
+        self.client = None;
+        self.require_encryption = false;
+    }
 }
 
 /// Manages isolated, authenticated, loopback-only `qbittorrent-nox` / `qbittorrent` daemons
@@ -194,7 +204,7 @@ impl Drop for QBittorrentRpc {
     fn drop(&mut self) {
         for st in [self.state.get_mut(), self.private_state.get_mut()] {
             stop_child(&mut st.proc);
-            st.client = None;
+            st.reset_state_locked();
             if let Some(dir) = st.tmp_dir.take() {
                 let _ = safe_rmtree(&dir);
             }
@@ -309,11 +319,19 @@ impl QBittorrentRpc {
             return Ok(());
         }
         #[cfg(test)]
-        if st.client.is_some() && !st.base_url.is_empty() {
+        if st.proc.is_none() && st.client.is_some() && !st.base_url.is_empty() {
             if eff_cfg.require_encryption && !st.require_encryption {
                 Self::upgrade_encryption_locked(&mut st).await?;
             }
             return Ok(());
+        }
+        stop_child_async(&mut st.proc).await;
+        st.reset_state_locked();
+        self.gid_is_private
+            .lock()
+            .retain(|_, &mut priv_flag| priv_flag != effective_private);
+        if let Some(old_dir) = st.tmp_dir.take() {
+            remove_dir_async(old_dir).await;
         }
         let qb_bin = find_qbittorrent_binary()
             .ok_or_else(|| "qbittorrent-nox is not installed.".to_string())?;
@@ -388,7 +406,7 @@ impl QBittorrentRpc {
         while Instant::now() < deadline {
             if !child_is_alive(&mut st.proc) {
                 stop_child_async(&mut st.proc).await;
-                st.client = None;
+                st.reset_state_locked();
                 if let Some(dir) = st.tmp_dir.take() {
                     remove_dir_async(dir).await;
                 }
@@ -400,8 +418,7 @@ impl QBittorrentRpc {
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
         stop_child_async(&mut st.proc).await;
-        st.client = None;
-        st.require_encryption = false;
+        st.reset_state_locked();
         if let Some(dir) = st.tmp_dir.take() {
             remove_dir_async(dir).await;
         }
@@ -779,8 +796,7 @@ impl QBittorrentRpc {
             let _ = Self::post_form_locked(&mut st, "/api/v2/app/shutdown", &[]).await;
         }
         stop_child_async(&mut st.proc).await;
-        st.client = None;
-        st.require_encryption = false;
+        st.reset_state_locked();
         if let Some(dir) = st.tmp_dir.take() {
             remove_dir_async(dir).await;
         }

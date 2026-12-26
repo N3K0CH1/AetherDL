@@ -126,8 +126,9 @@ component QuotaHostCard inherits GlassCard {
         }
 
         // Direct & Proxy Route Status Chips
-        if item.direct-badge != "" || item.proxy-badge != "": HorizontalLayout {
-            spacing: 6px;
+        if item.direct-badge != "" || item.proxy-badge != "": FlexboxLayout {
+            spacing-horizontal: 6px;
+            spacing-vertical: 4px;
             alignment: start;
 
             if item.direct-badge != "": GlassChip {
@@ -212,7 +213,7 @@ export component QuotasView inherits VerticalLayout {
         }
     }
 
-    property <bool> narrow-toolbar: root.pane-width < 720px;
+    property <bool> narrow-toolbar: root.pane-width < 840px;
 
     changed narrow-toolbar => {
         if (root.narrow-toolbar && q-search-wide.has-focus) {
@@ -236,11 +237,13 @@ export component QuotasView inherits VerticalLayout {
             horizontal-stretch: 1;
             corner-radius: 14px;
             surface-bg: is-active
-                ? tone-c.with-alpha(Theme.dark-mode ? 0.16 : 0.10)
+                ? (Theme.high-contrast ? Theme.card-selected : tone-c.with-alpha(Theme.dark-mode ? 0.16 : 0.10))
                 : (kpi1-ta.has-hover ? Theme.card-hover : Theme.chrome-bg);
-            surface-border: is-active
-                ? tone-c.with-alpha(0.62)
-                : (kpi1-ta.has-hover ? tone-c.with-alpha(0.42) : Theme.border-card);
+            surface-border: Theme.high-contrast
+                ? (is-active ? tone-c : (kpi1-ta.has-hover ? Theme.border-strong : Theme.border-card))
+                : (is-active
+                    ? tone-c.with-alpha(0.62)
+                    : (kpi1-ta.has-hover ? tone-c.with-alpha(0.42) : Theme.border-card));
             blur-amount: 0px;
             transform-scale: kpi1-ta.pressed ? 0.975 : (kpi1-ta.has-hover ? 1.015 : 1.0);
             animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
@@ -264,9 +267,9 @@ export component QuotasView inherits VerticalLayout {
                         width: 36px;
                         height: 36px;
                         border-radius: 10px;
-                        background: tone-c.with-alpha(Theme.dark-mode ? 0.18 : 0.12);
+                        background: Theme.high-contrast ? Theme.inset-bg : tone-c.with-alpha(Theme.dark-mode ? 0.18 : 0.12);
                         border-width: 1px;
-                        border-color: tone-c.with-alpha(0.38);
+                        border-color: Theme.high-contrast ? tone-c : tone-c.with-alpha(0.38);
                         VectorIcon {
                             width: 17px;
                             height: 17px;
@@ -285,7 +288,7 @@ export component QuotasView inherits VerticalLayout {
                         font-size: 9.5px;
                         font-weight: 750;
                         letter-spacing: 0.7px;
-                        color: Theme.text-muted;
+                        color: Theme.text-secondary;
                         overflow: elide;
                     }
                     Text {
@@ -311,11 +314,13 @@ export component QuotasView inherits VerticalLayout {
             horizontal-stretch: 1;
             corner-radius: 14px;
             surface-bg: is-active
-                ? tone-c.with-alpha(Theme.dark-mode ? 0.16 : 0.10)
+                ? (Theme.high-contrast ? Theme.card-selected : tone-c.with-alpha(Theme.dark-mode ? 0.16 : 0.10))
                 : (kpi2-ta.has-hover ? Theme.card-hover : Theme.chrome-bg);
-            surface-border: is-active
-                ? tone-c.with-alpha(0.62)
-                : (kpi2-ta.has-hover ? tone-c.with-alpha(0.42) : Theme.border-card);
+            surface-border: Theme.high-contrast
+                ? (is-active ? tone-c : (kpi2-ta.has-hover ? Theme.border-strong : Theme.border-card))
+                : (is-active
+                    ? tone-c.with-alpha(0.62)
+                    : (kpi2-ta.has-hover ? tone-c.with-alpha(0.42) : Theme.border-card));
             blur-amount: 0px;
             transform-scale: kpi2-ta.pressed ? 0.975 : (kpi2-ta.has-hover ? 1.015 : 1.0);
             animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
@@ -339,9 +344,9 @@ export component QuotasView inherits VerticalLayout {
                         width: 36px;
                         height: 36px;
                         border-radius: 10px;
-                        background: tone-c.with-alpha(Theme.dark-mode ? 0.18 : 0.12);
+                        background: Theme.high-contrast ? Theme.inset-bg : tone-c.with-alpha(Theme.dark-mode ? 0.18 : 0.12);
                         border-width: 1px;
-                        border-color: tone-c.with-alpha(0.38);
+                        border-color: Theme.high-contrast ? tone-c : tone-c.with-alpha(0.38);
                         VectorIcon {
                             width: 17px;
                             height: 17px;
@@ -360,7 +365,7 @@ export component QuotasView inherits VerticalLayout {
                         font-size: 9.5px;
                         font-weight: 750;
                         letter-spacing: 0.7px;
-                        color: Theme.text-muted;
+                        color: Theme.text-secondary;
                         overflow: elide;
                     }
                     Text {
@@ -386,7 +391,9 @@ export component QuotasView inherits VerticalLayout {
             horizontal-stretch: 1;
             corner-radius: 14px;
             surface-bg: kpi3-ta.has-hover ? Theme.card-hover : Theme.chrome-bg;
-            surface-border: kpi3-ta.has-hover ? tone-c.with-alpha(0.45) : Theme.border-card;
+            surface-border: Theme.high-contrast
+                ? (kpi3-ta.has-hover ? Theme.border-strong : Theme.border-card)
+                : (kpi3-ta.has-hover ? tone-c.with-alpha(0.45) : Theme.border-card);
             blur-amount: 0px;
             transform-scale: kpi3-ta.pressed ? 0.975 : (kpi3-ta.has-hover ? 1.015 : 1.0);
             animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
@@ -410,9 +417,9 @@ export component QuotasView inherits VerticalLayout {
                         width: 36px;
                         height: 36px;
                         border-radius: 10px;
-                        background: tone-c.with-alpha(Theme.dark-mode ? 0.18 : 0.12);
+                        background: Theme.high-contrast ? Theme.inset-bg : tone-c.with-alpha(Theme.dark-mode ? 0.18 : 0.12);
                         border-width: 1px;
-                        border-color: tone-c.with-alpha(0.38);
+                        border-color: Theme.high-contrast ? tone-c : tone-c.with-alpha(0.38);
                         VectorIcon {
                             width: 17px;
                             height: 17px;
@@ -431,7 +438,7 @@ export component QuotasView inherits VerticalLayout {
                         font-size: 9.5px;
                         font-weight: 750;
                         letter-spacing: 0.7px;
-                        color: Theme.text-muted;
+                        color: Theme.text-secondary;
                         overflow: elide;
                     }
                     Text {
@@ -573,7 +580,7 @@ export component QuotasView inherits VerticalLayout {
 
                 for item in root.quotas: QuotaHostCard {
                     min-width: 240px;
-                    preferred-width: root.pane-width >= 860px
+                    preferred-width: root.pane-width >= 960px
                         ? (root.pane-width - 40px) / 3
                         : (root.pane-width >= 560px
                             ? (root.pane-width - 28px) / 2

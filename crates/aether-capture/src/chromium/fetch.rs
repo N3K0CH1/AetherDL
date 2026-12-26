@@ -39,6 +39,13 @@ use super::{
 
 const MAX_CONCURRENT_SLOW_CDP_TASKS: usize = 16;
 
+fn is_blank_target_url(turl_low: &str) -> bool {
+    turl_low.is_empty()
+        || turl_low == "about:blank"
+        || turl_low.starts_with("about:blank#")
+        || turl_low.starts_with("about:srcdoc")
+}
+
 /// Only treat a pre-intercept verdict as single-slot contention when Chromium actually holds
 /// a confirmed Response-stage download socket open; at Request stage (or unconfirmed Response),
 /// Chromium holds no server slot so we must bypass and resume the browser instead of aborting.
@@ -311,6 +318,7 @@ impl CaptureSessionManager {
             let mut inner = self.shared.inner.lock();
             inner.allowed_page_targets.remove(tid);
             inner.allowed_target_sessions.remove(tid);
+            inner.sub_target_eval_failures.remove(tid);
             inner.configured_targets.remove(tid);
             inner.grace_popup_targets.remove(tid);
             inner.last_popup_blocked_at = Some(Instant::now());
@@ -348,6 +356,44 @@ impl CaptureSessionManager {
         }
     }
 
+    fn spawn_grace_popup_reap_timer(&self, tid_s: String, cur_seq: u64) {
+        self.spawn_grace_popup_reap_timer_with_delay(tid_s, cur_seq, Duration::from_secs(6));
+    }
+
+    fn spawn_grace_popup_reap_timer_with_delay(
+        &self,
+        tid_s: String,
+        cur_seq: u64,
+        delay: Duration,
+    ) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let should_kill = {
+                let mut inner = mgr.shared.inner.lock();
+                if inner.shut_down
+                    || inner.session_seq != cur_seq
+                    || inner.preintercept_claimed
+                    || inner.primary_target_id == tid_s
+                    || inner.allowed_page_targets.contains(&tid_s)
+                    || !inner.grace_popup_targets.contains_key(&tid_s)
+                    || inner
+                        .live_downloads
+                        .values()
+                        .any(|d| d.session_seq == cur_seq)
+                {
+                    inner.grace_popup_targets.remove(&tid_s);
+                    false
+                } else {
+                    true
+                }
+            };
+            if should_kill {
+                mgr.kill_popup_target(&tid_s).await;
+            }
+        });
+    }
+
     pub(super) async fn on_target_attached(&self, params: &Value) {
         let sid = params
             .get("sessionId")
@@ -365,39 +411,81 @@ impl CaptureSessionManager {
             return;
         }
         let turl_low = turl.trim().to_ascii_lowercase();
-        let (kill_it, cfg_cdp, do_cfg, do_hide) = {
+        let (kill_it, cfg_cdp, do_cfg, do_hide, spawn_reap, cur_seq) = {
             let mut inner = self.shared.inner.lock();
             if tid == inner.primary_target_id {
                 inner.primary_session_id = sid.to_string();
-                (false, None, false, false)
+                inner.grace_popup_targets.remove(tid);
+                inner.sub_target_eval_failures.remove(tid);
+                (false, None, false, false, false, 0)
             } else {
                 let orig = inner.context.orig_url.clone();
                 let is_unwrap_magnet = inner.unwrap_mode && turl_low.starts_with("magnet:");
-                let is_safe_blank =
-                    turl_low == "about:blank" || turl_low.starts_with("about:srcdoc");
+                let is_blank = is_blank_target_url(&turl_low);
                 let bad = turl_low.starts_with("data:")
                     || turl_low.starts_with("blob:")
                     || turl_low.starts_with("javascript:")
                     || (!is_unwrap_magnet
-                        && !is_safe_blank
+                        && !is_blank
                         && is_blocked_internal_capture_target(turl, &orig));
-                let ok = !bad
-                    && (inner.allowed_page_targets.contains(tid)
-                        || (!is_ad_or_tracker_url(turl)
-                            && (turl_low.is_empty()
-                                || is_safe_blank
-                                || is_allowed_capture_navigation(turl, &orig)
-                                || is_preintercept_download_url(
-                                    turl, &orig, "", false, "GET", "", "",
-                                )
-                                || is_direct_binary_extension(turl))));
+                let is_explicit_allowed = !is_blank
+                    && !is_ad_or_tracker_url(turl)
+                    && is_allowed_capture_navigation(turl, &orig);
+                let in_grace = !bad && inner.grace_popup_targets.contains_key(tid);
+                let already_allowed = inner.allowed_page_targets.contains(tid) && !in_grace;
+                // Only promote into `allowed_page_targets` / `allowed_target_sessions` once an
+                // explicit non-blank allowed URL is reported (or attach completes for a target
+                // already explicitly promoted and not demoted into grace).
+                let ok = !bad && (is_explicit_allowed || (already_allowed && is_blank));
                 if bad {
-                    (true, None, false, false)
+                    (true, None, false, false, false, 0)
                 } else if ok {
+                    let was_grace = inner.grace_popup_targets.remove(tid).is_some();
                     inner.allowed_page_targets.insert(tid.to_string());
                     inner
                         .allowed_target_sessions
                         .insert(tid.to_string(), sid.to_string());
+                    let hide = inner.window_hidden;
+                    let need_cfg = inner.configured_targets.insert(tid.to_string()) || was_grace;
+                    let c = if need_cfg || hide {
+                        inner.cdp.clone()
+                    } else {
+                        None
+                    };
+                    (false, c, need_cfg, hide, false, 0)
+                } else if is_blank || in_grace {
+                    // Route brand-new blank non-primary targets through `grace_popup_targets`
+                    // (never `allowed_page_targets` / `allowed_target_sessions`), and never
+                    // re-promote a target already demoted into `grace_popup_targets`.
+                    // In `unwrap_mode`, skip `grace_popup_targets` so intermediate shortener
+                    // HTML pages are never reaped while still staying out of `allowed_*`.
+                    let do_reap = if !inner.unwrap_mode {
+                        let already_grace = inner.grace_popup_targets.contains_key(tid);
+                        if !already_grace {
+                            inner
+                                .grace_popup_targets
+                                .insert(tid.to_string(), Instant::now() + Duration::from_secs(6));
+                        }
+                        !already_grace
+                    } else {
+                        inner.grace_popup_targets.remove(tid);
+                        false
+                    };
+                    let hide = inner.window_hidden;
+                    let need_cfg = !inner.creating_primary_target
+                        && (!inner.browser_fetch_enabled || inner.unwrap_mode)
+                        && inner.configured_targets.insert(tid.to_string());
+                    let c = if need_cfg || hide {
+                        inner.cdp.clone()
+                    } else {
+                        None
+                    };
+                    (false, c, need_cfg, hide, do_reap, inner.session_seq)
+                } else if inner.unwrap_mode && !is_ad_or_tracker_url(turl) {
+                    inner.allowed_page_targets.remove(tid);
+                    inner.allowed_target_sessions.remove(tid);
+                    inner.sub_target_eval_failures.remove(tid);
+                    inner.grace_popup_targets.remove(tid);
                     let hide = inner.window_hidden;
                     let need_cfg = inner.configured_targets.insert(tid.to_string());
                     let c = if need_cfg || hide {
@@ -405,15 +493,21 @@ impl CaptureSessionManager {
                     } else {
                         None
                     };
-                    (false, c, need_cfg, hide)
+                    (false, c, need_cfg, hide, false, 0)
                 } else {
-                    (false, None, false, false)
+                    inner.allowed_page_targets.remove(tid);
+                    inner.allowed_target_sessions.remove(tid);
+                    inner.sub_target_eval_failures.remove(tid);
+                    (false, None, false, false, false, 0)
                 }
             }
         };
         if kill_it {
             self.kill_popup_target(tid).await;
             return;
+        }
+        if spawn_reap {
+            self.spawn_grace_popup_reap_timer(tid.to_string(), cur_seq);
         }
         if let Some(client) = cfg_cdp {
             let mgr = self.clone();
@@ -446,9 +540,19 @@ impl CaptureSessionManager {
             {
                 inner.primary_session_id.clear();
             }
-            inner
+            let detached_tids: Vec<String> = inner
                 .allowed_target_sessions
-                .retain(|k, v| k != tid && (sid.is_empty() || v != sid));
+                .iter()
+                .filter(|(k, v)| k.as_str() == tid || (!sid.is_empty() && v.as_str() == sid))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for dt in detached_tids {
+                inner.allowed_target_sessions.remove(&dt);
+                inner.sub_target_eval_failures.remove(&dt);
+            }
+            if !tid.is_empty() {
+                inner.sub_target_eval_failures.remove(tid);
+            }
             inner.cdp.clone()
         };
         if let Some(client) = cdp
@@ -480,10 +584,23 @@ impl CaptureSessionManager {
             return;
         }
 
+        let turl_low = turl.trim().to_ascii_lowercase();
         let (need_bind, is_primary, orig_url, unwrap) = {
             let mut inner = self.shared.inner.lock();
-            let nb = if inner.primary_target_id.is_empty() {
+            let orig_url = inner.context.orig_url.clone();
+            let dangerous_or_untrusted_adopt = !is_blank_target_url(&turl_low)
+                && (turl_low.starts_with("data:")
+                    || turl_low.starts_with("blob:")
+                    || turl_low.starts_with("javascript:")
+                    || is_blocked_internal_capture_target(turl, &orig_url)
+                    || is_ad_or_tracker_url(turl));
+            let nb = if !inner.creating_primary_target
+                && inner.primary_target_id.is_empty()
+                && !dangerous_or_untrusted_adopt
+            {
                 inner.primary_target_id = tid.to_string();
+                inner.grace_popup_targets.remove(tid);
+                inner.sub_target_eval_failures.remove(tid);
                 true
             } else {
                 false
@@ -491,7 +608,7 @@ impl CaptureSessionManager {
             (
                 nb,
                 tid == inner.primary_target_id,
-                inner.context.orig_url.clone(),
+                orig_url,
                 inner.unwrap_mode,
             )
         };
@@ -499,16 +616,21 @@ impl CaptureSessionManager {
             let mgr = self.clone();
             let tid_s = tid.to_string();
             tokio::spawn(async move {
-                mgr.bind_primary_target(&tid_s).await;
+                let should_bind = {
+                    let inner = mgr.shared.inner.lock();
+                    !inner.creating_primary_target
+                        && inner.primary_target_id == tid_s
+                        && inner.primary_session_id.is_empty()
+                        && inner.primary_binding_target.as_deref() != Some(tid_s.as_str())
+                };
+                if should_bind {
+                    mgr.bind_primary_target(&tid_s).await;
+                }
             });
         }
 
-        let turl_low = turl.trim().to_ascii_lowercase();
         if !is_primary {
-            if !turl_low.is_empty()
-                && turl_low != "about:blank"
-                && !turl_low.starts_with("about:srcdoc")
-            {
+            if !is_blank_target_url(&turl_low) {
                 if unwrap && turl_low.starts_with("magnet:") {
                     self.dispatch_finish_unwrap(turl, slow_sem).await;
                     return;
@@ -534,25 +656,47 @@ impl CaptureSessionManager {
                         || is_direct_binary_extension(turl));
                 if is_ad_or_tracker_url(turl) {
                     self.kill_popup_target(tid).await;
-                } else if !unwrap
-                    && !allow_cdn_popup
-                    && !is_allowed_capture_navigation(turl, &orig_url)
-                {
-                    // Short 6s click grace for redirect-to-CDN new tabs, else kill popunder immediately
+                } else if is_allowed_capture_navigation(turl, &orig_url) {
+                    let need_bind_allowed = {
+                        let mut inner = self.shared.inner.lock();
+                        let was_grace = inner.grace_popup_targets.remove(tid).is_some();
+                        inner.allowed_page_targets.insert(tid.to_string());
+                        inner.configured_targets.insert(tid.to_string())
+                            || was_grace
+                            || !inner.allowed_target_sessions.contains_key(tid)
+                    };
+                    if need_bind_allowed {
+                        let mgr = self.clone();
+                        let tid_s = tid.to_string();
+                        tokio::spawn(async move {
+                            mgr.bind_allowed_target(&tid_s).await;
+                        });
+                    }
+                } else if !unwrap {
+                    // Route third-party `allow_cdn_popup` targets AND recent-click third-party
+                    // redirect popups strictly through `grace_popup_targets` (NEVER into
+                    // `allowed_page_targets` or `allowed_target_sessions`) so HTML-serving
+                    // third-party `.zip`/`.exe` popups are reaped immediately, Flow Assistant
+                    // never adopts untrusted domains, and `is_subframe` /
+                    // `is_allowed_subframe_download` cannot be bypassed.
                     let (in_grace, spawn_reap, need_bind_sub, cur_seq) = {
                         let mut inner = self.shared.inner.lock();
                         let now = Instant::now();
                         let last_act = inner.last_click_at.max(inner.last_post_at);
-                        let grace = last_act
-                            .map(|t| now.saturating_duration_since(t) <= Duration::from_secs(6))
-                            .unwrap_or(false);
+                        let grace = allow_cdn_popup
+                            || last_act
+                                .map(|t| now.saturating_duration_since(t) <= Duration::from_secs(6))
+                                .unwrap_or(false);
                         let already = inner.grace_popup_targets.contains_key(tid);
-                        if grace && !already {
+                        if grace {
                             inner.allowed_page_targets.remove(tid);
                             inner.allowed_target_sessions.remove(tid);
-                            inner
-                                .grace_popup_targets
-                                .insert(tid.to_string(), now + Duration::from_secs(6));
+                            inner.sub_target_eval_failures.remove(tid);
+                            if !already {
+                                inner
+                                    .grace_popup_targets
+                                    .insert(tid.to_string(), now + Duration::from_secs(6));
+                            }
                         }
                         let nb_sub = grace
                             && !inner.browser_fetch_enabled
@@ -561,31 +705,7 @@ impl CaptureSessionManager {
                     };
                     if in_grace {
                         if spawn_reap {
-                            let mgr = self.clone();
-                            let tid_s = tid.to_string();
-                            tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_secs(6)).await;
-                                let should_kill = {
-                                    let mut inner = mgr.shared.inner.lock();
-                                    if inner.shut_down
-                                        || inner.session_seq != cur_seq
-                                        || inner.preintercept_claimed
-                                        || !inner.grace_popup_targets.contains_key(&tid_s)
-                                        || inner
-                                            .live_downloads
-                                            .values()
-                                            .any(|d| d.session_seq == cur_seq)
-                                    {
-                                        inner.grace_popup_targets.remove(&tid_s);
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                };
-                                if should_kill {
-                                    mgr.kill_popup_target(&tid_s).await;
-                                }
-                            });
+                            self.spawn_grace_popup_reap_timer(tid.to_string(), cur_seq);
                         }
                         if need_bind_sub {
                             let mgr = self.clone();
@@ -598,12 +718,18 @@ impl CaptureSessionManager {
                         self.kill_popup_target(tid).await;
                     }
                 } else {
-                    let need_bind_allowed = {
+                    // In unwrap mode, allow intermediate third-party link-shortener tabs without
+                    // elevating them into `allowed_page_targets` / `allowed_target_sessions`,
+                    // while always configuring ad-blocking, overlay guards, unwrap flag, and UA.
+                    let need_bind_unwrap = {
                         let mut inner = self.shared.inner.lock();
-                        inner.allowed_page_targets.insert(tid.to_string());
+                        inner.allowed_page_targets.remove(tid);
+                        inner.allowed_target_sessions.remove(tid);
+                        inner.sub_target_eval_failures.remove(tid);
+                        inner.grace_popup_targets.remove(tid);
                         inner.configured_targets.insert(tid.to_string())
                     };
-                    if need_bind_allowed {
+                    if need_bind_unwrap {
                         let mgr = self.clone();
                         let tid_s = tid.to_string();
                         tokio::spawn(async move {
@@ -612,12 +738,39 @@ impl CaptureSessionManager {
                     }
                 }
             } else {
-                let need_bind_allowed = {
+                // Brand-new blank / `about:blank` non-primary target: route strictly through
+                // `grace_popup_targets` (where `is_subframe(tid) == true`, not polled by Flow
+                // Assistant) and promote only once an explicit non-blank allowed URL arrives.
+                let (spawn_reap, need_bind_sub, cur_seq) = {
                     let mut inner = self.shared.inner.lock();
-                    inner.allowed_page_targets.insert(tid.to_string());
-                    inner.configured_targets.insert(tid.to_string())
+                    if inner.allowed_page_targets.contains(tid) {
+                        let nb = inner.configured_targets.insert(tid.to_string())
+                            || !inner.allowed_target_sessions.contains_key(tid);
+                        (false, nb, inner.session_seq)
+                    } else {
+                        let do_reap = if !inner.unwrap_mode {
+                            let already = inner.grace_popup_targets.contains_key(tid);
+                            if !already {
+                                inner.grace_popup_targets.insert(
+                                    tid.to_string(),
+                                    Instant::now() + Duration::from_secs(6),
+                                );
+                            }
+                            !already
+                        } else {
+                            inner.grace_popup_targets.remove(tid);
+                            false
+                        };
+                        let nb_sub = !inner.creating_primary_target
+                            && (!inner.browser_fetch_enabled || inner.unwrap_mode)
+                            && inner.configured_targets.insert(tid.to_string());
+                        (do_reap, nb_sub, inner.session_seq)
+                    }
                 };
-                if need_bind_allowed {
+                if spawn_reap {
+                    self.spawn_grace_popup_reap_timer(tid.to_string(), cur_seq);
+                }
+                if need_bind_sub {
                     let mgr = self.clone();
                     let tid_s = tid.to_string();
                     tokio::spawn(async move {
@@ -710,6 +863,7 @@ impl CaptureSessionManager {
             inner.allowed_page_targets.remove(tid);
             inner.configured_targets.remove(tid);
             inner.grace_popup_targets.remove(tid);
+            inner.sub_target_eval_failures.remove(tid);
             let old_sid = inner.allowed_target_sessions.remove(tid);
             let mut evict = Vec::new();
             if let Some(s) = old_sid {
@@ -735,12 +889,14 @@ impl CaptureSessionManager {
                     inner.primary_target_id = pt.clone();
                     inner.primary_session_id = ps;
                     inner.allowed_page_targets.insert(pt.clone());
-                    inner.visited_primary_targets.insert(pt);
+                    inner.visited_primary_targets.insert(pt.clone());
+                    inner.grace_popup_targets.remove(&pt);
                     promoted = true;
                 } else if let Some(pt) = inner.allowed_page_targets.iter().next().cloned() {
                     inner.primary_target_id = pt.clone();
                     inner.primary_session_id.clear();
-                    inner.visited_primary_targets.insert(pt);
+                    inner.visited_primary_targets.insert(pt.clone());
+                    inner.grace_popup_targets.remove(&pt);
                     promoted = true;
                 } else {
                     inner.primary_target_id.clear();
@@ -1081,11 +1237,7 @@ impl CaptureSessionManager {
                     .unwrap_or("");
                 let sub_ok = !is_subframe
                     || is_allowed_subframe_download(&orig_url, url, cdisp, ctype);
-                if cls.is_download
-                    && !sub_ok
-                    && !inner.unwrap_mode
-                    && !inner.grace_popup_targets.contains_key(frame_id)
-                {
+                if cls.is_download && !sub_ok && !inner.unwrap_mode {
                     abort_f = true;
                 }
                 let ok_int = !inner.unwrap_mode
@@ -1093,8 +1245,16 @@ impl CaptureSessionManager {
                     && !inner.preintercept_claimed
                     && cls.is_download
                     && sub_ok;
+                let url_low = url.trim().to_ascii_lowercase();
+                let is_allowed_html_nav =
+                    !is_blank_target_url(&url_low) && is_allowed_capture_navigation(url, &orig_url);
                 if !ok_int
+                    && !is_allowed_html_nav
+                    && !inner.unwrap_mode
                     && !frame_id.is_empty()
+                    && !inner.primary_target_id.is_empty()
+                    && frame_id != inner.primary_target_id
+                    && !inner.allowed_page_targets.contains(frame_id)
                     && inner.grace_popup_targets.contains_key(frame_id)
                     && !matches!(resp_status, 301 | 302 | 303 | 307 | 308)
                     && ctype.to_ascii_lowercase().contains("html")
@@ -1465,6 +1625,7 @@ impl CaptureSessionManager {
                     }
                 };
                 if let Some(stop) = new_stop {
+                    self.emit_activity(true, "probing", &orig_url, 0, 0, None);
                     self.spawn_flow_assistant(cur_seq, stop);
                 }
             }
@@ -2123,5 +2284,507 @@ impl CaptureSessionManager {
             self.emit_activity(false, "idle", "", 0, 0, Some(false));
             self.close_internal(false, false, Some(dl.session_seq)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{SinkExt, StreamExt};
+    use parking_lot::Mutex;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[tokio::test]
+    async fn grace_popup_reap_timer_and_html_guard_never_kill_primary_or_allowed_target() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let closed_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ct_srv = closed_targets.clone();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0);
+                let method = req["method"].as_str().unwrap_or("");
+                if method == "Target.closeTarget"
+                    && let Some(t) = req["params"]["targetId"].as_str()
+                {
+                    ct_srv.lock().push(t.to_string());
+                }
+                let resp = json!({ "id": id, "result": {} });
+                let _ = ws.send(Message::Text(resp.to_string().into())).await;
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/p3-c1-timer-html");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.session_seq = 1;
+            inner.headless_mode = true;
+            inner.primary_target_id = "TID-PRIMARY".into();
+            inner.allowed_page_targets.insert("TID-PRIMARY".into());
+            inner.allowed_page_targets.insert("TID-ALLOWED".into());
+            inner.context.orig_url = "https://1fichier.com/?abc".into();
+            // Simulate stale grace entries (e.g., race before promotion) alongside a true popup
+            let exp = Instant::now() + Duration::from_secs(6);
+            inner.grace_popup_targets.insert("TID-PRIMARY".into(), exp);
+            inner.grace_popup_targets.insert("TID-ALLOWED".into(), exp);
+            inner.grace_popup_targets.insert("TID-EVIL".into(), exp);
+        }
+
+        // 1. HTML response on primary or allowed tab MUST NEVER close them even if a stale
+        //    grace_popup_targets entry existed; HTML on TID-EVIL MUST close TID-EVIL.
+        for (req_id, frame_id, url) in [
+            ("REQ-P", "TID-PRIMARY", "https://1fichier.com/?abc"),
+            ("REQ-A", "TID-ALLOWED", "https://dl.1fichier.com/step2"),
+            ("REQ-E", "TID-EVIL", "https://ad-bait.example/landing.zip"),
+        ] {
+            mgr.on_fetch_request_paused(
+                &json!({
+                    "requestId": req_id,
+                    "frameId": frame_id,
+                    "resourceType": "Document",
+                    "responseStatusCode": 200,
+                    "responseHeaders": [
+                        { "name": "Content-Type", "value": "text/html; charset=utf-8" }
+                    ],
+                    "request": { "url": url, "method": "GET", "headers": {} }
+                }),
+                None,
+            )
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let closed = closed_targets.lock();
+            assert!(
+                !closed.contains(&"TID-PRIMARY".to_string()),
+                "HTML guard must never close primary target"
+            );
+            assert!(
+                !closed.contains(&"TID-ALLOWED".to_string()),
+                "HTML guard must never close allowed target"
+            );
+            assert!(
+                closed.contains(&"TID-EVIL".to_string()),
+                "HTML guard must still close third-party grace popup"
+            );
+        }
+
+        // 2. Grace popup reap timer MUST abort without closing primary/allowed targets and purge
+        //    stale grace entries, while still closing an unpromoted third-party popup.
+        {
+            let mut inner = mgr.shared.inner.lock();
+            let exp = Instant::now() + Duration::from_secs(6);
+            inner.grace_popup_targets.insert("TID-PRIMARY".into(), exp);
+            inner.grace_popup_targets.insert("TID-ALLOWED".into(), exp);
+            inner.grace_popup_targets.insert("TID-EVIL-TIMER".into(), exp);
+        }
+        mgr.spawn_grace_popup_reap_timer_with_delay(
+            "TID-PRIMARY".into(),
+            1,
+            Duration::from_millis(20),
+        );
+        mgr.spawn_grace_popup_reap_timer_with_delay(
+            "TID-ALLOWED".into(),
+            1,
+            Duration::from_millis(20),
+        );
+        mgr.spawn_grace_popup_reap_timer_with_delay(
+            "TID-EVIL-TIMER".into(),
+            1,
+            Duration::from_millis(20),
+        );
+        tokio::time::sleep(Duration::from_millis(90)).await;
+
+        {
+            let closed = closed_targets.lock();
+            assert!(!closed.contains(&"TID-PRIMARY".to_string()));
+            assert!(!closed.contains(&"TID-ALLOWED".to_string()));
+            assert!(
+                closed.contains(&"TID-EVIL-TIMER".to_string()),
+                "unpromoted grace popup must still be reaped on timer expiry"
+            );
+        }
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(!inner.grace_popup_targets.contains_key("TID-PRIMARY"));
+            assert!(!inner.grace_popup_targets.contains_key("TID-ALLOWED"));
+            assert!(!inner.grace_popup_targets.contains_key("TID-EVIL-TIMER"));
+        }
+
+        cdp.close().await;
+    }
+
+    #[tokio::test]
+    async fn unwrap_mode_third_party_shortener_tab_binds_and_configures_when_browser_fetch_enabled()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(Mutex::new(Vec::<(String, Option<String>, Value)>::new()));
+        let rec_srv = recorded.clone();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0);
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let sid = req
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                rec_srv.lock().push((method.clone(), sid, params.clone()));
+                let resp = match method.as_str() {
+                    "Target.attachToTarget" => {
+                        let tid = params
+                            .get("targetId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("X");
+                        json!({ "id": id, "result": { "sessionId": format!("SID-{tid}") } })
+                    }
+                    "Page.addScriptToEvaluateOnNewDocument" => {
+                        json!({ "id": id, "result": { "identifier": "1" } })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(resp.to_string().into())).await;
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/p3-c2-unwrap-bind");
+        let cdp = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.session_seq = 1;
+            inner.unwrap_mode = true;
+            inner.browser_fetch_enabled = true;
+            inner.headless_mode = true;
+            inner.primary_target_id = "MAIN-1".into();
+            inner.context.orig_url = "https://ouo.io/short123".into();
+        }
+
+        // 1. Third-party shortener intermediate tab arrives via Target.targetCreated/InfoChanged
+        mgr.on_target_changed(&json!({
+            "targetInfo": {
+                "type": "page",
+                "targetId": "TAB-SHORT",
+                "url": "https://shrinkme.io/hop2"
+            }
+        }))
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(
+                inner.configured_targets.contains("TAB-SHORT"),
+                "unwrap_mode intermediate shortener tab must qualify for bind_allowed_target even when browser_fetch_enabled == true"
+            );
+            assert!(
+                !inner.allowed_page_targets.contains("TAB-SHORT"),
+                "unwrap_mode intermediate third-party tab must stay out of allowed_page_targets"
+            );
+            assert!(
+                !inner.allowed_target_sessions.contains_key("TAB-SHORT"),
+                "unwrap_mode intermediate third-party tab must stay out of allowed_target_sessions"
+            );
+            assert!(!inner.grace_popup_targets.contains_key("TAB-SHORT"));
+        }
+
+        // 2. Blank intermediate tab arriving via Target.attachedToTarget in unwrap_mode also
+        //    configures guards/ad-blocking when browser_fetch_enabled == true.
+        mgr.on_target_attached(&json!({
+            "sessionId": "SID-BLANK-UNWRAP",
+            "targetInfo": {
+                "type": "page",
+                "targetId": "TAB-BLANK-UNWRAP",
+                "url": "about:blank"
+            }
+        }))
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            mgr.shared
+                .inner
+                .lock()
+                .configured_targets
+                .contains("TAB-BLANK-UNWRAP"),
+            "unwrap_mode blank intermediate tab must configure guards even when browser_fetch_enabled == true"
+        );
+
+        {
+            let calls = recorded.lock();
+            assert!(
+                calls.iter().any(|(m, _, p)| {
+                    m == "Target.attachToTarget"
+                        && p.get("targetId").and_then(|v| v.as_str()) == Some("TAB-SHORT")
+                }),
+                "expected Target.attachToTarget for TAB-SHORT"
+            );
+            for expected_sid in ["SID-TAB-SHORT", "SID-BLANK-UNWRAP"] {
+                assert!(
+                    calls.iter().any(|(m, s, _)| {
+                        m == "Network.setBlockedURLs" && s.as_deref() == Some(expected_sid)
+                    }),
+                    "expected ad-blocking Network.setBlockedURLs on {expected_sid}"
+                );
+                assert!(
+                    calls.iter().any(|(m, s, p)| {
+                        m == "Page.addScriptToEvaluateOnNewDocument"
+                            && s.as_deref() == Some(expected_sid)
+                            && p.get("source")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|src| src.contains("__aetherUnwrapMode = true"))
+                    }),
+                    "expected window.__aetherUnwrapMode = true on {expected_sid}"
+                );
+                assert!(
+                    calls.iter().any(|(m, s, _)| {
+                        m == "Emulation.setUserAgentOverride" && s.as_deref() == Some(expected_sid)
+                    }),
+                    "expected headless UA override on {expected_sid}"
+                );
+                assert!(
+                    !calls
+                        .iter()
+                        .any(|(m, s, _)| m == "Fetch.enable" && s.as_deref() == Some(expected_sid)),
+                    "must NOT send duplicate per-target Fetch.enable on {expected_sid} when browser_fetch_enabled == true"
+                );
+            }
+        }
+
+        cdp.close().await;
+    }
+
+    #[tokio::test]
+    async fn grace_popup_html_guard_preserves_legitimate_step2_and_oauth_tabs_before_commit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(Mutex::new(Vec::<(String, Option<String>, Value)>::new()));
+        let rec_srv = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0);
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let sid = req
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                rec_srv.lock().push((method, sid, params));
+                let _ = ws
+                    .send(Message::Text(json!({ "id": id, "result": {} }).to_string().into()))
+                    .await;
+            }
+        });
+        let cdp = CdpClient::connect(
+            &format!("ws://127.0.0.1:{port}"),
+            Some(port),
+            Duration::from_secs(2),
+        )
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.context.orig_url = "https://1fichier.com/?abc123".into();
+            inner.primary_target_id = "TID-PRIMARY".into();
+            inner.primary_session_id = "SID-PRIMARY".into();
+            inner.allowed_page_targets.insert("TID-PRIMARY".into());
+            // Newly opened blank tabs awaiting commit in grace_popup_targets:
+            inner
+                .grace_popup_targets
+                .insert("TID-STEP2".into(), Instant::now() + Duration::from_secs(6));
+            inner
+                .grace_popup_targets
+                .insert("TID-OAUTH".into(), Instant::now() + Duration::from_secs(6));
+            inner
+                .grace_popup_targets
+                .insert("TID-AD-POPUP".into(), Instant::now() + Duration::from_secs(6));
+        }
+
+        // 1. Same-host Step-2 HTML response before Target.targetInfoChanged MUST NOT be killed
+        mgr.on_fetch_request_paused(
+            &json!({
+                "requestId": "req-step2",
+                "frameId": "TID-STEP2",
+                "resourceType": "Document",
+                "responseStatusCode": 200,
+                "responseHeaders": [{"name": "Content-Type", "value": "text/html; charset=utf-8"}],
+                "request": { "url": "https://dl.1fichier.com/step2", "method": "GET" }
+            }),
+            None,
+        )
+        .await;
+
+        // 2. Allowed OAuth / CAPTCHA challenge HTML response before commit MUST NOT be killed
+        mgr.on_fetch_request_paused(
+            &json!({
+                "requestId": "req-oauth",
+                "frameId": "TID-OAUTH",
+                "resourceType": "Document",
+                "responseStatusCode": 200,
+                "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+                "request": { "url": "https://challenges.cloudflare.com/turnstile/v0", "method": "GET" }
+            }),
+            None,
+        )
+        .await;
+
+        // 3. Third-party ad/bait HTML response in grace_popup_targets MUST still be reaped
+        mgr.on_fetch_request_paused(
+            &json!({
+                "requestId": "req-ad",
+                "frameId": "TID-AD-POPUP",
+                "resourceType": "Document",
+                "responseStatusCode": 200,
+                "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+                "request": { "url": "https://ad-bait.example/landing.zip", "method": "GET" }
+            }),
+            None,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        {
+            let calls = recorded.lock();
+            assert!(
+                !calls.iter().any(|(m, _, p)| {
+                    m == "Target.closeTarget"
+                        && matches!(
+                            p.get("targetId").and_then(|v| v.as_str()),
+                            Some("TID-STEP2" | "TID-OAUTH")
+                        )
+                }),
+                "legitimate Step-2 / CAPTCHA popup tabs must never be killed before commit"
+            );
+            assert!(
+                calls.iter().any(|(m, _, p)| {
+                    m == "Target.closeTarget"
+                        && p.get("targetId").and_then(|v| v.as_str()) == Some("TID-AD-POPUP")
+                }),
+                "third-party HTML bait popup must still be closed immediately"
+            );
+        }
+
+        cdp.close().await;
+    }
+
+    #[tokio::test]
+    async fn target_changed_blocks_auto_adoption_during_creation_and_rejects_dangerous_urls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(Mutex::new(Vec::<(String, Option<String>, Value)>::new()));
+        let rec_srv = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0);
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let sid = req
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                rec_srv.lock().push((method, sid, params));
+                let _ = ws
+                    .send(Message::Text(json!({ "id": id, "result": {} }).to_string().into()))
+                    .await;
+            }
+        });
+        let cdp = CdpClient::connect(
+            &format!("ws://127.0.0.1:{port}"),
+            Some(port),
+            Duration::from_secs(2),
+        )
+            .await
+            .unwrap();
+
+        let mgr = CaptureSessionManager::new();
+        {
+            let mut inner = mgr.shared.inner.lock();
+            inner.cdp = Some(cdp.clone());
+            inner.context.orig_url = "https://fileq.net/abc".into();
+            inner.creating_primary_target = true;
+            inner.unwrap_mode = true;
+        }
+
+        // While creating_primary_target == true, blank targetCreated must NOT auto-adopt or spawn duplicate bind
+        mgr.on_target_changed(&json!({
+            "targetInfo": { "type": "page", "targetId": "TID-NEW", "url": "about:blank" }
+        }))
+        .await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        {
+            let inner = mgr.shared.inner.lock();
+            assert!(inner.primary_target_id.is_empty());
+            assert!(!inner.configured_targets.contains("TID-NEW"));
+        }
+
+        // Once creating_primary_target == false, dangerous/SSRF/ad URLs MUST NOT be auto-adopted into primary
+        mgr.shared.inner.lock().creating_primary_target = false;
+        mgr.shared.inner.lock().unwrap_mode = false;
+        for (tid, evil_url) in [
+            ("TID-JS", "javascript:alert(1)"),
+            ("TID-DATA", "data:text/html,hi"),
+            ("TID-SSRF", "http://127.0.0.1:8080/admin"),
+        ] {
+            mgr.on_target_changed(&json!({
+                "targetInfo": { "type": "page", "targetId": tid, "url": evil_url }
+            }))
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            mgr.shared.inner.lock().primary_target_id.is_empty(),
+            "dangerous/internal targets must never be adopted as primary_target_id"
+        );
+        {
+            let calls = recorded.lock();
+            for tid in ["TID-JS", "TID-DATA", "TID-SSRF"] {
+                assert!(
+                    calls.iter().any(|(m, _, p)| {
+                        m == "Target.closeTarget"
+                            && p.get("targetId").and_then(|v| v.as_str()) == Some(tid)
+                    }),
+                    "untrusted target {tid} must be killed instead of adopted"
+                );
+            }
+        }
+
+        cdp.close().await;
     }
 }

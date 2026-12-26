@@ -112,6 +112,31 @@ pub(super) fn prune_multi_selection(
     selected.len() != before
 }
 
+/// Prune keyboard focus ID to `None` whenever it is no longer present in the visible list.
+/// Returns `true` if stale focus was cleared.
+pub(super) fn prune_keyboard_focus(
+    kb_focus: &mut Option<String>,
+    visible_ids: &HashSet<&str>,
+) -> bool {
+    if kb_focus
+        .as_deref()
+        .is_some_and(|id| !visible_ids.contains(id))
+    {
+        *kb_focus = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Return the keyboard-focused ID only when it is still present in the visible `ordered` list.
+pub(super) fn visible_keyboard_focus_id(
+    kb_focus: Option<String>,
+    ordered: &[String],
+) -> Option<String> {
+    kb_focus.filter(|id| ordered.iter().any(|x| x == id))
+}
+
 /// Sort filtered download rows cleanly.
 /// - `"active"` groups by status rank (`Downloading`..`Completed`), sorting `Queued` items by
 ///   `(priority DESC, created_at ASC, id ASC)` to match `queue_ranks` and the scheduler.
@@ -242,7 +267,7 @@ impl UiController {
             hist_sort,
             inspected_id,
             mut multi_selected,
-            kb_focus_id,
+            mut kb_focus_id,
             confirm_cancel_id,
             expected_sha,
             inspected_sha_computing,
@@ -495,9 +520,10 @@ impl UiController {
             None
         };
 
-        // Prune multi-selection against the active view's visible filtered IDs BEFORE computing
-        // batch bar counts/labels so hidden or filtered rows can NEVER be acted on silently.
-        if !multi_selected.is_empty() {
+        // Prune multi-selection and keyboard focus against the active view's visible filtered IDs
+        // BEFORE computing batch bar counts/labels or rendering rows so hidden or filtered rows
+        // can NEVER be acted on silently.
+        if !multi_selected.is_empty() || kb_focus_id.is_some() {
             let visible_ids: HashSet<&str> = if active_view == "history" {
                 hist_filtered_opt
                     .as_ref()
@@ -506,9 +532,17 @@ impl UiController {
             } else {
                 dl_filtered.iter().map(|d| d.id.as_str()).collect()
             };
-            if prune_multi_selection(&mut multi_selected, &visible_ids) {
+            let multi_changed = !multi_selected.is_empty()
+                && prune_multi_selection(&mut multi_selected, &visible_ids);
+            let focus_changed = prune_keyboard_focus(&mut kb_focus_id, &visible_ids);
+            if multi_changed || focus_changed {
                 let mut st = self.state.lock();
-                prune_multi_selection(&mut st.multi_selected_dl_ids, &visible_ids);
+                if multi_changed {
+                    prune_multi_selection(&mut st.multi_selected_dl_ids, &visible_ids);
+                }
+                if focus_changed {
+                    prune_keyboard_focus(&mut st.dl_kb_focus_id, &visible_ids);
+                }
             }
         }
 
@@ -1597,7 +1631,10 @@ impl UiController {
                     self.refresh_grabber_view(window);
                 }
                 "space" => {
-                    let focused_opt = self.state.lock().grabber_kb_focus_id.clone();
+                    let focused_opt = visible_keyboard_focus_id(
+                        self.state.lock().grabber_kb_focus_id.clone(),
+                        &ordered,
+                    );
                     if let Some(id) = focused_opt {
                         let cur = self
                             .state
@@ -1616,13 +1653,19 @@ impl UiController {
                     }
                 }
                 "enter" => {
-                    let focused_opt = self.state.lock().grabber_kb_focus_id.clone();
+                    let focused_opt = visible_keyboard_focus_id(
+                        self.state.lock().grabber_kb_focus_id.clone(),
+                        &ordered,
+                    );
                     if let Some(id) = focused_opt {
                         window.invoke_grabber_start_item(SharedString::from(id));
                     }
                 }
                 "delete" => {
-                    let focused_opt = self.state.lock().grabber_kb_focus_id.clone();
+                    let focused_opt = visible_keyboard_focus_id(
+                        self.state.lock().grabber_kb_focus_id.clone(),
+                        &ordered,
+                    );
                     if let Some(id) = focused_opt {
                         window.invoke_grabber_remove_item(SharedString::from(id));
                     }
@@ -1677,7 +1720,10 @@ impl UiController {
                     self.refresh_downloads_and_history(window);
                 }
                 "space" => {
-                    let focused_opt = self.state.lock().dl_kb_focus_id.clone();
+                    let focused_opt = visible_keyboard_focus_id(
+                        self.state.lock().dl_kb_focus_id.clone(),
+                        &ordered,
+                    );
                     if let Some(id) = focused_opt {
                         {
                             let mut st = self.state.lock();
@@ -1690,7 +1736,10 @@ impl UiController {
                     }
                 }
                 "enter" => {
-                    let focused_opt = self.state.lock().dl_kb_focus_id.clone();
+                    let focused_opt = visible_keyboard_focus_id(
+                        self.state.lock().dl_kb_focus_id.clone(),
+                        &ordered,
+                    );
                     if let Some(id) = focused_opt {
                         self.toggle_inspect_download(window, &id);
                     }
@@ -1700,7 +1749,10 @@ impl UiController {
                     if has_multi {
                         window.invoke_batch_remove_selected();
                     } else {
-                        let focused_opt = self.state.lock().dl_kb_focus_id.clone();
+                        let focused_opt = visible_keyboard_focus_id(
+                            self.state.lock().dl_kb_focus_id.clone(),
+                            &ordered,
+                        );
                         if let Some(id) = focused_opt {
                             if active_view == "history" {
                                 window.invoke_remove_history_item(SharedString::from(id));

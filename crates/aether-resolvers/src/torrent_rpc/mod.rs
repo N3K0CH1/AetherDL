@@ -2954,4 +2954,425 @@ mod tests {
             "oversized SCGI reply must be rejected cleanly, got: {err}"
         );
     }
+
+    #[tokio::test]
+    async fn bep47_padding_logical_to_raw_translation_across_bencode_transmission_aria2_and_native() {
+        use crate::bencode::{bencode, BencodeValue};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mk_file = |parts: &[&[u8]], len: i64, pad_attr: bool| {
+            let mut d = BTreeMap::new();
+            if pad_attr {
+                d.insert(b"attr".to_vec(), BencodeValue::Bytes(b"p".to_vec()));
+            }
+            d.insert(b"length".to_vec(), BencodeValue::Int(len));
+            d.insert(
+                b"path".to_vec(),
+                BencodeValue::List(
+                    parts
+                        .iter()
+                        .map(|p| BencodeValue::Bytes((*p).to_vec()))
+                        .collect(),
+                ),
+            );
+            BencodeValue::Dict(d)
+        };
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"bep47-pack".to_vec()));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xCC; 60])); // 3 pieces = 49152B >= 32768B + 8192B
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![
+                mk_file(&[b"alpha.bin"], 12000, false),    // raw 0 -> logical 0
+                mk_file(&[b".pad", b"4384"], 4384, true),  // raw 1 -> BEP 47 pad
+                mk_file(&[b"beta.bin"], 10000, false),     // raw 2 -> logical 1
+                mk_file(&[b".pad", b"6384"], 6384, true),  // raw 3 -> BEP 47 pad
+                mk_file(&[b"gamma.bin"], 8192, false),     // raw 4 -> logical 2
+            ]),
+        );
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let raw = bencode(&BencodeValue::Dict(root));
+
+        // 1. bencode metadata preserves raw indices & raw_file_count
+        let parsed = parse_torrent_bytes(&raw).unwrap();
+        assert_eq!(parsed.raw_file_count, 5);
+        assert_eq!(parsed.files.len(), 3);
+        assert_eq!(parsed.files[0].raw_index, 0);
+        assert_eq!(parsed.files[1].raw_index, 2);
+        assert_eq!(parsed.files[2].raw_index, 4);
+
+        // 2. Transmission translates logical [0, 2] -> files-wanted [0, 4], files-unwanted [1, 2, 3]
+        let tr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tr_port = tr_listener.local_addr().unwrap().port();
+        let tr_captured = Arc::new(SyncMutex::new(Option::<Value>::None));
+        let tr_cap_srv = Arc::clone(&tr_captured);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = tr_listener.accept().await {
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                let req: Value = serde_json::from_str(body).unwrap();
+                *tr_cap_srv.lock() = Some(req);
+                let resp_body = json!({
+                    "result": "success",
+                    "arguments": {
+                        "torrent-added": { "hashString": "aabbccdd0123456789abcdef0123456789abcdef" }
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let tr = TransmissionRpc::new();
+        {
+            let mut st = tr.private_state.lock().await;
+            st.rpc_url = format!("http://127.0.0.1:{tr_port}/transmission/rpc");
+            st.user = "u".into();
+            st.pass = "p".into();
+            st.client = Some(build_loopback_http_client(4).unwrap());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = NativeTorrentConfig {
+            default_save_dir: dir.path().join("dl"),
+            enable_dht: false,
+            listen_port: 0,
+            private_mode: true,
+            ..NativeTorrentConfig::default()
+        };
+        let _tr_gid = tr
+            .add_torrent_bytes_with_files(&raw, &cfg.default_save_dir, &cfg, Some(&[0, 2]))
+            .await
+            .unwrap();
+        let tr_req = tr_captured.lock().clone().expect("captured transmission request");
+        assert_eq!(tr_req["arguments"]["files-wanted"], json!([0, 4]));
+        assert_eq!(tr_req["arguments"]["files-unwanted"], json!([1, 2, 3]));
+
+        // 3. aria2c translates logical [0, 2] -> raw [0, 4] -> 1-based select-file "1,5"
+        let aria_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let aria_port = aria_listener.local_addr().unwrap().port();
+        let aria_captured = Arc::new(SyncMutex::new(Option::<Value>::None));
+        let aria_cap_srv = Arc::clone(&aria_captured);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = aria_listener.accept().await {
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                let req: Value = serde_json::from_str(body).unwrap();
+                *aria_cap_srv.lock() = Some(req);
+                let resp_body = json!({
+                    "jsonrpc": "2.0",
+                    "id": "aether",
+                    "result": "GID-BEP47"
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let aria = Aria2Rpc::new();
+        {
+            let mut st = aria.private_state.lock().await;
+            st.rpc_url = format!("http://127.0.0.1:{aria_port}/jsonrpc");
+            st.secret = "tok".into();
+            st.client = Some(build_loopback_http_client(4).unwrap());
+        }
+        let _aria_gid = aria
+            .add_torrent_bytes_with_files(&raw, &cfg.default_save_dir, &cfg, Some(&[0, 2]))
+            .await
+            .unwrap();
+        let aria_req = aria_captured.lock().clone().expect("captured aria2 request");
+        assert_eq!(aria_req["params"][3]["select-file"], json!("1,5"));
+
+        // 4. NativeTorrentManager translates logical [0, 2] -> raw [0, 4] and live update [1] -> raw [2]
+        let native = NativeTorrentManager::with_persistence_root(dir.path().join("torrents"));
+        let nat_gid = native
+            .add_torrent_bytes_with_files(&raw, &cfg.default_save_dir, &cfg, Some(vec![0, 2]))
+            .await
+            .unwrap();
+        let mut initial = native.only_files(&nat_gid).unwrap();
+        initial.sort_unstable();
+        assert_eq!(
+            initial,
+            vec![0, 4],
+            "native librqbit add must translate logical [0, 2] to raw [0, 4] skipping BEP 47 pads"
+        );
+        native.update_only_files(&nat_gid, &[1]).await.unwrap();
+        assert_eq!(
+            native.only_files(&nat_gid),
+            Some(vec![2]),
+            "native librqbit live update must translate logical [1] to raw [2]"
+        );
+        assert!(
+            native.update_only_files(&nat_gid, &[3]).await.is_err(),
+            "out-of-range logical index must fail cleanly"
+        );
+        native.remove(&nat_gid, false).await.unwrap();
+        native.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_daemons_reap_crashed_child_cleanup_old_tmp_dir_and_reset_encryption_flag_on_respawn()
+    {
+        fn spawn_exited_child() -> Child {
+            let mut c = Command::new("true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn /bin/true");
+            for _ in 0..50 {
+                if matches!(c.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            c
+        }
+
+        let base = tempfile::tempdir().unwrap();
+        let cfg = NativeTorrentConfig {
+            default_save_dir: base.path().join("dl"),
+            enable_dht: false,
+            listen_port: 0,
+            require_encryption: false,
+            ..NativeTorrentConfig::default()
+        };
+
+        // 1. qBittorrent
+        let qb = QBittorrentRpc::new();
+        let qb_old = base.path().join("qb-old-tmp");
+        fs::create_dir_all(&qb_old).unwrap();
+        fs::write(qb_old.join("stale.conf"), b"x").unwrap();
+        {
+            let mut st = qb.state.lock().await;
+            st.proc = Some(spawn_exited_child());
+            st.tmp_dir = Some(qb_old.clone());
+            st.require_encryption = true;
+            st.port = 18080;
+            st.base_url = "http://127.0.0.1:18080".into();
+            st.user = "aether".into();
+            st.pass = "stale-pass".into();
+            st.jar
+                .absorb_set_cookie("SID=stale; Path=/", "http://127.0.0.1:18080/");
+            st.client = Some(build_loopback_http_client(2).unwrap());
+        }
+        {
+            let mut m = qb.gid_is_private.lock();
+            m.insert("dead-pub".into(), false);
+            m.insert("live-priv".into(), true);
+        }
+        let qb_res = qb.ensure_running_for(&cfg, false).await;
+        assert!(
+            !qb_old.exists(),
+            "qBittorrent respawn must delete prior orphaned tmp_dir"
+        );
+        {
+            let m = qb.gid_is_private.lock();
+            assert!(!m.contains_key("dead-pub"), "dead public slot GID must be pruned");
+            assert_eq!(m.get("live-priv").copied(), Some(true), "opposite slot GID must survive");
+        }
+        {
+            let st = qb.state.lock().await;
+            assert!(
+                !st.require_encryption,
+                "qBittorrent respawn with require_encryption=false must reset stale encryption flag"
+            );
+            if qb_res.is_err() {
+                assert!(st.proc.is_none());
+                assert!(st.tmp_dir.is_none());
+                assert_eq!(st.port, 0);
+                assert!(st.base_url.is_empty());
+                assert!(st.pass.is_empty());
+                assert!(st.client.is_none());
+                assert!(st.jar.cookie_header_for_url("http://127.0.0.1:18080/").is_empty());
+            }
+        }
+        qb.shutdown().await;
+        {
+            let st = qb.state.lock().await;
+            assert_eq!(st.port, 0);
+            assert!(st.base_url.is_empty());
+            assert!(st.user.is_empty());
+            assert!(st.pass.is_empty());
+            assert!(st.client.is_none());
+            assert!(!st.require_encryption);
+        }
+
+        // 2. Transmission
+        let tr = TransmissionRpc::new();
+        let tr_old = base.path().join("tr-old-tmp");
+        fs::create_dir_all(&tr_old).unwrap();
+        fs::write(tr_old.join("settings.json"), b"{}").unwrap();
+        {
+            let mut st = tr.state.lock().await;
+            st.proc = Some(spawn_exited_child());
+            st.tmp_dir = Some(tr_old.clone());
+            st.require_encryption = true;
+            st.rpc_url = "http://127.0.0.1:9/transmission/rpc".into();
+            st.session_id = "stale-tr-sid".into();
+            st.user = "stale-u".into();
+            st.pass = "stale-p".into();
+            st.client = Some(build_loopback_http_client(2).unwrap());
+        }
+        {
+            let mut m = tr.gid_is_private.lock();
+            m.insert("dead-pub".into(), false);
+            m.insert("live-priv".into(), true);
+        }
+        let tr_res = tr.ensure_running_for(&cfg, false).await;
+        assert!(
+            !tr_old.exists(),
+            "Transmission respawn must delete prior orphaned tmp_dir"
+        );
+        {
+            let m = tr.gid_is_private.lock();
+            assert!(!m.contains_key("dead-pub"));
+            assert_eq!(m.get("live-priv").copied(), Some(true));
+        }
+        {
+            let st = tr.state.lock().await;
+            assert!(!st.require_encryption);
+            if tr_res.is_err() {
+                assert!(st.proc.is_none());
+                assert!(st.tmp_dir.is_none());
+                assert!(st.rpc_url.is_empty());
+                assert!(st.session_id.is_empty());
+                assert!(st.user.is_empty());
+                assert!(st.pass.is_empty());
+                assert!(st.client.is_none());
+            }
+        }
+        tr.shutdown().await;
+        {
+            let st = tr.state.lock().await;
+            assert!(st.rpc_url.is_empty());
+            assert!(st.session_id.is_empty());
+            assert!(st.user.is_empty());
+            assert!(st.pass.is_empty());
+            assert!(st.client.is_none());
+            assert!(!st.require_encryption);
+        }
+
+        // 3. aria2c
+        let aria = Aria2Rpc::new();
+        let aria_old = base.path().join("aria-old-tmp");
+        fs::create_dir_all(&aria_old).unwrap();
+        fs::write(aria_old.join("aria2.conf"), b"rpc-secret=old\n").unwrap();
+        {
+            let mut st = aria.state.lock().await;
+            st.proc = Some(spawn_exited_child());
+            st.tmp_dir = Some(aria_old.clone());
+            st.require_encryption = true;
+            st.rpc_url = "http://127.0.0.1:9/jsonrpc".into();
+            st.secret = "stale-secret".into();
+            st.client = Some(build_loopback_http_client(2).unwrap());
+        }
+        {
+            let mut m = aria.gid_is_private.lock();
+            m.insert("dead-pub".into(), false);
+            m.insert("live-priv".into(), true);
+            let mut al = aria.gid_alias.lock();
+            al.insert("dead-pub".into(), "dead-pub-child".into());
+            al.insert("live-priv".into(), "live-priv-child".into());
+        }
+        let aria_res = aria.ensure_running_for(&cfg, false).await;
+        assert!(
+            !aria_old.exists(),
+            "aria2c respawn must delete prior orphaned tmp_dir"
+        );
+        {
+            let m = aria.gid_is_private.lock();
+            assert!(!m.contains_key("dead-pub"));
+            assert_eq!(m.get("live-priv").copied(), Some(true));
+            let al = aria.gid_alias.lock();
+            assert!(!al.contains_key("dead-pub"));
+            assert_eq!(al.get("live-priv").map(String::as_str), Some("live-priv-child"));
+        }
+        {
+            let st = aria.state.lock().await;
+            assert!(!st.require_encryption);
+            if aria_res.is_err() {
+                assert!(st.proc.is_none());
+                assert!(st.tmp_dir.is_none());
+                assert!(st.rpc_url.is_empty());
+                assert!(st.secret.is_empty());
+                assert!(st.client.is_none());
+            }
+        }
+        aria.shutdown().await;
+        {
+            let st = aria.state.lock().await;
+            assert!(st.rpc_url.is_empty());
+            assert!(st.secret.is_empty());
+            assert!(st.client.is_none());
+            assert!(!st.require_encryption);
+        }
+
+        // 4. rTorrent
+        let rt = RtorrentScgi::new();
+        let rt_old = base.path().join("rt-old-tmp");
+        fs::create_dir_all(&rt_old).unwrap();
+        let rt_sock = rt_old.join("rpc.sock");
+        fs::write(&rt_sock, b"").unwrap();
+        {
+            let mut st = rt.state.lock().await;
+            st.proc = Some(spawn_exited_child());
+            st.tmp_dir = Some(rt_old.clone());
+            st.sock_path = rt_sock;
+            st.require_encryption = true;
+        }
+        {
+            let mut m = rt.gid_is_private.lock();
+            m.insert("DEAD_PUB".into(), false);
+            m.insert("LIVE_PRIV".into(), true);
+            let mut sd = rt.gid_save_dir.lock();
+            sd.insert("DEAD_PUB".into(), base.path().join("pub"));
+            sd.insert("LIVE_PRIV".into(), base.path().join("priv"));
+        }
+        let rt_res = rt.ensure_running_for(&cfg, false).await;
+        assert!(
+            !rt_old.exists(),
+            "rTorrent respawn must delete prior orphaned tmp_dir"
+        );
+        {
+            let m = rt.gid_is_private.lock();
+            assert!(!m.contains_key("DEAD_PUB"));
+            assert_eq!(m.get("LIVE_PRIV").copied(), Some(true));
+            let sd = rt.gid_save_dir.lock();
+            assert!(!sd.contains_key("DEAD_PUB"));
+            assert!(sd.contains_key("LIVE_PRIV"));
+        }
+        {
+            let st = rt.state.lock().await;
+            assert!(!st.require_encryption);
+            if rt_res.is_err() {
+                assert!(st.proc.is_none());
+                assert!(st.tmp_dir.is_none());
+                assert!(st.sock_path.as_os_str().is_empty());
+            }
+        }
+        rt.shutdown().await;
+        {
+            let st = rt.state.lock().await;
+            assert!(st.sock_path.as_os_str().is_empty());
+            assert!(!st.require_encryption);
+        }
+    }
 }

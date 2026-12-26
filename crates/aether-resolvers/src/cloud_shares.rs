@@ -774,7 +774,10 @@ pub(crate) fn extract_pcloud_metadata_name(html: &str) -> Option<String> {
         let mut depth: usize = 0;
         let mut in_str = false;
         let mut esc = false;
-        let limit = (start + 64 * 1024).min(bytes.len());
+        let mut limit = start.saturating_add(64 * 1024).min(bytes.len());
+        while limit > m.start() && !html.is_char_boundary(limit) {
+            limit -= 1;
+        }
         let mut end_idx = None;
         for (i, &b) in bytes.iter().enumerate().take(limit).skip(start) {
             if in_str {
@@ -1690,5 +1693,42 @@ mod tests {
             extract_pcloud_metadata_name(html).as_deref(),
             Some("actual_archive.tar.gz")
         );
+    }
+
+    #[test]
+    fn extract_pcloud_metadata_name_handles_multibyte_utf8_at_64k_boundary_without_panic() {
+        // Place a 4-byte UTF-8 character (`🦀`) straddling `start + 65536` inside an unclosed/oversized
+        // metadata object so brace matching hits `limit` and falls through to regex slicing.
+        let prefix = r#"{"metadata": {"name": "utf8_boundary.bin", "desc": ""#;
+        let open_pos = prefix.find(r#""metadata""#).unwrap();
+        let start = open_pos + r#""metadata": "#.len();
+        assert_eq!(prefix.as_bytes()[start], b'{');
+
+        let target_offset = start + 65535;
+        let pad_len = target_offset - prefix.len();
+        let mut html = String::with_capacity(target_offset + 64);
+        html.push_str(prefix);
+        html.push_str(&"a".repeat(pad_len));
+        // '🦀' occupies bytes [start+65535 .. start+65539), straddling start+65536!
+        html.push('🦀');
+        html.push_str("tail\"}");
+        assert!(!html.is_char_boundary(start + 65536));
+
+        assert_eq!(
+            extract_pcloud_metadata_name(&html).as_deref(),
+            Some("utf8_boundary.bin")
+        );
+
+        // Also verify zero panic when no `"name"` field is present and multi-byte UTF-8 straddles limit
+        let prefix_no_name = r#"{"metadata": {"desc": ""#;
+        let start2 = prefix_no_name.find(r#""metadata""#).unwrap() + r#""metadata": "#.len();
+        let pad2 = (start2 + 65535) - prefix_no_name.len();
+        let mut html2 = String::with_capacity(start2 + 65600);
+        html2.push_str(prefix_no_name);
+        html2.push_str(&"b".repeat(pad2));
+        html2.push('€'); // 3-byte UTF-8 straddling start2 + 65536
+        html2.push_str("end\"}");
+        assert!(!html2.is_char_boundary(start2 + 65536));
+        assert_eq!(extract_pcloud_metadata_name(&html2), None);
     }
 }

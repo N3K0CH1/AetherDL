@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       upload_to_release:
-        description: "Upload built artifacts to GitHub Release (leave empty to skip, or enter 'true' / tag name e.g. v3.0.2)"
+        description: "Upload built artifacts to GitHub Release (leave empty to skip, or enter 'true' / tag name e.g. v3.0.3)"
         required: false
         default: ""
         type: string
@@ -115,13 +115,25 @@ jobs:
             }
           }
 
-          $VerOut = (& $ExePath --version 2>&1 | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or $VerOut -notmatch [regex]::Escape($Ver)) {
-            throw "AetherDL.exe --version failed: '$VerOut' (exit $LASTEXITCODE)"
+          try {
+            $ErrorActionPreference = "Continue"
+            $VerOut = (& $ExePath --version 2>&1 | Out-String).Trim()
+            $VerExit = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = "Stop"
           }
-          $HelpOut = (& $ExePath --help 2>&1 | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0) {
-            throw "AetherDL.exe --help failed: '$HelpOut' (exit $LASTEXITCODE)"
+          if ($VerExit -ne 0 -or $VerOut -notmatch [regex]::Escape($Ver)) {
+            throw "AetherDL.exe --version failed: '$VerOut' (exit $VerExit)"
+          }
+          try {
+            $ErrorActionPreference = "Continue"
+            $HelpOut = (& $ExePath --help 2>&1 | Out-String).Trim()
+            $HelpExit = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = "Stop"
+          }
+          if ($HelpExit -ne 0 -or -not $HelpOut) {
+            throw "AetherDL.exe --help failed: '$HelpOut' (exit $HelpExit)"
           }
           Write-Host "Verified CLI output: $VerOut"
 

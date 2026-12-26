@@ -41,8 +41,8 @@ use super::single_stream::run_single_stream_http;
 use super::{
     build_request_headers, check_archive_encryption_and_notify, check_file_tail_encryption_async,
     chunks_valid_for_file, contiguous_prefix_len, dynamic_stall_timeout, extract_user_agent,
-    fire_verdict, make_worker_http1_client, merge_stream_flush_error, read_html_snippet,
-    sleep_interruptible_notify, take_highest_priority_http_error, url_host,
+    fire_verdict, http_last_modified_mismatch, make_worker_http1_client, merge_stream_flush_error,
+    read_html_snippet, sleep_interruptible_notify, take_highest_priority_http_error, url_host,
     validate_refreshed_http_url, wait_for_stop_signal, wait_or_cancel, HttpDownloadOptions,
     ProgressUpdate, RuntimeHostCapTable, SharedTransferState, StopOrTimeout,
 };
@@ -883,7 +883,11 @@ async fn run_multi_chunk_once(
                             // signaling a mutated file.
                             let same_file_range_ignored = !sent_if_range_val.is_empty()
                                 && ((new_etag == sent_if_range_val && !new_etag.is_empty())
-                                    || (new_lm == sent_if_range_val && !new_lm.is_empty()))
+                                    || (!new_lm.is_empty()
+                                        && !http_last_modified_mismatch(
+                                            &sent_if_range_val,
+                                            &new_lm,
+                                        )))
                                 && (new_total == 0 || new_total == total_bytes);
                             let is_ir_200 =
                                 !sent_if_range_val.is_empty() && !same_file_range_ignored;
@@ -1028,13 +1032,17 @@ async fn run_multi_chunk_once(
                             break;
                         }
                         // Capture first strong ETag / Last-Modified and abort with clean restart
-                        // if two workers ever receive different strong ETags on HTTP 206!
-                        let etag_mismatch = {
+                        // if workers ever receive different strong ETags or Last-Modified values on HTTP 206!
+                        let validator_mismatch = {
                             let mut st = state.lock();
-                            if !st.etag.is_empty()
+                            let etag_diff = !st.etag.is_empty()
                                 && !resp_etag.is_empty()
-                                && st.etag != resp_etag
-                            {
+                                && st.etag != resp_etag;
+                            let lm_diff = (st.etag.is_empty() || resp_etag.is_empty())
+                                && !st.last_modified.is_empty()
+                                && !resp_lm.is_empty()
+                                && http_last_modified_mismatch(&st.last_modified, &resp_lm);
+                            if etag_diff || lm_diff {
                                 true
                             } else {
                                 if st.etag.is_empty() && !resp_etag.is_empty() {
@@ -1046,7 +1054,7 @@ async fn run_multi_chunk_once(
                                 false
                             }
                         };
-                        if etag_mismatch {
+                        if validator_mismatch {
                             if !downshift_ev.swap(true, Ordering::AcqRel) {
                                 let mut dm = downshift_meta.lock();
                                 dm.status_code = 206;
@@ -1273,6 +1281,10 @@ async fn run_multi_chunk_once(
                         }
 
                         limiter.consume_async(take as u64, chunk_stop).await;
+                        last_data_at = tokio::time::Instant::now();
+                        armed_deadline = last_data_at
+                            + dynamic_stall_timeout(healthy_worker_count.load(Ordering::Relaxed));
+                        stall_sleep.as_mut().reset(armed_deadline);
                         if chunk_stop() {
                             break;
                         }

@@ -24,9 +24,13 @@ component MenuRow inherits Rectangle {
     height: 30px;
     border-radius: 7px;
     background: ta.pressed
-        ? (danger ? Theme.accent-rose.with-alpha(0.28) : Theme.pill-hover.darker(0.10))
+        ? (danger
+            ? (Theme.high-contrast ? Theme.card-selected : Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.24 : 0.16))
+            : Theme.pill-hover.darker(0.10))
         : (ta.has-hover
-            ? (danger ? Theme.accent-rose.with-alpha(0.18) : Theme.pill-hover)
+            ? (danger
+                ? (Theme.high-contrast ? Theme.pill-hover : Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.16 : 0.10))
+                : Theme.pill-hover)
             : transparent);
 
     animate background { duration: 100ms; easing: ease-out; }
@@ -107,10 +111,10 @@ component MenuInlinePill inherits Rectangle {
 
     if active && !Theme.high-contrast: Rectangle {
         width: 100%;
-        height: 55%;
+        height: 38%;
         y: 0px;
         border-radius: parent.border-radius;
-        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.0) 100%);
+        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.0) 100%);
     }
 
     HorizontalLayout {
@@ -124,6 +128,8 @@ component MenuInlinePill inherits Rectangle {
             font-weight: active ? 650 : 520;
             color: active ? #ffffff : Theme.text-secondary;
             vertical-alignment: center;
+            min-width: 0px;
+            overflow: elide;
         }
     }
 
@@ -149,12 +155,12 @@ component TitleMenuTrigger inherits Rectangle {
     background: is-open ? Theme.pill-hover : (ta.has-hover ? Theme.pill-bg : transparent);
 
     HorizontalLayout {
-        padding-left: root.compact ? 6px : 9px;
-        padding-right: root.compact ? 6px : 9px;
+        padding-left: root.compact ? 4px : 9px;
+        padding-right: root.compact ? 4px : 9px;
         alignment: center;
         Text {
             text: root.text;
-            font-size: root.compact ? 12px : 12.5px;
+            font-size: root.compact ? 11.5px : 12.5px;
             font-weight: 520;
             color: is-open || ta.has-hover ? Theme.text-primary : Theme.text-secondary;
             vertical-alignment: center;
@@ -177,7 +183,7 @@ export component TitleBar inherits Rectangle {
     in property <bool> has-active-downloads: false;
     in property <CapturePillState> capture-pill;
     in property <bool> hide-capture-pill: false;
-    in property <string> app-version: "3.0.2";
+    in property <string> app-version: "3.0.3";
     in property <string> route-shield-label: "Direct";
     in property <string> route-shield-tone: "neutral"; // neutral | emerald | indigo | amber
     in property <bool> focus-mode: false;
@@ -259,9 +265,9 @@ export component TitleBar inherits Rectangle {
     background: transparent;
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        spacing: 6px;
+        padding-left: root.compact-layout ? 8px : 10px;
+        padding-right: root.compact-layout ? 8px : 10px;
+        spacing: root.compact-layout ? 4px : 6px;
         alignment: stretch;
 
         // ── Brand Logo + Title (Draggable + Double-Click Maximize) ────────
@@ -342,7 +348,7 @@ export component TitleBar inherits Rectangle {
                 file-pop := PopupWindow {
                     x: 0px;
                     y: 34px;
-                    width: 268px;
+                    width: max(268px, file-col.preferred-width + 2px);
                     height: file-col.preferred-height + 2px;
                     close-policy: PopupClosePolicy.close-on-click-outside;
 
@@ -391,7 +397,7 @@ export component TitleBar inherits Rectangle {
                 dl-pop := PopupWindow {
                     x: 0px;
                     y: 34px;
-                    width: 288px;
+                    width: max(288px, dl-col.preferred-width + 2px);
                     height: dl-col.preferred-height + 2px;
                     close-policy: PopupClosePolicy.close-on-click-outside;
 
@@ -464,7 +470,7 @@ export component TitleBar inherits Rectangle {
                 grab-pop := PopupWindow {
                     x: 0px;
                     y: 34px;
-                    width: 286px;
+                    width: max(286px, grab-col.preferred-width + 2px);
                     height: grab-col.preferred-height + 2px;
                     close-policy: PopupClosePolicy.close-on-click-outside;
 
@@ -512,7 +518,7 @@ export component TitleBar inherits Rectangle {
                 tools-pop := PopupWindow {
                     x: 0px;
                     y: 34px;
-                    width: 284px;
+                    width: max(284px, tools-col.preferred-width + 2px);
                     height: tools-col.preferred-height + 2px;
                     close-policy: PopupClosePolicy.close-on-click-outside;
 
@@ -561,7 +567,7 @@ export component TitleBar inherits Rectangle {
                 view-pop := PopupWindow {
                     x: 0px;
                     y: 34px;
-                    width: 288px;
+                    width: max(312px, view-col.preferred-width + 2px);
                     height: view-col.preferred-height + 2px;
                     close-policy: PopupClosePolicy.close-on-click-outside;
 
@@ -636,7 +642,7 @@ export component TitleBar inherits Rectangle {
                 help-pop := PopupWindow {
                     x: 0px;
                     y: 34px;
-                    width: 244px;
+                    width: max(244px, help-col.preferred-width + 2px);
                     height: help-col.preferred-height + 2px;
                     close-policy: PopupClosePolicy.close-on-click-outside;
 
@@ -690,7 +696,7 @@ export component TitleBar inherits Rectangle {
         // ── Center Drag Spacer ────────────────────────────────────────────
         Rectangle {
             horizontal-stretch: 1;
-            min-width: 12px;
+            min-width: root.compact-layout ? 4px : 12px;
 
             WindowMoveArea {
                 TouchArea {
@@ -711,19 +717,23 @@ export component TitleBar inherits Rectangle {
                 horizontal-stretch: 0;
                 height: 28px;
                 border-radius: Theme.radius-pill;
-                background: capture-pill.state == "human_gate"
-                    ? Theme.accent-amber.with-alpha(Theme.dark-mode ? 0.18 : 0.13)
-                    : Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.20 : 0.12);
+                background: Theme.high-contrast
+                    ? Theme.chrome-bg
+                    : (capture-pill.state == "human_gate"
+                        ? Theme.accent-amber.with-alpha(Theme.dark-mode ? 0.18 : 0.13)
+                        : Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.20 : 0.12));
                 border-width: 1px;
-                border-color: capture-pill.state == "human_gate"
-                    ? Theme.accent-amber.with-alpha(0.55)
-                    : Theme.accent-indigo.with-alpha(0.48);
+                border-color: Theme.high-contrast
+                    ? (capture-pill.state == "human_gate" ? Theme.accent-amber : Theme.accent-cyan)
+                    : (capture-pill.state == "human_gate"
+                        ? Theme.accent-amber.with-alpha(0.55)
+                        : Theme.accent-indigo.with-alpha(0.48));
                 clip: true;
 
                 HorizontalLayout {
-                    padding-left: 9px;
-                    padding-right: 6px;
-                    spacing: 6px;
+                    padding-left: root.compact-layout ? 7px : 9px;
+                    padding-right: root.compact-layout ? 5px : 6px;
+                    spacing: root.compact-layout ? 4px : 6px;
                     alignment: center;
 
                     // Live indicator dot
@@ -738,13 +748,13 @@ export component TitleBar inherits Rectangle {
                         }
                     }
 
-                    Text {
+                    if !root.compact-layout: Text {
                         text: capture-pill.label;
                         font-size: 11.5px;
                         font-weight: 600;
                         color: Theme.text-primary;
                         vertical-alignment: center;
-                        max-width: root.compact-layout ? 110px : (root.width < 1160px ? 145px : 210px);
+                        max-width: root.width < 1380px ? 135px : 200px;
                         overflow: elide;
                     }
 
@@ -754,7 +764,11 @@ export component TitleBar inherits Rectangle {
                         Rectangle {
                             height: 18px;
                             border-radius: 9px;
-                            background: Theme.accent-amber.with-alpha(0.22);
+                            background: Theme.high-contrast
+                                ? Theme.chip-bg("amber")
+                                : (Theme.dark-mode ? rgba(0, 0, 0, 0.34) : rgba(255, 255, 255, 0.78));
+                            border-width: Theme.high-contrast ? 1px : 0px;
+                            border-color: Theme.accent-amber;
                             HorizontalLayout {
                                 padding-left: 6px;
                                 padding-right: 6px;
@@ -850,7 +864,7 @@ export component TitleBar inherits Rectangle {
         }
 
         // ── Live Route Shield Pill (Direct / Proxy / Tor / Mullvad) ───────
-        if !root.compact-layout && !(capture-pill.active && !root.hide-capture-pill && root.width < 1160px) && root.route-shield-label != "": VerticalLayout {
+        if !root.compact-layout && !(capture-pill.active && !root.hide-capture-pill && root.width < 1480px) && root.route-shield-label != "": VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
 
@@ -906,15 +920,28 @@ export component TitleBar inherits Rectangle {
                 }
 
                 route-ta := TouchArea {
+                    property <string> tip: route-tip;
+                    property <string> last-shown-tooltip: "";
                     mouse-cursor: pointer;
-                    changed has-hover => {
-                        if (self.has-hover) {
-                            TooltipState.show(route-tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
-                        } else {
-                            TooltipState.hide-if(route-tip);
+                    changed tip => {
+                        if (self.has-hover && self.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == self.last-shown-tooltip && self.tip != "") {
+                            self.last-shown-tooltip = self.tip;
+                            TooltipState.show(self.tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                        } else if (self.last-shown-tooltip != "") {
+                            TooltipState.hide-if(self.last-shown-tooltip);
+                            self.last-shown-tooltip = "";
                         }
                     }
-                    clicked => { TooltipState.hide(); root.open-route-settings(); }
+                    changed has-hover => {
+                        if (self.has-hover) {
+                            self.last-shown-tooltip = self.tip;
+                            TooltipState.show(self.tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                        } else {
+                            TooltipState.hide-if(self.last-shown-tooltip);
+                            self.last-shown-tooltip = "";
+                        }
+                    }
+                    clicked => { TooltipState.hide(); self.last-shown-tooltip = ""; root.open-route-settings(); }
                 }
             }
         }
@@ -1152,15 +1179,28 @@ export component TitleBar inherits Rectangle {
                                     : "M5 5h14v14H5z";
                             }
                             max-ta := TouchArea {
+                                property <string> tip: Theme.is-maximized ? Tr.win-restore : Tr.win-maximize;
+                                property <string> last-shown-tooltip: "";
                                 mouse-cursor: pointer;
-                                changed has-hover => {
-                                    if (self.has-hover) {
-                                        TooltipState.show(Theme.is-maximized ? Tr.win-restore : Tr.win-maximize, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
-                                    } else {
-                                        TooltipState.hide-if(Theme.is-maximized ? Tr.win-restore : Tr.win-maximize);
+                                changed tip => {
+                                    if (self.has-hover && self.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == self.last-shown-tooltip && self.tip != "") {
+                                        self.last-shown-tooltip = self.tip;
+                                        TooltipState.show(self.tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                    } else if (self.last-shown-tooltip != "") {
+                                        TooltipState.hide-if(self.last-shown-tooltip);
+                                        self.last-shown-tooltip = "";
                                     }
                                 }
-                                clicked => { TooltipState.hide(); root.toggle-maximize(); }
+                                changed has-hover => {
+                                    if (self.has-hover) {
+                                        self.last-shown-tooltip = self.tip;
+                                        TooltipState.show(self.tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                    } else {
+                                        TooltipState.hide-if(self.last-shown-tooltip);
+                                        self.last-shown-tooltip = "";
+                                    }
+                                }
+                                clicked => { TooltipState.hide(); self.last-shown-tooltip = ""; root.toggle-maximize(); }
                             }
                         }
                     }
@@ -1174,7 +1214,9 @@ export component TitleBar inherits Rectangle {
                             height: 24px;
                             border-radius: 12px;
                             transform-scale: cls-ta.pressed ? 0.90 : 1.0;
-                            background: cls-ta.pressed ? #be123c : (cls-ta.has-hover ? Theme.accent-rose : transparent);
+                            background: Theme.high-contrast
+                                ? (cls-ta.pressed ? #7f1d1d : (cls-ta.has-hover ? #991b1b : transparent))
+                                : (cls-ta.pressed ? #be123c : (cls-ta.has-hover ? #e11d48 : transparent));
                             animate background { duration: 100ms; easing: ease-out; }
                             animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                             accessible-role: button;

@@ -18,8 +18,8 @@ use aether_core::security::normalize_host_dots;
 use crate::cdp::DEFAULT_ISOLATED_WORLD_NAME;
 use crate::js_assets;
 use crate::policy::{
-    sanitize_flow_probe_result, validate_capture_target_url, FlowProbeState, SanitizedFlowProbe,
-    HUMAN_GATE_BANNER_TEXT,
+    is_ad_or_tracker_url, is_allowed_capture_navigation, sanitize_flow_probe_result,
+    validate_capture_target_url, FlowProbeState, SanitizedFlowProbe, HUMAN_GATE_BANNER_TEXT,
 };
 use crate::{CaptureError, CaptureEvent};
 
@@ -27,6 +27,28 @@ use super::{
     CaptureSessionManager, MAX_FLOW_CLICK_STEPS, MAX_POPUP_RETRY_CLICKS,
     STALL_IDENTICAL_COUNTDOWN_TICKS, STUCK_REVEAL_TICKS,
 };
+
+pub(super) const MAX_SUB_TARGET_EVAL_FAILURES: u32 = 3;
+
+/// Return `true` only for terminal CDP target/session closure errors; transient errors
+/// (`CdpTimeout`, mid-navigation `IsolatedWorldUnavailable`, etc.) return `false` so
+/// Step-2 allowed tabs are not permanently dropped on a single transient blip.
+pub(super) fn is_terminal_sub_target_eval_error(err: &CaptureError) -> bool {
+    match err {
+        CaptureError::CdpTimeout(_) => false,
+        CaptureError::CdpProtocol(msg) | CaptureError::IsolatedWorldUnavailable(msg) => {
+            let low = msg.to_ascii_lowercase();
+            low.contains("session with given id not found")
+                || low.contains("session not found")
+                || low.contains("no target with given id")
+                || low.contains("target closed")
+                || low.contains("socket closed")
+                || low.contains("disconnected")
+                || low.contains("-32001")
+        }
+        _ => false,
+    }
+}
 
 /// Extract a string result from CDP `Runtime.evaluate`, returning `None` if an uncaught JS
 /// exception (`exceptionDetails`) occurred or `/result/value` is not a string.
@@ -58,6 +80,97 @@ pub(super) fn status_host_from_url(url: &str) -> String {
 }
 
 impl CaptureSessionManager {
+    /// Clear consecutive `eval_isolated` failure counter for a Step-2 allowed tab if `sub_sid`
+    /// still matches the active session mapping.
+    pub(super) fn clear_sub_target_eval_failures(&self, sub_tid: &str, sub_sid: &str) {
+        let mut inner = self.shared.inner.lock();
+        if inner
+            .allowed_target_sessions
+            .get(sub_tid)
+            .map(String::as_str)
+            == Some(sub_sid)
+        {
+            inner.sub_target_eval_failures.remove(sub_tid);
+        }
+    }
+
+    /// Record an `eval_isolated` error on a Step-2 allowed tab and evict it from both
+    /// `allowed_target_sessions` and `configured_targets` only on a terminal target-closed /
+    /// session-not-found error or after `MAX_SUB_TARGET_EVAL_FAILURES` consecutive failures.
+    /// Returns `true` if `sub_tid` was evicted; ignores stale `sub_sid` races immediately.
+    pub(super) fn record_sub_target_eval_error(
+        &self,
+        sub_tid: &str,
+        sub_sid: &str,
+        err: &CaptureError,
+    ) -> bool {
+        let terminal = is_terminal_sub_target_eval_error(err);
+        let mut inner = self.shared.inner.lock();
+        if inner
+            .allowed_target_sessions
+            .get(sub_tid)
+            .map(String::as_str)
+            != Some(sub_sid)
+        {
+            return false;
+        }
+        let should_evict = if terminal {
+            true
+        } else {
+            let count = inner
+                .sub_target_eval_failures
+                .entry(sub_tid.to_string())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+            *count >= MAX_SUB_TARGET_EVAL_FAILURES
+        };
+        if should_evict {
+            inner.allowed_target_sessions.remove(sub_tid);
+            inner.configured_targets.remove(sub_tid);
+            inner.sub_target_eval_failures.remove(sub_tid);
+        }
+        should_evict
+    }
+
+    /// Re-verify under the mutex that `(sub_tid, sub_sid)` is still an active allowed target for
+    /// `expected_seq` and that `sub_url` is a valid, allowed, non-ad navigation before promoting
+    /// `sub_tid` to `primary_target_id`. Prevents TOCTOU hijack by evicted or third-party tabs.
+    pub(super) fn try_promote_sub_target_probe(
+        &self,
+        expected_seq: u64,
+        sub_tid: &str,
+        sub_sid: &str,
+        sub_url: &str,
+    ) -> bool {
+        let trimmed_url = sub_url.trim();
+        if trimmed_url.is_empty() {
+            return false;
+        }
+        let mut inner = self.shared.inner.lock();
+        if inner.session_seq != expected_seq
+            || !inner.allowed_page_targets.contains(sub_tid)
+            || inner
+                .allowed_target_sessions
+                .get(sub_tid)
+                .map(String::as_str)
+                != Some(sub_sid)
+        {
+            return false;
+        }
+        let orig_url = inner.context.orig_url.clone();
+        if validate_capture_target_url(&orig_url, trimmed_url).is_err()
+            || !is_allowed_capture_navigation(trimmed_url, &orig_url)
+            || is_ad_or_tracker_url(trimmed_url)
+        {
+            return false;
+        }
+        inner.primary_target_id = sub_tid.to_string();
+        inner.primary_session_id = sub_sid.to_string();
+        inner.visited_primary_targets.insert(sub_tid.to_string());
+        inner.current_url = trimmed_url.to_string();
+        true
+    }
+
     /// Run `hidden_probe.js` inside the isolated world of the active primary session (0-click gate check).
     pub async fn run_hidden_probe(&self) -> Result<Option<SanitizedFlowProbe>, CaptureError> {
         let (cdp, sid, cur_url, orig_url) = {
@@ -210,9 +323,27 @@ impl CaptureSessionManager {
                             }
                         }
                     }
-                    Err(_) => {
-                        if !tid.is_empty() {
-                            self.bind_primary_target(&tid).await;
+                    Err(err) => {
+                        if is_terminal_sub_target_eval_error(&err) && !tid.is_empty() {
+                            let should_rebind = {
+                                let mut inner = self.shared.inner.lock();
+                                if !inner.shut_down
+                                    && inner.session_seq == expected_seq
+                                    && inner.primary_target_id == tid
+                                    && inner.primary_session_id == sid
+                                {
+                                    inner.primary_session_id.clear();
+                                    inner.unwrap_flag_script_ids.remove(&sid);
+                                    inner.guard_script_ids.remove(&sid);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_rebind {
+                                client.clear_isolated_world_cache(Some(&sid));
+                                self.bind_primary_target(&tid).await;
+                            }
                         }
                     }
                 }
@@ -249,10 +380,10 @@ impl CaptureSessionManager {
                         .await
                     {
                         Ok(sub_res) => {
+                            self.clear_sub_target_eval_failures(&sub_tid, &sub_sid);
                             let Some(sv) = extract_eval_string_result(&sub_res) else {
                                 continue;
                             };
-                            eval_ok = true;
                             let Ok(sub_obj) = serde_json::from_str::<Value>(sv) else {
                                 continue;
                             };
@@ -272,44 +403,26 @@ impl CaptureSessionManager {
                             {
                                 continue;
                             }
-                            raw_val = Some(sv.to_string());
-                            eval_sid = sub_sid.clone();
                             let sub_url = sub_obj
                                 .get("url")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            let switched_tid = {
-                                let mut inner = self.shared.inner.lock();
-                                if inner.session_seq == expected_seq {
-                                    inner.primary_target_id = sub_tid.clone();
-                                    inner.primary_session_id = sub_sid;
-                                    inner.allowed_page_targets.insert(sub_tid.clone());
-                                    inner.visited_primary_targets.insert(sub_tid.clone());
-                                    if !sub_url.is_empty()
-                                        && validate_capture_target_url(
-                                            &inner.context.orig_url,
-                                            sub_url,
-                                        )
-                                        .is_ok()
-                                    {
-                                        inner.current_url = sub_url.to_string();
-                                    }
-                                    Some(sub_tid)
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(active_tid) = switched_tid {
-                                let _ = client.target_activate_target(&active_tid);
+                            if !self.try_promote_sub_target_probe(
+                                expected_seq,
+                                &sub_tid,
+                                &sub_sid,
+                                sub_url,
+                            ) {
+                                continue;
                             }
+                            eval_ok = true;
+                            raw_val = Some(sv.to_string());
+                            eval_sid = sub_sid;
+                            let _ = client.target_activate_target(&sub_tid);
                             break;
                         }
-                        Err(_) => {
-                            self.shared
-                                .inner
-                                .lock()
-                                .allowed_target_sessions
-                                .remove(&sub_tid);
+                        Err(err) => {
+                            let _ = self.record_sub_target_eval_error(&sub_tid, &sub_sid, &err);
                         }
                     }
                 }

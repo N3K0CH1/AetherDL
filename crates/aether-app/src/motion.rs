@@ -99,7 +99,7 @@ impl Spring {
 }
 
 /// Active transfer mapped 1:1 to an orbiting satellite around the Aether Core.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CoreSatellite {
     pub category_rgb: [f32; 3],
     pub share: f32,       // 0.05..1.0 share of total bandwidth
@@ -111,7 +111,7 @@ pub struct CoreSatellite {
 }
 
 /// A single completed transfer rendered as a star in the Universe Constellation Star Map.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UniverseStar {
     pub x: f32,          // normalized 0.05..0.95
     pub y: f32,          // normalized 0.10..0.90
@@ -294,6 +294,7 @@ pub struct MotionEngine {
     idle_secs: f32,
     error_agitation_secs: f32,
     last_speed_bps: f32,
+    scene_dirty: bool,
 }
 
 impl Default for MotionEngine {
@@ -318,7 +319,19 @@ impl MotionEngine {
             idle_secs: 0.0,
             error_agitation_secs: 0.0,
             last_speed_bps: 0.0,
+            scene_dirty: false,
         }
+    }
+
+    /// Flag that static scene data (stars, satellites, HC alert, capture state, etc.) changed
+    /// so at least one GPU/Software frame is rendered even when `effects_tier == 0` is idle-frozen.
+    pub fn mark_scene_dirty(&mut self) {
+        self.scene_dirty = true;
+    }
+
+    /// Consume and reset the static scene dirty flag.
+    pub fn take_scene_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.scene_dirty, false)
     }
 
     pub fn set_throughput_bps(&mut self, bps: f32, record_bps: f32) {
@@ -378,6 +391,9 @@ impl MotionEngine {
     /// Instantly snap dark/light blend (used for deterministic still captures & high contrast).
     pub fn snap_dark_mode(&mut self, dark: bool) {
         let v = if dark { 1.0 } else { 0.0 };
+        if self.scene.dark_mode != dark || (self.scene.dark_blend - v).abs() > 1e-4 {
+            self.scene_dirty = true;
+        }
         self.scene.dark_mode = dark;
         self.scene.dark_blend = v;
         self.dark_spring.snap(v);
@@ -399,11 +415,16 @@ impl MotionEngine {
         if self.scene.has_error != active {
             self.scene.has_error = active;
             self.error_spring.set_target(if active { 1.0 } else { 0.0 });
-            self.error_agitation_secs = if active {
+            let allow_agitation =
+                active && self.scene.effects_tier > 0 && !self.scene.high_contrast;
+            self.error_agitation_secs = if allow_agitation {
                 ERROR_AGITATION_BURST_SECS
             } else {
                 0.0
             };
+            if !allow_agitation {
+                self.scene.error_agitation = 0.0;
+            }
             self.idle_secs = 0.0;
         }
     }
@@ -411,7 +432,7 @@ impl MotionEngine {
     /// Re-trigger the bounded hectic Orb agitation burst when an additional failure arrives
     /// while `has_error` is already active.
     pub fn pulse_error_agitation(&mut self) {
-        if self.scene.has_error {
+        if self.scene.has_error && self.scene.effects_tier > 0 && !self.scene.high_contrast {
             self.error_agitation_secs = ERROR_AGITATION_BURST_SECS;
             self.idle_secs = 0.0;
         }
@@ -420,11 +441,15 @@ impl MotionEngine {
     /// Instantly snap the crimson failure alert blend (used for deterministic still captures).
     pub fn snap_error_alert(&mut self, active: bool) {
         let v = if active { 1.0 } else { 0.0 };
+        if self.scene.has_error != active || (self.scene.error_blend - v).abs() > 1e-4 {
+            self.scene_dirty = true;
+        }
         self.scene.has_error = active;
         self.scene.error_blend = v;
-        self.scene.error_agitation = v;
+        let allow_agitation = active && self.scene.effects_tier > 0 && !self.scene.high_contrast;
+        self.scene.error_agitation = if allow_agitation { v } else { 0.0 };
         self.error_spring.snap(v);
-        if active {
+        if allow_agitation {
             self.error_agitation_secs = ERROR_AGITATION_BURST_SECS;
             self.idle_secs = 0.0;
         } else {
@@ -433,10 +458,18 @@ impl MotionEngine {
     }
 
     pub fn set_starmap_view(&mut self, active: bool, aspect: f32) {
-        self.scene.starmap_active = active;
-        if aspect.is_finite() && aspect > 0.5 {
-            self.scene.starmap_aspect = aspect.clamp(1.5, 10.0);
+        let next_aspect = if aspect.is_finite() && aspect > 0.5 {
+            aspect.clamp(1.5, 10.0)
+        } else {
+            self.scene.starmap_aspect
+        };
+        if self.scene.starmap_active != active
+            || (self.scene.starmap_aspect - next_aspect).abs() > 1e-3
+        {
+            self.scene_dirty = true;
         }
+        self.scene.starmap_active = active;
+        self.scene.starmap_aspect = next_aspect;
         if active {
             self.idle_secs = 0.0;
         }
@@ -535,11 +568,16 @@ impl MotionEngine {
         ];
         self.scene.overlay.magnetic_drag = self.drag_spring.step(dt).clamp(0.0, 1.0);
 
-        if self.error_agitation_secs > 0.0 {
-            self.error_agitation_secs = (self.error_agitation_secs - dt).max(0.0);
+        if self.scene.effects_tier == 0 || self.scene.high_contrast {
+            self.error_agitation_secs = 0.0;
+            self.scene.error_agitation = 0.0;
+        } else {
+            if self.error_agitation_secs > 0.0 {
+                self.error_agitation_secs = (self.error_agitation_secs - dt).max(0.0);
+            }
+            self.scene.error_agitation =
+                (self.error_agitation_secs / 1.2).clamp(0.0, 1.0) * self.scene.error_blend;
         }
-        self.scene.error_agitation =
-            (self.error_agitation_secs / 1.2).clamp(0.0, 1.0) * self.scene.error_blend;
 
         // Advance time faster when throughput is high (living kinetic feel) or failure alert is
         // actively agitating, without overwriting paused_all (0.12) or offline (0.25) slowdowns.
@@ -812,5 +850,87 @@ mod tests {
         assert!(!eng.is_idle_frozen());
         eng.scene.active_downloads = 0;
         assert!(eng.is_idle_frozen());
+    }
+
+    #[test]
+    fn motion_engine_effects_tier_zero_suppresses_error_agitation_and_stays_centered() {
+        // 1. Triggering error alert under Glow="none" (effects_tier == 0) must keep error_agitation == 0.0
+        //    so the Core Orb never freezes off-center or with a frozen sonar ring.
+        let mut eng = MotionEngine::new();
+        eng.scene.effects_tier = 0;
+        eng.set_error_alert(true);
+        assert_eq!(eng.scene.error_agitation, 0.0);
+
+        for _ in 0..180 {
+            eng.tick(1.0 / 60.0);
+            assert_eq!(
+                eng.scene.error_agitation, 0.0,
+                "error_agitation must stay 0.0 while effects_tier == 0"
+            );
+        }
+        assert!(
+            (eng.scene.error_blend - 1.0).abs() < 1e-2,
+            "crimson error_blend should still converge to 1.0 (got {})",
+            eng.scene.error_blend
+        );
+        assert!(
+            eng.is_idle_frozen(),
+            "tier-0 error state must settle cleanly into idle-freeze once error_spring settles"
+        );
+
+        // 2. Switching Glow to "none" mid-agitation must immediately clear agitation to 0.0.
+        let mut mid = MotionEngine::new();
+        mid.set_error_alert(true);
+        for _ in 0..30 {
+            mid.tick(1.0 / 60.0);
+        }
+        assert!(
+            mid.scene.error_agitation > 0.5,
+            "agitation should be active before disabling glow"
+        );
+        mid.scene.effects_tier = 0;
+        mid.tick(1.0 / 60.0);
+        assert_eq!(
+            mid.scene.error_agitation, 0.0,
+            "switching to effects_tier == 0 mid-agitation must immediately re-center the Core Orb"
+        );
+        mid.pulse_error_agitation();
+        mid.tick(1.0 / 60.0);
+        assert_eq!(mid.scene.error_agitation, 0.0);
+
+        // 3. snap_error_alert under effects_tier == 0 or high_contrast keeps error_agitation == 0.0.
+        mid.snap_error_alert(true);
+        assert_eq!(mid.scene.error_blend, 1.0);
+        assert_eq!(mid.scene.error_agitation, 0.0);
+    }
+
+    #[test]
+    fn effects_tier_zero_tracks_scene_dirty_for_static_updates_while_staying_idle_frozen() {
+        let mut eng = MotionEngine::new();
+        eng.scene.effects_tier = 0;
+        eng.scene.high_contrast = true;
+        eng.snap_dark_mode(true);
+        eng.snap_error_alert(false);
+        let _ = eng.take_scene_dirty();
+        assert!(eng.is_idle_frozen());
+        assert!(!eng.take_scene_dirty());
+
+        // HC failure snap must trigger a single-frame repaint without breaking idle-freeze.
+        eng.snap_error_alert(true);
+        assert!(eng.is_idle_frozen());
+        assert!(eng.take_scene_dirty());
+        assert!(!eng.take_scene_dirty());
+
+        // Redundant snap with identical value must NOT keep dirtying idle frames.
+        eng.snap_error_alert(true);
+        assert!(!eng.take_scene_dirty());
+
+        // Star Map view toggle / aspect resize and explicit mark_scene_dirty trigger one frame.
+        eng.set_starmap_view(true, 4.2);
+        assert!(eng.take_scene_dirty());
+        assert!(!eng.take_scene_dirty());
+        eng.mark_scene_dirty();
+        assert!(eng.take_scene_dirty());
+        assert!(!eng.take_scene_dirty());
     }
 }

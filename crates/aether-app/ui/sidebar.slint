@@ -17,6 +17,19 @@ component RailItem inherits Rectangle {
     in property <string> badge-tone: "neutral"; // neutral | cyan | amber | gold
     callback clicked;
 
+    property <string> item-tip: root.shortcut-hint != "" ? (root.label + "  (" + root.shortcut-hint + ")") : root.label;
+    property <string> last-shown-tooltip: "";
+
+    changed item-tip => {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.item-tip != "") {
+            root.last-shown-tooltip = root.item-tip;
+            TooltipState.show-right(root.item-tip, ta.absolute-position.x + ta.width + 10px, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
     accessible-role: tab;
     accessible-label: root.label;
     accessible-item-selected: root.active;
@@ -35,19 +48,21 @@ component RailItem inherits Rectangle {
             ? Theme.cta-gradient
             : (ta.pressed ? Theme.pill-hover : (ta.has-hover ? Theme.pill-bg : transparent));
         border-width: root.active ? 1px : (ta.has-hover ? 1px : 0px);
-        border-color: root.active ? rgba(255, 255, 255, 0.24) : Theme.border-card;
-        inner-shadow-blur: root.active ? 1px : 0px;
-        inner-shadow-offset-y: root.active ? 1px : 0px;
-        inner-shadow-color: root.active ? rgba(255, 255, 255, 0.32) : transparent;
-        drop-shadow-blur: root.active ? (Theme.dark-mode ? 14px * Theme.glow-strength : 10px) : 0px;
-        drop-shadow-offset-y: root.active ? 3px : 0px;
-        drop-shadow-color: Theme.dark-mode ? Theme.glow-indigo : Theme.accent-indigo.with-alpha(0.24);
+        border-color: root.active
+            ? (Theme.high-contrast ? Theme.border-strong : rgba(255, 255, 255, 0.24))
+            : Theme.border-card;
+        inner-shadow-blur: (root.active && !Theme.high-contrast) ? 1px : 0px;
+        inner-shadow-offset-y: (root.active && !Theme.high-contrast) ? 1px : 0px;
+        inner-shadow-color: (root.active && !Theme.high-contrast) ? rgba(255, 255, 255, 0.32) : transparent;
+        drop-shadow-blur: (root.active && !Theme.high-contrast) ? (Theme.dark-mode ? 14px * Theme.glow-strength : 10px) : 0px;
+        drop-shadow-offset-y: (root.active && !Theme.high-contrast) ? 3px : 0px;
+        drop-shadow-color: Theme.high-contrast ? transparent : (Theme.dark-mode ? Theme.glow-indigo : Theme.accent-indigo.with-alpha(0.24));
 
         animate background, border-color { duration: 150ms; easing: ease-out; }
         animate transform-scale { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
         // Soft duotone inner backing disc
-        if !root.active && ta.has-hover: Rectangle {
+        if !root.active && ta.has-hover && !Theme.high-contrast: Rectangle {
             width: 28px;
             height: 28px;
             x: (parent.width - self.width) / 2;
@@ -96,15 +111,17 @@ component RailItem inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         changed has-hover => {
-            let tip = root.shortcut-hint != "" ? (root.label + "  (" + root.shortcut-hint + ")") : root.label;
             if (self.has-hover) {
-                TooltipState.show-right(tip, self.absolute-position.x + self.width + 10px, self.absolute-position.y, self.height);
+                root.last-shown-tooltip = root.item-tip;
+                TooltipState.show-right(root.item-tip, self.absolute-position.x + self.width + 10px, self.absolute-position.y, self.height);
             } else {
-                TooltipState.hide-if(tip);
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
             }
         }
         clicked => {
             TooltipState.hide();
+            root.last-shown-tooltip = "";
             root.clicked();
         }
     }
@@ -115,14 +132,28 @@ component RailUtility inherits Rectangle {
     in property <string> tooltip;
     in property <bool> lit: false;
     in property <bool> radar: false;
+    in property <bool> radar-active: false;
     in property <color> lit-color: Theme.accent-emerald;
     callback clicked;
+
+    property <string> last-shown-tooltip: "";
+
+    changed tooltip => {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show-right(root.tooltip, ta.absolute-position.x + ta.width + 14px, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
 
     accessible-role: button;
     accessible-label: root.tooltip;
     accessible-action-default => { root.clicked(); }
 
-    property <float> radar-phase: (root.radar && root.lit && Theme.motion-enabled)
+    property <bool> radar-running: root.radar && root.lit && Theme.motion-enabled && (ta.has-hover || root.radar-active);
+    property <float> radar-phase: root.radar-running
         ? mod(animation-tick() / 2100ms, 1.0)
         : 0.0;
 
@@ -131,26 +162,30 @@ component RailUtility inherits Rectangle {
     border-radius: 12px;
     transform-scale: ta.pressed ? 0.92 : (ta.has-hover ? 1.05 : 1.0);
     background: root.lit
-        ? @linear-gradient(180deg,
-            root.lit-color.with-alpha(Theme.dark-mode ? (ta.has-hover ? 0.26 : 0.18) : (ta.has-hover ? 0.19 : 0.13)) 0%,
-            root.lit-color.with-alpha(Theme.dark-mode ? (ta.has-hover ? 0.16 : 0.10) : (ta.has-hover ? 0.11 : 0.07)) 100%)
+        ? (Theme.high-contrast
+            ? (ta.has-hover ? Theme.pill-hover : Theme.card-selected)
+            : @linear-gradient(180deg,
+                root.lit-color.with-alpha(Theme.dark-mode ? (ta.has-hover ? 0.26 : 0.18) : (ta.has-hover ? 0.19 : 0.13)) 0%,
+                root.lit-color.with-alpha(Theme.dark-mode ? (ta.has-hover ? 0.16 : 0.10) : (ta.has-hover ? 0.11 : 0.07)) 100%))
         : (ta.pressed
             ? Theme.btn-glass-pressed-grad
             : (ta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad));
     border-width: 1px;
-    border-color: root.lit ? root.lit-color.with-alpha(0.45) : (ta.has-hover ? Theme.border-strong : Theme.border-card);
+    border-color: root.lit
+        ? (Theme.high-contrast ? root.lit-color : root.lit-color.with-alpha(0.45))
+        : (ta.has-hover ? Theme.border-strong : Theme.border-card);
     inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
     inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
     inner-shadow-color: Theme.high-contrast ? transparent : Theme.specular-top;
     drop-shadow-blur: Theme.high-contrast ? 0px : (Theme.dark-mode ? 0px : (ta.has-hover ? 8px : 5px));
     drop-shadow-offset-y: Theme.high-contrast ? 0px : (Theme.dark-mode ? 0px : 2px);
-    drop-shadow-color: rgba(20, 22, 34, 0.08);
+    drop-shadow-color: Theme.high-contrast ? transparent : rgba(20, 22, 34, 0.08);
 
     animate background, border-color { duration: 120ms; easing: ease-out; }
     animate transform-scale { duration: 160ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
-    // Living radar ring when Clipboard Watch is armed
-    if root.radar && root.lit && Theme.motion-enabled: Rectangle {
+    // Living radar ring when Clipboard Watch is armed & active work or hover is happening (0 Hz true idle)
+    if root.radar-running: Rectangle {
         property <length> d: 14px + 22px * root.radar-phase;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
@@ -186,13 +221,16 @@ component RailUtility inherits Rectangle {
         mouse-cursor: pointer;
         changed has-hover => {
             if (self.has-hover) {
+                root.last-shown-tooltip = root.tooltip;
                 TooltipState.show-right(root.tooltip, self.absolute-position.x + self.width + 14px, self.absolute-position.y, self.height);
             } else {
-                TooltipState.hide-if(root.tooltip);
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
             }
         }
         clicked => {
             TooltipState.hide();
+            root.last-shown-tooltip = "";
             root.clicked();
         }
     }
@@ -209,6 +247,7 @@ export component Sidebar inherits GlassSurface {
     in property <image> core-image;
     in property <bool> clipboard-monitor: true;
     in property <bool> focus-mode: false;
+    in property <bool> has-active-work: false;
 
     // Live geometric centers for Supernova arrival (Universe rail icon) & Mini Core
     out property <length> universe-abs-x: nav-hist.absolute-position.x + nav-hist.width / 2;
@@ -340,6 +379,7 @@ export component Sidebar inherits GlassSurface {
                 tooltip: Tr.sidebar-clip-watch + " — " + (root.clipboard-monitor ? Tr.sidebar-clip-active : Tr.sidebar-clip-paused);
                 lit: root.clipboard-monitor;
                 radar: true;
+                radar-active: root.has-active-work && !root.focus-mode;
                 clicked => { root.toggle-clipboard(!root.clipboard-monitor); }
             }
         }

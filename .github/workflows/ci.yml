@@ -59,7 +59,10 @@ jobs:
 
       - name: Run cargo clippy (workspace)
         run: |
-          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --exclude aether-app --all-targets -- -D warnings
+          # Cap parallelism on aether-app so its 4 Slint-codegen targets (bin, tests, 2 examples)
+          # do not exceed the 16 GB Ubuntu runner RAM limit concurrently.
+          cargo clippy --locked -p aether-app --all-targets -j 1 -- -D warnings
 
       - name: Run cargo nextest (workspace)
         env:
@@ -135,8 +138,10 @@ jobs:
       - name: Run cargo clippy (workspace)
         shell: pwsh
         run: |
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { throw "clippy failed" }
+          cargo clippy --locked --workspace --exclude aether-app --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "clippy (core crates) failed" }
+          cargo clippy --locked -p aether-app --all-targets -j 1 -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "clippy (aether-app) failed" }
 
       - name: Run cargo nextest (workspace)
         shell: pwsh

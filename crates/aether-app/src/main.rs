@@ -724,10 +724,52 @@ fn main() {
     // Start dedicated persistent clipboard actor (zero-idle-wakeup when disabled + 750ms polling)
     spawn_clipboard_monitor(Arc::clone(&controller), clipboard_runner);
 
+    // Register SIGTERM / SIGINT handlers synchronously before entering the event loop so
+    // installer upgrades and desktop logouts always flush geometry & SQLite, stop workers/Chromium
+    // cleanly, and release instance.lock without racing runtime worker scheduling.
+    #[cfg(unix)]
+    let signal_task = {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (mut sigterm, mut sigint) = {
+            let _guard = rt.enter();
+            (
+                signal(SignalKind::terminate()).ok(),
+                signal(SignalKind::interrupt()).ok(),
+            )
+        };
+        let ctrl_sig = Arc::clone(&controller);
+        rt.spawn(async move {
+            tokio::select! {
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    info!("Received SIGTERM; shutting down cleanly.");
+                }
+                _ = async {
+                    if let Some(ref mut s) = sigint {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    info!("Received SIGINT; shutting down cleanly.");
+                }
+            }
+            ctrl_sig.request_quit();
+        })
+    };
+
     info!("{APP_NAME} {APP_VERSION} UI ready.");
     if let Err(err) = window.run() {
         error!("Slint event loop exited with error: {err}");
     }
+
+    #[cfg(unix)]
+    signal_task.abort();
 
     // Detach the single-instance IPC callback AND stop accepting new IPC handoffs immediately
     // while retaining the kernel lock until teardown finishes, so relaunches during shutdown wait

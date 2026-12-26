@@ -27,7 +27,7 @@ aether-capture = { path = "crates/aether-capture" }
 aether-engine = { path = "crates/aether-engine" }
 
 # Async & concurrency
-tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "fs"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "fs", "signal"] }
 futures = "0.3"
 bytes = "1.12"
 parking_lot = "0.13"

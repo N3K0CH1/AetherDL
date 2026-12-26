@@ -89,21 +89,126 @@ DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 
 CHECK_ONLY=0
 DO_UNINSTALL=0
+NO_RESTART=0
 
 for arg in "$@"; do
   case "$arg" in
     --check) CHECK_ONLY=1 ;;
     --skip-pip) ;; # kept for backwards compatibility
     --uninstall) DO_UNINSTALL=1 ;;
+    --no-restart) NO_RESTART=1 ;;
     *)
       echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--check] [--uninstall]" >&2
+      echo "Usage: $0 [--check] [--uninstall] [--no-restart]" >&2
       exit 1
       ;;
   esac
 done
 
+# Locate running AetherDL processes launched from this installation ($APP_HOME/app or a prior
+# atomic swap $APP_HOME/app.old.*). Strictly verifies UID ownership and /proc/<pid>/exe so
+# unrelated processes or local dev builds are never signaled.
+find_running_installed_pids() {
+  local app_home_real app_dir_real uid_now pid exe_raw exe_clean inst_pid pdir
+  local -a candidates=()
+  local -A seen=()
+  app_home_real="$(readlink -f "$APP_HOME" 2>/dev/null || printf '%s' "$APP_HOME")"
+  app_dir_real="$(readlink -f "$APP_DIR" 2>/dev/null || printf '%s' "${app_home_real}/app")"
+  uid_now="$(id -u)"
+
+  if [[ -f "$APP_HOME/instance.json" ]]; then
+    inst_pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$APP_HOME/instance.json" | head -n 1 || true)"
+    [[ -n "$inst_pid" ]] && candidates+=("$inst_pid")
+  fi
+  if command -v pgrep >/dev/null 2>&1; then
+    while IFS= read -r pid; do
+      [[ -n "$pid" ]] && candidates+=("$pid")
+    done < <(pgrep -u "$uid_now" -x aether-dl 2>/dev/null || true)
+  else
+    for pdir in /proc/[0-9]*; do
+      [[ -O "$pdir" ]] || continue
+      candidates+=("${pdir#/proc/}")
+    done
+  fi
+
+  for pid in "${candidates[@]}"; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
+    [[ -n "${seen[$pid]:-}" ]] && continue
+    seen[$pid]=1
+    [[ -d "/proc/$pid" && -O "/proc/$pid" ]] || continue
+    kill -0 "$pid" 2>/dev/null || continue
+    exe_raw="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+    exe_clean="${exe_raw% (deleted)}"
+    case "$exe_clean" in
+      "$APP_DIR/aether-dl"|"$app_dir_real/aether-dl"|"${app_home_real}/app/aether-dl"|"$APP_HOME/app.old."*"/aether-dl"|"$app_home_real/app.old."*"/aether-dl")
+        printf '%s\n' "$pid"
+        ;;
+    esac
+  done
+}
+
+stop_running_installed_pids() {
+  local -a pids=("$@")
+  local pid still_alive i
+  [[ "${#pids[@]}" -eq 0 ]] && return 0
+
+  echo "==> Stopping running AetherDL instance (${pids[*]})..."
+  for pid in "${pids[@]}"; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+
+  # Wait up to 10s for graceful shutdown (SQLite flush, worker teardown, lock release)
+  for ((i = 0; i < 50; i++)); do
+    still_alive=0
+    for pid in "${pids[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        still_alive=1
+        break
+      fi
+    done
+    [[ "$still_alive" -eq 0 ]] && break
+    sleep 0.2
+  done
+
+  # Escalate to SIGKILL only if an older/hung process did not exit within 10s
+  still_alive=0
+  for pid in "${pids[@]}"; do
+    if kill -0 "$pid" 2>/dev/null; then
+      still_alive=1
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  done
+  if [[ "$still_alive" -eq 1 ]]; then
+    for ((i = 0; i < 10; i++)); do
+      still_alive=0
+      for pid in "${pids[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+          still_alive=1
+          break
+        fi
+      done
+      [[ "$still_alive" -eq 0 ]] && break
+      sleep 0.2
+    done
+  fi
+
+  # Remove any stale instance.json left by pre-3.1.1 builds that lacked SIGTERM handling
+  if [[ -f "$APP_HOME/instance.json" ]]; then
+    local inst_pid
+    inst_pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$APP_HOME/instance.json" | head -n 1 || true)"
+    if [[ -n "$inst_pid" ]] && ! kill -0 "$inst_pid" 2>/dev/null; then
+      rm -f "$APP_HOME/instance.json"
+    fi
+  fi
+}
+
 uninstall_app() {
+  local -a running_pids=()
+  mapfile -t running_pids < <(find_running_installed_pids)
+  if [[ "${#running_pids[@]}" -gt 0 ]]; then
+    stop_running_installed_pids "${running_pids[@]}"
+  fi
   rm -rf "$APP_DIR"
   rm -f "$BIN_DIR/aether-dl"
   rm -f "$ICON_DIR/${APP_ID}.svg" "$ICON_DIR/aether-dl.svg" "$ICON_ROOT"/*/apps/${APP_ID}.png
@@ -139,6 +244,9 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   echo "==> Check passed."
   exit 0
 fi
+
+RUNNING_PIDS=()
+mapfile -t RUNNING_PIDS < <(find_running_installed_pids)
 
 echo "==> Installing AetherDL to $APP_DIR..."
 mkdir -p "$APP_HOME" "$BIN_DIR" "$ICON_DIR" "$DESKTOP_DIR"
@@ -227,6 +335,45 @@ BIN_DIR="$HOME/.local/bin"
 ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 ICON_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+APP_HOME_REAL="$(readlink -f "$APP_HOME" 2>/dev/null || printf '%s' "$APP_HOME")"
+APP_DIR_REAL="$(readlink -f "$APP_DIR" 2>/dev/null || printf '%s' "${APP_HOME_REAL}/app")"
+UID_NOW="$(id -u)"
+UNINST_CANDIDATES=()
+if [[ -f "$APP_HOME/instance.json" ]]; then
+  INST_PID="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$APP_HOME/instance.json" | head -n 1 || true)"
+  [[ -n "$INST_PID" ]] && UNINST_CANDIDATES+=("$INST_PID")
+fi
+if command -v pgrep >/dev/null 2>&1; then
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] && UNINST_CANDIDATES+=("$pid")
+  done < <(pgrep -u "$UID_NOW" -x aether-dl 2>/dev/null || true)
+else
+  for pdir in /proc/[0-9]*; do
+    [[ -O "$pdir" ]] || continue
+    UNINST_CANDIDATES+=("${pdir#/proc/}")
+  done
+fi
+declare -A UNINST_SEEN=()
+for pid in "${UNINST_CANDIDATES[@]}"; do
+  [[ "$pid" =~ ^[0-9]+$ ]] || continue
+  [[ -n "${UNINST_SEEN[$pid]:-}" ]] && continue
+  UNINST_SEEN[$pid]=1
+  [[ -d "/proc/$pid" && -O "/proc/$pid" ]] || continue
+  kill -0 "$pid" 2>/dev/null || continue
+  exe_clean="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+  exe_clean="${exe_clean% (deleted)}"
+  case "$exe_clean" in
+    "$APP_DIR/aether-dl"|"$APP_DIR_REAL/aether-dl"|"${APP_HOME_REAL}/app/aether-dl"|"$APP_HOME/app.old."*"/aether-dl"|"$APP_HOME_REAL/app.old."*"/aether-dl")
+      kill -TERM "$pid" 2>/dev/null || true
+      for _ in $(seq 1 50); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+      done
+      kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+      ;;
+  esac
+done
+rm -f "$APP_HOME/instance.json"
 rm -rf "$APP_DIR"
 rm -f "$BIN_DIR/aether-dl"
 rm -f "$ICON_DIR/${APP_ID}.svg" "$ICON_DIR/aether-dl.svg" "$ICON_ROOT"/*/apps/${APP_ID}.png
@@ -254,8 +401,28 @@ elif command -v kbuildsycoca5 >/dev/null 2>&1; then
 fi
 
 INSTALLED_VER="$("$APP_DIR/aether-dl" --version 2>/dev/null || echo "AetherDL")"
+
+RESTARTED_MSG=""
+if [[ "${#RUNNING_PIDS[@]}" -gt 0 ]]; then
+  stop_running_installed_pids "${RUNNING_PIDS[@]}"
+  if [[ "$NO_RESTART" -eq 0 && ( -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ) ]]; then
+    echo "==> Relaunching ${INSTALLED_VER}..."
+    if command -v setsid >/dev/null 2>&1; then
+      (cd "$HOME" && setsid "$APP_DIR/aether-dl" </dev/null >/dev/null 2>&1 &)
+    else
+      (cd "$HOME" && nohup "$APP_DIR/aether-dl" </dev/null >/dev/null 2>&1 &)
+    fi
+    RESTARTED_MSG="  Restarted running instance cleanly into ${INSTALLED_VER}."
+  elif [[ "$NO_RESTART" -eq 1 ]]; then
+    RESTARTED_MSG="  Stopped previous running instance (--no-restart set; relaunch manually)."
+  else
+    RESTARTED_MSG="  Stopped previous running instance (no GUI display session detected; relaunch from your desktop)."
+  fi
+fi
+
 echo ""
 echo "${INSTALLED_VER} installed successfully!"
+[[ -n "$RESTARTED_MSG" ]] && echo "$RESTARTED_MSG"
 echo "  Launch from your App Menu: AetherDL"
 echo "  Or run from terminal:      $BIN_DIR/aether-dl"
 echo "  Uninstall anytime:         $APP_HOME/uninstall.sh"

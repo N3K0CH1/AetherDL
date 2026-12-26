@@ -20,7 +20,6 @@ export global Theme {
     in-out property <bool> is-maximized: false;
     in-out property <bool> focus-mode: false;
     in-out property <float> error-blend: 0.0;
-    in-out property <float> text-scale: 1.0;
 
     out property <float> err-t: high-contrast ? 0.0 : clamp(error-blend, 0.0, 1.0);
 
@@ -47,10 +46,6 @@ export global Theme {
         high-contrast ? (dark-mode ? #040507 : #ffffff)
             : (dark-mode ? Tokens.obs-bg-base : Tokens.por-bg-base),
         #2b0711, #fde8ec, 0.24);
-    out property <color> bg-elevated: err-tint(
-        high-contrast ? (dark-mode ? #0b0d12 : #f4f4f6)
-            : (dark-mode ? Tokens.obs-bg-elevated : Tokens.por-bg-elevated),
-        #320914, #fce4e9, 0.22);
     out property <color> chrome-bg: err-tint(
         high-contrast ? (dark-mode ? #0b0d12 : #ffffff)
             : (dark-mode ? (gpu-atmosphere-active ? rgba(11, 13, 20, 0.62) : Tokens.obs-chrome-bg)
@@ -143,9 +138,6 @@ export global Theme {
                 err-tint(#fbf9f4, #fdecee, #fdecee, 0.55) 0%,
                 err-tint(#f6f4ee, #fbe4e8, #fbe4e8, 0.50) 55%,
                 err-tint(#ede9df, #f5d8de, #f5d8de, 0.45) 100%));
-    out property <brush> nav-active-grad: @linear-gradient(135deg,
-        accent-indigo.with-alpha(dark-mode ? 0.32 : 0.14) 0%,
-        accent-cyan.with-alpha(dark-mode ? 0.18 : 0.09) 100%);
     out property <brush> live-pill-grad: @linear-gradient(90deg,
         accent-cyan.with-alpha(dark-mode ? 0.16 : 0.10) 0%,
         accent-indigo.with-alpha(dark-mode ? 0.16 : 0.10) 100%);
@@ -199,6 +191,15 @@ export global Theme {
     out property <color> text-muted:     high-contrast ? (dark-mode ? #cbd5e1 : #334155)
         : (dark-mode ? Tokens.obs-text-muted : Tokens.por-text-muted);
     out property <color> text-on-accent: #ffffff;
+    // High-contrast keyboard focus ring for filled/active/armed controls (always >= 4.5:1 across Dark, Light & AAA)
+    out property <color> focus-ring-on-fill: high-contrast
+        ? (dark-mode ? #22d3ee : #0284c7)
+        : (dark-mode ? #ffffff : #0f172a);
+    // Inner separator ring paired with `focus-ring-on-fill` so double-ring focus pops on every fill
+    // (including amber warning CTAs, cyan/indigo gradients, and rose armed buttons) in Dark, Light & AAA.
+    out property <color> focus-ring-inner: high-contrast
+        ? (dark-mode ? #000000 : #ffffff)
+        : (dark-mode ? bg-base : #ffffff);
 
     // ── Hairline Borders & Overhead Specular Catch ────────────────────────
     out property <color> border-chrome: err-tint(
@@ -277,15 +278,12 @@ export global Theme {
 
     // ── Optical Blur & Shadows ────────────────────────────────────────────
     out property <length> blur-chrome:   high-contrast ? 0px : Tokens.blur-chrome;
-    out property <length> blur-card:     0px;
     out property <length> blur-overlay:  high-contrast ? 0px : Tokens.blur-overlay;
     out property <color> shadow-soft:    high-contrast ? transparent : (dark-mode ? rgba(0, 0, 0, 0.42) : rgba(20, 22, 34, 0.065));
     out property <color> shadow-deep:    high-contrast ? transparent : (dark-mode ? rgba(0, 0, 0, 0.68) : rgba(20, 22, 34, 0.125));
     out property <color> lift-shadow:    high-contrast ? transparent : rgba(20, 22, 34, 0.13);
     out property <color> glow-cyan:      high-contrast ? transparent : (dark-mode ? err-tint(accent-cyan, accent-rose, accent-rose, 0.50).with-alpha(clamp(0.24 * glow-strength, 0.0, 0.48)) : lift-shadow);
     out property <color> glow-indigo:    high-contrast ? transparent : (dark-mode ? err-tint(accent-indigo, accent-rose, accent-rose, 0.55).with-alpha(clamp(0.26 * glow-strength, 0.0, 0.50)) : lift-shadow);
-    out property <color> glow-pink:      high-contrast ? transparent : (dark-mode ? accent-pink.with-alpha(clamp(0.18 * glow-strength, 0.0, 0.36)) : lift-shadow);
-    out property <color> glow-emerald:   high-contrast ? transparent : (dark-mode ? accent-emerald.with-alpha(clamp(0.22 * glow-strength, 0.0, 0.42)) : lift-shadow);
     out property <color> glow-gold:      high-contrast ? transparent : (dark-mode ? accent-gold.with-alpha(clamp(0.36 * glow-strength, 0.0, 0.65)) : rgba(180, 123, 9, 0.22));
     out property <float> halo-strength:  dark-mode ? glow-strength : 0.0;
 
@@ -295,7 +293,6 @@ export global Theme {
     out property <length> radius-lg:     Tokens.radius-lg;
     out property <length> radius-pill:   999px;
     out property <length> card-pad:      compact-density ? 9px : 13px;
-    out property <length> card-gap:      compact-density ? 5px : 8px;
 
     // ── Helper Functions ──────────────────────────────────────────────────
     public pure function badge-fg(tone: string) -> color {

@@ -13,16 +13,11 @@ path = "src/main.rs"
 [dependencies]
 aether-core = { workspace = true }
 aether-i18n = { workspace = true }
-aether-net = { workspace = true }
-aether-resolvers = { workspace = true }
-aether-capture = { workspace = true }
 aether-engine = { workspace = true }
 slint = { workspace = true }
 glow = { workspace = true }
 tiny-skia = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-http = { workspace = true }
-futures = { workspace = true }
 tokio = { workspace = true }
 rfd = { workspace = true }
 arboard = { workspace = true }

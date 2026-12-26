@@ -574,12 +574,19 @@ pub fn cookie_path_matches(cookie_path: &str, request_path: &str) -> bool {
     false
 }
 
-/// Return true if two URLs share the same site for cookie forwarding (never allows HTTPS -> HTTP downgrade).
+/// Return true if two URLs share the same site for cookie forwarding (HTTP/HTTPS only; never allows HTTPS -> HTTP downgrade).
 pub fn can_forward_cookies(from_url: &str, to_url: &str) -> bool {
     let (Ok(a), Ok(b)) = (Url::parse(from_url), Url::parse(to_url)) else {
         return false;
     };
-    if a.scheme().eq_ignore_ascii_case("https") && !b.scheme().eq_ignore_ascii_case("https") {
+    let a_scheme = a.scheme();
+    let b_scheme = b.scheme();
+    if !(a_scheme.eq_ignore_ascii_case("http") || a_scheme.eq_ignore_ascii_case("https"))
+        || !(b_scheme.eq_ignore_ascii_case("http") || b_scheme.eq_ignore_ascii_case("https"))
+    {
+        return false;
+    }
+    if a_scheme.eq_ignore_ascii_case("https") && !b_scheme.eq_ignore_ascii_case("https") {
         return false;
     }
     let (Some(ha), Some(hb)) = (a.host_str(), b.host_str()) else {

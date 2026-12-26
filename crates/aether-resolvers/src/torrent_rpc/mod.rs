@@ -32,7 +32,7 @@ pub use transmission::{
     build_transmission_launch_args, build_transmission_settings, TransmissionRpc,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -46,12 +46,14 @@ use aether_core::platform::{
     find_binary, kill_process_tree, kill_process_tree_async, read_windows_pe_file_version,
 };
 use aether_net::client::{build_http_client, HttpClientConfig};
+use futures::future::BoxFuture;
 use parking_lot::Mutex as SyncMutex;
 use regex::Regex;
 
 use crate::bencode::{
     enrich_magnet_trackers, inject_trackers_into_torrent, is_raw_torrent_private,
-    looks_like_private_magnet, parse_magnet_url, parse_torrent_bytes, validate_magnet_uri,
+    looks_like_private_magnet, normalize_infohash_hex, parse_magnet_url, parse_torrent_bytes,
+    validate_magnet_uri,
 };
 use crate::torrent_native::{
     NativeTorrentConfig, NativeTorrentManager, TorrentLiveStats, NATIVE_ENCRYPTION_UNSUPPORTED_ERR,
@@ -630,6 +632,68 @@ impl TorrentEngineKind {
         }
     }
 
+    /// Resolve the effective BitTorrent engine honoring `require_encryption` and optional
+    /// pre-start selective file filtering (`has_only_files`, `is_magnet`).
+    ///
+    /// When `pref` is `"auto"` (or empty) and BOTH `require_encryption` and `has_only_files`
+    /// are requested, selects among installed RPC backends that support BOTH forced MSE/PE
+    /// encryption and pre-start selective file filtering (`aria2c` for magnets; `transmission`
+    /// -> `aria2c` for `.torrent` files), failing closed if none is installed. Never overrides
+    /// an explicit non-`"auto"` backend preference.
+    pub fn resolve_effective_kind_for_request(
+        pref: &str,
+        require_encryption: bool,
+        has_only_files: bool,
+        is_magnet: bool,
+    ) -> Result<Self, String> {
+        let engines = detect_torrent_engines();
+        Self::resolve_effective_kind_for_request_with_availability(
+            pref,
+            require_encryption,
+            has_only_files,
+            is_magnet,
+            |id| engines.iter().any(|e| e.id == id && e.available),
+        )
+    }
+
+    pub(crate) fn resolve_effective_kind_for_request_with_availability(
+        pref: &str,
+        require_encryption: bool,
+        has_only_files: bool,
+        is_magnet: bool,
+        is_avail: impl Fn(&str) -> bool,
+    ) -> Result<Self, String> {
+        if !require_encryption || !has_only_files {
+            return Self::resolve_effective_kind_with_availability(
+                pref,
+                require_encryption,
+                is_avail,
+            );
+        }
+        let p = pref.trim().to_ascii_lowercase();
+        let is_auto = p.is_empty() || p == "auto";
+        if !is_auto {
+            return Self::resolve_effective_kind_with_availability(pref, true, is_avail);
+        }
+        if is_magnet {
+            if is_avail("aria2c") {
+                Ok(Self::Aria2c)
+            } else {
+                Err(
+                    "Selective magnet downloads with forced peer encryption require aria2c — install aria2c, disable 'Require peer encryption', or download all files.".into(),
+                )
+            }
+        } else if is_avail("transmission") {
+            Ok(Self::Transmission)
+        } else if is_avail("aria2c") {
+            Ok(Self::Aria2c)
+        } else {
+            Err(
+                "Selective .torrent downloads with forced peer encryption require Transmission or aria2c — install one, disable 'Require peer encryption', or download all files.".into(),
+            )
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Native => "native",
@@ -638,6 +702,455 @@ impl TorrentEngineKind {
             #[cfg(unix)]
             Self::Rtorrent => "rtorrent",
             Self::Aria2c => "aria2c",
+        }
+    }
+}
+
+/// Uniform lifecycle contract implemented by every BitTorrent backend (embedded `librqbit`
+/// and all external loopback RPC daemons), eliminating repetitive multi-way `match` ladders
+/// across [`TorrentSession`].
+pub(crate) trait TorrentBackend: Send + Sync {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn kind(&self) -> TorrentEngineKind;
+
+    fn add_magnet_with_files<'a>(
+        &'a self,
+        magnet_url: &'a str,
+        save_dir: &'a Path,
+        cfg: &'a NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> BoxFuture<'a, Result<String, String>>;
+
+    fn add_torrent_bytes_with_files<'a>(
+        &'a self,
+        raw: &'a [u8],
+        save_dir: &'a Path,
+        cfg: &'a NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> BoxFuture<'a, Result<String, String>>;
+
+    fn poll_stats<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<TorrentLiveStats, String>>;
+    fn pause<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    fn resume<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    fn remove<'a>(&'a self, gid: &'a str, delete_files: bool) -> BoxFuture<'a, Result<(), String>>;
+    fn update_limits<'a>(
+        &'a self,
+        dl_limit_kbps: u64,
+        ul_limit_kbps: u64,
+        max_peers: Option<u32>,
+        sequential: Option<bool>,
+    ) -> BoxFuture<'a, ()>;
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()>;
+}
+
+impl TorrentBackend for NativeTorrentManager {
+    fn kind(&self) -> TorrentEngineKind {
+        TorrentEngineKind::Native
+    }
+
+    fn add_magnet_with_files<'a>(
+        &'a self,
+        magnet_url: &'a str,
+        save_dir: &'a Path,
+        cfg: &'a NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(NativeTorrentManager::add_magnet_with_files(
+            self, magnet_url, save_dir, cfg, only_files,
+        ))
+    }
+
+    fn add_torrent_bytes_with_files<'a>(
+        &'a self,
+        raw: &'a [u8],
+        save_dir: &'a Path,
+        cfg: &'a NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(NativeTorrentManager::add_torrent_bytes_with_files(
+            self, raw, save_dir, cfg, only_files,
+        ))
+    }
+
+    fn poll_stats<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<TorrentLiveStats, String>> {
+        let stats = NativeTorrentManager::poll_stats(self, gid);
+        Box::pin(async move { Ok(stats) })
+    }
+
+    fn pause<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(NativeTorrentManager::pause(self, gid))
+    }
+
+    fn resume<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(NativeTorrentManager::resume(self, gid))
+    }
+
+    fn remove<'a>(&'a self, gid: &'a str, delete_files: bool) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(NativeTorrentManager::remove(self, gid, delete_files))
+    }
+
+    fn update_limits<'a>(
+        &'a self,
+        dl_limit_kbps: u64,
+        ul_limit_kbps: u64,
+        max_peers: Option<u32>,
+        sequential: Option<bool>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(NativeTorrentManager::update_limits_with_options(
+            self,
+            dl_limit_kbps,
+            ul_limit_kbps,
+            max_peers,
+            sequential,
+        ))
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(NativeTorrentManager::shutdown(self))
+    }
+}
+
+impl TorrentBackend for QBittorrentRpc {
+    fn kind(&self) -> TorrentEngineKind {
+        TorrentEngineKind::QBittorrent
+    }
+
+    fn add_magnet_with_files<'a>(
+        &'a self,
+        magnet_url: &'a str,
+        save_dir: &'a Path,
+        cfg: &'a NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            if only_files.is_some() {
+                return Err(
+                    "qBittorrent RPC cannot apply selective file downloads before metadata starts — use Native (librqbit) or aria2c for selective magnet downloads.".into(),
+                );
+            }
+            QBittorrentRpc::add_magnet(self, magnet_url, save_dir, cfg).await
+        })
+    }
+
+    fn add_torrent_bytes_with_files<'a>(
+        &'a self,
+        raw: &'a [u8],
+        save_dir: &'a Path,
+        cfg: &'a NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            if only_files.is_some() {
+                return Err(
+                    "qBittorrent RPC does not support pre-start selective file filtering — switch to Native (librqbit), Transmission, or aria2c for selective file downloads.".into(),
+                );
+            }
+            QBittorrentRpc::add_torrent_bytes(self, raw, save_dir, cfg).await
+        })
+    }
+
+    fn poll_stats<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<TorrentLiveStats, String>> {
+        Box::pin(QBittorrentRpc::poll_stats(self, gid))
+    }
+
+    fn pause<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(QBittorrentRpc::pause(self, gid))
+    }
+
+    fn resume<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(QBittorrentRpc::resume(self, gid))
+    }
+
+    fn remove<'a>(&'a self, gid: &'a str, delete_files: bool) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(QBittorrentRpc::remove(self, gid, delete_files))
+    }
+
+    fn update_limits<'a>(
+        &'a self,
+        dl_limit_kbps: u64,
+        ul_limit_kbps: u64,
+        max_peers: Option<u32>,
+        sequential: Option<bool>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(QBittorrentRpc::update_limits(
+            self,
+            dl_limit_kbps,
+            ul_limit_kbps,
+            max_peers,
+            sequential,
+        ))
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(QBittorrentRpc::shutdown(self))
+    }
+}
+
+impl TorrentBackend for TransmissionRpc {
+    fn kind(&self) -> TorrentEngineKind {
+        TorrentEngineKind::Transmission
+    }
+
+    fn add_magnet_with_files<'a>(
+        &'a self,
+        magnet_url: &'a str,
+        save_dir: &'a Path,
+        cfg: &'a NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            if only_files.is_some() {
+                return Err(
+                    "Transmission RPC cannot apply selective file downloads to magnet links before metadata is fetched — use a .torrent file or the Native (librqbit) / aria2c engine.".into(),
+                );
+            }
+            TransmissionRpc::add_magnet(self, magnet_url, save_dir, cfg).await
+        })
+    }
+
+    fn add_torrent_bytes_with_files<'a>(
+        &'a self,
+        raw: &'a [u8],
+        save_dir: &'a Path,
+        cfg: &'a NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            TransmissionRpc::add_torrent_bytes_with_files(
+                self,
+                raw,
+                save_dir,
+                cfg,
+                only_files.as_deref(),
+            )
+            .await
+        })
+    }
+
+    fn poll_stats<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<TorrentLiveStats, String>> {
+        Box::pin(TransmissionRpc::poll_stats(self, gid))
+    }
+
+    fn pause<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(TransmissionRpc::pause(self, gid))
+    }
+
+    fn resume<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(TransmissionRpc::resume(self, gid))
+    }
+
+    fn remove<'a>(&'a self, gid: &'a str, delete_files: bool) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(TransmissionRpc::remove(self, gid, delete_files))
+    }
+
+    fn update_limits<'a>(
+        &'a self,
+        dl_limit_kbps: u64,
+        ul_limit_kbps: u64,
+        max_peers: Option<u32>,
+        sequential: Option<bool>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(TransmissionRpc::update_limits(
+            self,
+            dl_limit_kbps,
+            ul_limit_kbps,
+            max_peers,
+            sequential,
+        ))
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(TransmissionRpc::shutdown(self))
+    }
+}
+
+impl TorrentBackend for Aria2Rpc {
+    fn kind(&self) -> TorrentEngineKind {
+        TorrentEngineKind::Aria2c
+    }
+
+    fn add_magnet_with_files<'a>(
+        &'a self,
+        magnet_url: &'a str,
+        save_dir: &'a Path,
+        cfg: &'a NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            Aria2Rpc::add_magnet_with_files(self, magnet_url, save_dir, cfg, only_files.as_deref())
+                .await
+        })
+    }
+
+    fn add_torrent_bytes_with_files<'a>(
+        &'a self,
+        raw: &'a [u8],
+        save_dir: &'a Path,
+        cfg: &'a NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            Aria2Rpc::add_torrent_bytes_with_files(self, raw, save_dir, cfg, only_files.as_deref())
+                .await
+        })
+    }
+
+    fn poll_stats<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<TorrentLiveStats, String>> {
+        Box::pin(Aria2Rpc::poll_stats(self, gid))
+    }
+
+    fn pause<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(Aria2Rpc::pause(self, gid))
+    }
+
+    fn resume<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(Aria2Rpc::resume(self, gid))
+    }
+
+    fn remove<'a>(&'a self, gid: &'a str, delete_files: bool) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(Aria2Rpc::remove(self, gid, delete_files))
+    }
+
+    fn update_limits<'a>(
+        &'a self,
+        dl_limit_kbps: u64,
+        ul_limit_kbps: u64,
+        max_peers: Option<u32>,
+        sequential: Option<bool>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(Aria2Rpc::update_limits(
+            self,
+            dl_limit_kbps,
+            ul_limit_kbps,
+            max_peers,
+            sequential,
+        ))
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(Aria2Rpc::shutdown(self))
+    }
+}
+
+#[cfg(unix)]
+impl TorrentBackend for RtorrentScgi {
+    fn kind(&self) -> TorrentEngineKind {
+        TorrentEngineKind::Rtorrent
+    }
+
+    fn add_magnet_with_files<'a>(
+        &'a self,
+        magnet_url: &'a str,
+        save_dir: &'a Path,
+        cfg: &'a NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            if only_files.is_some() {
+                return Err(
+                    "rTorrent SCGI does not support selective file downloads on magnet links — use Native (librqbit) or aria2c.".into(),
+                );
+            }
+            RtorrentScgi::add_magnet(self, magnet_url, save_dir, cfg).await
+        })
+    }
+
+    fn add_torrent_bytes_with_files<'a>(
+        &'a self,
+        raw: &'a [u8],
+        save_dir: &'a Path,
+        cfg: &'a NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            if only_files.is_some() {
+                return Err(
+                    "rTorrent SCGI does not support pre-start selective file filtering — switch to Native (librqbit), Transmission, or aria2c for selective file downloads.".into(),
+                );
+            }
+            RtorrentScgi::add_torrent_bytes(self, raw, save_dir, cfg).await
+        })
+    }
+
+    fn poll_stats<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<TorrentLiveStats, String>> {
+        Box::pin(RtorrentScgi::poll_stats(self, gid))
+    }
+
+    fn pause<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(RtorrentScgi::pause(self, gid))
+    }
+
+    fn resume<'a>(&'a self, gid: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(RtorrentScgi::resume(self, gid))
+    }
+
+    fn remove<'a>(&'a self, gid: &'a str, delete_files: bool) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(RtorrentScgi::remove(self, gid, delete_files))
+    }
+
+    fn update_limits<'a>(
+        &'a self,
+        dl_limit_kbps: u64,
+        ul_limit_kbps: u64,
+        max_peers: Option<u32>,
+        sequential: Option<bool>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(RtorrentScgi::update_limits(
+            self,
+            dl_limit_kbps,
+            ul_limit_kbps,
+            max_peers,
+            sequential,
+        ))
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(RtorrentScgi::shutdown(self))
+    }
+}
+
+struct SessionInfohashGuard<'a> {
+    session: &'a TorrentSession,
+    key: String,
+}
+
+impl SessionInfohashGuard<'_> {
+    fn commit(self, normalized_gid: &str, kind: TorrentEngineKind) {
+        self.session
+            .active_engines
+            .lock()
+            .insert(normalized_gid.to_string(), kind);
+        {
+            let mut active_ih = self.session.active_infohashes.lock();
+            active_ih
+                .entry(self.key.clone())
+                .and_modify(|(gids, k)| {
+                    gids.insert(normalized_gid.to_string());
+                    *k = kind;
+                })
+                .or_insert_with(|| {
+                    let mut gids = HashSet::new();
+                    gids.insert(normalized_gid.to_string());
+                    (gids, kind)
+                });
+        }
+        self.session
+            .gid_to_infohash
+            .lock()
+            .insert(normalized_gid.to_string(), self.key.clone());
+        // Drop releases the in-flight reservation AFTER active maps are committed.
+    }
+}
+
+impl Drop for SessionInfohashGuard<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self.session.inflight_infohashes.lock();
+        if let Some((_, count)) = inflight.get_mut(&self.key) {
+            if *count <= 1 {
+                inflight.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
         }
     }
 }
@@ -653,6 +1166,9 @@ pub struct TorrentSession {
     #[cfg(unix)]
     rt: RtorrentScgi,
     active_engines: SyncMutex<HashMap<String, TorrentEngineKind>>,
+    active_infohashes: SyncMutex<HashMap<String, (HashSet<String>, TorrentEngineKind)>>,
+    gid_to_infohash: SyncMutex<HashMap<String, String>>,
+    inflight_infohashes: SyncMutex<HashMap<String, (TorrentEngineKind, usize)>>,
 }
 
 /// Alias matching `TorrentManager` naming convention.
@@ -676,6 +1192,9 @@ impl TorrentSession {
             #[cfg(unix)]
             rt: RtorrentScgi::new(),
             active_engines: SyncMutex::new(HashMap::new()),
+            active_infohashes: SyncMutex::new(HashMap::new()),
+            gid_to_infohash: SyncMutex::new(HashMap::new()),
+            inflight_infohashes: SyncMutex::new(HashMap::new()),
         }
     }
 
@@ -689,6 +1208,9 @@ impl TorrentSession {
             #[cfg(unix)]
             rt: RtorrentScgi::new(),
             active_engines: SyncMutex::new(HashMap::new()),
+            active_infohashes: SyncMutex::new(HashMap::new()),
+            gid_to_infohash: SyncMutex::new(HashMap::new()),
+            inflight_infohashes: SyncMutex::new(HashMap::new()),
         }
     }
 
@@ -721,6 +1243,98 @@ impl TorrentSession {
         gid.trim().to_ascii_lowercase()
     }
 
+    fn backend_for(&self, kind: TorrentEngineKind) -> &dyn TorrentBackend {
+        match kind {
+            TorrentEngineKind::Native => &self.native,
+            TorrentEngineKind::QBittorrent => &self.qb,
+            TorrentEngineKind::Transmission => &self.tr,
+            #[cfg(unix)]
+            TorrentEngineKind::Rtorrent => &self.rt,
+            TorrentEngineKind::Aria2c => &self.aria2,
+        }
+    }
+
+    fn all_backends(&self) -> Vec<&dyn TorrentBackend> {
+        vec![
+            &self.native,
+            &self.qb,
+            &self.tr,
+            &self.aria2,
+            #[cfg(unix)]
+            &self.rt,
+        ]
+    }
+
+    fn reserve_infohash_for_engine(
+        &self,
+        infohash_hex: &str,
+        kind: TorrentEngineKind,
+    ) -> Result<Option<SessionInfohashGuard<'_>>, String> {
+        let raw_key = Self::normalize_session_gid(infohash_hex);
+        let canon = crate::bencode::canonical_infohash_key(&raw_key);
+        if canon.is_empty() {
+            return Ok(None);
+        }
+        let mut inflight = self.inflight_infohashes.lock();
+        if let Some(&(prev_kind, _)) = inflight.get(&canon)
+            && prev_kind != kind
+        {
+            return Err(format!(
+                "Torrent {raw_key} is already being added to the {} engine; wait or remove it before starting it on {}.",
+                prev_kind.as_str(),
+                kind.as_str()
+            ));
+        }
+        {
+            let active_ih = self.active_infohashes.lock();
+            if let Some((_, prev_kind)) = active_ih.get(&canon)
+                && *prev_kind != kind
+            {
+                return Err(format!(
+                    "Torrent {raw_key} is already active in the {} engine; remove it before starting it on {}.",
+                    prev_kind.as_str(),
+                    kind.as_str()
+                ));
+            }
+        }
+        {
+            let active = self.active_engines.lock();
+            if let Some(&prev_kind) = active
+                .get(&raw_key)
+                .or_else(|| active.get(&canon))
+                .or_else(|| {
+                    active
+                        .iter()
+                        .find(|(k, _)| crate::bencode::canonical_infohash_key(k) == canon)
+                        .map(|(_, v)| v)
+                })
+                && prev_kind != kind
+            {
+                return Err(format!(
+                    "Torrent {raw_key} is already active in the {} engine; remove it before starting it on {}.",
+                    prev_kind.as_str(),
+                    kind.as_str()
+                ));
+            }
+        }
+        if kind != TorrentEngineKind::Native
+            && self.native.has_active_or_persisted_infohash(&raw_key)
+        {
+            return Err(format!(
+                "Torrent {raw_key} is already active or persisted in the native engine; remove it before starting it on {}.",
+                kind.as_str()
+            ));
+        }
+        inflight
+            .entry(canon.clone())
+            .and_modify(|(_, count)| *count += 1)
+            .or_insert((kind, 1));
+        Ok(Some(SessionInfohashGuard {
+            session: self,
+            key: canon,
+        }))
+    }
+
     /// Add a `magnet:?` URI with optional selective file indices (`only_files`).
     pub async fn add_magnet_with_files(
         &self,
@@ -729,49 +1343,29 @@ impl TorrentSession {
         settings: &AppSettings,
         only_files: Option<Vec<usize>>,
     ) -> Result<(String, TorrentEngineKind), String> {
-        let _meta = validate_magnet_uri(magnet_url).map_err(|e| e.to_string())?;
-        let kind = Self::select_engine_checked(settings)?;
-        let cfg = NativeTorrentConfig::from_settings(settings);
-        let gid = match kind {
-            TorrentEngineKind::Native => {
-                self.native
-                    .add_magnet_with_files(magnet_url, save_dir, &cfg, only_files)
-                    .await?
-            }
-            TorrentEngineKind::Aria2c => {
-                self.aria2
-                    .add_magnet_with_files(magnet_url, save_dir, &cfg, only_files.as_deref())
-                    .await?
-            }
-            TorrentEngineKind::QBittorrent => {
-                if only_files.is_some() {
-                    return Err(
-                        "qBittorrent RPC cannot apply selective file downloads before metadata starts — use Native (librqbit) or aria2c for selective magnet downloads.".into(),
-                    );
-                }
-                self.qb.add_magnet(magnet_url, save_dir, &cfg).await?
-            }
-            TorrentEngineKind::Transmission => {
-                if only_files.is_some() {
-                    return Err(
-                        "Transmission RPC cannot apply selective file downloads to magnet links before metadata is fetched — use a .torrent file or the Native (librqbit) / aria2c engine.".into(),
-                    );
-                }
-                self.tr.add_magnet(magnet_url, save_dir, &cfg).await?
-            }
-            #[cfg(unix)]
-            TorrentEngineKind::Rtorrent => {
-                if only_files.is_some() {
-                    return Err(
-                        "rTorrent SCGI does not support selective file downloads on magnet links — use Native (librqbit) or aria2c.".into(),
-                    );
-                }
-                self.rt.add_magnet(magnet_url, save_dir, &cfg).await?
-            }
+        let meta = validate_magnet_uri(magnet_url).map_err(|e| e.to_string())?;
+        let kind = TorrentEngineKind::resolve_effective_kind_for_request(
+            &settings.torrent_engine,
+            settings.torrent_require_encryption,
+            only_files.is_some(),
+            true,
+        )?;
+        let ih_guard = if let Some(ih) = normalize_infohash_hex(&meta.info_hash) {
+            self.reserve_infohash_for_engine(&ih, kind)?
+        } else {
+            None
         };
-        self.active_engines
-            .lock()
-            .insert(Self::normalize_session_gid(&gid), kind);
+        let cfg = NativeTorrentConfig::from_settings(settings);
+        let gid = self
+            .backend_for(kind)
+            .add_magnet_with_files(magnet_url, save_dir, &cfg, only_files)
+            .await?;
+        let norm_gid = Self::normalize_session_gid(&gid);
+        if let Some(guard) = ih_guard {
+            guard.commit(&norm_gid, kind);
+        } else {
+            self.active_engines.lock().insert(norm_gid, kind);
+        }
         Ok((gid, kind))
     }
 
@@ -793,46 +1387,25 @@ impl TorrentSession {
         settings: &AppSettings,
         only_files: Option<Vec<usize>>,
     ) -> Result<(String, TorrentEngineKind), String> {
-        let _parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
-        let kind = Self::select_engine_checked(settings)?;
+        let parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
+        let kind = TorrentEngineKind::resolve_effective_kind_for_request(
+            &settings.torrent_engine,
+            settings.torrent_require_encryption,
+            only_files.is_some(),
+            false,
+        )?;
+        let ih_guard = self.reserve_infohash_for_engine(&parsed.info_hash, kind)?;
         let cfg = NativeTorrentConfig::from_settings(settings);
-        let gid = match kind {
-            TorrentEngineKind::Native => {
-                self.native
-                    .add_torrent_bytes_with_files(raw, save_dir, &cfg, only_files)
-                    .await?
-            }
-            TorrentEngineKind::Aria2c => {
-                self.aria2
-                    .add_torrent_bytes_with_files(raw, save_dir, &cfg, only_files.as_deref())
-                    .await?
-            }
-            TorrentEngineKind::Transmission => {
-                self.tr
-                    .add_torrent_bytes_with_files(raw, save_dir, &cfg, only_files.as_deref())
-                    .await?
-            }
-            TorrentEngineKind::QBittorrent => {
-                if only_files.is_some() {
-                    return Err(
-                        "qBittorrent RPC does not support pre-start selective file filtering — switch to Native (librqbit), Transmission, or aria2c for selective file downloads.".into(),
-                    );
-                }
-                self.qb.add_torrent_bytes(raw, save_dir, &cfg).await?
-            }
-            #[cfg(unix)]
-            TorrentEngineKind::Rtorrent => {
-                if only_files.is_some() {
-                    return Err(
-                        "rTorrent SCGI does not support pre-start selective file filtering — switch to Native (librqbit), Transmission, or aria2c for selective file downloads.".into(),
-                    );
-                }
-                self.rt.add_torrent_bytes(raw, save_dir, &cfg).await?
-            }
-        };
-        self.active_engines
-            .lock()
-            .insert(Self::normalize_session_gid(&gid), kind);
+        let gid = self
+            .backend_for(kind)
+            .add_torrent_bytes_with_files(raw, save_dir, &cfg, only_files)
+            .await?;
+        let norm_gid = Self::normalize_session_gid(&gid);
+        if let Some(guard) = ih_guard {
+            guard.commit(&norm_gid, kind);
+        } else {
+            self.active_engines.lock().insert(norm_gid, kind);
+        }
         Ok((gid, kind))
     }
 
@@ -856,36 +1429,17 @@ impl TorrentSession {
     }
 
     pub async fn poll_stats(&self, gid: &str) -> Result<TorrentLiveStats, String> {
-        match self.engine_for_gid(gid) {
-            TorrentEngineKind::Native => Ok(self.native.poll_stats(gid)),
-            TorrentEngineKind::QBittorrent => self.qb.poll_stats(gid).await,
-            TorrentEngineKind::Transmission => self.tr.poll_stats(gid).await,
-            #[cfg(unix)]
-            TorrentEngineKind::Rtorrent => self.rt.poll_stats(gid).await,
-            TorrentEngineKind::Aria2c => self.aria2.poll_stats(gid).await,
-        }
+        self.backend_for(self.engine_for_gid(gid))
+            .poll_stats(gid)
+            .await
     }
 
     pub async fn pause(&self, gid: &str) -> Result<(), String> {
-        match self.engine_for_gid(gid) {
-            TorrentEngineKind::Native => self.native.pause(gid).await,
-            TorrentEngineKind::QBittorrent => self.qb.pause(gid).await,
-            TorrentEngineKind::Transmission => self.tr.pause(gid).await,
-            #[cfg(unix)]
-            TorrentEngineKind::Rtorrent => self.rt.pause(gid).await,
-            TorrentEngineKind::Aria2c => self.aria2.pause(gid).await,
-        }
+        self.backend_for(self.engine_for_gid(gid)).pause(gid).await
     }
 
     pub async fn resume(&self, gid: &str) -> Result<(), String> {
-        match self.engine_for_gid(gid) {
-            TorrentEngineKind::Native => self.native.resume(gid).await,
-            TorrentEngineKind::QBittorrent => self.qb.resume(gid).await,
-            TorrentEngineKind::Transmission => self.tr.resume(gid).await,
-            #[cfg(unix)]
-            TorrentEngineKind::Rtorrent => self.rt.resume(gid).await,
-            TorrentEngineKind::Aria2c => self.aria2.resume(gid).await,
-        }
+        self.backend_for(self.engine_for_gid(gid)).resume(gid).await
     }
 
     pub async fn remove(&self, gid: &str, delete_files: bool) -> Result<(), String> {
@@ -896,16 +1450,30 @@ impl TorrentSession {
             .get(&key)
             .copied()
             .unwrap_or(TorrentEngineKind::Native);
-        let res = match kind {
-            TorrentEngineKind::Native => self.native.remove(gid, delete_files).await,
-            TorrentEngineKind::QBittorrent => self.qb.remove(gid, delete_files).await,
-            TorrentEngineKind::Transmission => self.tr.remove(gid, delete_files).await,
-            #[cfg(unix)]
-            TorrentEngineKind::Rtorrent => self.rt.remove(gid, delete_files).await,
-            TorrentEngineKind::Aria2c => self.aria2.remove(gid, delete_files).await,
-        };
+        let res = self.backend_for(kind).remove(gid, delete_files).await;
         if res.is_ok() {
             self.active_engines.lock().remove(&key);
+            let mapped_ih = self.gid_to_infohash.lock().remove(&key);
+            let canon_key = crate::bencode::canonical_infohash_key(&key);
+            let mut active_ih = self.active_infohashes.lock();
+            if let Some(ih) = mapped_ih
+                && let Some((gids, _)) = active_ih.get_mut(&ih)
+            {
+                gids.remove(&key);
+                if gids.is_empty() {
+                    active_ih.remove(&ih);
+                }
+            }
+            if let Some((gids, _)) = active_ih.get_mut(&canon_key) {
+                gids.remove(&key);
+                if gids.is_empty() {
+                    active_ih.remove(&canon_key);
+                }
+            }
+            active_ih.retain(|_, (gids, _)| {
+                gids.remove(&key);
+                !gids.is_empty()
+            });
         }
         res
     }
@@ -919,32 +1487,21 @@ impl TorrentSession {
         max_peers: Option<u32>,
         sequential: Option<bool>,
     ) {
-        self.native
-            .update_limits_with_options(dl_limit_kbps, ul_limit_kbps, max_peers, sequential)
-            .await;
-        self.qb
-            .update_limits(dl_limit_kbps, ul_limit_kbps, max_peers, sequential)
-            .await;
-        self.tr
-            .update_limits(dl_limit_kbps, ul_limit_kbps, max_peers, sequential)
-            .await;
-        self.aria2
-            .update_limits(dl_limit_kbps, ul_limit_kbps, max_peers, sequential)
-            .await;
-        #[cfg(unix)]
-        self.rt
-            .update_limits(dl_limit_kbps, ul_limit_kbps, max_peers, sequential)
-            .await;
+        for backend in self.all_backends() {
+            backend
+                .update_limits(dl_limit_kbps, ul_limit_kbps, max_peers, sequential)
+                .await;
+        }
     }
 
     pub async fn shutdown(&self) {
         self.active_engines.lock().clear();
-        self.native.shutdown().await;
-        self.qb.shutdown().await;
-        self.tr.shutdown().await;
-        self.aria2.shutdown().await;
-        #[cfg(unix)]
-        self.rt.shutdown().await;
+        self.active_infohashes.lock().clear();
+        self.gid_to_infohash.lock().clear();
+        self.inflight_infohashes.lock().clear();
+        for backend in self.all_backends() {
+            backend.shutdown().await;
+        }
     }
 }
 
@@ -968,6 +1525,19 @@ mod tests {
         assert_eq!(rows[4].id, "aria2c");
         assert_eq!(TorrentEngineKind::from_preference("auto"), TorrentEngineKind::Native);
         assert_eq!(TorrentEngineKind::from_preference("native"), TorrentEngineKind::Native);
+
+        // Verify TorrentBackend trait dispatch covers every registered backend cleanly
+        let sess = TorrentSession::new();
+        let kinds: Vec<TorrentEngineKind> = sess.all_backends().into_iter().map(|b| b.kind()).collect();
+        assert!(kinds.contains(&TorrentEngineKind::Native));
+        assert!(kinds.contains(&TorrentEngineKind::QBittorrent));
+        assert!(kinds.contains(&TorrentEngineKind::Transmission));
+        assert!(kinds.contains(&TorrentEngineKind::Aria2c));
+        #[cfg(unix)]
+        assert!(kinds.contains(&TorrentEngineKind::Rtorrent));
+        for kind in kinds {
+            assert_eq!(sess.backend_for(kind).kind(), kind);
+        }
     }
 
     #[test]
@@ -3374,5 +3944,191 @@ mod tests {
             assert!(st.sock_path.as_os_str().is_empty());
             assert!(!st.require_encryption);
         }
+    }
+
+    #[test]
+    fn resolve_effective_kind_for_request_auto_handles_encryption_plus_only_files() {
+        // Auto + encryption + selective .torrent -> prefers Transmission then aria2c (skips qBittorrent)
+        let kind_tr = TorrentEngineKind::resolve_effective_kind_for_request_with_availability(
+            "auto",
+            true,
+            true,
+            false,
+            |id| matches!(id, "qbittorrent" | "transmission" | "aria2c"),
+        )
+        .unwrap();
+        assert_eq!(kind_tr, TorrentEngineKind::Transmission);
+
+        // Auto + encryption + selective magnet -> picks aria2c (skips qBittorrent & Transmission)
+        let kind_aria = TorrentEngineKind::resolve_effective_kind_for_request_with_availability(
+            "auto",
+            true,
+            true,
+            true,
+            |id| matches!(id, "qbittorrent" | "transmission" | "aria2c"),
+        )
+        .unwrap();
+        assert_eq!(kind_aria, TorrentEngineKind::Aria2c);
+
+        // Auto + encryption + selective magnet without aria2c -> fails closed (never Native!)
+        assert!(
+            TorrentEngineKind::resolve_effective_kind_for_request_with_availability(
+                "auto",
+                true,
+                true,
+                true,
+                |id| matches!(id, "qbittorrent" | "transmission"),
+            )
+            .is_err()
+        );
+
+        // Explicit pin is never silently overridden
+        let pinned_qb = TorrentEngineKind::resolve_effective_kind_for_request_with_availability(
+            "qbittorrent",
+            true,
+            true,
+            false,
+            |id| matches!(id, "qbittorrent" | "transmission" | "aria2c"),
+        )
+        .unwrap();
+        assert_eq!(pinned_qb, TorrentEngineKind::QBittorrent);
+    }
+
+    #[tokio::test]
+    async fn duplicate_infohash_guards_block_opposite_privacy_slot_and_cross_engine_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        let cfg_pub = NativeTorrentConfig {
+            private_mode: false,
+            ..Default::default()
+        };
+        let cfg_priv = NativeTorrentConfig {
+            private_mode: true,
+            ..Default::default()
+        };
+
+        // 1. qBittorrent cross-slot rejection
+        let qb = QBittorrentRpc::new();
+        qb.gid_is_private.lock().insert(hash.into(), false);
+        assert!(qb.add_magnet(&magnet, dir.path(), &cfg_priv).await.is_err());
+
+        // 2. Transmission cross-slot rejection
+        let tr = TransmissionRpc::new();
+        tr.gid_is_private.lock().insert(hash.into(), true);
+        assert!(tr.add_magnet(&magnet, dir.path(), &cfg_pub).await.is_err());
+
+        // 3. rTorrent cross-slot rejection (Unix)
+        #[cfg(unix)]
+        {
+            let rt = RtorrentScgi::new();
+            rt.gid_is_private
+                .lock()
+                .insert(hash.to_ascii_uppercase(), false);
+            assert!(rt.add_magnet(&magnet, dir.path(), &cfg_priv).await.is_err());
+        }
+
+        // 4. Cross-engine duplicate guard on TorrentSession (including opaque GID + in-flight + persisted native)
+        let sess = TorrentSession::with_persistence_root(dir.path().join("native_persist"));
+        let g1 = sess
+            .reserve_infohash_for_engine(hash, TorrentEngineKind::Aria2c)
+            .expect("initial aria2 reservation succeeds")
+            .unwrap();
+        // While Aria2c add is in flight, concurrent Native add MUST be rejected atomically!
+        assert!(sess
+            .reserve_infohash_for_engine(hash, TorrentEngineKind::Native)
+            .is_err());
+        // Commit with an opaque 16-char aria2c GID (different from infohash!)
+        g1.commit("0123456789abcdef", TorrentEngineKind::Aria2c);
+        assert!(sess
+            .reserve_infohash_for_engine(hash, TorrentEngineKind::Native)
+            .is_err());
+        assert!(sess
+            .reserve_infohash_for_engine(hash, TorrentEngineKind::Aria2c)
+            .is_ok());
+
+        // Cold-persisted native session.json entry blocks cross-engine Transmission add even before lazy init!
+        let cold_hash = "fedcba9876543210fedcba9876543210fedcba98";
+        let pub_persist = dir.path().join("native_persist").join("session_public");
+        std::fs::create_dir_all(&pub_persist).unwrap();
+        std::fs::write(
+            pub_persist.join("session.json"),
+            format!(r#"{{"torrents":{{"0":{{"info_hash":"{cold_hash}"}}}}}}"#),
+        )
+        .unwrap();
+        assert!(sess
+            .reserve_infohash_for_engine(cold_hash, TorrentEngineKind::Transmission)
+            .is_err());
+        assert!(sess
+            .reserve_infohash_for_engine(cold_hash, TorrentEngineKind::Native)
+            .is_ok());
+
+        // 5. Aria2Rpc GID normalization & cross-slot infohash rejection
+        let aria = Aria2Rpc::new();
+        aria.gid_is_private.lock().insert("abcd1234".into(), true);
+        aria.gid_alias
+            .lock()
+            .insert("abcd1234".into(), "ef567890".into());
+        assert_eq!(aria.resolve_active_gid("  ABCD1234 "), "ef567890");
+        assert!(aria.is_gid_private("  ABCD1234 ", "EF567890"));
+        let a_guard = aria
+            .reserve_infohash_slot(hash, false)
+            .expect("public aria2c reservation")
+            .unwrap();
+        assert!(
+            aria.reserve_infohash_slot(hash, true).is_err(),
+            "in-flight public aria2c torrent must block private slot add"
+        );
+        a_guard.commit("abcd1234");
+        assert!(
+            aria.reserve_infohash_slot(hash, true).is_err(),
+            "committed public aria2c torrent must block private slot add"
+        );
+        assert!(aria.reserve_infohash_slot(hash, false).is_ok());
+
+        // 6. Symmetric 64-char BEP 52 v2 vs 40-char truncated collision detection & multi-GID preservation
+        let v2_full = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let v2_trunc = &v2_full[..40];
+
+        // Reverse direction: 40-char active first -> 64-char opposite slot MUST be blocked!
+        let aria2_v2 = Aria2Rpc::new();
+        let ag1 = aria2_v2.reserve_infohash_slot(v2_trunc, false).unwrap().unwrap();
+        ag1.commit("gid_one");
+        let ag2 = aria2_v2.reserve_infohash_slot(v2_full, false).unwrap().unwrap();
+        ag2.commit("gid_two");
+        assert!(
+            aria2_v2.reserve_infohash_slot(v2_full, true).is_err(),
+            "40-char active must block 64-char opposite privacy slot"
+        );
+        // Removing only gid_one MUST preserve guard while gid_two remains active!
+        {
+            let mut map = aria2_v2.infohash_slot.lock();
+            if let Some(entry) = map.get_mut(v2_trunc) {
+                entry.gids.remove("gid_one");
+            }
+        }
+        assert!(
+            aria2_v2.reserve_infohash_slot(v2_full, true).is_err(),
+            "removing one GID must preserve cross-slot guard while second GID is still active"
+        );
+
+        // Session cross-engine: 40-char first -> 64-char on different engine MUST be blocked!
+        let sess_v2 = TorrentSession::with_persistence_root(dir.path().join("native_persist_v2"));
+        let sg1 = sess_v2
+            .reserve_infohash_for_engine(v2_trunc, TorrentEngineKind::Aria2c)
+            .unwrap()
+            .unwrap();
+        sg1.commit("aria_gid_a", TorrentEngineKind::Aria2c);
+        let sg2 = sess_v2
+            .reserve_infohash_for_engine(v2_full, TorrentEngineKind::Aria2c)
+            .unwrap()
+            .unwrap();
+        sg2.commit("aria_gid_b", TorrentEngineKind::Aria2c);
+        assert!(
+            sess_v2
+                .reserve_infohash_for_engine(v2_full, TorrentEngineKind::Native)
+                .is_err(),
+            "40-char Aria2c entry must block 64-char Native add"
+        );
     }
 }

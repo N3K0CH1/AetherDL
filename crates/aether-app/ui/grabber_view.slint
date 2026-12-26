@@ -57,12 +57,24 @@ component PackageHeaderCard inherits GlassSurface {
                 width: 24px;
                 height: 24px;
                 border-radius: 6px;
-                background: chev-ta.has-hover ? Theme.pill-hover : transparent;
+                background: (chev-ta.has-hover || chev-fs.has-focus) ? Theme.pill-hover : transparent;
+                border-width: chev-fs.has-focus ? 1.5px : 0px;
+                border-color: Theme.accent-cyan;
                 accessible-role: button;
                 accessible-label: item.package-name;
                 accessible-expandable: true;
                 accessible-expanded: !item.pkg-collapsed;
                 accessible-action-default => { root.toggle-collapse(item.package-name); }
+                chev-fs := FocusScope {
+                    enabled: !UiFocusState.overlay-active;
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Return || ev.text == " ") {
+                            root.toggle-collapse(item.package-name);
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
                 VectorIcon {
                     width: 14px;
                     height: 14px;
@@ -310,6 +322,7 @@ component StagedItemCard inherits GlassCard {
                             single-line: true;
                             read-only: is-error;
                             selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                            selection-foreground-color: Theme.text-primary;
 
                             key-pressed(ev) => {
                                 if (ev.text == Key.Escape) {
@@ -443,6 +456,8 @@ component StagedItemCard inherits GlassCard {
                             width: 78px;
                             popup-min-width: 110px;
                             window-height: root.window-height;
+                            tooltip: Tr.grabber-card-container-title;
+                            a11y-label: Tr.grabber-card-container-title;
                             current-value: item.selected-container;
                             options: item.containers;
                             selected(v) => { root.select-container(item.id, v); }
@@ -453,6 +468,8 @@ component StagedItemCard inherits GlassCard {
                             width: 116px;
                             popup-min-width: 165px;
                             window-height: root.window-height;
+                            tooltip: Tr.grabber-card-format-title;
+                            a11y-label: Tr.grabber-card-format-title;
                             current-value: item.selected-format;
                             options: item.formats;
                             selected(v) => { root.select-format(item.id, v); }
@@ -463,6 +480,8 @@ component StagedItemCard inherits GlassCard {
                             width: 82px;
                             popup-min-width: 120px;
                             window-height: root.window-height;
+                            tooltip: Tr.grabber-card-codec-title;
+                            a11y-label: Tr.grabber-card-codec-title;
                             current-value: item.selected-codec;
                             options: item.codecs;
                             selected(v) => { root.select-codec(item.id, v); }
@@ -541,6 +560,8 @@ component StagedItemCard inherits GlassCard {
                 width: 82px;
                 popup-min-width: 110px;
                 window-height: root.window-height;
+                tooltip: Tr.grabber-card-container-title;
+                a11y-label: Tr.grabber-card-container-title;
                 current-value: item.selected-container;
                 options: item.containers;
                 selected(v) => { root.select-container(item.id, v); }
@@ -552,6 +573,8 @@ component StagedItemCard inherits GlassCard {
                 width: 124px;
                 popup-min-width: 165px;
                 window-height: root.window-height;
+                tooltip: Tr.grabber-card-format-title;
+                a11y-label: Tr.grabber-card-format-title;
                 current-value: item.selected-format;
                 options: item.formats;
                 selected(v) => { root.select-format(item.id, v); }
@@ -563,6 +586,8 @@ component StagedItemCard inherits GlassCard {
                 width: 86px;
                 popup-min-width: 120px;
                 window-height: root.window-height;
+                tooltip: Tr.grabber-card-codec-title;
+                a11y-label: Tr.grabber-card-codec-title;
                 current-value: item.selected-codec;
                 options: item.codecs;
                 selected(v) => { root.select-codec(item.id, v); }
@@ -647,7 +672,7 @@ export component GrabberView inherits VerticalLayout {
         ? (root.pane-width < 1250px)
         : ((root.error-count > 0 || root.analyzing-count > 0)
             ? (root.pane-width < 1130px)
-            : (root.pane-width < 860px));
+            : (root.pane-width < 920px));
 
     spacing: 10px;
 
@@ -1025,6 +1050,9 @@ export component GrabberView inherits VerticalLayout {
                             horizontal-stretch: 0;
                             GlassChip {
                                 text: root.disk-warning-text;
+                                tooltip: root.disk-warning-text;
+                                elide-text: true;
+                                max-width: root.pane-width < 920px ? 150px : 240px;
                                 icon-commands: "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z M12 9v4 M12 17h.01";
                                 tone: "rose";
                             }

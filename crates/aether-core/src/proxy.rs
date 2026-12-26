@@ -2272,7 +2272,9 @@ async fn socks5h_connect_inner(
 
     let has_auth = !username.is_empty() || !password.is_empty();
     if has_auth {
-        stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+        // Prefer RFC 1929 USER_PASS (0x02) ahead of NO_AUTH (0x00) so multi-mode proxies
+        // (Tor IsolateSOCKSAuth / rotating {session} gateways) honor supplied credentials.
+        stream.write_all(&[0x05, 0x02, 0x02, 0x00]).await?;
     } else {
         stream.write_all(&[0x05, 0x01, 0x00]).await?;
     }
@@ -2281,7 +2283,7 @@ async fn socks5h_connect_inner(
     if method_resp[0] != 0x05 {
         return Err(anyhow!("invalid SOCKS5 server version"));
     }
-    if method_resp[1] == 0x02 {
+    if has_auth && method_resp[1] == 0x02 {
         let u = username.as_bytes();
         let p = password.as_bytes();
         if u.len() > 255 || p.len() > 255 {
@@ -2296,7 +2298,7 @@ async fn socks5h_connect_inner(
         stream.write_all(&auth).await?;
         let mut auth_resp = [0u8; 2];
         stream.read_exact(&mut auth_resp).await?;
-        if auth_resp[1] != 0x00 {
+        if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
             return Err(anyhow!("SOCKS5 authentication failed"));
         }
     } else if method_resp[1] != 0x00 {

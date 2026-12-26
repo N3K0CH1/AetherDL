@@ -192,6 +192,25 @@ pub struct QBittorrentRpc {
     pub(super) state: AsyncMutex<QbState>,
     pub(super) private_state: AsyncMutex<QbState>,
     pub(super) gid_is_private: SyncMutex<HashMap<String, bool>>,
+    inflight_slots: SyncMutex<HashMap<String, (bool, usize)>>,
+}
+
+struct QbSlotGuard<'a> {
+    rpc: &'a QBittorrentRpc,
+    key: String,
+}
+
+impl Drop for QbSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self.rpc.inflight_slots.lock();
+        if let Some((_, count)) = inflight.get_mut(&self.key) {
+            if *count <= 1 {
+                inflight.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 impl Default for QBittorrentRpc {
@@ -218,6 +237,7 @@ impl QBittorrentRpc {
             state: AsyncMutex::new(QbState::empty()),
             private_state: AsyncMutex::new(QbState::empty()),
             gid_is_private: SyncMutex::new(HashMap::new()),
+            inflight_slots: SyncMutex::new(HashMap::new()),
         }
     }
 
@@ -471,6 +491,32 @@ impl QBittorrentRpc {
         Err("qBittorrent WebUI authentication failed".into())
     }
 
+    fn reserve_slot(&self, hash_key: &str, is_priv: bool) -> Result<QbSlotGuard<'_>, String> {
+        let mut inflight = self.inflight_slots.lock();
+        if let Some(&(prev, _)) = inflight.get(hash_key)
+            && prev != is_priv
+        {
+            return Err(format!(
+                "Torrent {hash_key} is already being added to qBittorrent under a different privacy mode; remove the existing download first."
+            ));
+        }
+        if let Some(&prev) = self.gid_is_private.lock().get(hash_key)
+            && prev != is_priv
+        {
+            return Err(format!(
+                "Torrent {hash_key} is already active in qBittorrent under a different privacy mode; remove the existing download first."
+            ));
+        }
+        inflight
+            .entry(hash_key.to_string())
+            .and_modify(|(_, count)| *count += 1)
+            .or_insert((is_priv, 1));
+        Ok(QbSlotGuard {
+            rpc: self,
+            key: hash_key.to_string(),
+        })
+    }
+
     pub async fn add_magnet(
         &self,
         magnet_url: &str,
@@ -484,6 +530,7 @@ impl QBittorrentRpc {
             .to_ascii_lowercase();
         let qb_hash: String = ih.chars().take(40).collect();
         let (target_url, is_priv) = prepare_rpc_magnet_url(clean_url, cfg);
+        let _slot_guard = self.reserve_slot(&qb_hash, is_priv)?;
         self.ensure_running_for(cfg, is_priv).await?;
         let save_str = save_dir.to_string_lossy().into_owned();
         let mut pairs: Vec<(&str, &str)> = vec![("urls", &target_url), ("savepath", &save_str)];
@@ -509,8 +556,9 @@ impl QBittorrentRpc {
     ) -> Result<String, String> {
         let parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
         let (payload, is_priv) = prepare_rpc_torrent_bytes(raw, cfg);
-        self.ensure_running_for(cfg, is_priv).await?;
         let qb_hash: String = parsed.info_hash.to_ascii_lowercase().chars().take(40).collect();
+        let _slot_guard = self.reserve_slot(&qb_hash, is_priv)?;
+        self.ensure_running_for(cfg, is_priv).await?;
         let save_str = save_dir.to_string_lossy().into_owned();
         let boundary = format!("----AetherBoundary{}", random_secret_hex(8));
         let mut fields: Vec<(&str, &str)> = vec![("savepath", &save_str)];
@@ -678,6 +726,21 @@ impl QBittorrentRpc {
         let key = Self::normalize_gid(gid);
         let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
+        let daemon_alive = if st.proc.is_some() {
+            child_is_alive(&mut st.proc)
+        } else {
+            st.client.is_some()
+        };
+        if !daemon_alive {
+            stop_child_async(&mut st.proc).await;
+            st.reset_state_locked();
+            if let Some(dir) = st.tmp_dir.take() {
+                remove_dir_async(dir).await;
+            }
+            drop(st);
+            self.gid_is_private.lock().remove(&key);
+            return Ok(());
+        }
         let del = if delete_files { "true" } else { "false" };
         let (code, txt) = Self::post_form_locked(
             &mut st,
@@ -804,6 +867,7 @@ impl QBittorrentRpc {
 
     pub async fn shutdown(&self) {
         self.gid_is_private.lock().clear();
+        self.inflight_slots.lock().clear();
         Self::shutdown_slot(&self.state).await;
         Self::shutdown_slot(&self.private_state).await;
     }

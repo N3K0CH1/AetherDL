@@ -83,20 +83,16 @@ impl CaptureSessionManager {
     /// Clear consecutive `eval_isolated` failure counter for a Step-2 allowed tab if `sub_sid`
     /// still matches the active session mapping.
     pub(super) fn clear_sub_target_eval_failures(&self, sub_tid: &str, sub_sid: &str) {
-        let mut inner = self.shared.inner.lock();
-        if inner
-            .allowed_target_sessions
-            .get(sub_tid)
-            .map(String::as_str)
-            == Some(sub_sid)
-        {
-            inner.sub_target_eval_failures.remove(sub_tid);
-        }
+        self.shared
+            .inner
+            .lock()
+            .targets
+            .clear_sub_target_eval_failures(sub_tid, sub_sid);
     }
 
-    /// Record an `eval_isolated` error on a Step-2 allowed tab and evict it from both
-    /// `allowed_target_sessions` and `configured_targets` only on a terminal target-closed /
-    /// session-not-found error or after `MAX_SUB_TARGET_EVAL_FAILURES` consecutive failures.
+    /// Record an `eval_isolated` error on a Step-2 allowed tab and evict it from session/config
+    /// state only on a terminal target-closed / session-not-found error or after
+    /// `MAX_SUB_TARGET_EVAL_FAILURES` consecutive failures.
     /// Returns `true` if `sub_tid` was evicted; ignores stale `sub_sid` races immediately.
     pub(super) fn record_sub_target_eval_error(
         &self,
@@ -105,36 +101,28 @@ impl CaptureSessionManager {
         err: &CaptureError,
     ) -> bool {
         let terminal = is_terminal_sub_target_eval_error(err);
-        let mut inner = self.shared.inner.lock();
-        if inner
-            .allowed_target_sessions
-            .get(sub_tid)
-            .map(String::as_str)
-            != Some(sub_sid)
-        {
-            return false;
-        }
-        let should_evict = if terminal {
-            true
-        } else {
-            let count = inner
-                .sub_target_eval_failures
-                .entry(sub_tid.to_string())
-                .or_insert(0);
-            *count = count.saturating_add(1);
-            *count >= MAX_SUB_TARGET_EVAL_FAILURES
+        let (evicted, cdp) = {
+            let mut inner = self.shared.inner.lock();
+            let ev = inner.targets.record_sub_target_eval_error(
+                sub_tid,
+                sub_sid,
+                terminal,
+                MAX_SUB_TARGET_EVAL_FAILURES,
+            );
+            if ev {
+                inner.evict_session_id(sub_sid);
+            }
+            (ev, if ev { inner.cdp.clone() } else { None })
         };
-        if should_evict {
-            inner.allowed_target_sessions.remove(sub_tid);
-            inner.configured_targets.remove(sub_tid);
-            inner.sub_target_eval_failures.remove(sub_tid);
+        if let Some(client) = cdp {
+            client.clear_isolated_world_cache(Some(sub_sid));
         }
-        should_evict
+        evicted
     }
 
     /// Re-verify under the mutex that `(sub_tid, sub_sid)` is still an active allowed target for
     /// `expected_seq` and that `sub_url` is a valid, allowed, non-ad navigation before promoting
-    /// `sub_tid` to `primary_target_id`. Prevents TOCTOU hijack by evicted or third-party tabs.
+    /// `sub_tid` to primary. Prevents TOCTOU hijack by evicted or third-party tabs.
     pub(super) fn try_promote_sub_target_probe(
         &self,
         expected_seq: u64,
@@ -148,12 +136,7 @@ impl CaptureSessionManager {
         }
         let mut inner = self.shared.inner.lock();
         if inner.session_seq != expected_seq
-            || !inner.allowed_page_targets.contains(sub_tid)
-            || inner
-                .allowed_target_sessions
-                .get(sub_tid)
-                .map(String::as_str)
-                != Some(sub_sid)
+            || inner.targets.allowed_step_session(sub_tid) != Some(sub_sid)
         {
             return false;
         }
@@ -164,9 +147,9 @@ impl CaptureSessionManager {
         {
             return false;
         }
-        inner.primary_target_id = sub_tid.to_string();
-        inner.primary_session_id = sub_sid.to_string();
-        inner.visited_primary_targets.insert(sub_tid.to_string());
+        if !inner.targets.promote_step_to_primary(sub_tid, sub_sid) {
+            return false;
+        }
         inner.current_url = trimmed_url.to_string();
         true
     }
@@ -177,7 +160,7 @@ impl CaptureSessionManager {
             let inner = self.shared.inner.lock();
             (
                 inner.cdp.clone(),
-                inner.primary_session_id.clone(),
+                inner.targets.primary_session().to_string(),
                 inner.current_url.clone(),
                 inner.context.orig_url.clone(),
             )
@@ -268,13 +251,9 @@ impl CaptureSessionManager {
                     .unwrap_or(false);
                 (
                     inner.cdp.clone(),
-                    inner.primary_target_id.clone(),
-                    inner.primary_session_id.clone(),
-                    inner
-                        .allowed_target_sessions
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect::<Vec<_>>(),
+                    inner.targets.primary_id().to_string(),
+                    inner.targets.primary_session().to_string(),
+                    inner.targets.allowed_step_sessions(),
                     since_click,
                     popup_snap,
                 )
@@ -286,7 +265,7 @@ impl CaptureSessionManager {
             }
             if sid.is_empty() && !tid.is_empty() {
                 self.bind_primary_target(&tid).await;
-                sid = self.shared.inner.lock().primary_session_id.clone();
+                sid = self.shared.inner.lock().targets.primary_session().to_string();
             }
             if sid.is_empty() && extra_sessions.is_empty() {
                 continue;
@@ -329,12 +308,9 @@ impl CaptureSessionManager {
                                 let mut inner = self.shared.inner.lock();
                                 if !inner.shut_down
                                     && inner.session_seq == expected_seq
-                                    && inner.primary_target_id == tid
-                                    && inner.primary_session_id == sid
+                                    && inner.targets.clear_primary_session_if_matches(&tid, &sid)
                                 {
-                                    inner.primary_session_id.clear();
-                                    inner.unwrap_flag_script_ids.remove(&sid);
-                                    inner.guard_script_ids.remove(&sid);
+                                    inner.evict_session_id(&sid);
                                     true
                                 } else {
                                     false
@@ -364,7 +340,7 @@ impl CaptureSessionManager {
                 && (raw_val.is_none()
                     || matches!(primary_state.as_str(), "idle" | "already_clicked"))
             {
-                let visited = self.shared.inner.lock().visited_primary_targets.clone();
+                let visited = self.shared.inner.lock().targets.visited_primaries().clone();
                 for (sub_tid, sub_sid) in extra_sessions.into_iter().rev() {
                     if sub_sid.is_empty() || sub_sid == sid {
                         continue;
@@ -465,9 +441,9 @@ impl CaptureSessionManager {
             }
             (
                 inner.cdp.clone(),
-                inner.primary_target_id.clone(),
+                inner.targets.primary_id().to_string(),
                 if session_id.is_empty() {
-                    inner.primary_session_id.clone()
+                    inner.targets.primary_session().to_string()
                 } else {
                     session_id.to_string()
                 },

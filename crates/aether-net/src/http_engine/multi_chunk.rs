@@ -157,22 +157,44 @@ pub(super) async fn execute_multi_chunk_with_stepdown(
                 if matches!(ds.status_code, 403 | 410)
                     && !url_refreshed
                     && let Some(ref refresh_cb) = opts.on_refresh_url
-                    && let Some((new_u, new_h)) = refresh_cb().await
                 {
-                    validate_refreshed_http_url(&opts.orig_url, &mc_url, &new_u)?;
-                    if let Some(ref guard) = opts.redirect_hop_guard {
-                        guard(&new_u).map_err(NetError::ProxyRequired)?;
+                    let refreshed = match wait_or_cancel(
+                        refresh_cb(),
+                        Some(Duration::from_secs(30)),
+                        &opts.pause_token,
+                        &opts.cancel_token,
+                        opts.pause_notify.as_ref(),
+                        opts.cancel_notify.as_ref(),
+                        None,
+                    )
+                    .await
+                    {
+                        StopOrTimeout::Ready(val) => val,
+                        StopOrTimeout::Stopped => {
+                            return Err(if opts.cancel_token.load(Ordering::Relaxed) {
+                                NetError::Cancelled
+                            } else {
+                                NetError::Paused
+                            });
+                        }
+                        StopOrTimeout::TimedOut => None,
+                    };
+                    if let Some((new_u, new_h)) = refreshed {
+                        validate_refreshed_http_url(&opts.orig_url, &mc_url, &new_u)?;
+                        if let Some(ref guard) = opts.redirect_hop_guard {
+                            guard(&new_u).map_err(NetError::ProxyRequired)?;
+                        }
+                        url_refreshed = true;
+                        if new_u != mc_url {
+                            let mut st = state.lock();
+                            st.etag.clear();
+                            st.last_modified.clear();
+                            st.final_url = new_u.clone();
+                        }
+                        mc_url = new_u;
+                        mc_headers = new_h;
+                        continue;
                     }
-                    url_refreshed = true;
-                    if new_u != mc_url {
-                        let mut st = state.lock();
-                        st.etag.clear();
-                        st.last_modified.clear();
-                        st.final_url = new_u.clone();
-                    }
-                    mc_url = new_u;
-                    mc_headers = new_h;
-                    continue;
                 }
 
                 if ds.status_code == 410 {

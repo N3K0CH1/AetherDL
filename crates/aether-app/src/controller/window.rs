@@ -378,6 +378,7 @@ impl UiController {
                 }
                 if was_hidden || was_minimized {
                     ctrl.motion.lock().wake();
+                    ctrl.wake_motion_timer();
                     w.window().request_redraw();
                 }
                 if realized.is_none() {
@@ -402,6 +403,7 @@ impl UiController {
                             crate::taskbar::reset_taskbar_dedup();
                             ctrl_deferred.refresh_telemetry_and_sparkline(&w_live);
                             ctrl_deferred.motion.lock().wake();
+                            ctrl_deferred.wake_motion_timer();
                             w_live.window().request_redraw();
                         }
                     });
@@ -414,6 +416,7 @@ impl UiController {
     pub(crate) fn hide_to_tray(&self, window: &AppWindow) {
         self.flush_pending_geometry();
         self.window_visible.store(false, Ordering::Release);
+        Self::stop_motion_timer_on_ui_thread();
         // Clear borrowed OpenGL texture handles BEFORE `window.hide()` triggers RenderingTeardown
         // and bump `gl_epoch` so platforms keeping the GL context alive still resync on restore.
         {

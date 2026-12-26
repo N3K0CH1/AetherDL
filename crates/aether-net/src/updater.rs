@@ -25,8 +25,8 @@ use aether_core::models::{
 };
 use aether_core::platform::{
     configure_async_background_command, configure_background_command, find_binary,
-    kill_process_tree, kill_process_tree_async, read_windows_pe_file_version,
-    spawn_async_command_retry_busy, spawn_command_retry_busy,
+    read_windows_pe_file_version, spawn_async_command_retry_busy, spawn_command_retry_busy,
+    ChildProcessTreeGuard,
 };
 use aether_core::proxy::{is_debrid_cdn_url, normalize_proxy_url, LocalSocksHttpRelay, ProxyManager};
 use aether_core::quotas::QuotaTracker;
@@ -144,8 +144,9 @@ async fn fetch_github_latest_release(
     cfg.read_timeout = Some(Duration::from_secs(10));
     cfg.timeout = Some(Duration::from_secs(12));
     cfg.identity_encoding = false;
-    // Direct updater checks may honor system proxy when AetherDL's own proxy mode is off
-    cfg.trust_env_proxy = route.proxy_url.is_none() && settings.proxy_mode == "off";
+    // Direct updater checks may honor system proxy when AetherDL's own proxy mode is off (never for loopback)
+    cfg.trust_env_proxy =
+        route.proxy_url.is_none() && settings.proxy_mode == "off" && !is_loopback_url(target);
     let client =
         get_or_build_http_client(&cfg).map_err(|e| redact_proxy_secrets(&e.to_string(), &[]))?;
 
@@ -322,7 +323,8 @@ const MAX_PIPE_CAPTURE_BYTES: usize = 64 * 1024;
 fn drain_pipe_bounded<R: Read + Send + 'static>(
     mut pipe: R,
     max_bytes: usize,
-) -> std::thread::JoinHandle<Vec<u8>> {
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
@@ -339,8 +341,54 @@ fn drain_pipe_bounded<R: Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-        out
-    })
+        let _ = tx.send(out);
+    });
+    rx
+}
+
+fn recv_pipe_bounded(
+    rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    guard: &mut ChildProcessTreeGuard,
+) -> Vec<u8> {
+    let Some(rx) = rx else {
+        return Vec::new();
+    };
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(bytes) => bytes,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            guard.terminate();
+            rx.recv_timeout(Duration::from_millis(500)).unwrap_or_default()
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+    }
+}
+
+struct AbortTaskGuard<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortTaskGuard<T> {
+    fn new(handle: Option<tokio::task::JoinHandle<T>>) -> Self {
+        Self(handle)
+    }
+
+    fn as_mut_handle(&mut self) -> Option<&mut tokio::task::JoinHandle<T>> {
+        self.0.as_mut()
+    }
+
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.0.take()
+    }
+
+    fn abort(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+impl<T> Drop for AbortTaskGuard<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
 }
 
 fn drain_async_pipe_bounded<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
@@ -370,6 +418,7 @@ fn drain_async_pipe_bounded<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
 fn run_version_cmd_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Option<String> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_background_command(&mut cmd);
@@ -380,14 +429,14 @@ fn run_version_cmd_with_timeout(bin: &Path, args: &[&str], timeout: Duration) ->
     }
 
     let mut child = spawn_command_retry_busy(&mut cmd).ok()?;
-    let pid = child.id();
+    let mut proc_guard = ChildProcessTreeGuard::attach(child.id());
     // Drain stdout & stderr concurrently on bounded threads so verbose tools (e.g. `7z i`)
     // never fill the OS pipe buffer (4 KiB on Windows) and deadlock!
-    let stdout_handle = child
+    let stdout_rx = child
         .stdout
         .take()
         .map(|so| drain_pipe_bounded(so, MAX_PIPE_CAPTURE_BYTES));
-    let stderr_handle = child
+    let stderr_rx = child
         .stderr
         .take()
         .map(|se| drain_pipe_bounded(se, MAX_PIPE_CAPTURE_BYTES));
@@ -396,12 +445,9 @@ fn run_version_cmd_with_timeout(bin: &Path, args: &[&str], timeout: Duration) ->
     loop {
         match child.try_wait() {
             Ok(Some(_status)) => {
-                let so_bytes = stdout_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
-                let se_bytes = stderr_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
+                let so_bytes = recv_pipe_bounded(stdout_rx, &mut proc_guard);
+                let se_bytes = recv_pipe_bounded(stderr_rx, &mut proc_guard);
+                proc_guard.disarm();
                 let out = String::from_utf8_lossy(&so_bytes).into_owned();
                 if out.trim().is_empty() {
                     return Some(String::from_utf8_lossy(&se_bytes).into_owned());
@@ -410,14 +456,14 @@ fn run_version_cmd_with_timeout(bin: &Path, args: &[&str], timeout: Duration) ->
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    kill_process_tree(pid);
+                    proc_guard.terminate();
                     let _ = child.wait();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
             Err(_) => {
-                kill_process_tree(pid);
+                proc_guard.terminate();
                 let _ = child.wait();
                 return None;
             }
@@ -662,18 +708,6 @@ pub async fn check_for_updates(
     check_for_updates_with_overrides(settings, proxies, quotas, api_url_override, None).await
 }
 
-struct ChildPidGuard {
-    pid: Option<u32>,
-}
-
-impl Drop for ChildPidGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            kill_process_tree(pid);
-        }
-    }
-}
-
 /// Self-update the installed `yt-dlp` binary via `yt-dlp -U`, strictly respecting the assigned
 /// proxy route using a `0o600` `--config-locations` temp file (and `LocalSocksHttpRelay` for
 /// authenticated SOCKS5), stripping ambient proxy env vars, and bounding stdout/stderr capture.
@@ -770,7 +804,7 @@ async fn update_ytdlp_with_bin(
         ));
     }
 
-    let mut args: Vec<String> = vec!["-U".into(), "--no-color".into()];
+    let mut args: Vec<String> = vec!["--ignore-config".into(), "-U".into(), "--no-color".into()];
     let mut _proxy_cfg_guard: Option<TempYtdlpConfigGuard> = None;
     if effective_proxy_arg.is_empty() {
         args.push("--proxy".into());
@@ -807,66 +841,83 @@ async fn update_ytdlp_with_bin(
             &extra_secrets,
         ))
     })?;
-    let pid = child.id().unwrap_or(0);
-    let mut pid_guard = ChildPidGuard {
-        pid: (pid != 0).then_some(pid),
-    };
+    let mut proc_guard = ChildProcessTreeGuard::attach(child.id().unwrap_or(0));
 
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|so| drain_async_pipe_bounded(so, MAX_PIPE_CAPTURE_BYTES));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|se| drain_async_pipe_bounded(se, MAX_PIPE_CAPTURE_BYTES));
+    let mut stdout_task = AbortTaskGuard::new(
+        child
+            .stdout
+            .take()
+            .map(|so| drain_async_pipe_bounded(so, MAX_PIPE_CAPTURE_BYTES)),
+    );
+    let mut stderr_task = AbortTaskGuard::new(
+        child
+            .stderr
+            .take()
+            .map(|se| drain_async_pipe_bounded(se, MAX_PIPE_CAPTURE_BYTES)),
+    );
 
     let dummy_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let status = tokio::select! {
         biased;
         _ = wait_for_stop_signal(&dummy_pause, cancel, None, None, None) => {
-            if let Some(p) = pid_guard.pid.take() {
-                kill_process_tree_async(p).await;
-            }
+            proc_guard.terminate_async().await;
             let _ = child.wait().await;
-            if let Some(t) = stdout_task { t.abort(); }
-            if let Some(t) = stderr_task { t.abort(); }
+            stdout_task.abort();
+            stderr_task.abort();
             return Err(NetError::Cancelled);
         }
         _ = tokio::time::sleep(YTDLP_UPDATE_TIMEOUT) => {
-            if let Some(p) = pid_guard.pid.take() {
-                kill_process_tree_async(p).await;
-            }
+            proc_guard.terminate_async().await;
             let _ = child.wait().await;
-            if let Some(t) = stdout_task { t.abort(); }
-            if let Some(t) = stderr_task { t.abort(); }
+            stdout_task.abort();
+            stderr_task.abort();
             return Err(NetError::Other(format!(
                 "yt-dlp -U timed out after {}s",
                 YTDLP_UPDATE_TIMEOUT.as_secs()
             )));
         }
         res = child.wait() => {
-            pid_guard.pid = None;
             res.map_err(|e| NetError::Other(format!("Failed waiting on yt-dlp -U: {e}")))?
         }
     };
 
-    let stdout_bytes = match stdout_task {
-        Some(t) => tokio::time::timeout(Duration::from_secs(2), t)
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default(),
+    let stdout_bytes = match stdout_task.as_mut_handle() {
+        Some(t) => match tokio::time::timeout(Duration::from_secs(2), t).await {
+            Ok(Ok(bytes)) => {
+                let _ = stdout_task.take();
+                bytes
+            }
+            Ok(Err(_)) => {
+                let _ = stdout_task.take();
+                Vec::new()
+            }
+            Err(_) => {
+                stdout_task.abort();
+                proc_guard.terminate_async().await;
+                Vec::new()
+            }
+        },
         None => Vec::new(),
     };
-    let stderr_bytes = match stderr_task {
-        Some(t) => tokio::time::timeout(Duration::from_secs(2), t)
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default(),
+    let stderr_bytes = match stderr_task.as_mut_handle() {
+        Some(t) => match tokio::time::timeout(Duration::from_secs(2), t).await {
+            Ok(Ok(bytes)) => {
+                let _ = stderr_task.take();
+                bytes
+            }
+            Ok(Err(_)) => {
+                let _ = stderr_task.take();
+                Vec::new()
+            }
+            Err(_) => {
+                stderr_task.abort();
+                proc_guard.terminate_async().await;
+                Vec::new()
+            }
+        },
         None => Vec::new(),
     };
+    proc_guard.disarm();
 
     let stdout_s = String::from_utf8_lossy(&stdout_bytes);
     let stderr_s = String::from_utf8_lossy(&stderr_bytes);
@@ -993,6 +1044,7 @@ impl Drop for TempPartCleanup {
 pub async fn download_and_verify_app_update(
     release_tag: &str,
     route: &RouteSpec,
+    trust_env_proxy: bool,
     dest_dir: &Path,
     cancel: &CancelToken,
     on_progress: Option<UpdateProgressCallback>,
@@ -1000,6 +1052,7 @@ pub async fn download_and_verify_app_update(
     download_and_verify_app_update_with_base(
         release_tag,
         route,
+        trust_env_proxy,
         dest_dir,
         cancel,
         on_progress,
@@ -1011,6 +1064,7 @@ pub async fn download_and_verify_app_update(
 async fn download_and_verify_app_update_with_base(
     release_tag: &str,
     route: &RouteSpec,
+    trust_env_proxy: bool,
     dest_dir: &Path,
     cancel: &CancelToken,
     on_progress: Option<UpdateProgressCallback>,
@@ -1049,7 +1103,7 @@ async fn download_and_verify_app_update_with_base(
     cfg.read_timeout = Some(Duration::from_secs(30));
     cfg.timeout = None;
     cfg.identity_encoding = false;
-    cfg.trust_env_proxy = false;
+    cfg.trust_env_proxy = trust_env_proxy && route.proxy_url.is_none() && !is_local_test;
     let client = get_or_build_http_client(&cfg)?;
 
     let mut hdrs = HashMap::new();
@@ -1726,6 +1780,7 @@ mod tests {
         let verified_path = download_and_verify_app_update_with_base(
             "v99.5.0",
             &route,
+            false,
             dir_ok.path(),
             &cancel,
             Some(progress_cb),
@@ -1749,6 +1804,7 @@ mod tests {
         let err = download_and_verify_app_update_with_base(
             "99.5.0",
             &route,
+            false,
             dir_bad.path(),
             &cancel,
             None,
@@ -1770,6 +1826,7 @@ mod tests {
         let err_tag = download_and_verify_app_update_with_base(
             "../evil",
             &route,
+            false,
             dir_bad.path(),
             &cancel,
             None,
@@ -1783,6 +1840,7 @@ mod tests {
         let err_down = download_and_verify_app_update_with_base(
             "v1.0.0",
             &route,
+            false,
             dir_bad.path(),
             &cancel,
             None,
@@ -1968,6 +2026,7 @@ mod tests {
         let verified = download_and_verify_app_update_with_base(
             "v99.6.0",
             &route,
+            false,
             dir.path(),
             &cancel,
             None,

@@ -2,6 +2,36 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.1.0] — 2026-12-26
+
+### Full 3-Phase Architecture Overhaul & 4-Round Deep Codebase + Visual Audit (135 Fixes · 749 Verified Tests)
+
+#### Modular Architecture Overhaul (Phases 1–3)
+- **Build-Time i18n Binding Codegen (`i18n_bindings.toml`, `build.rs`, `ui/i18n.slint`, `i18n_sync.rs`):**
+  - Replaced hand-maintained Slint/Rust translation glue with declarative build-time codegen that validates every Slint `Tr` binding against `locales/en.json` at compile time across all **12 locales (789 keys × 12 = 9,468 verified strings)** with zero drift.
+- **True `0 Hz` Idle Motion Timer Parking (`motion.rs`, `controller/mod.rs`):**
+  - Replaced continuous idle timer polling with wake-on-demand parking (`should_stop_motion_timer`), keeping background timer wakeups at **0 Hz** whenever animations, captures, and transfers are settled.
+- **Modular Crate Decomposition & Lock-Ordered Engine Concurrency (`aether-net/src/archives/*`, `aether-engine/src/{coordinator.rs,worker/*}`, `aether-capture/src/chromium/targets.rs`):**
+  - Decomposed monolithic archive extraction, download worker, and Chromium target-tracking modules into focused submodules (`archives/{mod,zip,tar,sevenz,rar,split,cli_guard,tests}.rs`, `worker/{mod,http,mega,torrent,adapter}.rs`, `chromium/targets.rs` `TargetRegistry`).
+  - Consolidated 15 separate `DownloadManager` concurrency maps into a single lock-ordered **`CoordinatorState`** (`downloads.write() -> coord.lock()`), eliminating cross-map race windows.
+  - Enforced a strict **`aether-app → aether-engine`** architectural boundary by removing direct `aether-net`, `aether-resolvers`, and `aether-capture` crate dependencies from `aether-app`.
+- **Modular Slint UI, Domain Stores, `TorrentBackend` Trait & Declarative Hoster Registry:**
+  - Split monolithic Slint files (`widgets.slint`, `downloads_view.slint`, `settings_view.slint`) into clean domain submodules (`ui/widgets/*`, `ui/downloads/*`, `ui/settings/*`) wired through 4 reactive Slint domain stores (`ui/stores.slint`: `DownloadsStore`, `GrabberStore`, `QuotasStore`, `SettingsStore`).
+  - Extracted a uniform **`TorrentBackend`** trait spanning built-in `librqbit` and all 4 RPC daemons (qBittorrent, Transmission, rTorrent, aria2c) and consolidated 29 hoster families into a declarative **`HOSTER_REGISTRY`** table in `aether-resolvers`.
+
+#### 4-Round Deep Security, Concurrency, Engine & Visual Polish (135 Fixes · +24 Regression Tests)
+- **Core, Networking, Archives & Adapters (`aether-core`, `aether-net`):**
+  - Rejected non-regular files (FIFOs, sockets, device nodes, directories) with `ArchiveError::UnsafePath` and hardened `is_unsafe_file_io_err` checks across split-volume & archive extractors; prevented WinZip `.z00`/`.z000` primary collisions and scoped old-RAR volume regex to `[r-y]` so `.z01`..`.z99` multi-part WinZip archives stay intact.
+  - Hardened `download_ytdlp` to fail closed if `AETHER_FILE:` or fallback paths are symlinks or escape `save_dir`; fixed schemeless `HTTP_PROXY`/`HTTPS_PROXY` parsing in `collect_env_proxy_hosts`, loopback env-proxy exclusion in `fetch_github_latest_release`, and `env_proxy_fingerprint` cache invalidation.
+  - Made `ChildProcessTreeGuard::terminate`/`terminate_async` strictly idempotent and added lock-preserving `SingleInstanceGuard::stop_ipc()` so shutting down stops accepting late IPC handoffs before ACKing while retaining the OS instance lock until exit.
+- **Browser Capture, Resolvers & BitTorrent (`aether-capture`, `aether-resolvers`):**
+  - Replaced boolean `configured_sessions` tracking with a `tokio::sync::watch` barrier + RAII `ConfigureSessionGuard` and instant eviction/termination wakeups, eliminating races before `Page.navigate` / `apply_unwrap_flag`.
+  - Enforced fail-closed `always_proxy` checks on loopback→external 3xx redirects (`make_proxy_hop_guard_for`) and direct `ftp://`/`ftps://` analyzer paths even when `proxy_required_check` is absent.
+  - Hardened `remove()` across all 4 RPC backends to reap dead/unstarted daemons and prune tracking state cleanly without wedging `active_infohashes`, and made BEP 52 64-vs-40-char infohash matching symmetric in `torrent_native.rs`.
+- **Engine, GPU Lifecycle & Optical Kinetic Glass UI/UX (`aether-engine`, `aether-app`):**
+  - Re-verified browser-stream ownership and cancel/pause state atomically inside `downloads.write() -> coord.lock()` in `handle_browser_stream_progress`, and broke the GPU lifecycle `Arc` self-reference cycle via `Arc::downgrade`.
+  - Audited 34 rendered visual previews across 4 rounds (including dark/light, German i18n, LinkGrabber, Proxies, Quotas, Settings, and Command Palette): added double-ring WCAG AAA focus indicators on selected theme swatches, isolated narrow-drawer Inspector keyboard focus/Esc/background shortcuts, cleared orphaned hover tooltips on asynchronous state teardown across 6 UI surfaces, converted the Batch Pattern Generator modal footer to responsive `FlexboxLayout`, widened Settings dropdowns to `184px`, bumped Compact Density Quota rings to `50px`, and verified 68/68 WCAG AA/AAA contrast pairs passing.
+
 ## [3.0.3] — 2026-12-26
 
 ### 4-Pass Full-Codebase Security, Reliability, GPU & UI/UX Hardening (125 Fixes · 725 Verified Tests)

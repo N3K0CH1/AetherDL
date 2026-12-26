@@ -1159,6 +1159,13 @@ pub fn normalize_infohash_hex(info_hash: &str) -> Option<String> {
     None
 }
 
+/// Canonical lowercase collision-tracking key for an infohash (truncated to 40 hex chars per
+/// BEP 52 so 64-char BitTorrent v2 hashes and their 40-char truncated peer/daemon forms always
+/// map symmetrically to the same key in both directions).
+pub(crate) fn canonical_infohash_key(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().chars().take(40).collect()
+}
+
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.as_bytes().get(..prefix.len())?;
     if head.eq_ignore_ascii_case(prefix.as_bytes()) {

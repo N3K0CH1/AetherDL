@@ -9,9 +9,12 @@
 mod fetch;
 mod flow;
 mod launcher;
+mod targets;
 
 #[cfg(test)]
 mod tests;
+
+use targets::TargetRegistry;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -360,24 +363,16 @@ pub(super) struct SessionInner {
     pub(super) active_capture_root: Option<PathBuf>,
     pub(super) ephemeral_profile_dir: Option<PathBuf>,
     pub(super) staging_dir: PathBuf,
-    pub(super) primary_target_id: String,
-    pub(super) primary_session_id: String,
-    pub(super) creating_primary_target: bool,
-    pub(super) primary_binding_target: Option<String>,
+    targets: TargetRegistry,
     pub(super) current_url: String,
     pub(super) accept_language: String,
     pub(super) context: SessionContext,
     pub(super) unwrap_mode: bool,
     pub(super) skip_preintercept: bool,
     pub(super) preintercept_claimed: bool,
-    pub(super) allowed_page_targets: HashSet<String>,
-    pub(super) allowed_target_sessions: HashMap<String, String>,
-    pub(super) sub_target_eval_failures: HashMap<String, u32>,
-    pub(super) visited_primary_targets: HashSet<String>,
-    pub(super) configured_targets: HashSet<String>,
-    pub(super) grace_popup_targets: HashMap<String, Instant>,
     pub(super) unwrap_flag_script_ids: HashMap<String, String>,
     pub(super) guard_script_ids: HashMap<String, String>,
+    pub(super) configured_sessions: HashMap<String, Option<Arc<tokio::sync::watch::Sender<bool>>>>,
     pub(super) recent_requests: BoundedFifoMap<(String, String)>,
     pub(super) recent_req_headers: BoundedFifoMap<HashMap<String, String>>,
     pub(super) proxy_auth: (String, String),
@@ -437,24 +432,16 @@ impl SessionInner {
             active_capture_root: None,
             ephemeral_profile_dir: None,
             staging_dir: default_chromium_capture_root().join("staging"),
-            primary_target_id: String::new(),
-            primary_session_id: String::new(),
-            creating_primary_target: false,
-            primary_binding_target: None,
+            targets: TargetRegistry::new(),
             current_url: String::new(),
             accept_language: String::new(),
             context: SessionContext::default(),
             unwrap_mode: false,
             skip_preintercept: false,
             preintercept_claimed: false,
-            allowed_page_targets: HashSet::new(),
-            allowed_target_sessions: HashMap::new(),
-            sub_target_eval_failures: HashMap::new(),
-            visited_primary_targets: HashSet::new(),
-            configured_targets: HashSet::new(),
-            grace_popup_targets: HashMap::new(),
             unwrap_flag_script_ids: HashMap::new(),
             guard_script_ids: HashMap::new(),
+            configured_sessions: HashMap::new(),
             recent_requests: BoundedFifoMap::new(RECENT_REQUEST_CACHE_CAP),
             recent_req_headers: BoundedFifoMap::new(RECENT_REQUEST_CACHE_CAP),
             proxy_auth: (String::new(), String::new()),
@@ -514,10 +501,23 @@ impl SessionInner {
     }
 
     pub(super) fn is_subframe(&self, frame_id: &str) -> bool {
-        !frame_id.is_empty()
-            && !self.primary_target_id.is_empty()
-            && frame_id != self.primary_target_id
-            && !self.allowed_page_targets.contains(frame_id)
+        self.targets.is_subframe(frame_id)
+    }
+
+    pub(super) fn evict_session_id(&mut self, sid: &str) {
+        if !sid.is_empty() {
+            self.unwrap_flag_script_ids.remove(sid);
+            self.guard_script_ids.remove(sid);
+            if let Some(Some(tx)) = self.configured_sessions.remove(sid) {
+                let _ = tx.send(true);
+            }
+        }
+    }
+
+    pub(super) fn evict_session_ids(&mut self, sids: &[String]) {
+        for sid in sids {
+            self.evict_session_id(sid);
+        }
     }
 
     pub(super) fn emit(&self, ev: CaptureEvent) {
@@ -780,8 +780,8 @@ impl CaptureSessionManager {
                 inner.headless_mode,
                 inner.has_active_stream(),
                 inner.cdp.clone(),
-                inner.primary_target_id.clone(),
-                inner.primary_session_id.clone(),
+                inner.targets.primary_id().to_string(),
+                inner.targets.primary_session().to_string(),
             )
         };
         if !running {

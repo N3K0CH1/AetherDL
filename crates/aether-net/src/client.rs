@@ -24,13 +24,14 @@ use aether_core::security::{
 use futures::StreamExt;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
-use wreq::tls::session::{Key as TlsSessionKey, LruTlsSessionCache, TlsSession, TlsSessionCache};
+use wreq::tls::session::{Key as TlsSessionKey, TlsSession, TlsSessionCache};
+use wreq::tls::TlsVersion;
 use wreq::tls::trust::{CertStore, Certificate};
 use wreq_util::{Emulation, Platform, Profile};
 
@@ -448,6 +449,111 @@ impl Drop for DnsFlightCleanup {
     }
 }
 
+/// Collect normalized lowercase hostnames of any active ambient environment proxy variables
+/// (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, lowercase variants) so `trust_env_proxy = true`
+/// can resolve hostname-based corporate/LAN proxies while still blocking SSRF on target hosts.
+fn collect_env_proxy_hosts() -> std::collections::HashSet<String> {
+    let mut hosts = std::collections::HashSet::new();
+    for var in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        let Ok(raw) = std::env::var(var) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = Url::parse(trimmed)
+            .ok()
+            .filter(|u| u.host_str().is_some())
+            .or_else(|| normalize_proxy_url(trimmed).and_then(|u| Url::parse(&u).ok()));
+        if let Some(u) = parsed
+            && let Some(h) = u.host_str()
+        {
+            let norm = normalize_dns_key(h);
+            if !norm.is_empty() {
+                hosts.insert(norm);
+            }
+        }
+    }
+    hosts
+}
+
+/// Deterministic fingerprint of ambient proxy environment variables so pooled clients with
+/// `trust_env_proxy = true` never serve stale proxy settings or resolver allowlists after env changes.
+fn collect_env_proxy_fingerprint() -> String {
+    let mut hasher = Sha256::new();
+    let mut any = false;
+    for var in [
+        "ALL_PROXY",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "all_proxy",
+        "https_proxy",
+        "http_proxy",
+        "no_proxy",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                any = true;
+                hasher.update(var.as_bytes());
+                hasher.update(b"=");
+                hasher.update(trimmed.as_bytes());
+                hasher.update([0u8]);
+            }
+        }
+    }
+    if any {
+        hex::encode(hasher.finalize())
+    } else {
+        String::new()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EnvProxySsrfSafeResolver {
+    allow_proxy_hosts: Arc<std::collections::HashSet<String>>,
+}
+
+async fn resolve_host_with_env_proxy_allowlist(
+    host: &str,
+    allow_proxy_hosts: &std::collections::HashSet<String>,
+) -> Result<Vec<SocketAddr>, std::io::Error> {
+    let key = normalize_dns_key(host);
+    if allow_proxy_hosts.contains(&key) {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0)).await?.collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::other(format!(
+                "DNS lookup returned no addresses for proxy host {host}"
+            )));
+        }
+        return Ok(addrs);
+    }
+    resolve_host_ssrf_cached(host).await
+}
+
+impl wreq::dns::Resolve for EnvProxySsrfSafeResolver {
+    fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
+        let host = name.as_str().to_string();
+        let allow = Arc::clone(&self.allow_proxy_hosts);
+        Box::pin(async move {
+            let addrs = resolve_host_with_env_proxy_allowlist(&host, &allow)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let iter: wreq::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Custom `wreq::dns::Resolve` implementation with a process-wide bounded (512-entry)
 /// single-flight 60s positive / 1s negative LRU DNS cache that eliminates DNS-rebinding TOCTOU
 /// by validating every resolved IP address BEFORE caching or returning, and failing closed on
@@ -838,39 +944,129 @@ fn build_browser_emulation(
     emu
 }
 
+const TLS_SESSION_MAX_KEYS: usize = 256;
+const TLS_SESSION_PER_KEY_CAP: usize = 8;
+
+/// Generic bounded two-level LRU store preventing unbounded outer host/proxy-key growth
+/// while keeping single-use pop semantics when requested.
+struct BoundedSessionStore<K, V> {
+    max_keys: usize,
+    per_key_cap: usize,
+    key_order: VecDeque<K>,
+    entries: HashMap<K, VecDeque<V>>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: PartialEq + Clone> BoundedSessionStore<K, V> {
+    fn new(max_keys: usize, per_key_cap: usize) -> Self {
+        Self {
+            max_keys: max_keys.max(1),
+            per_key_cap: per_key_cap.max(1),
+            key_order: VecDeque::with_capacity(max_keys.min(256)),
+            entries: HashMap::with_capacity(max_keys.min(256)),
+        }
+    }
+
+    fn touch_key(&mut self, key: &K) {
+        self.key_order.retain(|k| k != key);
+        self.key_order.push_back(key.clone());
+    }
+
+    fn put(&mut self, key: K, val: V) {
+        if let Some(q) = self.entries.get_mut(&key) {
+            q.retain(|existing| existing != &val);
+            while q.len() >= self.per_key_cap {
+                q.pop_front();
+            }
+            q.push_back(val);
+            self.touch_key(&key);
+            return;
+        }
+        while self.entries.len() >= self.max_keys {
+            if let Some(oldest) = self.key_order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let mut q = VecDeque::with_capacity(self.per_key_cap.min(8));
+        q.push_back(val);
+        self.key_order.push_back(key.clone());
+        self.entries.insert(key, q);
+    }
+
+    fn pop_if<F>(&mut self, key: &K, single_use: F) -> Option<V>
+    where
+        F: FnOnce(&V) -> bool,
+    {
+        let (val, should_remove_key) = {
+            let q = self.entries.get_mut(key)?;
+            let front = q.front()?.clone();
+            let remove_entry = if single_use(&front) {
+                q.pop_front();
+                q.is_empty()
+            } else {
+                false
+            };
+            (front, remove_entry)
+        };
+        if should_remove_key {
+            self.entries.remove(key);
+            self.key_order.retain(|k| k != key);
+        } else {
+            self.touch_key(key);
+        }
+        Some(val)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.key_order.clear();
+    }
+
+    #[cfg(test)]
+    fn key_len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Clearable process-wide TLS session ticket cache shared across HTTP/2 and HTTP/1.1 clients
-/// so probes and parallel chunk workers reuse 1-RTT TLS 1.3 session tickets.
+/// with a bounded outer key LRU so rotating proxy/Tor credentials never leak unboundedly.
 struct SharedTlsSessionCache {
-    inner: RwLock<LruTlsSessionCache>,
-    capacity: usize,
+    inner: Mutex<BoundedSessionStore<TlsSessionKey, TlsSession>>,
 }
 
 impl SharedTlsSessionCache {
-    fn new(capacity: usize) -> Self {
+    fn new(max_keys: usize, per_key_cap: usize) -> Self {
         Self {
-            inner: RwLock::new(LruTlsSessionCache::new(capacity)),
-            capacity,
+            inner: Mutex::new(BoundedSessionStore::new(max_keys, per_key_cap)),
         }
     }
 
     fn clear(&self) {
-        *self.inner.write() = LruTlsSessionCache::new(self.capacity);
+        self.inner.lock().clear();
     }
 }
 
 impl TlsSessionCache for SharedTlsSessionCache {
     fn put(&self, key: TlsSessionKey, session: TlsSession) {
-        self.inner.read().put(key, session);
+        self.inner.lock().put(key, session);
     }
 
     fn pop(&self, key: &TlsSessionKey) -> Option<TlsSession> {
-        self.inner.read().pop(key)
+        self.inner
+            .lock()
+            .pop_if(key, |s| s.protocol_version() == TlsVersion::TLS_1_3)
     }
 }
 
 fn shared_tls_session_cache() -> Arc<SharedTlsSessionCache> {
     static CACHE: OnceLock<Arc<SharedTlsSessionCache>> = OnceLock::new();
-    Arc::clone(CACHE.get_or_init(|| Arc::new(SharedTlsSessionCache::new(64))))
+    Arc::clone(CACHE.get_or_init(|| {
+        Arc::new(SharedTlsSessionCache::new(
+            TLS_SESSION_MAX_KEYS,
+            TLS_SESSION_PER_KEY_CAP,
+        ))
+    }))
 }
 
 /// Build a `wreq::Client` with browser TLS impersonation (Chrome 136 / Safari 18 inferred from
@@ -989,7 +1185,18 @@ fn build_http_client_with_cert_store(
     }
 
     if !proxy_configured {
-        builder = builder.dns_resolver(SsrfSafeResolver);
+        if cfg.trust_env_proxy {
+            let env_hosts = collect_env_proxy_hosts();
+            if env_hosts.is_empty() {
+                builder = builder.dns_resolver(SsrfSafeResolver);
+            } else {
+                builder = builder.dns_resolver(EnvProxySsrfSafeResolver {
+                    allow_proxy_hosts: Arc::new(env_hosts),
+                });
+            }
+        } else {
+            builder = builder.dns_resolver(SsrfSafeResolver);
+        }
     }
 
     builder.build().map_err(|e| {
@@ -1012,6 +1219,7 @@ struct ClientPoolKey {
     identity_encoding: bool,
     force_http1: bool,
     trust_env_proxy: bool,
+    env_proxy_fingerprint: String,
     pool_max_idle_per_host: usize,
     accept_invalid_certs: bool,
     ca_fingerprint: String,
@@ -1103,6 +1311,11 @@ pub fn get_or_build_http_client(cfg: &HttpClientConfig) -> NetResult<wreq::Clien
             .map(|s| s.trim().trim_matches(|c| c == '[' || c == ']').to_string())
             .filter(|s| !s.is_empty())
     };
+    let env_proxy_fingerprint = if cfg.trust_env_proxy && norm_proxy.is_none() {
+        collect_env_proxy_fingerprint()
+    } else {
+        String::new()
+    };
     let (custom_cert_paths, ca_fingerprint) = collect_custom_env_cert_paths();
     let key = ClientPoolKey {
         proxy_url: norm_proxy,
@@ -1111,6 +1324,7 @@ pub fn get_or_build_http_client(cfg: &HttpClientConfig) -> NetResult<wreq::Clien
         identity_encoding: cfg.identity_encoding,
         force_http1: cfg.force_http1,
         trust_env_proxy: cfg.trust_env_proxy,
+        env_proxy_fingerprint,
         pool_max_idle_per_host: cfg.pool_max_idle_per_host,
         accept_invalid_certs: false,
         ca_fingerprint: ca_fingerprint.clone(),
@@ -2672,6 +2886,23 @@ pub async fn send_with_redirects_guarded(
         }
         if seen_remote_hop && proxy_url.is_none() {
             verify_literal_ip_not_internal(&parsed_cur)?;
+        }
+        // Prevent SSRF bypass when an ambient env proxy hostname is targeted directly (or via redirect):
+        // `EnvProxySsrfSafeResolver` exempts the proxy hostname only for connecting TO the proxy,
+        // never for fetching HTTP resources hosted ON an internal proxy hostname.
+        if proxy_url.is_none()
+            && let Some(host) = parsed_cur.host_str()
+            && !is_loopback_host(host)
+        {
+            let env_hosts = collect_env_proxy_hosts();
+            if env_hosts.contains(&normalize_dns_key(host)) {
+                resolve_host_ssrf_cached(host).await.map_err(|e| {
+                    NetError::permanent_http(
+                        403,
+                        format!("Blocked request to internal environment proxy host: {e}"),
+                    )
+                })?;
+            }
         }
 
         let hdr_map = prepare_request_headers(&cur_method, &cur_url, &cur_headers, stream, &jar);
@@ -4511,6 +4742,7 @@ mod tests {
             identity_encoding: c.identity_encoding,
             force_http1: c.force_http1,
             trust_env_proxy: c.trust_env_proxy,
+            env_proxy_fingerprint: String::new(),
             pool_max_idle_per_host: c.pool_max_idle_per_host,
             accept_invalid_certs: false,
             ca_fingerprint: String::new(),
@@ -5296,5 +5528,54 @@ mod tests {
         let mut hdrs = HeaderMap::new();
         hdrs.insert(http::header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         assert!(!parse_content_encoding_chain(&hdrs).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bounded_tls_session_store_enforces_outer_key_cap_per_key_cap_lru_and_empty_prune() {
+        let mut store = BoundedSessionStore::<String, u32>::new(2, 2);
+        store.put("a".into(), 1);
+        store.put("a".into(), 2);
+        // Per-key cap = 2 drops oldest entry (1)
+        store.put("a".into(), 3);
+        assert_eq!(store.key_len(), 1);
+
+        // Insert "b" -> capacity 2 reached
+        store.put("b".into(), 10);
+        assert_eq!(store.key_len(), 2);
+
+        // Touch "a" via single-use pop so "b" becomes LRU, then insert "c" -> evicts "b"
+        assert_eq!(store.pop_if(&"a".into(), |_| true), Some(2));
+        store.put("c".into(), 20);
+        assert_eq!(store.key_len(), 2);
+        assert_eq!(store.pop_if(&"b".into(), |_| true), None);
+        assert_eq!(store.pop_if(&"c".into(), |_| true), Some(20));
+        // Emptying "c" prunes its key slot
+        assert_eq!(store.key_len(), 1);
+        assert_eq!(store.pop_if(&"a".into(), |_| true), Some(3));
+        assert_eq!(store.key_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn env_proxy_ssrf_resolver_allows_only_configured_proxy_host_and_blocks_internal_targets() {
+        let mut allowed = HashSet::new();
+        allowed.insert("10.0.0.2".to_string());
+
+        // Explicit LAN proxy host (10.0.0.2) is permitted when listed in ambient proxy allowlist
+        let addrs = resolve_host_with_env_proxy_allowlist("10.0.0.2", &allowed)
+            .await
+            .expect("explicitly configured env proxy host must resolve");
+        assert_eq!(addrs[0].ip().to_string(), "10.0.0.2");
+
+        // Any other RFC1918 / link-local target host (e.g. AWS metadata 169.254.169.254 or 10.0.0.9)
+        // MUST remain strictly SSRF-blocked!
+        let err_lan = resolve_host_with_env_proxy_allowlist("10.0.0.9", &allowed)
+            .await
+            .expect_err("non-proxy internal target must remain SSRF-blocked");
+        assert_eq!(err_lan.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let err_meta = resolve_host_with_env_proxy_allowlist("169.254.169.254", &allowed)
+            .await
+            .expect_err("link-local metadata IP must remain SSRF-blocked");
+        assert_eq!(err_meta.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

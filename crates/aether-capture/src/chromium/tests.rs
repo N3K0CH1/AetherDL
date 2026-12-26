@@ -403,8 +403,7 @@ mod extra_chromium_tests {
             inner.cdp = Some(cdp.clone());
             inner.event_tx = Some(tx);
             inner.session_seq = 9;
-            inner.primary_target_id = "T1".into();
-            inner.primary_session_id = "S1".into();
+            inner.targets.set_primary("T1", Some("S1"));
             inner.window_hidden = true;
             inner.context.orig_url = "https://host.example/file".into();
             inner.current_url = "https://host.example/file".into();
@@ -604,7 +603,7 @@ mod extra_chromium_tests {
             inner.cdp = Some(cdp.clone());
             inner.event_tx = Some(tx);
             inner.session_seq = 1;
-            inner.primary_target_id = "MAIN-FRAME-1".into();
+            inner.targets.set_primary("MAIN-FRAME-1", None);
             inner.context.orig_url = "https://1fichier.com/?abc".into();
             inner.current_url = "https://1fichier.com/?abc".into();
         }
@@ -672,7 +671,7 @@ mod extra_chromium_tests {
             inner.cdp = Some(cdp.clone());
             inner.event_tx = Some(tx);
             inner.session_seq = 1;
-            inner.primary_target_id = "MAIN-FRAME-1".into();
+            inner.targets.set_primary("MAIN-FRAME-1", None);
             inner.context.orig_url = "https://1fichier.com/?abc".into();
         }
 
@@ -922,7 +921,7 @@ mod extra_chromium_tests {
             let mut inner = mgr.shared.inner.lock();
             inner.event_tx = Some(tx);
             inner.session_seq = 3;
-            inner.primary_target_id = "MAIN-1".into();
+            inner.targets.set_primary("MAIN-1", None);
             inner.unwrap_mode = true;
             inner.context.orig_url = "https://short.example/go".into();
         }
@@ -1141,7 +1140,7 @@ mod extra_chromium_tests {
             inner.event_tx = Some(tx);
             inner.session_seq = 1;
             inner.cancel_gen = 0;
-            inner.primary_target_id = "MAIN-1".into();
+            inner.targets.set_primary("MAIN-1", None);
             inner.context.orig_url = "https://1fichier.com/?abc".into();
         }
 
@@ -1354,7 +1353,7 @@ mod extra_chromium_tests {
         {
             let mut inner = mgr.shared.inner.lock();
             inner.cdp = Some(cdp.clone());
-            inner.primary_target_id = "MAIN-1".into();
+            inner.targets.set_primary("MAIN-1", None);
             inner.context.orig_url = "https://host.example/file".into();
         }
 
@@ -1374,15 +1373,15 @@ mod extra_chromium_tests {
             .await;
             let inner = mgr.shared.inner.lock();
             assert!(
-                inner.grace_popup_targets.contains_key(tid),
+                inner.targets.is_grace_popup(tid),
                 "{url} secondary tab must route through grace_popup_targets, not be killed"
             );
             assert!(
-                !inner.allowed_page_targets.contains(tid),
+                !inner.targets.is_allowed_page(tid),
                 "{url} secondary tab must NOT be eagerly elevated into allowed_page_targets"
             );
             assert!(
-                !inner.allowed_target_sessions.contains_key(tid),
+                inner.targets.allowed_step_session(tid).is_none(),
                 "{url} secondary tab must NOT be eagerly elevated into allowed_target_sessions"
             );
         }
@@ -1394,12 +1393,12 @@ mod extra_chromium_tests {
         .await;
         {
             let inner = mgr.shared.inner.lock();
-            assert!(inner.allowed_page_targets.contains("TAB-BLANK"));
+            assert!(inner.targets.is_allowed_page("TAB-BLANK"));
             assert_eq!(
-                inner.allowed_target_sessions.get("TAB-BLANK").map(String::as_str),
+                inner.targets.allowed_step_session("TAB-BLANK"),
                 Some("SID-BLANK")
             );
-            assert!(!inner.grace_popup_targets.contains_key("TAB-BLANK"));
+            assert!(!inner.targets.is_grace_popup("TAB-BLANK"));
         }
 
         // Dangerous schemes and internal SSRF targets MUST still be killed
@@ -1415,7 +1414,7 @@ mod extra_chromium_tests {
             }))
             .await;
             assert!(
-                !mgr.shared.inner.lock().allowed_page_targets.contains(tid),
+                !mgr.shared.inner.lock().targets.is_allowed_page(tid),
                 "{url} must NOT be allowed"
             );
         }
@@ -1950,7 +1949,7 @@ mod extra_chromium_tests {
             inner.event_tx = Some(tx);
             inner.session_seq = 30;
             inner.cancel_gen = 4;
-            inner.primary_target_id = "MAIN-SWAP".into();
+            inner.targets.set_primary("MAIN-SWAP", None);
             inner.context.orig_url = "https://1fichier.com/?swap".into();
         }
 
@@ -2918,10 +2917,8 @@ mod extra_chromium_tests {
             inner.pid = Some(999_999);
             inner.cdp = Some(cdp.clone());
             inner.headless_mode = false;
-            inner.primary_target_id = "T1".into();
-            inner.primary_session_id = "S1".into();
-            inner.allowed_page_targets.insert("T1".into());
-            inner.visited_primary_targets.insert("T1".into());
+            let (tok, _) = inner.targets.begin_primary_bind("T1").unwrap();
+            inner.targets.finish_primary_bind("T1", "S1".into(), tok);
         }
 
         let orig = "https://filehost.example/file/abc";
@@ -3736,7 +3733,7 @@ mod phase2c_tests {
             inner.event_tx = Some(tx);
             inner.session_seq = 70;
             inner.cancel_gen = 0;
-            inner.primary_target_id = "MAIN-70".into();
+            inner.targets.set_primary("MAIN-70", None);
             inner.context.orig_url = "https://filehost.example/dl/1".into();
         }
         let observed_info = Arc::new(Mutex::new(None::<PreInterceptInfo>));
@@ -3798,7 +3795,7 @@ mod phase2c_tests {
             inner.event_tx = Some(tx2);
             inner.session_seq = 71;
             inner.cancel_gen = 0;
-            inner.primary_target_id = "MAIN-71".into();
+            inner.targets.set_primary("MAIN-71", None);
             inner.context.orig_url = "https://filehost.example/dl/2".into();
         }
         mgr2.set_download_handoff_callback(Some(Arc::new(|_info| Box::pin(async { false }))));
@@ -4033,7 +4030,7 @@ mod phase2c_tests {
             inner.cdp = Some(cdp.clone());
             inner.event_tx = Some(tx);
             inner.session_seq = 80;
-            inner.primary_target_id = "MAIN-80".into();
+            inner.targets.set_primary("MAIN-80", None);
             inner.context.orig_url = "https://1fichier.com/?fast".into();
         }
         mgr.spawn_cdp_event_pump(cdp.clone(), cdp.subscribe());
@@ -4189,7 +4186,7 @@ mod phase2c_tests {
             let mut inner = mgr.shared.inner.lock();
             inner.event_tx = Some(tx);
             inner.session_seq = 92;
-            inner.primary_target_id = "MAIN-92".into();
+            inner.targets.set_primary("MAIN-92", None);
             inner.context.orig_url = "https://filehost.example/dl/92".into();
             inner.in_flight_download_begins.insert("G-HANDOFF-CLEAN".into());
             inner.pending_download_progress.insert(
@@ -4657,7 +4654,7 @@ mod phase2c_tests {
             inner.event_tx = Some(tx);
             inner.staging_dir = staging.clone();
             inner.session_seq = 77;
-            inner.primary_target_id = "MAIN-77".into();
+            inner.targets.set_primary("MAIN-77", None);
             inner.context.orig_url = "https://host.example/file/77".into();
         }
 
@@ -4762,7 +4759,7 @@ mod phase2c_tests {
             let mut inner = mgr.shared.inner.lock();
             inner.cdp = Some(cdp.clone());
             inner.session_seq = 1;
-            inner.primary_target_id = "MAIN-1".into();
+            inner.targets.set_primary("MAIN-1", None);
             inner.context.orig_url = "https://1fichier.com/?abc123".into();
         }
 
@@ -4775,9 +4772,9 @@ mod phase2c_tests {
         .await;
         {
             let inner = mgr.shared.inner.lock();
-            assert!(!inner.allowed_page_targets.contains("TAB-EVIL"));
-            assert!(!inner.allowed_target_sessions.contains_key("TAB-EVIL"));
-            assert!(inner.grace_popup_targets.contains_key("TAB-EVIL"));
+            assert!(!inner.targets.is_allowed_page("TAB-EVIL"));
+            assert!(inner.targets.allowed_step_session("TAB-EVIL").is_none());
+            assert!(inner.targets.is_grace_popup("TAB-EVIL"));
             assert!(inner.is_subframe("TAB-EVIL"));
         }
 
@@ -4788,15 +4785,15 @@ mod phase2c_tests {
         {
             let inner = mgr.shared.inner.lock();
             assert!(
-                !inner.allowed_page_targets.contains("TAB-EVIL"),
+                !inner.targets.is_allowed_page("TAB-EVIL"),
                 "third-party .zip popup MUST NOT remain in allowed_page_targets"
             );
             assert!(
-                !inner.allowed_target_sessions.contains_key("TAB-EVIL"),
+                inner.targets.allowed_step_session("TAB-EVIL").is_none(),
                 "third-party .zip popup MUST NOT remain in allowed_target_sessions"
             );
             assert!(
-                inner.grace_popup_targets.contains_key("TAB-EVIL"),
+                inner.targets.is_grace_popup("TAB-EVIL"),
                 "third-party .zip popup must route through grace_popup_targets"
             );
             assert!(
@@ -4813,8 +4810,8 @@ mod phase2c_tests {
         .await;
         {
             let inner = mgr.shared.inner.lock();
-            assert!(!inner.allowed_page_targets.contains("TAB-EXE"));
-            assert!(!inner.allowed_target_sessions.contains_key("TAB-EXE"));
+            assert!(!inner.targets.is_allowed_page("TAB-EXE"));
+            assert!(inner.targets.allowed_step_session("TAB-EXE").is_none());
         }
         // Attempting Browser.downloadWillBegin from untrusted third-party popup is blocked by is_subframe
         mgr.on_download_will_begin(&json!({
@@ -4853,7 +4850,7 @@ mod phase2c_tests {
             closed_targets.lock().contains(&"TAB-EVIL".to_string()),
             "HTML response on third-party grace popup MUST immediately close target"
         );
-        assert!(!mgr.shared.inner.lock().grace_popup_targets.contains_key("TAB-EVIL"));
+        assert!(!mgr.shared.inner.lock().targets.is_grace_popup("TAB-EVIL"));
 
         // 4. Same-family Step-2 navigation IS allowed into allowed_page_targets
         mgr.on_target_changed(&json!({
@@ -4861,7 +4858,7 @@ mod phase2c_tests {
         }))
         .await;
         assert!(
-            mgr.shared.inner.lock().allowed_page_targets.contains("TAB-STEP2"),
+            mgr.shared.inner.lock().targets.is_allowed_page("TAB-STEP2"),
             "same-family navigation must enter allowed_page_targets"
         );
 
@@ -4949,11 +4946,7 @@ mod phase2c_tests {
         let mgr = CaptureSessionManager::new();
         {
             let mut inner = mgr.shared.inner.lock();
-            inner.allowed_page_targets.insert("SUB-1".into());
-            inner
-                .allowed_target_sessions
-                .insert("SUB-1".into(), "SID-1".into());
-            inner.configured_targets.insert("SUB-1".into());
+            inner.targets.promote_allowed_step("SUB-1", Some("SID-1"));
         }
 
         let transient_iw = CaptureError::IsolatedWorldUnavailable(
@@ -4966,48 +4959,43 @@ mod phase2c_tests {
         assert!(!mgr.record_sub_target_eval_error("SUB-1", "SID-1", &transient_to));
         {
             let inner = mgr.shared.inner.lock();
-            assert!(inner.allowed_target_sessions.contains_key("SUB-1"));
-            assert!(inner.configured_targets.contains("SUB-1"));
+            assert_eq!(inner.targets.allowed_step_session("SUB-1"), Some("SID-1"));
+            assert!(inner.targets.is_configured("SUB-1"));
         }
 
         // Stale session ID MUST be ignored without incrementing failure count or evicting SUB-1
         assert!(!mgr.record_sub_target_eval_error("SUB-1", "SID-STALE", &transient_iw));
         {
             let inner = mgr.shared.inner.lock();
-            assert!(inner.allowed_target_sessions.contains_key("SUB-1"));
-            assert_eq!(inner.sub_target_eval_failures.get("SUB-1").copied(), Some(2));
+            assert_eq!(inner.targets.allowed_step_session("SUB-1"), Some("SID-1"));
+            assert_eq!(inner.targets.eval_failures("SUB-1"), 2);
         }
 
         // Success resets failure counter so 2 more transient errors still do not evict
         mgr.clear_sub_target_eval_failures("SUB-1", "SID-1");
         assert!(!mgr.record_sub_target_eval_error("SUB-1", "SID-1", &transient_iw));
         assert!(!mgr.record_sub_target_eval_error("SUB-1", "SID-1", &transient_to));
-        assert!(mgr
-            .shared
-            .inner
-            .lock()
-            .allowed_target_sessions
-            .contains_key("SUB-1"));
+        assert_eq!(
+            mgr.shared.inner.lock().targets.allowed_step_session("SUB-1"),
+            Some("SID-1")
+        );
 
         // 3rd consecutive transient error evicts BOTH allowed_target_sessions and configured_targets
         assert!(mgr.record_sub_target_eval_error("SUB-1", "SID-1", &transient_iw));
         {
             let inner = mgr.shared.inner.lock();
-            assert!(!inner.allowed_target_sessions.contains_key("SUB-1"));
+            assert!(inner.targets.allowed_step_session("SUB-1").is_none());
             assert!(
-                !inner.configured_targets.contains("SUB-1"),
+                !inner.targets.is_configured("SUB-1"),
                 "evicted sub-target must also be removed from configured_targets so it can re-bind"
             );
-            assert!(!inner.sub_target_eval_failures.contains_key("SUB-1"));
+            assert_eq!(inner.targets.eval_failures("SUB-1"), 0);
         }
 
         // Terminal error with stale session ID MUST NOT evict active SUB-2
         {
             let mut inner = mgr.shared.inner.lock();
-            inner
-                .allowed_target_sessions
-                .insert("SUB-2".into(), "SID-2".into());
-            inner.configured_targets.insert("SUB-2".into());
+            inner.targets.promote_allowed_step("SUB-2", Some("SID-2"));
         }
         let terminal = CaptureError::IsolatedWorldUnavailable(
             "Page.getFrameTree failed: CDP protocol error: {\"code\":-32001,\"message\":\"Session with given id not found\"}"
@@ -5015,12 +5003,7 @@ mod phase2c_tests {
         );
         assert!(!mgr.record_sub_target_eval_error("SUB-2", "SID-OLD", &terminal));
         assert_eq!(
-            mgr.shared
-                .inner
-                .lock()
-                .allowed_target_sessions
-                .get("SUB-2")
-                .map(String::as_str),
+            mgr.shared.inner.lock().targets.allowed_step_session("SUB-2"),
             Some("SID-2")
         );
 
@@ -5028,8 +5011,8 @@ mod phase2c_tests {
         assert!(mgr.record_sub_target_eval_error("SUB-2", "SID-2", &terminal));
         {
             let inner = mgr.shared.inner.lock();
-            assert!(!inner.allowed_target_sessions.contains_key("SUB-2"));
-            assert!(!inner.configured_targets.contains("SUB-2"));
+            assert!(inner.targets.allowed_step_session("SUB-2").is_none());
+            assert!(!inner.targets.is_configured("SUB-2"));
         }
     }
 
@@ -5075,7 +5058,7 @@ mod phase2c_tests {
             inner.cdp = Some(cdp.clone());
             inner.event_tx = Some(tx);
             inner.session_seq = 1;
-            inner.primary_target_id = "MAIN-1".into();
+            inner.targets.set_primary("MAIN-1", None);
             inner.context.orig_url = "https://1fichier.com/?abc123".into();
             inner.current_url = "https://1fichier.com/?abc123".into();
         }
@@ -5089,9 +5072,9 @@ mod phase2c_tests {
         .await;
         {
             let inner = mgr.shared.inner.lock();
-            assert!(!inner.allowed_page_targets.contains("TAB-POP"));
-            assert!(!inner.allowed_target_sessions.contains_key("TAB-POP"));
-            assert!(inner.grace_popup_targets.contains_key("TAB-POP"));
+            assert!(!inner.targets.is_allowed_page("TAB-POP"));
+            assert!(inner.targets.allowed_step_session("TAB-POP").is_none());
+            assert!(inner.targets.is_grace_popup("TAB-POP"));
             assert!(inner.is_subframe("TAB-POP"));
         }
 
@@ -5157,9 +5140,9 @@ mod phase2c_tests {
         .await;
         {
             let inner = mgr.shared.inner.lock();
-            assert!(!inner.allowed_page_targets.contains("TAB-POP"));
-            assert!(!inner.allowed_target_sessions.contains_key("TAB-POP"));
-            assert!(inner.grace_popup_targets.contains_key("TAB-POP"));
+            assert!(!inner.targets.is_allowed_page("TAB-POP"));
+            assert!(inner.targets.allowed_step_session("TAB-POP").is_none());
+            assert!(inner.targets.is_grace_popup("TAB-POP"));
         }
 
         // 5. Target.targetCreated with url="about:blank" ALSO routes to grace until explicit allowed URL
@@ -5167,8 +5150,8 @@ mod phase2c_tests {
             "targetInfo": { "type": "page", "targetId": "TAB-LEGIT", "url": "about:blank" }
         }))
         .await;
-        assert!(!mgr.shared.inner.lock().allowed_page_targets.contains("TAB-LEGIT"));
-        assert!(mgr.shared.inner.lock().grace_popup_targets.contains_key("TAB-LEGIT"));
+        assert!(!mgr.shared.inner.lock().targets.is_allowed_page("TAB-LEGIT"));
+        assert!(mgr.shared.inner.lock().targets.is_grace_popup("TAB-LEGIT"));
 
         mgr.on_target_changed(&json!({
             "targetInfo": { "type": "page", "targetId": "TAB-LEGIT", "url": "https://dl.1fichier.com/step2" }
@@ -5177,10 +5160,10 @@ mod phase2c_tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         {
             let inner = mgr.shared.inner.lock();
-            assert!(inner.allowed_page_targets.contains("TAB-LEGIT"));
-            assert!(!inner.grace_popup_targets.contains_key("TAB-LEGIT"));
+            assert!(inner.targets.is_allowed_page("TAB-LEGIT"));
+            assert!(!inner.targets.is_grace_popup("TAB-LEGIT"));
             assert_eq!(
-                inner.allowed_target_sessions.get("TAB-LEGIT").map(String::as_str),
+                inner.targets.allowed_step_session("TAB-LEGIT"),
                 Some("SID-PROMOTED")
             );
         }
@@ -5195,14 +5178,10 @@ mod phase2c_tests {
         {
             let mut inner = mgr.shared.inner.lock();
             inner.session_seq = 5;
-            inner.primary_target_id = "MAIN-1".into();
-            inner.primary_session_id = "SID-MAIN".into();
+            inner.targets.set_primary("MAIN-1", Some("SID-MAIN"));
             inner.context.orig_url = "https://1fichier.com/?abc".into();
             inner.current_url = "https://1fichier.com/?abc".into();
-            inner.allowed_page_targets.insert("SUB-1".into());
-            inner
-                .allowed_target_sessions
-                .insert("SUB-1".into(), "SID-SUB".into());
+            inner.targets.promote_allowed_step("SUB-1", Some("SID-SUB"));
         }
 
         // Empty, about:blank, third-party, ad, and SSRF URLs MUST be rejected
@@ -5217,15 +5196,15 @@ mod phase2c_tests {
                 !mgr.try_promote_sub_target_probe(5, "SUB-1", "SID-SUB", bad_url),
                 "must reject untrusted sub_url {bad_url:?}"
             );
-            assert_eq!(mgr.shared.inner.lock().primary_target_id, "MAIN-1");
+            assert_eq!(mgr.shared.inner.lock().targets.primary_id(), "MAIN-1");
         }
 
         // Wrong seq, mismatched sid, or evicted target MUST be rejected even with allowed URL
         assert!(!mgr.try_promote_sub_target_probe(4, "SUB-1", "SID-SUB", "https://dl.1fichier.com/step2"));
         assert!(!mgr.try_promote_sub_target_probe(5, "SUB-1", "SID-WRONG", "https://dl.1fichier.com/step2"));
-        mgr.shared.inner.lock().allowed_page_targets.remove("SUB-1");
+        mgr.shared.inner.lock().targets.remove_non_primary("SUB-1");
         assert!(!mgr.try_promote_sub_target_probe(5, "SUB-1", "SID-SUB", "https://dl.1fichier.com/step2"));
-        assert_eq!(mgr.shared.inner.lock().primary_target_id, "MAIN-1");
+        assert_eq!(mgr.shared.inner.lock().targets.primary_id(), "MAIN-1");
 
         // 2. End-to-end flow_assistant_loop tick: evicted mid-eval OR untrusted-URL sub_tid
         //    MUST NEVER promote to primary_target_id or dispatch Input.dispatchMouseEvent!
@@ -5274,8 +5253,7 @@ mod phase2c_tests {
                             // Simulate TOCTOU eviction while eval_isolated is in flight!
                             {
                                 let mut inner = mgr_evict.shared.inner.lock();
-                                inner.allowed_page_targets.remove("SUB-EVICTED");
-                                inner.allowed_target_sessions.remove("SUB-EVICTED");
+                                inner.targets.remove_non_primary("SUB-EVICTED");
                             }
                             sub_done_srv.notify_waiters();
                             json!({
@@ -5330,18 +5308,15 @@ mod phase2c_tests {
             let mut inner = mgr.shared.inner.lock();
             inner.cdp = Some(cdp.clone());
             inner.session_seq = 6;
-            inner.primary_target_id = "MAIN-1".into();
-            inner.primary_session_id = "SID-MAIN".into();
+            inner.targets.set_primary("MAIN-1", Some("SID-MAIN"));
             inner.context.auto_advance = true;
             inner.next_poll_interval = Duration::from_millis(450);
-            inner.allowed_page_targets.insert("SUB-EVICTED".into());
             inner
-                .allowed_target_sessions
-                .insert("SUB-EVICTED".into(), "SID-EVICTED".into());
-            inner.allowed_page_targets.insert("SUB-UNTRUSTED".into());
+                .targets
+                .promote_allowed_step("SUB-EVICTED", Some("SID-EVICTED"));
             inner
-                .allowed_target_sessions
-                .insert("SUB-UNTRUSTED".into(), "SID-UNTRUSTED".into());
+                .targets
+                .promote_allowed_step("SUB-UNTRUSTED", Some("SID-UNTRUSTED"));
             inner.flow_stop = stop.clone();
         }
 
@@ -5355,7 +5330,7 @@ mod phase2c_tests {
         {
             let inner = mgr.shared.inner.lock();
             assert_eq!(
-                inner.primary_target_id, "MAIN-1",
+                inner.targets.primary_id(), "MAIN-1",
                 "evicted/untrusted sub-target must NEVER promote to primary_target_id"
             );
             assert_eq!(inner.flow_step_count, 0, "must NOT execute flow click step");
@@ -5419,11 +5394,16 @@ mod phase2c_tests {
             let mut inner = mgr.shared.inner.lock();
             inner.cdp = Some(cdp.clone());
             inner.headless_mode = true;
-            inner.primary_target_id = "TID-OLD".into();
-            inner.primary_session_id = "SID-OLD".into();
-            inner.allowed_page_targets.insert("TID-OLD".into());
-            inner.configured_targets.insert("TID-OLD".into());
-            inner.visited_primary_targets.insert("TID-OLD".into());
+            let (tok, _) = inner.targets.begin_primary_bind("TID-OLD").unwrap();
+            inner
+                .targets
+                .finish_primary_bind("TID-OLD", "SID-OLD".into(), tok);
+            inner
+                .unwrap_flag_script_ids
+                .insert("SID-OLD".into(), "1".into());
+            inner
+                .guard_script_ids
+                .insert("SID-OLD".into(), "2".into());
         }
 
         assert!(mgr.navigate_existing("https://example.com/file", false).await);
@@ -5435,11 +5415,13 @@ mod phase2c_tests {
         );
         {
             let inner = mgr.shared.inner.lock();
-            assert_eq!(inner.primary_target_id, "TID-NEW");
-            assert_eq!(inner.primary_session_id, "SID-NEW");
-            assert!(!inner.allowed_page_targets.contains("TID-OLD"));
-            assert!(!inner.configured_targets.contains("TID-OLD"));
-            assert!(inner.allowed_page_targets.contains("TID-NEW"));
+            assert_eq!(inner.targets.primary_id(), "TID-NEW");
+            assert_eq!(inner.targets.primary_session(), "SID-NEW");
+            assert!(!inner.targets.is_allowed_page("TID-OLD"));
+            assert!(!inner.targets.is_configured("TID-OLD"));
+            assert!(inner.targets.is_allowed_page("TID-NEW"));
+            assert!(!inner.unwrap_flag_script_ids.contains_key("SID-OLD"));
+            assert!(!inner.guard_script_ids.contains_key("SID-OLD"));
         }
         cdp.close().await;
     }

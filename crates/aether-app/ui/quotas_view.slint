@@ -8,8 +8,8 @@ import { Tr } from "i18n.slint";
 import { QuotaRow } from "types.slint";
 import {
     GlassSurface, GlassCard, GlassButton, GlowButton, GlassTextInput,
-    GlassSwitch, GlassChip, ProgressTrack, ProgressRing, GlassScrollView,
-    SegmentButton, SegmentedTrack, VectorIcon
+    GlassSwitch, GlassChip, ProgressRing, GlassScrollView,
+    SegmentButton, SegmentedTrack, VectorIcon, UiFocusState
 } from "widgets.slint";
 
 component QuotaHostCard inherits GlassCard {
@@ -40,7 +40,7 @@ component QuotaHostCard inherits GlassCard {
                 alignment: center;
                 horizontal-stretch: 0;
                 ProgressRing {
-                    ring-size: Theme.compact-density ? 46px : 54px;
+                    ring-size: Theme.compact-density ? 50px : 54px;
                     progress: item.is-cooling ? 1.0 : clamp(item.percent-used, 0.04, 1.0);
                     tone: item.is-cooling ? "amber" : (item.percent-used > 0.75 ? "rose" : "cyan");
                     active-glow: item.is-cooling || item.percent-used > 0.05;
@@ -234,19 +234,36 @@ export component QuotasView inherits VerticalLayout {
         GlassSurface {
             property <color> tone-c: root.cooling-count > 0 ? Theme.accent-amber : Theme.accent-emerald;
             property <bool> is-active: root.filter-mode == "cooldown";
+            accessible-role: button;
+            accessible-label: Tr.quotas-stat-cooldowns + ": " + root.kpi-cooldowns-text;
+            accessible-action-default => { root.set-filter-mode(root.filter-mode == "cooldown" ? "all" : "cooldown"); }
             horizontal-stretch: 1;
             corner-radius: 14px;
             surface-bg: is-active
                 ? (Theme.high-contrast ? Theme.card-selected : tone-c.with-alpha(Theme.dark-mode ? 0.16 : 0.10))
                 : (kpi1-ta.has-hover ? Theme.card-hover : Theme.chrome-bg);
-            surface-border: Theme.high-contrast
-                ? (is-active ? tone-c : (kpi1-ta.has-hover ? Theme.border-strong : Theme.border-card))
-                : (is-active
-                    ? tone-c.with-alpha(0.62)
-                    : (kpi1-ta.has-hover ? tone-c.with-alpha(0.42) : Theme.border-card));
+            border-width: kpi1-fs.has-focus ? 1.5px : 1px;
+            surface-border: kpi1-fs.has-focus
+                ? Theme.accent-cyan
+                : (Theme.high-contrast
+                    ? (is-active ? tone-c : (kpi1-ta.has-hover ? Theme.border-strong : Theme.border-card))
+                    : (is-active
+                        ? tone-c.with-alpha(0.62)
+                        : (kpi1-ta.has-hover ? tone-c.with-alpha(0.42) : Theme.border-card)));
             blur-amount: 0px;
             transform-scale: kpi1-ta.pressed ? 0.975 : (kpi1-ta.has-hover ? 1.015 : 1.0);
             animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+            kpi1-fs := FocusScope {
+                enabled: !UiFocusState.overlay-active;
+                key-pressed(ev) => {
+                    if (ev.text == Key.Return || ev.text == " ") {
+                        root.set-filter-mode(root.filter-mode == "cooldown" ? "all" : "cooldown");
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
 
             if !Theme.high-contrast: Rectangle {
                 width: 100%;
@@ -311,19 +328,36 @@ export component QuotasView inherits VerticalLayout {
         GlassSurface {
             property <color> tone-c: Theme.accent-cyan;
             property <bool> is-active: root.filter-mode == "used";
+            accessible-role: button;
+            accessible-label: Tr.quotas-stat-usage + ": " + root.kpi-usage-text;
+            accessible-action-default => { root.set-filter-mode(root.filter-mode == "used" ? "all" : "used"); }
             horizontal-stretch: 1;
             corner-radius: 14px;
             surface-bg: is-active
                 ? (Theme.high-contrast ? Theme.card-selected : tone-c.with-alpha(Theme.dark-mode ? 0.16 : 0.10))
                 : (kpi2-ta.has-hover ? Theme.card-hover : Theme.chrome-bg);
-            surface-border: Theme.high-contrast
-                ? (is-active ? tone-c : (kpi2-ta.has-hover ? Theme.border-strong : Theme.border-card))
-                : (is-active
-                    ? tone-c.with-alpha(0.62)
-                    : (kpi2-ta.has-hover ? tone-c.with-alpha(0.42) : Theme.border-card));
+            border-width: kpi2-fs.has-focus ? 1.5px : 1px;
+            surface-border: kpi2-fs.has-focus
+                ? Theme.accent-cyan
+                : (Theme.high-contrast
+                    ? (is-active ? tone-c : (kpi2-ta.has-hover ? Theme.border-strong : Theme.border-card))
+                    : (is-active
+                        ? tone-c.with-alpha(0.62)
+                        : (kpi2-ta.has-hover ? tone-c.with-alpha(0.42) : Theme.border-card)));
             blur-amount: 0px;
             transform-scale: kpi2-ta.pressed ? 0.975 : (kpi2-ta.has-hover ? 1.015 : 1.0);
             animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+            kpi2-fs := FocusScope {
+                enabled: !UiFocusState.overlay-active;
+                key-pressed(ev) => {
+                    if (ev.text == Key.Return || ev.text == " ") {
+                        root.set-filter-mode(root.filter-mode == "used" ? "all" : "used");
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
 
             if !Theme.high-contrast: Rectangle {
                 width: 100%;
@@ -387,16 +421,36 @@ export component QuotasView inherits VerticalLayout {
         // KPI 3: Healthy Proxy Routes -> resets to All Hosts & refreshes
         GlassSurface {
             property <color> tone-c: Theme.accent-indigo;
-            property <bool> is-active: root.filter-mode == "all";
+            accessible-role: button;
+            accessible-label: Tr.quotas-stat-proxies + ": " + root.kpi-proxies-text;
+            accessible-action-default => {
+                root.set-filter-mode("all");
+                root.refresh-quotas();
+            }
             horizontal-stretch: 1;
             corner-radius: 14px;
             surface-bg: kpi3-ta.has-hover ? Theme.card-hover : Theme.chrome-bg;
-            surface-border: Theme.high-contrast
-                ? (kpi3-ta.has-hover ? Theme.border-strong : Theme.border-card)
-                : (kpi3-ta.has-hover ? tone-c.with-alpha(0.45) : Theme.border-card);
+            border-width: kpi3-fs.has-focus ? 1.5px : 1px;
+            surface-border: kpi3-fs.has-focus
+                ? Theme.accent-cyan
+                : (Theme.high-contrast
+                    ? (kpi3-ta.has-hover ? Theme.border-strong : Theme.border-card)
+                    : (kpi3-ta.has-hover ? tone-c.with-alpha(0.45) : Theme.border-card));
             blur-amount: 0px;
             transform-scale: kpi3-ta.pressed ? 0.975 : (kpi3-ta.has-hover ? 1.015 : 1.0);
             animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+            kpi3-fs := FocusScope {
+                enabled: !UiFocusState.overlay-active;
+                key-pressed(ev) => {
+                    if (ev.text == Key.Return || ev.text == " ") {
+                        root.set-filter-mode("all");
+                        root.refresh-quotas();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
 
             if !Theme.high-contrast: Rectangle {
                 width: 100%;

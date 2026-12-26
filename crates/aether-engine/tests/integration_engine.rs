@@ -784,7 +784,7 @@ async fn multipart_archive_concurrent_finish_barrier_and_password_learning() {
         fs::read_to_string(&extracted_hello).unwrap(),
         "CONCURRENT-BARRIER-OK"
     );
-    assert!(engine.extracting_sets.lock().is_empty());
+    assert_eq!(engine.extracting_set_count(), 0);
     // Both sibling download cards must reflect the extracted folder cleanly
     {
         let map = engine.downloads.read();
@@ -1198,7 +1198,7 @@ async fn stop_seeding_restricted_to_seeding_and_cleaned_on_remove_and_clear() {
             status
         );
         assert!(
-            !engine.stop_seed_flags.lock().contains(&tid),
+            !engine.has_stop_seed_flag(&tid),
             "stop_seed_flags MUST remain clean when stop_seeding rejects"
         );
     }
@@ -1227,24 +1227,32 @@ async fn stop_seeding_restricted_to_seeding_and_cleaned_on_remove_and_clear() {
     engine.downloads.write().insert(sid.clone(), seeding_t);
 
     assert!(engine.stop_seeding(&sid));
-    assert!(engine.stop_seed_flags.lock().contains(&sid));
+    assert!(engine.has_stop_seed_flag(&sid));
 
     // Removing the seeding torrent clears its flag
     assert!(engine.remove_download(&sid, false).await);
-    assert!(!engine.stop_seed_flags.lock().contains(&sid));
+    assert!(!engine.has_stop_seed_flag(&sid));
 
-    // Also verify clear_completed() clears any stale stop_seed_flags entry
-    let completed_id = {
-        let map = engine.downloads.read();
-        map.values()
-            .find(|d| d.status == DownloadStatus::Completed)
-            .unwrap()
-            .id
-            .clone()
-    };
-    engine.stop_seed_flags.lock().insert(completed_id.clone());
+    // Also verify clear_completed() clears any stale stop_seed_flags entry left from a seeding->completed torrent
+    let mut stale_t = DownloadItem::new(
+        "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        "stale-seeding.iso".into(),
+        dl_dir.to_string_lossy().into_owned(),
+    );
+    stale_t.engine = "torrent".into();
+    stale_t.status = DownloadStatus::Seeding;
+    let completed_id = stale_t.id.clone();
+    engine.downloads.write().insert(completed_id.clone(), stale_t);
+    assert!(engine.stop_seeding(&completed_id));
+    assert!(engine.has_stop_seed_flag(&completed_id));
+    engine
+        .downloads
+        .write()
+        .get_mut(&completed_id)
+        .unwrap()
+        .status = DownloadStatus::Completed;
     assert!(engine.clear_completed().unwrap() >= 1);
-    assert!(!engine.stop_seed_flags.lock().contains(&completed_id));
+    assert!(!engine.has_stop_seed_flag(&completed_id));
 
     engine.shutdown().await;
 }
@@ -1405,7 +1413,7 @@ async fn remove_download_cancels_and_awaits_extraction_and_suppresses_stale_toas
 
     // Target archive must be deleted and extracting_sets must be empty after awaited exit
     assert!(!zip_path.exists(), "target archive must be deleted after awaiting extraction");
-    assert!(engine.extracting_sets.lock().is_empty());
+    assert_eq!(engine.extracting_set_count(), 0);
 
     // Give a brief window and verify NO stale extraction success/error toast leaked out
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2491,7 +2499,7 @@ fn sync_methods_without_runtime_handle_never_panic_or_wedge_state() {
         DownloadStatus::Queued,
         "item must stay Queued (not Downloading) when no runtime handle is attached"
     );
-    assert!(engine.workers.lock().is_empty());
+    assert_eq!(engine.active_worker_count(), 0);
 
     // force_start_download must return false and NOT wedge status in Downloading
     assert!(!engine.force_start_download(&id));
@@ -2499,7 +2507,7 @@ fn sync_methods_without_runtime_handle_never_panic_or_wedge_state() {
         engine.downloads.read().get(&id).unwrap().status,
         DownloadStatus::Queued
     );
-    assert!(engine.workers.lock().is_empty());
+    assert_eq!(engine.active_worker_count(), 0);
 
     // Other sync controls that call schedule_queued_downloads must also succeed cleanly
     assert_eq!(engine.start_all(), 0);
@@ -2600,7 +2608,7 @@ async fn instant_pause_and_cancel_wake_stalled_http_sockets_immediately() {
     let pause_t0 = Instant::now();
     assert!(engine.pause_download(&id));
     let unwound_pause = wait_until(Duration::from_secs(2), || {
-        !engine.workers.lock().contains_key(&id)
+        !engine.has_active_worker(&id)
     })
     .await;
     let pause_elapsed = pause_t0.elapsed();

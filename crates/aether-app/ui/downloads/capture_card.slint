@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+import { Theme } from "../theme.slint";
+import { Tr } from "../i18n.slint";
+import { CapturePillState } from "../types.slint";
+import {
+    GlassSurface, GlassButton, IconButton, GlassChip, ProgressRing
+} from "../widgets.slint";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// INLINE CAPTURE FLOW ASSISTANT MISSION CARD (Step Rail + Live Countdown Ring)
+// ═══════════════════════════════════════════════════════════════════════════
+export component CaptureMissionCard inherits GlassSurface {
+    in property <CapturePillState> pill;
+    in property <length> pane-width: 1000px;
+    callback show-browser;
+    callback cancel-capture;
+
+    property <bool> compact-rail: root.pane-width < 860px;
+    property <bool> is-gate: pill.state == "human_gate";
+    property <bool> step-loaded: pill.progress >= 0.15;
+    property <bool> step-verify: pill.progress >= 0.40 || is-gate;
+    property <bool> step-countdown: pill.countdown-text != "" || pill.progress >= 0.65;
+    property <bool> step-capture: pill.progress >= 0.90;
+
+    height: 54px;
+    corner-radius: 13px;
+    surface-bg: Theme.high-contrast
+        ? Theme.card-bg
+        : (Theme.dark-mode
+            ? (is-gate ? Theme.accent-amber.with-alpha(0.14) : Theme.accent-cyan.with-alpha(0.10))
+            : Theme.chip-bg(is-gate ? "amber" : "cyan"));
+    surface-border: Theme.high-contrast
+        ? Theme.border-strong
+        : (is-gate ? Theme.accent-amber.with-alpha(0.50) : Theme.accent-cyan.with-alpha(0.42));
+    show-specular: !Theme.high-contrast;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: root.compact-rail ? 8px : 12px;
+        alignment: stretch;
+
+        // Live radial countdown / progress ring
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ProgressRing {
+                ring-size: 36px;
+                progress: max(0.08, pill.progress);
+                tone: is-gate ? "amber" : "cyan";
+                active-glow: true;
+                center-text: pill.countdown-text != "" ? pill.countdown-text : (round(pill.progress * 100) + "%");
+            }
+        }
+
+        // Step Rail + Status Label
+        VerticalLayout {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+
+                Text {
+                    text: Tr.capture-badge-title;
+                    font-size: 9.5px;
+                    font-weight: 800;
+                    letter-spacing: 1.2px;
+                    color: is-gate ? Theme.accent-amber : Theme.accent-cyan;
+                    vertical-alignment: center;
+                }
+
+                if pill.host != "": GlassChip {
+                    text: pill.host;
+                    tone: is-gate ? "amber" : "cyan";
+                    monospace: true;
+                    elide-text: true;
+                    max-width: root.compact-rail ? 115px : 180px;
+                }
+
+                Text {
+                    text: pill.label;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+
+            // 4-Step Mission Rail (adapts cleanly without clipping < 840px)
+            HorizontalLayout {
+                spacing: root.compact-rail ? 4px : 8px;
+                alignment: start;
+
+                Text {
+                    text: (root.step-loaded ? "✓ " : "○ ") + Tr.capture-step-loaded;
+                    font-size: root.compact-rail ? 9.5px : 10.5px;
+                    font-weight: root.step-loaded ? 650 : 500;
+                    color: root.step-loaded ? Theme.accent-emerald : Theme.text-muted;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                if !root.compact-rail: Text { text: "→"; font-size: 10px; color: Theme.text-muted; }
+                Text {
+                    text: (root.step-verify ? "● " : "○ ") + (root.is-gate ? Tr.capture-step-human-gate : Tr.capture-step-verifying);
+                    font-size: root.compact-rail ? 9.5px : 10.5px;
+                    font-weight: root.step-verify ? 650 : 500;
+                    color: root.is-gate ? Theme.accent-amber : (root.step-verify ? Theme.accent-cyan : Theme.text-muted);
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                if !root.compact-rail: Text { text: "→"; font-size: 10px; color: Theme.text-muted; }
+                Text {
+                    text: (root.step-countdown ? "● " : "○ ") + (pill.countdown-text != "" ? (Tr.capture-step-countdown + " " + pill.countdown-text) : Tr.capture-step-countdown);
+                    font-size: root.compact-rail ? 9.5px : 10.5px;
+                    font-family: Theme.font-mono;
+                    font-weight: root.step-countdown ? 700 : 500;
+                    color: root.step-countdown ? Theme.accent-amber : Theme.text-muted;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                if !root.compact-rail: Text { text: "→"; font-size: 10px; color: Theme.text-muted; }
+                Text {
+                    text: (root.step-capture ? "✓ " : "○ ") + Tr.capture-step-capture;
+                    font-size: root.compact-rail ? 9.5px : 10.5px;
+                    font-weight: root.step-capture ? 650 : 500;
+                    color: root.step-capture ? Theme.accent-emerald : Theme.text-muted;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Actions
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            HorizontalLayout {
+                spacing: 6px;
+                GlassButton {
+                    text: pill.browser-visible ? Tr.capture-btn-focus-browser : Tr.capture-btn-show-browser;
+                    tone: is-gate ? "amber" : "cyan";
+                    compact: true;
+                    clicked => { root.show-browser(); }
+                }
+                IconButton {
+                    btn-size: 27px;
+                    danger: true;
+                    tooltip: Tr.common-cancel;
+                    icon-commands: "M18 6L6 18 M6 6l12 12";
+                    clicked => { root.cancel-capture(); }
+                }
+            }
+        }
+    }
+}
+

@@ -10,7 +10,8 @@ import {
     UpdateRow, CommandRow, ToastRow, ContextMenuItem, ShortcutRow,
     CapturePillState, SettingsState
 } from "types.slint";
-import { GlassSurface, GlassChip, GlassTooltipOverlay, TooltipState, UiFocusState, VectorIcon } from "widgets.slint";
+import { GrabberStore, QuotasStore, SettingsStore, OverlayStore } from "stores.slint";
+import { GlassSurface, GlassTooltipOverlay, TooltipState, UiFocusState, VectorIcon } from "widgets.slint";
 import { TitleBar } from "titlebar.slint";
 import { Sidebar } from "sidebar.slint";
 import { Omnibar } from "omnibar.slint";
@@ -27,6 +28,7 @@ import { FocusModeOverlay } from "focus_mode.slint";
 
 export {
     Theme, Tr, TooltipState,
+    GrabberStore, QuotasStore, SettingsStore, OverlayStore,
     ChunkBarData, DownloadRow, GrabbedRow, QuotaRow, ProxyRow, EngineRow,
     UpdateRow, CommandRow, ToastRow, ContextMenuItem, ShortcutRow,
     CapturePillState, SettingsState
@@ -52,7 +54,7 @@ export component AppWindow inherits Window {
     in-out property <string> active-view: "downloads"; // downloads|grabber|history|quotas|settings
     in-out property <string> active-category: "all";
     in property <string> active-category-label: "";
-    in property <string> app-version: "3.0.3";
+    in property <string> app-version: "3.1.0";
 
     // ── Titlebar & Live Throughput State ──────────────────────────────────
     in property <string> speed-text: "0 B/s";
@@ -100,7 +102,6 @@ export component AppWindow inherits Window {
     // ── Sidebar & Filter Badges ───────────────────────────────────────────
     in property <int> downloads-count: 0;
     in property <int> grabber-count: 0;
-    in property <int> history-count: 0;
     in property <int> quota-cooldown-count: 0;
 
     in property <int> cat-all-count: 0;
@@ -143,74 +144,6 @@ export component AppWindow inherits Window {
     in property <int> history-multi-selected-count: 0;
     in property <string> history-multi-selected-label: "";
 
-    // ── LinkGrabber State ─────────────────────────────────────────────────
-    in property <[GrabbedRow]> grabbed-items: [];
-    in property <int> grabber-total-count: 0;
-    in property <int> grabber-ready-count: 0;
-    in property <int> grabber-selected-count: 0;
-    in property <int> grabber-error-count: 0;
-    in property <string> grabber-selected-size-text: "";
-    in property <string> grabber-summary-text: "";
-    in property <string> grabber-analyzing-chip: "";
-    in property <string> grabber-analyzing-title: "";
-    in property <string> grabber-no-match-desc: "";
-    in property <bool> grabber-exceeds-disk: false;
-    in property <string> grabber-disk-warning: "";
-    in property <bool> grabber-all-selected: false;
-    in property <bool> grabber-filter-active: false;
-    in property <bool> grabber-clear-armed: false;
-    in-out property <string> grabber-search-query: "";
-    in property <string> grabber-batch-quality: "";
-
-    // ── Host Quotas State ─────────────────────────────────────────────────
-    in property <[QuotaRow]> quotas: [];
-    in property <string> quotas-filter-mode: "all";
-    in property <int> quotas-cooling-count: 0;
-    in property <int> quotas-with-usage-count: 0;
-    in-out property <string> quotas-search-query: "";
-    in property <string> quotas-kpi-cooldowns: "0";
-    in property <string> quotas-kpi-usage: "0 B";
-    in property <string> quotas-kpi-proxies: "0 / 0";
-
-    // ── Settings State ────────────────────────────────────────────────────
-    in-out property <SettingsState> settings;
-    in-out property <string> settings-category: "all";
-    in-out property <string> settings-search-query: "";
-    in property <bool> settings-match-appearance: true;
-    in property <bool> settings-match-storage: true;
-    in property <bool> settings-match-speed: true;
-    in property <bool> settings-match-passwords: true;
-    in property <bool> settings-match-proxies: true;
-    in property <bool> settings-match-browser: true;
-    in property <bool> settings-match-media: true;
-    in property <bool> settings-match-torrent: true;
-    in property <bool> settings-match-debrid: true;
-    in property <bool> settings-match-updater: true;
-
-    in property <[string]> archive-passwords: [];
-    in property <bool> clear-passwords-armed: false;
-    in property <[ProxyRow]> proxies: [];
-    in property <string> proxy-pool-badge: "Direct Only";
-    in property <string> proxy-pool-badge-tone: "neutral";
-    in property <bool> proxy-scanning: false;
-    in property <bool> proxy-testing-all: false;
-    in property <bool> clear-proxies-armed: false;
-    in property <string> capture-browser-status: "";
-    in property <string> cookies-status-text: "";
-    in property <bool> cookies-testing: false;
-    in property <string> torrent-status-badge: "librqbit ready";
-    in property <string> torrent-status-badge-tone: "emerald";
-    in property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
-    in property <string> debrid-status-text: "";
-    in property <bool> debrid-connected: false;
-    in property <bool> debrid-testing: false;
-    in property <string> updater-summary-text: "";
-    in-out property <string> speed-limit-input: "0";
-    in-out property <string> torrent-upload-input: "0";
-    in-out property <string> torrent-seed-time-input: "0";
-    in-out property <string> torrent-max-peers-input: "120";
-    in-out property <string> torrent-listen-port-input: "6881";
-
     // ── Inspector State ───────────────────────────────────────────────────
     in-out property <bool> inspector-open: false;
     in property <DownloadRow> inspected-item;
@@ -227,45 +160,6 @@ export component AppWindow inherits Window {
     in property <string> telemetry-debrid-text: "";
     in property <string> telemetry-cooldown-text: "";
 
-    // ── Overlays State ────────────────────────────────────────────────────
-    in-out property <bool> command-palette-open: false;
-    in property <[CommandRow]> command-items: [];
-    in-out property <string> command-query: "";
-    in-out property <int> command-selected-index: 0;
-
-    in-out property <string> active-modal: "none";
-    in property <[ShortcutRow]> shortcuts-list: [];
-    in-out property <string> batch-pattern: "";
-    in property <[string]> batch-preview: [];
-    in property <int> batch-total-count: 0;
-    in property <string> batch-hint: "";
-    in-out property <string> capture-modal-url: "";
-    in property <string> capture-modal-browser-label: "Chromium";
-    in property <string> capture-modal-desc: "";
-    in property <string> capture-modal-hint: "";
-    in property <[UpdateRow]> update-rows: [];
-    in property <bool> updater-checking: false;
-    in property <bool> updater-busy: false;
-    in property <string> updater-status-text: "";
-    in property <[EngineRow]> engine-rows: [];
-    in property <string> pw-modal-download-id: "";
-    in property <string> pw-modal-filename: "";
-    in property <string> pw-modal-desc: "";
-    in property <bool> pw-modal-is-completed: false;
-    in-out property <bool> pw-modal-can-pause: false;
-    in-out property <string> pw-modal-input: "";
-    in-out property <string> legal-doc-mode: "";
-    in property <string> legal-doc-title: "";
-    in property <string> legal-doc-text: "";
-
-    in-out property <string> telemetry-popover: "none"; // none | speed | slots
-    in-out property <length> telemetry-popover-x: 320px;
-    in-out property <bool> context-menu-open: false;
-    in property <[ContextMenuItem]> context-menu-items: [];
-    in property <length> context-menu-x: 0px;
-    in property <length> context-menu-y: 0px;
-
-    in property <[ToastRow]> toasts: [];
     in-out property <bool> is-dragging-files: false;
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -283,6 +177,8 @@ export component AppWindow inherits Window {
     callback select-category(string);
     callback toggle-theme;
     callback toggle-focus-mode;
+    callback cancel-drag-overlay;
+    callback motion-wake-requested;
     callback open-command-palette;
     callback open-import-dialog;
     callback open-download-dir;
@@ -307,7 +203,6 @@ export component AppWindow inherits Window {
     callback set-downloads-sort-mode(string);
     callback retry-failed-downloads;
     callback reset-download-filters;
-    callback select-download(string);
     callback select-download-modified(string, bool, bool);
     callback batch-pause-selected;
     callback batch-resume-selected;
@@ -343,129 +238,6 @@ export component AppWindow inherits Window {
     callback remove-history-item(string);
     callback hover-history-star(string);
 
-    // LinkGrabber Actions
-    callback grabber-search-changed(string);
-    callback grabber-apply-batch-quality(string);
-    callback grabber-sort-fastest-first;
-    callback grabber-set-folder-for-all;
-    callback grabber-retry-failed;
-    callback grabber-clear-errors;
-    callback grabber-toggle-select-all;
-    callback grabber-clear-all;
-    callback grabber-start-selected;
-    callback grabber-toggle-package-collapse(string);
-    callback grabber-toggle-package-select(string, bool);
-    callback grabber-start-package(string);
-    callback grabber-set-package-folder(string);
-    callback grabber-remove-package(string);
-    callback grabber-package-context-menu(string, length, length);
-    callback grabber-toggle-item-select(string, bool, bool);
-    callback grabber-rename-item(string, string);
-    callback grabber-select-format(string, string);
-    callback grabber-select-container(string, string);
-    callback grabber-select-codec(string, string);
-    callback grabber-toggle-live-from-start(string, bool);
-    callback grabber-start-item(string);
-    callback grabber-set-item-folder(string);
-    callback grabber-remove-item(string);
-    callback grabber-retry-item(string);
-    callback grabber-verify-in-app(string);
-    callback grabber-open-in-browser(string);
-    callback grabber-item-context-menu(string, length, length);
-
-    // Host Quotas Actions
-    callback set-quotas-filter(string);
-    callback quotas-search-changed(string);
-    callback refresh-quotas;
-    callback reset-host-quota-counter(string);
-    callback clear-host-quota-cooldown(string);
-
-    // Settings Actions
-    callback settings-category-changed(string);
-    callback settings-search-changed(string);
-    callback set-language(string);
-    callback set-theme(string);
-    callback set-accent-variant(string);
-    callback set-high-contrast(bool);
-    callback set-glow-intensity(string);
-    callback set-card-density(string);
-    callback set-notifications(bool);
-    callback set-show-speed-graph(bool);
-    callback set-close-to-tray(bool);
-    callback set-minimize-to-tray(bool);
-    callback browse-download-dir;
-    callback set-download-dir(string);
-    callback set-auto-extract(bool);
-    callback set-delete-archive-after-extract(bool);
-    callback set-max-concurrent(int);
-    callback set-chunks-per-download(int);
-    callback set-speed-limit-kbps(int);
-    callback set-speed-limit-text(string);
-    callback set-quota-auto-resume(bool);
-    callback add-archive-password(string);
-    callback remove-archive-password(string);
-    callback clear-archive-passwords;
-    callback set-proxy-mode(string);
-    callback add-proxy-preset(string);
-    callback add-bulk-proxies(string);
-    callback scan-local-proxies;
-    callback test-all-proxies;
-    callback clear-all-proxies;
-    callback toggle-proxy-enabled(string, bool);
-    callback test-single-proxy(string);
-    callback remove-proxy(string);
-    callback set-proxy-bypass-debrid(bool);
-    callback set-proxy-capture-affinity(bool);
-    callback set-capture-auto-advance(bool);
-    callback set-dual-stack-failover(bool);
-    callback set-auto-discover-proxies(bool);
-    callback set-proxy-hosts-filter(string);
-    callback set-reconnect-enabled(bool);
-    callback set-reconnect-wait-active(bool);
-    callback set-reconnect-command(string);
-    callback test-reconnect-command;
-    callback set-auto-open-capture(bool);
-    callback set-capture-browser(string);
-    callback clear-capture-session;
-    callback set-cookies-browser(string);
-    callback set-cookies-file(string);
-    callback browse-cookies-file;
-    callback test-cookies;
-    callback set-clipboard-monitor(bool);
-    callback set-deep-page-scan(bool);
-    callback set-auto-start-direct(bool);
-    callback set-default-quality(string);
-    callback set-torrent-engine(string);
-    callback set-torrent-upload-limit-text(string);
-    callback set-torrent-seed-ratio(string);
-    callback set-torrent-seed-time-text(string);
-    callback set-torrent-max-peers-text(string);
-    callback set-torrent-listen-port-text(string);
-    callback set-torrent-dht(bool);
-    callback set-torrent-encryption(bool);
-    callback set-torrent-sequential(bool);
-    callback set-debrid-provider(string);
-    callback set-debrid-api-key(string);
-    callback test-debrid-key;
-    callback set-premium-multi-chunk(bool);
-
-    // Overlays & Modal Callbacks
-    callback command-query-changed(string);
-    callback run-command(string);
-    callback batch-pattern-changed(string);
-    callback batch-send-grabber(string);
-    callback batch-download-now(string);
-    callback capture-modal-submit(string);
-    callback updater-check-again;
-    callback updater-install-item(string);
-    callback updater-open-releases;
-    callback pw-modal-submit(string, string, bool);
-    callback pw-modal-pause(string);
-    callback about-open-legal(string);
-    callback context-menu-action(string);
-    callback toast-clicked(string);
-    callback toast-dismissed(string);
-
     // ── Public Helper Functions for Rust Controller ───────────────────────
     property <bool> inspector-had-focus: false;
     in-out property <string> focused-card-error-id: "";
@@ -477,10 +249,6 @@ export component AppWindow inherits Window {
 
     public function focus-omnibar() {
         omnibar.focus-input();
-    }
-
-    public function focus-command-palette() {
-        cmd-overlay.focus-search();
     }
 
     pure function any-non-inspector-search-focused() -> bool {
@@ -510,9 +278,9 @@ export component AppWindow inherits Window {
 
     public function restore-key-focus-if-idle() {
         if (root.inspector-had-focus
-            && root.active-modal == "none"
-            && !root.command-palette-open
-            && root.telemetry-popover == "none"
+            && OverlayStore.active-modal == "none"
+            && !OverlayStore.command-palette-open
+            && OverlayStore.telemetry-popover == "none"
             && !root.any-non-inspector-search-focused()) {
             root.inspector-had-focus = false;
             key-scope.focus();
@@ -521,9 +289,9 @@ export component AppWindow inherits Window {
 
     public function restore-key-focus-from-card-error() {
         root.focused-card-error-id = "";
-        if (root.active-modal == "none"
-            && !root.command-palette-open
-            && root.telemetry-popover == "none"
+        if (OverlayStore.active-modal == "none"
+            && !OverlayStore.command-palette-open
+            && OverlayStore.telemetry-popover == "none"
             && !root.any-non-inspector-search-focused()
             && !root.inspector-had-focus) {
             key-scope.focus();
@@ -532,9 +300,9 @@ export component AppWindow inherits Window {
 
     public function restore-key-focus-from-grabber-item() {
         root.focused-grabber-item-id = "";
-        if (root.active-modal == "none"
-            && !root.command-palette-open
-            && root.telemetry-popover == "none"
+        if (OverlayStore.active-modal == "none"
+            && !OverlayStore.command-palette-open
+            && OverlayStore.telemetry-popover == "none"
             && !root.any-non-inspector-search-focused()
             && !root.inspector-had-focus) {
             key-scope.focus();
@@ -552,12 +320,33 @@ export component AppWindow inherits Window {
     // Docked Inspector requires >= 1220px so card metadata is never crushed on narrower windows
     property <bool> is-narrow: root.width < 1220px;
     property <bool> any-modal-or-palette-open:
-        root.active-modal != "none"
-        || root.command-palette-open
+        OverlayStore.active-modal != "none"
+        || OverlayStore.command-palette-open
         || root.focus-mode
-        || root.telemetry-popover != "none"
-        || root.context-menu-open
+        || (root.inspector-open && root.is-narrow)
+        || OverlayStore.telemetry-popover != "none"
+        || OverlayStore.context-menu-open
         || root.is-dragging-files;
+
+    property <bool> show-telemetry-proxy: root.telemetry-proxy-text != "";
+    property <bool> show-telemetry-debrid: root.telemetry-debrid-text != "" && root.pane-width >= 910px;
+    property <bool> show-telemetry-cooldown: root.telemetry-cooldown-text != "";
+
+    changed show-telemetry-proxy => {
+        if (!self.show-telemetry-proxy) { TooltipState.hide-if(Tr.telemetry-proxy-title); }
+    }
+    changed show-telemetry-debrid => {
+        if (!self.show-telemetry-debrid) { TooltipState.hide-if(Tr.telemetry-debrid-title); }
+    }
+    changed show-telemetry-cooldown => {
+        if (!self.show-telemetry-cooldown) { TooltipState.hide-if(Tr.telemetry-quota-title); }
+    }
+
+    property <string> overlay-tooltip-sig:
+        OverlayStore.active-modal
+        + "|" + OverlayStore.telemetry-popover
+        + "|" + (OverlayStore.command-palette-open ? "1" : "0")
+        + "|" + (OverlayStore.context-menu-open ? "1" : "0");
 
     // Spatial tab index (0..4 matching vertical Sidebar order) for directional glides
     property <int> active-view-idx:
@@ -583,19 +372,27 @@ export component AppWindow inherits Window {
         UiFocusState.overlay-active = self.any-modal-or-palette-open;
         TooltipState.hide();
     }
-    changed active-view => { TooltipState.hide(); }
+    changed overlay-tooltip-sig => { TooltipState.hide(); }
+    changed active-view => {
+        TooltipState.hide();
+        root.motion-wake-requested();
+    }
+    changed starmap-visible => { root.motion-wake-requested(); }
     changed active-category => { TooltipState.hide(); }
-    changed active-modal => { TooltipState.hide(); }
-    changed command-palette-open => { TooltipState.hide(); }
-    changed telemetry-popover => { TooltipState.hide(); }
-    changed context-menu-open => { TooltipState.hide(); }
-    changed inspector-open => { TooltipState.hide(); }
+    changed inspector-open => {
+        TooltipState.hide();
+        root.motion-wake-requested();
+    }
+    changed compact-hero => {
+        TooltipState.hide();
+        root.motion-wake-requested();
+    }
     changed focus-mode => {
         TooltipState.hide();
         if (root.focus-mode) {
             titlebar.close-all-menus();
-            root.context-menu-open = false;
-            root.telemetry-popover = "none";
+            OverlayStore.context-menu-open = false;
+            OverlayStore.telemetry-popover = "none";
         }
         root.restore-key-focus();
     }
@@ -668,15 +465,18 @@ export component AppWindow inherits Window {
                 // 0. If user is editing an inline LinkGrabber filename, let TextInput cancel & revert it!
                 if (root.focused-grabber-item-id != ""
                     && !root.focus-mode
-                    && root.active-modal == "none"
-                    && !root.command-palette-open
-                    && !root.context-menu-open
-                    && root.telemetry-popover == "none") {
+                    && !root.is-dragging-files
+                    && !titlebar.has-open-menu()
+                    && OverlayStore.active-modal == "none"
+                    && !OverlayStore.command-palette-open
+                    && !OverlayStore.context-menu-open
+                    && OverlayStore.telemetry-popover == "none") {
                     return reject;
                 }
                 // 1. Dismiss drag-and-drop overlay
                 if (root.is-dragging-files) {
                     root.is-dragging-files = false;
+                    root.cancel-drag-overlay();
                     key-scope.focus();
                     return accept;
                 }
@@ -686,33 +486,33 @@ export component AppWindow inherits Window {
                     key-scope.focus();
                     return accept;
                 }
-                if (root.context-menu-open) {
-                    root.context-menu-open = false;
+                if (OverlayStore.context-menu-open) {
+                    OverlayStore.context-menu-open = false;
                     key-scope.focus();
                     return accept;
                 }
-                if (root.telemetry-popover != "none") {
-                    root.telemetry-popover = "none";
+                if (OverlayStore.telemetry-popover != "none") {
+                    OverlayStore.telemetry-popover = "none";
                     key-scope.focus();
                     return accept;
                 }
                 // 3. Close Command Palette
-                if (root.command-palette-open) {
-                    root.command-palette-open = false;
+                if (OverlayStore.command-palette-open) {
+                    OverlayStore.command-palette-open = false;
                     key-scope.focus();
                     return accept;
                 }
                 // 4. Step back Legal Doc viewer to About, or close active modal
-                if (root.active-modal == "about" && root.legal-doc-mode != "") {
-                    root.legal-doc-mode = "";
+                if (OverlayStore.active-modal == "about" && OverlayStore.legal-doc-mode != "") {
+                    OverlayStore.legal-doc-mode = "";
                     key-scope.focus();
                     return accept;
                 }
-                if (root.active-modal != "none") {
-                    root.active-modal = "none";
-                    root.legal-doc-mode = "";
-                    root.pw-modal-can-pause = false;
-                    root.pw-modal-input = "";
+                if (OverlayStore.active-modal != "none") {
+                    OverlayStore.active-modal = "none";
+                    OverlayStore.legal-doc-mode = "";
+                    OverlayStore.pw-modal-can-pause = false;
+                    OverlayStore.pw-modal-input = "";
                     key-scope.focus();
                     return accept;
                 }
@@ -720,6 +520,21 @@ export component AppWindow inherits Window {
                 if (root.focus-mode) {
                     root.focus-mode = false;
                     root.toggle-focus-mode();
+                    key-scope.focus();
+                    return accept;
+                }
+                // 4c. Narrow Floating Inspector Drawer (disarm -> blur input -> close drawer before background)
+                if (root.inspector-open && root.is-narrow) {
+                    if (root.inspector-delete-armed && root.escape-pressed()) {
+                        key-scope.focus();
+                        return accept;
+                    }
+                    if (root.inspector-had-focus) {
+                        root.restore-key-focus();
+                        return accept;
+                    }
+                    root.inspector-open = false;
+                    root.close-inspector();
                     key-scope.focus();
                     return accept;
                 }
@@ -743,7 +558,7 @@ export component AppWindow inherits Window {
             }
 
             // Keep Tab focus trapped inside Command Palette when open
-            if (root.command-palette-open && (ev.text == Key.Tab || ev.text == Key.Backtab)) {
+            if (OverlayStore.command-palette-open && (ev.text == Key.Tab || ev.text == Key.Backtab)) {
                 return accept;
             }
 
@@ -753,13 +568,13 @@ export component AppWindow inherits Window {
                 return accept;
             }
 
-            // Ctrl+K toggles Command Palette when no modal is open
-            if ((ev.modifiers.control || ev.modifiers.meta) && (ev.text == "k" || ev.text == "K") && root.active-modal == "none") {
-                root.command-palette-open = !root.command-palette-open;
-                if (root.command-palette-open) {
+            // Ctrl+K toggles Command Palette when no modal or drag-drop overlay is open
+            if ((ev.modifiers.control || ev.modifiers.meta) && (ev.text == "k" || ev.text == "K") && OverlayStore.active-modal == "none" && !root.is-dragging-files) {
+                OverlayStore.command-palette-open = !OverlayStore.command-palette-open;
+                if (OverlayStore.command-palette-open) {
                     titlebar.close-all-menus();
-                    root.context-menu-open = false;
-                    root.telemetry-popover = "none";
+                    OverlayStore.context-menu-open = false;
+                    OverlayStore.telemetry-popover = "none";
                     root.open-command-palette();
                     cmd-overlay.focus-search();
                 } else {
@@ -768,11 +583,12 @@ export component AppWindow inherits Window {
                 return accept;
             }
 
-            // Gate all remaining global shortcuts behind closed modals, command palette, popovers, context menu & titlebar menus
-            if (root.active-modal == "none"
-                && !root.command-palette-open
-                && root.telemetry-popover == "none"
-                && !root.context-menu-open
+            // Gate all remaining global shortcuts behind closed modals, command palette, popovers, context menu, drag overlay & titlebar menus
+            if (OverlayStore.active-modal == "none"
+                && !OverlayStore.command-palette-open
+                && OverlayStore.telemetry-popover == "none"
+                && !OverlayStore.context-menu-open
+                && !root.is-dragging-files
                 && !titlebar.has-open-menu()) {
                 // Function keys F5 / F6 (allowed in Focus Mode too)
                 if (ev.text == Key.F5) { root.start-all(); return accept; }
@@ -784,8 +600,8 @@ export component AppWindow inherits Window {
                     return accept;
                 }
 
-                // Workspace-only Ctrl / Meta shortcuts (isolated from Focus Mode)
-                if (!root.focus-mode && (ev.modifiers.control || ev.modifiers.meta)) {
+                // Workspace-only Ctrl / Meta shortcuts (isolated from Focus Mode and narrow Inspector drawer)
+                if (!root.focus-mode && !(root.inspector-open && root.is-narrow) && (ev.modifiers.control || ev.modifiers.meta)) {
                     if (ev.text == "1") { root.select-view("downloads"); return accept; }
                     if (ev.text == "2") { root.select-view("grabber");   return accept; }
                     if (ev.text == "3") { root.select-view("history");   return accept; }
@@ -815,15 +631,15 @@ export component AppWindow inherits Window {
                     }
                     if (ev.text == "b" || ev.text == "B") { root.open-modal("batch"); return accept; }
                     if (ev.text == "i" || ev.text == "I") { root.open-import-dialog(); return accept; }
-                    if (ev.text == "m" || ev.text == "M") { root.set-clipboard-monitor(!root.settings.clipboard-monitor); return accept; }
+                    if (ev.text == "m" || ev.text == "M") { SettingsStore.set-clipboard-monitor(!SettingsStore.settings.clipboard-monitor); return accept; }
                     if (ev.text == "o" || ev.text == "O") { root.open-download-dir(); return accept; }
                     if (ev.text == "f" || ev.text == "F") { root.focus-active-search(); return accept; }
                     if (ev.text == Key.Return && ev.modifiers.shift && root.omnibar-text != "") {
                         root.download-now(root.omnibar-text);
                         return accept;
                     }
-                    if (ev.text == Key.Return && !ev.modifiers.shift && root.active-view == "grabber" && root.grabber-selected-count > 0) {
-                        root.grabber-start-selected();
+                    if (ev.text == Key.Return && !ev.modifiers.shift && root.active-view == "grabber" && GrabberStore.selected-count > 0) {
+                        GrabberStore.start-selected();
                         return accept;
                     }
                 }
@@ -836,17 +652,18 @@ export component AppWindow inherits Window {
             // Unmodified shortcuts & list keyboard navigation when no text input (including read-only) is focused
             if (!ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.meta
                 && !root.any-text-input-focused()
-                && root.active-modal == "none"
-                && !root.command-palette-open
-                && root.telemetry-popover == "none"
-                && !root.context-menu-open
+                && OverlayStore.active-modal == "none"
+                && !OverlayStore.command-palette-open
+                && OverlayStore.telemetry-popover == "none"
+                && !OverlayStore.context-menu-open
+                && !root.is-dragging-files
                 && !titlebar.has-open-menu()) {
                 if (ev.text == "f" || ev.text == "F") {
                     root.focus-mode = !root.focus-mode;
                     root.toggle-focus-mode();
                     return accept;
                 }
-                if (!root.focus-mode) {
+                if (!root.focus-mode && !(root.inspector-open && root.is-narrow)) {
                     if ((ev.text == "h" || ev.text == "H") && root.active-view == "downloads" && root.height >= 700px) {
                         root.compact-hero = !root.compact-hero;
                         return accept;
@@ -920,19 +737,19 @@ export component AppWindow inherits Window {
                 route-shield-label: root.route-shield-label;
                 route-shield-tone: root.route-shield-tone;
                 focus-mode: root.focus-mode;
-                auto-extract: root.settings.auto-extract;
-                speed-limit-kbps: root.settings.speed-limit-kbps;
-                clipboard-monitor: root.settings.clipboard-monitor;
-                deep-page-scan: root.settings.deep-page-scan;
-                auto-start-direct: root.settings.auto-start-direct;
-                show-speed-graph: root.settings.show-speed-graph;
+                auto-extract: SettingsStore.settings.auto-extract;
+                speed-limit-kbps: SettingsStore.settings.speed-limit-kbps;
+                clipboard-monitor: SettingsStore.settings.clipboard-monitor;
+                deep-page-scan: SettingsStore.settings.deep-page-scan;
+                auto-start-direct: SettingsStore.settings.auto-start-direct;
+                show-speed-graph: SettingsStore.settings.show-speed-graph;
 
                 minimize-window   => { root.minimize-window(); }
                 toggle-maximize   => { root.toggle-maximize(); }
                 close-window      => { root.close-window(); }
                 toggle-theme      => { root.toggle-theme(); }
                 toggle-focus-mode => { root.focus-mode = !root.focus-mode; root.toggle-focus-mode(); }
-                open-route-settings => { root.settings-category = "network"; root.select-view("settings"); }
+                open-route-settings => { SettingsStore.category = "network"; root.select-view("settings"); }
                 jump-active-downloads => {
                     root.select-view("downloads");
                     root.set-downloads-status-filter("active");
@@ -955,17 +772,17 @@ export component AppWindow inherits Window {
                 menu-start-all           => { root.start-all(); }
                 menu-pause-all           => { root.pause-all(); }
                 menu-clear-completed     => { root.menu-clear-completed(); }
-                menu-toggle-auto-extract => { root.set-auto-extract(!root.settings.auto-extract); }
-                menu-set-speed-limit(k)  => { root.set-speed-limit-kbps(k); }
+                menu-toggle-auto-extract => { SettingsStore.set-auto-extract(!SettingsStore.settings.auto-extract); }
+                menu-set-speed-limit(k)  => { SettingsStore.set-speed-limit-kbps(k); }
 
-                menu-grabber-start-selected => { root.grabber-start-selected(); }
+                menu-grabber-start-selected => { GrabberStore.start-selected(); }
                 menu-grabber-clear          => { root.menu-clear-grabber(); }
-                menu-toggle-clipboard       => { root.set-clipboard-monitor(!root.settings.clipboard-monitor); }
-                menu-toggle-deep-scan       => { root.set-deep-page-scan(!root.settings.deep-page-scan); }
-                menu-toggle-auto-direct     => { root.set-auto-start-direct(!root.settings.auto-start-direct); }
+                menu-toggle-clipboard       => { SettingsStore.set-clipboard-monitor(!SettingsStore.settings.clipboard-monitor); }
+                menu-toggle-deep-scan       => { SettingsStore.set-deep-page-scan(!SettingsStore.settings.deep-page-scan); }
+                menu-toggle-auto-direct     => { SettingsStore.set-auto-start-direct(!SettingsStore.settings.auto-start-direct); }
 
                 menu-open-command-palette => {
-                    root.command-palette-open = true;
+                    OverlayStore.command-palette-open = true;
                     root.open-command-palette();
                     cmd-overlay.focus-search();
                 }
@@ -975,16 +792,16 @@ export component AppWindow inherits Window {
                 menu-open-engines-modal   => { root.open-modal("engines"); }
                 menu-open-updater-modal   => { root.open-modal("updater"); }
 
-                menu-toggle-speed-graph   => { root.set-show-speed-graph(!root.settings.show-speed-graph); }
+                menu-toggle-speed-graph   => { SettingsStore.set-show-speed-graph(!SettingsStore.settings.show-speed-graph); }
                 menu-toggle-high-contrast => {
                     Theme.high-contrast = !Theme.high-contrast;
-                    root.set-high-contrast(Theme.high-contrast);
+                    SettingsStore.set-high-contrast(Theme.high-contrast);
                 }
-                menu-set-glow(g)          => { root.set-glow-intensity(g); }
-                menu-set-density(d)       => { root.set-card-density(d); }
+                menu-set-glow(g)          => { SettingsStore.set-glow-intensity(g); }
+                menu-set-density(d)       => { SettingsStore.set-card-density(d); }
 
                 menu-open-shortcuts-modal => { root.open-modal("shortcuts"); }
-                menu-open-about-modal     => { root.legal-doc-mode = ""; root.open-modal("about"); }
+                menu-open-about-modal     => { OverlayStore.legal-doc-mode = ""; root.open-modal("about"); }
             }
 
             // ── Middle Workspace: Sidebar + Center Pane + Inspector ───────
@@ -997,20 +814,19 @@ export component AppWindow inherits Window {
                     active-view: root.active-view;
                     downloads-count: root.downloads-count;
                     grabber-count: root.grabber-count;
-                    history-count: root.history-count;
                     quota-cooldown-count: root.quota-cooldown-count;
                     core-image: root.core-image;
-                    clipboard-monitor: root.settings.clipboard-monitor;
+                    clipboard-monitor: SettingsStore.settings.clipboard-monitor;
                     focus-mode: root.focus-mode;
                     has-active-work: root.has-active-downloads || root.analyzing-count > 0 || root.capture-pill.active;
 
                     open-command-palette => {
-                        root.command-palette-open = true;
+                        OverlayStore.command-palette-open = true;
                         root.open-command-palette();
                         cmd-overlay.focus-search();
                     }
                     select-view(v)       => { root.select-view(v); }
-                    toggle-clipboard(v)  => { root.set-clipboard-monitor(v); }
+                    toggle-clipboard(v)  => { SettingsStore.set-clipboard-monitor(v); }
                     toggle-focus-mode    => { root.focus-mode = !root.focus-mode; root.toggle-focus-mode(); }
                 }
 
@@ -1051,7 +867,7 @@ export component AppWindow inherits Window {
                             open-import-dialog => { root.open-import-dialog(); }
                             open-batch-modal   => { root.open-modal("batch"); }
                             open-command-palette => {
-                                root.command-palette-open = true;
+                                OverlayStore.command-palette-open = true;
                                 root.open-command-palette();
                                 cmd-overlay.focus-search();
                             }
@@ -1101,12 +917,11 @@ export component AppWindow inherits Window {
                             clear-done-armed: root.clear-done-armed;
                             multi-selected-count: root.downloads-multi-selected-count;
                             multi-selected-label: root.downloads-multi-selected-label;
-                            show-speed-graph: root.settings.show-speed-graph;
+                            show-speed-graph: SettingsStore.settings.show-speed-graph;
                             live-active: root.has-active-downloads;
                             live-speed-text: root.speed-text;
                             live-active-queued-text: root.active-queued-text;
                             live-peak-text: root.peak-speed-text;
-                            live-disk-text: root.telemetry-disk-text;
                             queue-eta-text: root.queue-eta-text;
                             speed-record-active: root.speed-record-active;
                             speed-record-badge: root.speed-record-badge;
@@ -1137,7 +952,7 @@ export component AppWindow inherits Window {
                             focus-omnibar           => { omnibar.focus-input(); }
                             open-import-dialog      => { root.open-import-dialog(); }
                             open-command-palette    => {
-                                root.command-palette-open = true;
+                                OverlayStore.command-palette-open = true;
                                 root.open-command-palette();
                                 cmd-overlay.focus-search();
                             }
@@ -1196,57 +1011,57 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                             pane-width: root.pane-width;
                             window-height: root.height;
-                            items: root.grabbed-items;
-                            total-items-count: root.grabber-total-count;
-                            ready-count: root.grabber-ready-count;
-                            selected-count: root.grabber-selected-count;
-                            error-count: root.grabber-error-count;
+                            items: GrabberStore.items;
+                            total-items-count: GrabberStore.total-count;
+                            ready-count: GrabberStore.ready-count;
+                            selected-count: GrabberStore.selected-count;
+                            error-count: GrabberStore.error-count;
                             analyzing-count: root.analyzing-count;
-                            selected-size-text: root.grabber-selected-size-text;
-                            summary-text: root.grabber-summary-text;
-                            analyzing-chip-text: root.grabber-analyzing-chip;
-                            analyzing-empty-title: root.grabber-analyzing-title;
-                            no-match-desc: root.grabber-no-match-desc;
-                            exceeds-disk-space: root.grabber-exceeds-disk;
-                            disk-warning-text: root.grabber-disk-warning;
-                            all-selected: root.grabber-all-selected;
-                            filter-active: root.grabber-filter-active;
-                            clear-armed: root.grabber-clear-armed;
-                            search-query <=> root.grabber-search-query;
-                            batch-quality: root.grabber-batch-quality;
+                            selected-size-text: GrabberStore.selected-size-text;
+                            summary-text: GrabberStore.summary-text;
+                            analyzing-chip-text: GrabberStore.analyzing-chip;
+                            analyzing-empty-title: GrabberStore.analyzing-title;
+                            no-match-desc: GrabberStore.no-match-desc;
+                            exceeds-disk-space: GrabberStore.exceeds-disk;
+                            disk-warning-text: GrabberStore.disk-warning;
+                            all-selected: GrabberStore.all-selected;
+                            filter-active: GrabberStore.filter-active;
+                            clear-armed: GrabberStore.clear-armed;
+                            search-query <=> GrabberStore.search-query;
+                            batch-quality: GrabberStore.batch-quality;
 
-                            search-changed(q)       => { root.grabber-search-changed(q); }
-                            apply-batch-quality(q)  => { root.grabber-apply-batch-quality(q); }
-                            sort-fastest-first      => { root.grabber-sort-fastest-first(); }
-                            set-folder-for-all      => { root.grabber-set-folder-for-all(); }
-                            retry-failed-all        => { root.grabber-retry-failed(); }
-                            clear-errors            => { root.grabber-clear-errors(); }
-                            toggle-select-all       => { root.grabber-toggle-select-all(); }
-                            clear-all               => { root.grabber-clear-all(); }
-                            start-selected          => { root.grabber-start-selected(); }
+                            search-changed(q)       => { GrabberStore.search-changed(q); }
+                            apply-batch-quality(q)  => { GrabberStore.apply-batch-quality(q); }
+                            sort-fastest-first      => { GrabberStore.sort-fastest-first(); }
+                            set-folder-for-all      => { GrabberStore.set-folder-for-all(); }
+                            retry-failed-all        => { GrabberStore.retry-failed(); }
+                            clear-errors            => { GrabberStore.clear-errors(); }
+                            toggle-select-all       => { GrabberStore.toggle-select-all(); }
+                            clear-all               => { GrabberStore.clear-all(); }
+                            start-selected          => { GrabberStore.start-selected(); }
                             paste-from-clipboard    => { root.paste-and-grab(); }
                             open-batch-modal        => { root.open-modal("batch"); }
 
-                            toggle-package-collapse(p)       => { root.grabber-toggle-package-collapse(p); }
-                            toggle-package-select(p, v)      => { root.grabber-toggle-package-select(p, v); }
-                            start-package(p)                 => { root.grabber-start-package(p); }
-                            set-package-folder(p)            => { root.grabber-set-package-folder(p); }
-                            remove-package(p)                => { root.grabber-remove-package(p); }
-                            open-package-context-menu(p,x,y) => { root.grabber-package-context-menu(p, x, y); }
+                            toggle-package-collapse(p)       => { GrabberStore.toggle-package-collapse(p); }
+                            toggle-package-select(p, v)      => { GrabberStore.toggle-package-select(p, v); }
+                            start-package(p)                 => { GrabberStore.start-package(p); }
+                            set-package-folder(p)            => { GrabberStore.set-package-folder(p); }
+                            remove-package(p)                => { GrabberStore.remove-package(p); }
+                            open-package-context-menu(p,x,y) => { GrabberStore.package-context-menu(p, x, y); }
 
-                            toggle-item-select(id, v, sh)     => { root.grabber-toggle-item-select(id, v, sh); }
-                            rename-item(id, n)                => { root.grabber-rename-item(id, n); }
-                            select-item-format(id, f)         => { root.grabber-select-format(id, f); }
-                            select-item-container(id, c)      => { root.grabber-select-container(id, c); }
-                            select-item-codec(id, c)          => { root.grabber-select-codec(id, c); }
-                            toggle-item-live-from-start(id,v) => { root.grabber-toggle-live-from-start(id, v); }
-                            start-item(id)                    => { root.grabber-start-item(id); }
-                            set-item-folder(id)               => { root.grabber-set-item-folder(id); }
-                            remove-item(id)                   => { root.grabber-remove-item(id); }
-                            retry-item(id)                    => { root.grabber-retry-item(id); }
-                            verify-in-app(id)                 => { root.grabber-verify-in-app(id); }
-                            open-in-browser(id)               => { root.grabber-open-in-browser(id); }
-                            open-item-context-menu(id, x, y)  => { root.grabber-item-context-menu(id, x, y); }
+                            toggle-item-select(id, v, sh)     => { GrabberStore.toggle-item-select(id, v, sh); }
+                            rename-item(id, n)                => { GrabberStore.rename-item(id, n); }
+                            select-item-format(id, f)         => { GrabberStore.select-format(id, f); }
+                            select-item-container(id, c)      => { GrabberStore.select-container(id, c); }
+                            select-item-codec(id, c)          => { GrabberStore.select-codec(id, c); }
+                            toggle-item-live-from-start(id,v) => { GrabberStore.toggle-live-from-start(id, v); }
+                            start-item(id)                    => { GrabberStore.start-item(id); }
+                            set-item-folder(id)               => { GrabberStore.set-item-folder(id); }
+                            remove-item(id)                   => { GrabberStore.remove-item(id); }
+                            retry-item(id)                    => { GrabberStore.retry-item(id); }
+                            verify-in-app(id)                 => { GrabberStore.verify-in-app(id); }
+                            open-in-browser(id)               => { GrabberStore.open-in-browser(id); }
+                            open-item-context-menu(id, x, y)  => { GrabberStore.item-context-menu(id, x, y); }
                             open-stage-context-menu(x, y)     => { root.open-stage-context-menu(x, y); }
                             grabber-item-focus-changed(id, focused) => {
                                 if (focused) {
@@ -1256,9 +1071,9 @@ export component AppWindow inherits Window {
                                 }
                             }
                             restore-key-focus                 => {
-                                if (root.active-modal == "none"
-                                    && !root.command-palette-open
-                                    && root.telemetry-popover == "none") {
+                                if (OverlayStore.active-modal == "none"
+                                    && !OverlayStore.command-palette-open
+                                    && OverlayStore.telemetry-popover == "none") {
                                     root.restore-key-focus();
                                 }
                             }
@@ -1323,7 +1138,6 @@ export component AppWindow inherits Window {
                             open-folder(id)            => { root.open-download-folder(id); }
                             open-extracted(id)         => { root.open-download-extracted(id); }
                             redownload-item(id)        => { root.redownload-item(id); }
-                            copy-url(id)               => { root.copy-download-url(id); }
                             remove-item(id)            => { root.remove-history-item(id); }
                             hover-star(id)             => { root.hover-history-star(id); }
                             open-context-menu(id,x,y)  => { root.open-download-context-menu(id, x, y); }
@@ -1350,23 +1164,23 @@ export component AppWindow inherits Window {
                                 width: parent.width;
                                 height: parent.height;
                             pane-width: root.pane-width;
-                            quotas: root.quotas;
-                            filter-mode: root.quotas-filter-mode;
-                            cooling-count: root.quotas-cooling-count;
-                            with-usage-count: root.quotas-with-usage-count;
-                            search-query <=> root.quotas-search-query;
-                            auto-resume: root.settings.quota-auto-resume;
-                            kpi-cooldowns-text: root.quotas-kpi-cooldowns;
-                            kpi-usage-text: root.quotas-kpi-usage;
-                            kpi-proxies-text: root.quotas-kpi-proxies;
+                            quotas: QuotasStore.quotas;
+                            filter-mode: QuotasStore.filter-mode;
+                            cooling-count: QuotasStore.cooling-count;
+                            with-usage-count: QuotasStore.with-usage-count;
+                            search-query <=> QuotasStore.search-query;
+                            auto-resume: SettingsStore.settings.quota-auto-resume;
+                            kpi-cooldowns-text: QuotasStore.kpi-cooldowns;
+                            kpi-usage-text: QuotasStore.kpi-usage;
+                            kpi-proxies-text: QuotasStore.kpi-proxies;
 
-                            set-filter-mode(m)     => { root.set-quotas-filter(m); }
-                            search-changed(q)      => { root.quotas-search-changed(q); }
-                            toggle-auto-resume(v)  => { root.set-quota-auto-resume(v); }
-                            refresh-quotas         => { root.refresh-quotas(); }
-                            reset-host-counter(h)  => { root.reset-host-quota-counter(h); }
-                            clear-host-cooldown(h) => { root.clear-host-quota-cooldown(h); }
-                            reset-filter           => { root.set-quotas-filter("all"); root.quotas-search-query = ""; root.quotas-search-changed(""); }
+                            set-filter-mode(m)     => { QuotasStore.set-filter(m); }
+                            search-changed(q)      => { QuotasStore.search-changed(q); }
+                            toggle-auto-resume(v)  => { SettingsStore.set-quota-auto-resume(v); }
+                            refresh-quotas         => { QuotasStore.refresh(); }
+                            reset-host-counter(h)  => { QuotasStore.reset-host-counter(h); }
+                            clear-host-cooldown(h) => { QuotasStore.clear-host-cooldown(h); }
+                            reset-filter           => { QuotasStore.set-filter("all"); QuotasStore.search-query = ""; QuotasStore.search-changed(""); }
                             }
                         }
 
@@ -1393,117 +1207,117 @@ export component AppWindow inherits Window {
                             window-height: root.height;
                             is-active-view: root.active-view == "settings" && !root.focus-mode;
                             app-version: root.app-version;
-                            settings <=> root.settings;
+                            settings <=> SettingsStore.settings;
                             core-image: root.core-image;
-                            active-category <=> root.settings-category;
-                            search-query <=> root.settings-search-query;
-                            match-appearance: root.settings-match-appearance;
-                            match-storage: root.settings-match-storage;
-                            match-speed: root.settings-match-speed;
-                            match-passwords: root.settings-match-passwords;
-                            match-proxies: root.settings-match-proxies;
-                            match-browser: root.settings-match-browser;
-                            match-media: root.settings-match-media;
-                            match-torrent: root.settings-match-torrent;
-                            match-debrid: root.settings-match-debrid;
-                            match-updater: root.settings-match-updater;
-                            archive-passwords: root.archive-passwords;
-                            clear-passwords-armed: root.clear-passwords-armed;
-                            proxies: root.proxies;
-                            proxy-pool-badge: root.proxy-pool-badge;
-                            proxy-pool-badge-tone: root.proxy-pool-badge-tone;
-                            proxy-scanning: root.proxy-scanning;
-                            proxy-testing-all: root.proxy-testing-all;
-                            clear-proxies-armed: root.clear-proxies-armed;
-                            capture-browser-status: root.capture-browser-status;
-                            cookies-status-text: root.cookies-status-text;
-                            cookies-testing: root.cookies-testing;
-                            torrent-status-badge: root.torrent-status-badge;
-                            torrent-status-badge-tone: root.torrent-status-badge-tone;
-                            torrent-status-sub: root.torrent-status-sub;
-                            debrid-status-text: root.debrid-status-text;
-                            debrid-connected: root.debrid-connected;
-                            debrid-testing: root.debrid-testing;
-                            updater-summary-text: root.updater-summary-text;
-                            speed-limit-input <=> root.speed-limit-input;
-                            torrent-upload-input <=> root.torrent-upload-input;
-                            torrent-seed-time-input <=> root.torrent-seed-time-input;
-                            torrent-max-peers-input <=> root.torrent-max-peers-input;
-                            torrent-listen-port-input <=> root.torrent-listen-port-input;
+                            active-category <=> SettingsStore.category;
+                            search-query <=> SettingsStore.search-query;
+                            match-appearance: SettingsStore.match-appearance;
+                            match-storage: SettingsStore.match-storage;
+                            match-speed: SettingsStore.match-speed;
+                            match-passwords: SettingsStore.match-passwords;
+                            match-proxies: SettingsStore.match-proxies;
+                            match-browser: SettingsStore.match-browser;
+                            match-media: SettingsStore.match-media;
+                            match-torrent: SettingsStore.match-torrent;
+                            match-debrid: SettingsStore.match-debrid;
+                            match-updater: SettingsStore.match-updater;
+                            archive-passwords: SettingsStore.archive-passwords;
+                            clear-passwords-armed: SettingsStore.clear-passwords-armed;
+                            proxies: SettingsStore.proxies;
+                            proxy-pool-badge: SettingsStore.proxy-pool-badge;
+                            proxy-pool-badge-tone: SettingsStore.proxy-pool-badge-tone;
+                            proxy-scanning: SettingsStore.proxy-scanning;
+                            proxy-testing-all: SettingsStore.proxy-testing-all;
+                            clear-proxies-armed: SettingsStore.clear-proxies-armed;
+                            capture-browser-status: SettingsStore.capture-browser-status;
+                            cookies-status-text: SettingsStore.cookies-status-text;
+                            cookies-testing: SettingsStore.cookies-testing;
+                            torrent-status-badge: SettingsStore.torrent-status-badge;
+                            torrent-status-badge-tone: SettingsStore.torrent-status-badge-tone;
+                            torrent-status-sub: SettingsStore.torrent-status-sub;
+                            debrid-status-text: SettingsStore.debrid-status-text;
+                            debrid-connected: SettingsStore.debrid-connected;
+                            debrid-testing: SettingsStore.debrid-testing;
+                            updater-summary-text: SettingsStore.updater-summary-text;
+                            speed-limit-input <=> SettingsStore.speed-limit-input;
+                            torrent-upload-input <=> SettingsStore.torrent-upload-input;
+                            torrent-seed-time-input <=> SettingsStore.torrent-seed-time-input;
+                            torrent-max-peers-input <=> SettingsStore.torrent-max-peers-input;
+                            torrent-listen-port-input <=> SettingsStore.torrent-listen-port-input;
 
-                            category-changed(c)           => { root.settings-category-changed(c); }
-                            search-changed(q)             => { root.settings-search-changed(q); }
-                            set-language(l)               => { root.set-language(l); }
-                            set-theme(t)                  => { root.set-theme(t); }
-                            set-accent-variant(a)         => { root.set-accent-variant(a); }
-                            set-high-contrast(h)          => { root.set-high-contrast(h); }
-                            set-glow-intensity(g)         => { root.set-glow-intensity(g); }
-                            set-card-density(d)           => { root.set-card-density(d); }
-                            set-notifications(v)          => { root.set-notifications(v); }
-                            set-show-speed-graph(v)       => { root.set-show-speed-graph(v); }
-                            set-close-to-tray(v)          => { root.set-close-to-tray(v); }
-                            set-minimize-to-tray(v)       => { root.set-minimize-to-tray(v); }
-                            browse-download-dir           => { root.browse-download-dir(); }
-                            set-download-dir(d)           => { root.set-download-dir(d); }
-                            set-auto-extract(v)           => { root.set-auto-extract(v); }
-                            set-delete-archive-after-extract(v) => { root.set-delete-archive-after-extract(v); }
-                            set-max-concurrent(n)         => { root.set-max-concurrent(n); }
-                            set-chunks-per-download(n)    => { root.set-chunks-per-download(n); }
-                            set-speed-limit-text(s)       => { root.set-speed-limit-text(s); }
-                            set-quota-auto-resume(v)      => { root.set-quota-auto-resume(v); }
-                            add-archive-password(p)       => { root.add-archive-password(p); }
-                            remove-archive-password(p)    => { root.remove-archive-password(p); }
-                            clear-archive-passwords       => { root.clear-archive-passwords(); }
-                            set-proxy-mode(m)             => { root.set-proxy-mode(m); }
-                            add-proxy-preset(p)           => { root.add-proxy-preset(p); }
-                            add-bulk-proxies(b)           => { root.add-bulk-proxies(b); }
-                            scan-local-proxies            => { root.scan-local-proxies(); }
-                            test-all-proxies              => { root.test-all-proxies(); }
-                            clear-all-proxies             => { root.clear-all-proxies(); }
-                            toggle-proxy-enabled(id, v)   => { root.toggle-proxy-enabled(id, v); }
-                            test-single-proxy(id)         => { root.test-single-proxy(id); }
-                            remove-proxy(id)              => { root.remove-proxy(id); }
-                            set-proxy-bypass-debrid(v)    => { root.set-proxy-bypass-debrid(v); }
-                            set-proxy-capture-affinity(v) => { root.set-proxy-capture-affinity(v); }
-                            set-capture-auto-advance(v)   => { root.set-capture-auto-advance(v); }
-                            set-dual-stack-failover(v)    => { root.set-dual-stack-failover(v); }
-                            set-auto-discover-proxies(v)  => { root.set-auto-discover-proxies(v); }
-                            set-proxy-hosts-filter(s)     => { root.set-proxy-hosts-filter(s); }
-                            set-reconnect-enabled(v)      => { root.set-reconnect-enabled(v); }
-                            set-reconnect-wait-active(v)  => { root.set-reconnect-wait-active(v); }
-                            set-reconnect-command(s)      => { root.set-reconnect-command(s); }
-                            test-reconnect-command        => { root.test-reconnect-command(); }
-                            set-auto-open-capture(v)      => { root.set-auto-open-capture(v); }
-                            set-capture-browser(b)        => { root.set-capture-browser(b); }
-                            clear-capture-session         => { root.clear-capture-session(); }
-                            set-cookies-browser(b)        => { root.set-cookies-browser(b); }
-                            set-cookies-file(f)           => { root.set-cookies-file(f); }
-                            browse-cookies-file           => { root.browse-cookies-file(); }
-                            test-cookies                  => { root.test-cookies(); }
-                            set-clipboard-monitor(v)      => { root.set-clipboard-monitor(v); }
-                            set-deep-page-scan(v)         => { root.set-deep-page-scan(v); }
-                            set-auto-start-direct(v)      => { root.set-auto-start-direct(v); }
-                            set-default-quality(q)        => { root.set-default-quality(q); }
-                            set-torrent-engine(e)         => { root.set-torrent-engine(e); }
-                            set-torrent-upload-limit-text(s) => { root.set-torrent-upload-limit-text(s); }
-                            set-torrent-seed-ratio(r)     => { root.set-torrent-seed-ratio(r); }
-                            set-torrent-seed-time-text(s) => { root.set-torrent-seed-time-text(s); }
-                            set-torrent-max-peers-text(s) => { root.set-torrent-max-peers-text(s); }
-                            set-torrent-listen-port-text(s) => { root.set-torrent-listen-port-text(s); }
-                            set-torrent-dht(v)            => { root.set-torrent-dht(v); }
-                            set-torrent-encryption(v)     => { root.set-torrent-encryption(v); }
-                            set-torrent-sequential(v)     => { root.set-torrent-sequential(v); }
-                            set-debrid-provider(p)        => { root.set-debrid-provider(p); }
-                            set-debrid-api-key(k)         => { root.set-debrid-api-key(k); }
-                            test-debrid-key               => { root.test-debrid-key(); }
-                            set-premium-multi-chunk(v)    => { root.set-premium-multi-chunk(v); }
+                            category-changed(c)           => { SettingsStore.category-changed(c); }
+                            search-changed(q)             => { SettingsStore.search-changed(q); }
+                            set-language(l)               => { SettingsStore.set-language(l); }
+                            set-theme(t)                  => { SettingsStore.set-theme(t); }
+                            set-accent-variant(a)         => { SettingsStore.set-accent-variant(a); }
+                            set-high-contrast(h)          => { SettingsStore.set-high-contrast(h); }
+                            set-glow-intensity(g)         => { SettingsStore.set-glow-intensity(g); }
+                            set-card-density(d)           => { SettingsStore.set-card-density(d); }
+                            set-notifications(v)          => { SettingsStore.set-notifications(v); }
+                            set-show-speed-graph(v)       => { SettingsStore.set-show-speed-graph(v); }
+                            set-close-to-tray(v)          => { SettingsStore.set-close-to-tray(v); }
+                            set-minimize-to-tray(v)       => { SettingsStore.set-minimize-to-tray(v); }
+                            browse-download-dir           => { SettingsStore.browse-download-dir(); }
+                            set-download-dir(d)           => { SettingsStore.set-download-dir(d); }
+                            set-auto-extract(v)           => { SettingsStore.set-auto-extract(v); }
+                            set-delete-archive-after-extract(v) => { SettingsStore.set-delete-archive-after-extract(v); }
+                            set-max-concurrent(n)         => { SettingsStore.set-max-concurrent(n); }
+                            set-chunks-per-download(n)    => { SettingsStore.set-chunks-per-download(n); }
+                            set-speed-limit-text(s)       => { SettingsStore.set-speed-limit-text(s); }
+                            set-quota-auto-resume(v)      => { SettingsStore.set-quota-auto-resume(v); }
+                            add-archive-password(p)       => { SettingsStore.add-archive-password(p); }
+                            remove-archive-password(p)    => { SettingsStore.remove-archive-password(p); }
+                            clear-archive-passwords       => { SettingsStore.clear-archive-passwords(); }
+                            set-proxy-mode(m)             => { SettingsStore.set-proxy-mode(m); }
+                            add-proxy-preset(p)           => { SettingsStore.add-proxy-preset(p); }
+                            add-bulk-proxies(b)           => { SettingsStore.add-bulk-proxies(b); }
+                            scan-local-proxies            => { SettingsStore.scan-local-proxies(); }
+                            test-all-proxies              => { SettingsStore.test-all-proxies(); }
+                            clear-all-proxies             => { SettingsStore.clear-all-proxies(); }
+                            toggle-proxy-enabled(id, v)   => { SettingsStore.toggle-proxy-enabled(id, v); }
+                            test-single-proxy(id)         => { SettingsStore.test-single-proxy(id); }
+                            remove-proxy(id)              => { SettingsStore.remove-proxy(id); }
+                            set-proxy-bypass-debrid(v)    => { SettingsStore.set-proxy-bypass-debrid(v); }
+                            set-proxy-capture-affinity(v) => { SettingsStore.set-proxy-capture-affinity(v); }
+                            set-capture-auto-advance(v)   => { SettingsStore.set-capture-auto-advance(v); }
+                            set-dual-stack-failover(v)    => { SettingsStore.set-dual-stack-failover(v); }
+                            set-auto-discover-proxies(v)  => { SettingsStore.set-auto-discover-proxies(v); }
+                            set-proxy-hosts-filter(s)     => { SettingsStore.set-proxy-hosts-filter(s); }
+                            set-reconnect-enabled(v)      => { SettingsStore.set-reconnect-enabled(v); }
+                            set-reconnect-wait-active(v)  => { SettingsStore.set-reconnect-wait-active(v); }
+                            set-reconnect-command(s)      => { SettingsStore.set-reconnect-command(s); }
+                            test-reconnect-command        => { SettingsStore.test-reconnect-command(); }
+                            set-auto-open-capture(v)      => { SettingsStore.set-auto-open-capture(v); }
+                            set-capture-browser(b)        => { SettingsStore.set-capture-browser(b); }
+                            clear-capture-session         => { SettingsStore.clear-capture-session(); }
+                            set-cookies-browser(b)        => { SettingsStore.set-cookies-browser(b); }
+                            set-cookies-file(f)           => { SettingsStore.set-cookies-file(f); }
+                            browse-cookies-file           => { SettingsStore.browse-cookies-file(); }
+                            test-cookies                  => { SettingsStore.test-cookies(); }
+                            set-clipboard-monitor(v)      => { SettingsStore.set-clipboard-monitor(v); }
+                            set-deep-page-scan(v)         => { SettingsStore.set-deep-page-scan(v); }
+                            set-auto-start-direct(v)      => { SettingsStore.set-auto-start-direct(v); }
+                            set-default-quality(q)        => { SettingsStore.set-default-quality(q); }
+                            set-torrent-engine(e)         => { SettingsStore.set-torrent-engine(e); }
+                            set-torrent-upload-limit-text(s) => { SettingsStore.set-torrent-upload-limit-text(s); }
+                            set-torrent-seed-ratio(r)     => { SettingsStore.set-torrent-seed-ratio(r); }
+                            set-torrent-seed-time-text(s) => { SettingsStore.set-torrent-seed-time-text(s); }
+                            set-torrent-max-peers-text(s) => { SettingsStore.set-torrent-max-peers-text(s); }
+                            set-torrent-listen-port-text(s) => { SettingsStore.set-torrent-listen-port-text(s); }
+                            set-torrent-dht(v)            => { SettingsStore.set-torrent-dht(v); }
+                            set-torrent-encryption(v)     => { SettingsStore.set-torrent-encryption(v); }
+                            set-torrent-sequential(v)     => { SettingsStore.set-torrent-sequential(v); }
+                            set-debrid-provider(p)        => { SettingsStore.set-debrid-provider(p); }
+                            set-debrid-api-key(k)         => { SettingsStore.set-debrid-api-key(k); }
+                            test-debrid-key               => { SettingsStore.test-debrid-key(); }
+                            set-premium-multi-chunk(v)    => { SettingsStore.set-premium-multi-chunk(v); }
                             open-updater-modal            => { root.open-modal("updater"); }
                             open-engines-modal            => { root.open-modal("engines"); }
                             restore-key-focus             => {
                                 if (root.active-view == "settings"
-                                    && root.active-modal == "none"
-                                    && !root.command-palette-open
-                                    && root.telemetry-popover == "none"
+                                    && OverlayStore.active-modal == "none"
+                                    && !OverlayStore.command-palette-open
+                                    && OverlayStore.telemetry-popover == "none"
                                     && !root.inspector-had-focus) {
                                     root.restore-key-focus();
                                 }
@@ -1555,22 +1369,48 @@ export component AppWindow inherits Window {
 
                                 // Slots (interactive popover trigger with hover rim, press scale & micro caret)
                                 Rectangle {
+                                    accessible-role: button;
+                                    accessible-label: Tr.telemetry-slots-title;
+                                    accessible-action-default => {
+                                        TooltipState.hide();
+                                        titlebar.close-all-menus();
+                                        OverlayStore.context-menu-open = false;
+                                        OverlayStore.telemetry-popover-x = self.absolute-position.x;
+                                        OverlayStore.telemetry-popover = OverlayStore.telemetry-popover == "slots" ? "none" : "slots";
+                                        root.restore-key-focus();
+                                    }
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
                                     transform-scale: slt-ta.pressed ? 0.95 : 1.0;
-                                    background: root.telemetry-popover == "slots"
+                                    background: OverlayStore.telemetry-popover == "slots"
                                         ? Theme.pill-hover
-                                        : (slt-ta.has-hover ? Theme.pill-bg : transparent);
-                                    border-width: 1px;
-                                    border-color: (slt-ta.has-hover || root.telemetry-popover == "slots") ? Theme.border-strong : transparent;
+                                        : ((slt-ta.has-hover || slt-fs.has-focus) ? Theme.pill-bg : transparent);
+                                    border-width: slt-fs.has-focus ? 1.5px : 1px;
+                                    border-color: slt-fs.has-focus ? Theme.accent-cyan : ((slt-ta.has-hover || OverlayStore.telemetry-popover == "slots") ? Theme.border-strong : transparent);
                                     animate background, border-color { duration: 100ms; }
                                     animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
+                                    slt-fs := FocusScope {
+                                        enabled: !UiFocusState.overlay-active;
+                                        key-pressed(ev) => {
+                                            if (ev.text == Key.Return || ev.text == " ") {
+                                                TooltipState.hide();
+                                                titlebar.close-all-menus();
+                                                OverlayStore.context-menu-open = false;
+                                                OverlayStore.telemetry-popover-x = parent.absolute-position.x;
+                                                OverlayStore.telemetry-popover = OverlayStore.telemetry-popover == "slots" ? "none" : "slots";
+                                                root.restore-key-focus();
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
+
                                     HorizontalLayout {
-                                        padding-left: 5px;
-                                        padding-right: 5px;
-                                        spacing: 3px;
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        spacing: 4px;
                                         Text {
                                             text: root.telemetry-slots-text;
                                             font-size: compact-bar ? 10px : 11px;
@@ -1582,7 +1422,7 @@ export component AppWindow inherits Window {
                                         Text {
                                             text: "▾";
                                             font-size: 9px;
-                                            color: (slt-ta.has-hover || root.telemetry-popover == "slots") ? Theme.accent-cyan : Theme.text-muted;
+                                            color: (slt-ta.has-hover || OverlayStore.telemetry-popover == "slots") ? Theme.accent-cyan : Theme.text-muted;
                                             vertical-alignment: center;
                                         }
                                     }
@@ -1598,9 +1438,9 @@ export component AppWindow inherits Window {
                                         clicked => {
                                             TooltipState.hide();
                                             titlebar.close-all-menus();
-                                            root.context-menu-open = false;
-                                            root.telemetry-popover-x = self.absolute-position.x;
-                                            root.telemetry-popover = root.telemetry-popover == "slots" ? "none" : "slots";
+                                            OverlayStore.context-menu-open = false;
+                                            OverlayStore.telemetry-popover-x = self.absolute-position.x;
+                                            OverlayStore.telemetry-popover = OverlayStore.telemetry-popover == "slots" ? "none" : "slots";
                                             root.restore-key-focus();
                                         }
                                     }
@@ -1610,23 +1450,49 @@ export component AppWindow inherits Window {
 
                                 // Speed Limit (quiet secondary when Unlimited; lights up amber when capped!)
                                 Rectangle {
-                                    property <bool> limit-capped: root.settings.speed-limit-kbps > 0;
+                                    property <bool> limit-capped: SettingsStore.settings.speed-limit-kbps > 0;
+                                    accessible-role: button;
+                                    accessible-label: Tr.telemetry-speed-title;
+                                    accessible-action-default => {
+                                        TooltipState.hide();
+                                        titlebar.close-all-menus();
+                                        OverlayStore.context-menu-open = false;
+                                        OverlayStore.telemetry-popover-x = self.absolute-position.x;
+                                        OverlayStore.telemetry-popover = OverlayStore.telemetry-popover == "speed" ? "none" : "speed";
+                                        root.restore-key-focus();
+                                    }
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
                                     transform-scale: lim-ta.pressed ? 0.95 : 1.0;
-                                    background: root.telemetry-popover == "speed"
+                                    background: OverlayStore.telemetry-popover == "speed"
                                         ? Theme.pill-hover
-                                        : (lim-ta.has-hover ? Theme.pill-bg : transparent);
-                                    border-width: 1px;
-                                    border-color: (lim-ta.has-hover || root.telemetry-popover == "speed") ? Theme.border-strong : transparent;
+                                        : ((lim-ta.has-hover || lim-fs.has-focus) ? Theme.pill-bg : transparent);
+                                    border-width: lim-fs.has-focus ? 1.5px : 1px;
+                                    border-color: lim-fs.has-focus ? Theme.accent-cyan : ((lim-ta.has-hover || OverlayStore.telemetry-popover == "speed") ? Theme.border-strong : transparent);
                                     animate background, border-color { duration: 100ms; }
                                     animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
+                                    lim-fs := FocusScope {
+                                        enabled: !UiFocusState.overlay-active;
+                                        key-pressed(ev) => {
+                                            if (ev.text == Key.Return || ev.text == " ") {
+                                                TooltipState.hide();
+                                                titlebar.close-all-menus();
+                                                OverlayStore.context-menu-open = false;
+                                                OverlayStore.telemetry-popover-x = parent.absolute-position.x;
+                                                OverlayStore.telemetry-popover = OverlayStore.telemetry-popover == "speed" ? "none" : "speed";
+                                                root.restore-key-focus();
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
+
                                     HorizontalLayout {
-                                        padding-left: 5px;
-                                        padding-right: 5px;
-                                        spacing: 3px;
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        spacing: 4px;
                                         Text {
                                             text: root.telemetry-limit-text;
                                             font-size: compact-bar ? 10px : 11px;
@@ -1640,7 +1506,7 @@ export component AppWindow inherits Window {
                                             font-size: 9px;
                                             color: limit-capped
                                                 ? Theme.accent-amber
-                                                : ((lim-ta.has-hover || root.telemetry-popover == "speed") ? Theme.accent-cyan : Theme.text-muted);
+                                                : ((lim-ta.has-hover || OverlayStore.telemetry-popover == "speed") ? Theme.accent-cyan : Theme.text-muted);
                                             vertical-alignment: center;
                                         }
                                     }
@@ -1656,9 +1522,9 @@ export component AppWindow inherits Window {
                                         clicked => {
                                             TooltipState.hide();
                                             titlebar.close-all-menus();
-                                            root.context-menu-open = false;
-                                            root.telemetry-popover-x = self.absolute-position.x;
-                                            root.telemetry-popover = root.telemetry-popover == "speed" ? "none" : "speed";
+                                            OverlayStore.context-menu-open = false;
+                                            OverlayStore.telemetry-popover-x = self.absolute-position.x;
+                                            OverlayStore.telemetry-popover = OverlayStore.telemetry-popover == "speed" ? "none" : "speed";
                                             root.restore-key-focus();
                                         }
                                     }
@@ -1667,13 +1533,34 @@ export component AppWindow inherits Window {
                                 if root.telemetry-proxy-text != "": Text { text: "·"; font-size: compact-bar ? 10px : 11px; color: Theme.text-muted; vertical-alignment: center; }
 
                                 if root.telemetry-proxy-text != "": Rectangle {
+                                    accessible-role: button;
+                                    accessible-label: Tr.telemetry-proxy-title;
+                                    accessible-action-default => {
+                                        TooltipState.hide();
+                                        SettingsStore.category = "network";
+                                        root.select-view("settings");
+                                    }
                                     horizontal-stretch: 0;
                                     min-width: 0px;
                                     max-width: compact-bar ? 120px : 170px;
                                     height: 22px;
                                     border-radius: 6px;
                                     clip: true;
-                                    background: px-ta.has-hover ? Theme.pill-hover : transparent;
+                                    background: (px-ta.has-hover || px-fs.has-focus) ? Theme.pill-hover : transparent;
+                                    border-width: px-fs.has-focus ? 1.5px : 0px;
+                                    border-color: Theme.accent-cyan;
+                                    px-fs := FocusScope {
+                                        enabled: !UiFocusState.overlay-active;
+                                        key-pressed(ev) => {
+                                            if (ev.text == Key.Return || ev.text == " ") {
+                                                TooltipState.hide();
+                                                SettingsStore.category = "network";
+                                                root.select-view("settings");
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
                                     HorizontalLayout {
                                         padding-left: 3px;
                                         padding-right: 3px;
@@ -1700,7 +1587,7 @@ export component AppWindow inherits Window {
                                         }
                                         clicked => {
                                             TooltipState.hide();
-                                            root.settings-category = "network";
+                                            SettingsStore.category = "network";
                                             root.select-view("settings");
                                         }
                                     }
@@ -1709,10 +1596,31 @@ export component AppWindow inherits Window {
                                 if root.telemetry-debrid-text != "" && root.pane-width >= 910px: Text { text: "·"; font-size: compact-bar ? 10px : 11px; color: Theme.text-muted; vertical-alignment: center; }
 
                                 if root.telemetry-debrid-text != "" && root.pane-width >= 910px: Rectangle {
+                                    accessible-role: button;
+                                    accessible-label: Tr.telemetry-debrid-title;
+                                    accessible-action-default => {
+                                        TooltipState.hide();
+                                        SettingsStore.category = "integrations";
+                                        root.select-view("settings");
+                                    }
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
-                                    background: deb-ta.has-hover ? Theme.pill-hover : transparent;
+                                    background: (deb-ta.has-hover || deb-fs.has-focus) ? Theme.pill-hover : transparent;
+                                    border-width: deb-fs.has-focus ? 1.5px : 0px;
+                                    border-color: Theme.accent-cyan;
+                                    deb-fs := FocusScope {
+                                        enabled: !UiFocusState.overlay-active;
+                                        key-pressed(ev) => {
+                                            if (ev.text == Key.Return || ev.text == " ") {
+                                                TooltipState.hide();
+                                                SettingsStore.category = "integrations";
+                                                root.select-view("settings");
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
                                     HorizontalLayout {
                                         padding-left: 3px;
                                         padding-right: 3px;
@@ -1747,7 +1655,7 @@ export component AppWindow inherits Window {
                                         }
                                         clicked => {
                                             TooltipState.hide();
-                                            root.settings-category = "integrations";
+                                            SettingsStore.category = "integrations";
                                             root.select-view("settings");
                                         }
                                     }
@@ -1761,10 +1669,26 @@ export component AppWindow inherits Window {
                                 alignment: end;
 
                                 if root.telemetry-cooldown-text != "": Rectangle {
+                                    accessible-role: button;
+                                    accessible-label: Tr.telemetry-quota-title;
+                                    accessible-action-default => { TooltipState.hide(); root.select-view("quotas"); }
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
-                                    background: cd-ta.has-hover ? (Theme.high-contrast ? Theme.pill-hover : Theme.accent-amber.with-alpha(0.16)) : transparent;
+                                    background: (cd-ta.has-hover || cd-fs.has-focus) ? (Theme.high-contrast ? Theme.pill-hover : Theme.accent-amber.with-alpha(0.16)) : transparent;
+                                    border-width: cd-fs.has-focus ? 1.5px : 0px;
+                                    border-color: Theme.accent-amber;
+                                    cd-fs := FocusScope {
+                                        enabled: !UiFocusState.overlay-active;
+                                        key-pressed(ev) => {
+                                            if (ev.text == Key.Return || ev.text == " ") {
+                                                TooltipState.hide();
+                                                root.select-view("quotas");
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
                                     HorizontalLayout {
                                         padding-left: compact-bar ? 3px : 5px;
                                         padding-right: compact-bar ? 3px : 5px;
@@ -1791,10 +1715,26 @@ export component AppWindow inherits Window {
                                 }
 
                                 if root.pane-width >= 1010px: Rectangle {
+                                    accessible-role: button;
+                                    accessible-label: Tr.menu-help-about;
+                                    accessible-action-default => { OverlayStore.legal-doc-mode = ""; root.open-modal("about"); }
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
-                                    background: ver-ta.has-hover ? Theme.pill-hover : transparent;
+                                    background: (ver-ta.has-hover || ver-fs.has-focus) ? Theme.pill-hover : transparent;
+                                    border-width: ver-fs.has-focus ? 1.5px : 0px;
+                                    border-color: Theme.accent-cyan;
+                                    ver-fs := FocusScope {
+                                        enabled: !UiFocusState.overlay-active;
+                                        key-pressed(ev) => {
+                                            if (ev.text == Key.Return || ev.text == " ") {
+                                                OverlayStore.legal-doc-mode = "";
+                                                root.open-modal("about");
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
                                     HorizontalLayout {
                                         padding-left: compact-bar ? 3px : 4px;
                                         padding-right: compact-bar ? 3px : 4px;
@@ -1808,7 +1748,7 @@ export component AppWindow inherits Window {
                                     }
                                     ver-ta := TouchArea {
                                         mouse-cursor: pointer;
-                                        clicked => { root.legal-doc-mode = ""; root.open-modal("about"); }
+                                        clicked => { OverlayStore.legal-doc-mode = ""; root.open-modal("about"); }
                                     }
                                 }
                             }
@@ -1837,9 +1777,9 @@ export component AppWindow inherits Window {
 
                         input-focus-changed(v)    => { root.inspector-had-focus = v; }
                         restore-key-focus         => {
-                            if (root.active-modal == "none"
-                                && !root.command-palette-open
-                                && root.telemetry-popover == "none"
+                            if (OverlayStore.active-modal == "none"
+                                && !OverlayStore.command-palette-open
+                                && OverlayStore.telemetry-popover == "none"
                                 && !root.any-non-inspector-search-focused()) {
                                 root.restore-key-focus();
                             }
@@ -1893,6 +1833,12 @@ export component AppWindow inherits Window {
                 x: parent.width - self.width - 10px + (1.0 - root.insp-drawer-t) * 48px;
                 y: 4px;
                 height: parent.height - 14px;
+                in-overlay: root.inspector-open && root.is-narrow && !root.focus-mode
+                    && !(OverlayStore.active-modal != "none"
+                        || OverlayStore.command-palette-open
+                        || OverlayStore.telemetry-popover != "none"
+                        || OverlayStore.context-menu-open
+                        || root.is-dragging-files);
                 item: root.inspected-item;
                 sha-computing: root.inspector-sha-computing;
                 expected-sha256 <=> root.inspector-expected-sha256;
@@ -1901,9 +1847,9 @@ export component AppWindow inherits Window {
 
                 input-focus-changed(v)    => { root.inspector-had-focus = v; }
                 restore-key-focus         => {
-                    if (root.active-modal == "none"
-                        && !root.command-palette-open
-                        && root.telemetry-popover == "none"
+                    if (OverlayStore.active-modal == "none"
+                        && !OverlayStore.command-palette-open
+                        && OverlayStore.telemetry-popover == "none"
                         && !root.any-non-inspector-search-focused()) {
                         root.restore-key-focus();
                     }
@@ -1938,10 +1884,10 @@ export component AppWindow inherits Window {
             width: 100%;
             height: 100%;
             open: root.focus-mode;
-            modal-above: root.active-modal != "none"
-                || root.command-palette-open
-                || root.telemetry-popover != "none"
-                || root.context-menu-open
+            modal-above: OverlayStore.active-modal != "none"
+                || OverlayStore.command-palette-open
+                || OverlayStore.telemetry-popover != "none"
+                || OverlayStore.context-menu-open
                 || root.is-dragging-files;
             speed-text: root.speed-text;
             peak-text: root.peak-speed-text;
@@ -1965,118 +1911,123 @@ export component AppWindow inherits Window {
         }
 
         // 2. Telemetry Quick Popovers (Speed Limit & Max Slots)
-        if root.telemetry-popover != "none": TelemetryPopoverOverlay {
+        if OverlayStore.telemetry-popover != "none": TelemetryPopoverOverlay {
             width: 100%;
             height: 100%;
-            active-popover: root.telemetry-popover;
-            anchor-x: root.telemetry-popover-x;
-            current-speed-limit-kbps: root.settings.speed-limit-kbps;
-            current-max-slots: root.settings.max-concurrent;
+            active-popover: OverlayStore.telemetry-popover;
+            anchor-x: OverlayStore.telemetry-popover-x;
+            current-speed-limit-kbps: SettingsStore.settings.speed-limit-kbps;
+            current-max-slots: SettingsStore.settings.max-concurrent;
 
-            set-speed-limit(k) => { root.telemetry-popover = "none"; root.restore-key-focus(); root.set-speed-limit-kbps(k); }
-            set-max-slots(n)   => { root.telemetry-popover = "none"; root.restore-key-focus(); root.set-max-concurrent(n); }
+            set-speed-limit(k) => { OverlayStore.telemetry-popover = "none"; root.restore-key-focus(); SettingsStore.set-speed-limit-kbps(k); }
+            set-max-slots(n)   => { OverlayStore.telemetry-popover = "none"; root.restore-key-focus(); SettingsStore.set-max-concurrent(n); }
             open-speed-settings => {
-                root.telemetry-popover = "none";
+                OverlayStore.telemetry-popover = "none";
                 root.restore-key-focus();
-                root.settings-category = "downloads";
+                SettingsStore.category = "downloads";
                 root.select-view("settings");
             }
-            dismiss => { root.telemetry-popover = "none"; root.restore-key-focus(); }
+            dismiss => { OverlayStore.telemetry-popover = "none"; root.restore-key-focus(); }
         }
 
         // 3. Right-Click Context Menu
-        if root.context-menu-open: ContextMenuOverlay {
+        if OverlayStore.context-menu-open: ContextMenuOverlay {
             width: 100%;
             height: 100%;
-            items: root.context-menu-items;
-            anchor-x: root.context-menu-x;
-            anchor-y: root.context-menu-y;
+            items: OverlayStore.context-menu-items;
+            anchor-x: OverlayStore.context-menu-x;
+            anchor-y: OverlayStore.context-menu-y;
 
             item-clicked(id) => {
-                root.context-menu-open = false;
+                OverlayStore.context-menu-open = false;
                 key-scope.focus();
-                root.context-menu-action(id);
+                OverlayStore.context-menu-action(id);
             }
-            dismiss => { root.context-menu-open = false; key-scope.focus(); }
+            dismiss => { OverlayStore.context-menu-open = false; key-scope.focus(); }
         }
 
         // 4. Toast Notification Stack
-        if root.toasts.length > 0: ToastStackOverlay {
+        if OverlayStore.toasts.length > 0: ToastStackOverlay {
             width: min(370px, parent.width - 28px);
             x: parent.width - self.width - 16px;
             y: parent.height - self.height - 50px;
-            toasts: root.toasts;
-            toast-clicked(id)   => { root.toast-clicked(id); }
-            toast-dismissed(id) => { root.toast-dismissed(id); }
+            toasts: OverlayStore.toasts;
+            toast-clicked(id)   => { OverlayStore.toast-clicked(id); }
+            toast-dismissed(id) => { OverlayStore.toast-dismissed(id); }
         }
 
         // 5. Command Palette Spotlight (Ctrl+K — smooth scale-fade entry)
         cmd-overlay := CommandPaletteOverlay {
-            open: root.command-palette-open;
+            open: OverlayStore.command-palette-open;
             width: 100%;
             height: 100%;
-            items: root.command-items;
-            query <=> root.command-query;
-            selected-index <=> root.command-selected-index;
+            items: OverlayStore.command-items;
+            query <=> OverlayStore.command-query;
+            selected-index <=> OverlayStore.command-selected-index;
 
-            query-changed(q) => { root.command-query-changed(q); }
+            query-changed(q) => { OverlayStore.command-query-changed(q); }
             run-command(id)  => {
-                root.command-palette-open = false;
+                OverlayStore.command-palette-open = false;
                 key-scope.focus();
-                root.run-command(id);
+                OverlayStore.run-command(id);
             }
-            dismiss => { root.command-palette-open = false; key-scope.focus(); }
+            dismiss => { OverlayStore.command-palette-open = false; key-scope.focus(); }
         }
 
         // 6. Modal Dialog Container (All 7 Modals + Legal Viewer — smooth 180ms glide)
         ModalOverlay {
             width: 100%;
             height: 100%;
-            active-modal: root.active-modal;
+            active-modal: OverlayStore.active-modal;
             app-version: root.app-version;
-            shortcuts: root.shortcuts-list;
-            batch-pattern <=> root.batch-pattern;
-            batch-preview: root.batch-preview;
-            batch-total-count: root.batch-total-count;
-            batch-hint: root.batch-hint;
-            capture-url <=> root.capture-modal-url;
-            capture-browser-label: root.capture-modal-browser-label;
-            capture-desc: root.capture-modal-desc;
-            capture-hint: root.capture-modal-hint;
-            updates: root.update-rows;
-            updater-checking: root.updater-checking;
-            updater-busy: root.updater-busy;
-            updater-status-text: root.updater-status-text;
-            engines: root.engine-rows;
-            pw-modal-download-id: root.pw-modal-download-id;
-            pw-modal-filename: root.pw-modal-filename;
-            pw-modal-desc: root.pw-modal-desc;
-            pw-modal-is-completed: root.pw-modal-is-completed;
-            pw-modal-can-pause: root.pw-modal-can-pause;
-            pw-modal-input <=> root.pw-modal-input;
-            legal-doc-mode <=> root.legal-doc-mode;
-            legal-doc-title: root.legal-doc-title;
-            legal-doc-text: root.legal-doc-text;
+            shortcuts: OverlayStore.shortcuts-list;
+            batch-pattern <=> OverlayStore.batch-pattern;
+            batch-preview: OverlayStore.batch-preview;
+            batch-total-count: OverlayStore.batch-total-count;
+            batch-hint: OverlayStore.batch-hint;
+            capture-url <=> OverlayStore.capture-modal-url;
+            capture-browser-label: OverlayStore.capture-modal-browser-label;
+            capture-desc: OverlayStore.capture-modal-desc;
+            capture-hint: OverlayStore.capture-modal-hint;
+            updates: OverlayStore.update-rows;
+            updater-checking: OverlayStore.updater-checking;
+            updater-busy: OverlayStore.updater-busy;
+            updater-status-text: OverlayStore.updater-status-text;
+            engines: OverlayStore.engine-rows;
+            pw-modal-download-id: OverlayStore.pw-modal-download-id;
+            pw-modal-filename: OverlayStore.pw-modal-filename;
+            pw-modal-desc: OverlayStore.pw-modal-desc;
+            pw-modal-is-completed: OverlayStore.pw-modal-is-completed;
+            pw-modal-can-pause: OverlayStore.pw-modal-can-pause;
+            pw-modal-input <=> OverlayStore.pw-modal-input;
+            legal-doc-mode <=> OverlayStore.legal-doc-mode;
+            legal-doc-title: OverlayStore.legal-doc-title;
+            legal-doc-text: OverlayStore.legal-doc-text;
 
-            dismiss                    => { root.active-modal = "none"; root.legal-doc-mode = ""; root.pw-modal-can-pause = false; root.pw-modal-input = ""; key-scope.focus(); }
+            dismiss                    => { OverlayStore.active-modal = "none"; OverlayStore.legal-doc-mode = ""; OverlayStore.pw-modal-can-pause = false; OverlayStore.pw-modal-input = ""; key-scope.focus(); }
             restore-key-focus          => { key-scope.focus(); }
-            batch-pattern-changed(p)   => { root.batch-pattern-changed(p); }
-            batch-send-grabber(p)      => { root.active-modal = "none"; key-scope.focus(); root.batch-send-grabber(p); }
-            batch-download-now(p)      => { root.active-modal = "none"; key-scope.focus(); root.batch-download-now(p); }
-            capture-submit(u)          => { root.capture-modal-submit(u); }
-            updater-check-again        => { root.updater-check-again(); }
-            updater-install-item(n)    => { root.updater-install-item(n); }
-            updater-open-releases      => { root.updater-open-releases(); }
+            batch-pattern-changed(p)   => { OverlayStore.batch-pattern-changed(p); }
+            batch-send-grabber(p)      => { OverlayStore.active-modal = "none"; key-scope.focus(); OverlayStore.batch-send-grabber(p); }
+            batch-download-now(p)      => { OverlayStore.active-modal = "none"; key-scope.focus(); OverlayStore.batch-download-now(p); }
+            capture-submit(u)          => { OverlayStore.capture-modal-submit(u); }
+            updater-check-again        => { OverlayStore.updater-check-again(); }
+            updater-install-item(n)    => { OverlayStore.updater-install-item(n); }
+            updater-open-releases      => { OverlayStore.updater-open-releases(); }
             engines-open-updater       => { root.open-modal("updater"); }
-            pw-modal-submit(id, pw, s) => { root.active-modal = "none"; root.pw-modal-can-pause = false; root.pw-modal-input = ""; key-scope.focus(); root.pw-modal-submit(id, pw, s); }
-            pw-modal-pause(id)         => { root.active-modal = "none"; root.pw-modal-can-pause = false; root.pw-modal-input = ""; key-scope.focus(); root.pw-modal-pause(id); }
-            about-open-legal(doc)      => { root.legal-doc-mode = doc; root.about-open-legal(doc); }
+            pw-modal-submit(id, pw, s) => { OverlayStore.active-modal = "none"; OverlayStore.pw-modal-can-pause = false; OverlayStore.pw-modal-input = ""; key-scope.focus(); OverlayStore.pw-modal-submit(id, pw, s); }
+            pw-modal-pause(id)         => { OverlayStore.active-modal = "none"; OverlayStore.pw-modal-can-pause = false; OverlayStore.pw-modal-input = ""; key-scope.focus(); OverlayStore.pw-modal-pause(id); }
+            about-open-legal(doc)      => { OverlayStore.legal-doc-mode = doc; OverlayStore.about-open-legal(doc); }
         }
 
         // 7. Full-Window Drag-and-Drop Overlay
         if root.is-dragging-files: DragDropOverlay {
             width: 100%;
             height: 100%;
+            dismiss => {
+                root.is-dragging-files = false;
+                root.cancel-drag-overlay();
+                key-scope.focus();
+            }
         }
 
         // 8. Window-Level Hover Tooltip Overlay (Non-Interactive)

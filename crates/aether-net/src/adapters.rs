@@ -30,8 +30,8 @@ use aether_core::fs_io::{
 };
 use aether_core::models::RouteSpec;
 use aether_core::platform::{
-    configure_async_background_command, find_binary, kill_process_tree, kill_process_tree_async,
-    spawn_async_command_retry_busy,
+    configure_async_background_command, find_binary, spawn_async_command_retry_busy,
+    ChildProcessTreeGuard,
 };
 use aether_core::proxy::{normalize_proxy_url, LocalSocksHttpRelay};
 use aether_core::security::{
@@ -228,6 +228,14 @@ struct FtpControl {
     peer_ip: IpAddr,
     is_ftps: bool,
     tls_connector: Option<TlsConnector>,
+    ftp_secrets: Vec<String>,
+}
+
+impl FtpControl {
+    fn sanitize_reply(&self, raw: &str) -> String {
+        let redacted = redact_proxy_secrets(raw, &self.ftp_secrets);
+        redacted.chars().take(240).collect()
+    }
 }
 
 fn validate_ftp_peer_ip(host: &str, peer_ip: IpAddr) -> NetResult<()> {
@@ -399,26 +407,39 @@ impl FtpControl {
             FtpStream::Plain(tcp)
         };
 
+        let explicit_pass = parsed
+            .password()
+            .map(|p| percent_decode_str(p).decode_utf8_lossy().into_owned());
+        let mut ftp_secrets: Vec<String> = Vec::new();
+        if let Some(ref p) = explicit_pass
+            && !p.is_empty()
+        {
+            ftp_secrets.push(p.clone());
+        }
+
         let mut ctl = Self {
             reader: BufReader::new(stream),
             host: host.clone(),
             peer_ip,
             is_ftps,
             tls_connector,
+            ftp_secrets,
         };
 
         // Read 220 welcome banner
         let (code, msg) = ctl.read_response().await?;
         if code / 100 != 2 {
-            return Err(NetError::Other(format!("FTP rejected connection ({code}): {msg}")));
+            let safe = ctl.sanitize_reply(&msg);
+            return Err(NetError::Other(format!("FTP rejected connection ({code}): {safe}")));
         }
 
         // Explicit FTPS: AUTH TLS before sending credentials
         if is_ftps && !implicit_tls {
             let (acode, amsg) = ctl.send_cmd("AUTH TLS").await?;
             if acode != 234 {
+                let safe = ctl.sanitize_reply(&amsg);
                 return Err(NetError::Other(format!(
-                    "FTPS AUTH TLS rejected ({acode}): {amsg}"
+                    "FTPS AUTH TLS rejected ({acode}): {safe}"
                 )));
             }
             let inner = ctl.reader.into_inner();
@@ -443,10 +464,7 @@ impl FtpControl {
                 .decode_utf8_lossy()
                 .into_owned()
         };
-        let pass = parsed
-            .password()
-            .map(|p| percent_decode_str(p).decode_utf8_lossy().into_owned())
-            .unwrap_or_else(|| "anonymous@".to_string());
+        let pass = explicit_pass.unwrap_or_else(|| "anonymous@".to_string());
         validate_no_crlf(&user, "username")?;
         validate_no_crlf(&pass, "password")?;
 
@@ -454,32 +472,37 @@ impl FtpControl {
         if ucode == 331 {
             let (pcode, pmsg) = ctl.send_cmd(&format!("PASS {pass}")).await?;
             if pcode / 100 != 2 {
+                let safe_msg = ctl.sanitize_reply(&pmsg);
                 return Err(NetError::permanent_http(
                     401,
-                    format!("FTP login failed ({pcode}): {pmsg}"),
+                    format!("FTP login failed ({pcode}): {safe_msg}"),
                 ));
             }
         } else if ucode / 100 != 2 {
+            let safe_msg = ctl.sanitize_reply(&umsg);
             return Err(NetError::permanent_http(
                 401,
-                format!("FTP USER rejected ({ucode}): {umsg}"),
+                format!("FTP USER rejected ({ucode}): {safe_msg}"),
             ));
         }
 
         if is_ftps {
             let (pb_c, pb_m) = ctl.send_cmd("PBSZ 0").await?;
             if pb_c / 100 != 2 {
-                return Err(NetError::Other(format!("FTPS PBSZ 0 failed ({pb_c}): {pb_m}")));
+                let safe = ctl.sanitize_reply(&pb_m);
+                return Err(NetError::Other(format!("FTPS PBSZ 0 failed ({pb_c}): {safe}")));
             }
             let (pr_c, pr_m) = ctl.send_cmd("PROT P").await?;
             if pr_c / 100 != 2 {
-                return Err(NetError::Other(format!("FTPS PROT P failed ({pr_c}): {pr_m}")));
+                let safe = ctl.sanitize_reply(&pr_m);
+                return Err(NetError::Other(format!("FTPS PROT P failed ({pr_c}): {safe}")));
             }
         }
 
         let (tc, tm) = ctl.send_cmd("TYPE I").await?;
         if tc / 100 != 2 {
-            return Err(NetError::Other(format!("FTP TYPE I failed ({tc}): {tm}")));
+            let safe = ctl.sanitize_reply(&tm);
+            return Err(NetError::Other(format!("FTP TYPE I failed ({tc}): {safe}")));
         }
         Ok(ctl)
     }
@@ -493,7 +516,10 @@ impl FtpControl {
         let code: u16 = first
             .get(0..3)
             .and_then(|s| s.parse().ok())
-            .ok_or_else(|| NetError::Other(format!("Malformed FTP response: {}", first.trim())))?;
+            .ok_or_else(|| {
+                let safe = self.sanitize_reply(first.trim());
+                NetError::Other(format!("Malformed FTP response: {safe}"))
+            })?;
         let mut full = first.trim_end_matches(['\r', '\n']).to_string();
         if first.as_bytes().get(3) == Some(&b'-') {
             let end_prefix = format!("{code:03} ");
@@ -554,15 +580,22 @@ impl FtpControl {
 
     async fn open_passive_tcp(&mut self) -> NetResult<TcpStream> {
         let port = match self.send_cmd("EPSV").await {
-            Ok((229, msg)) => parse_epsv_port(&msg)?,
+            Ok((229, msg)) => parse_epsv_port(&msg).map_err(|e| {
+                let safe = self.sanitize_reply(&e.to_string());
+                NetError::Other(safe)
+            })?,
             _ => {
                 let (code, msg) = self.send_cmd("PASV").await?;
                 if code != 227 {
+                    let safe = self.sanitize_reply(&msg);
                     return Err(NetError::Other(format!(
-                        "FTP EPSV/PASV failed ({code}): {msg}"
+                        "FTP EPSV/PASV failed ({code}): {safe}"
                     )));
                 }
-                parse_pasv_port(&msg)?
+                parse_pasv_port(&msg).map_err(|e| {
+                    let safe = self.sanitize_reply(&e.to_string());
+                    NetError::Other(safe)
+                })?
             }
         };
 
@@ -623,10 +656,12 @@ impl FtpControl {
                 data_tcp = self.open_passive_tcp().await?;
                 let (rc2, rm2) = self.send_cmd(&format!("RETR {remote_path}")).await?;
                 if rc2 != 150 && rc2 != 125 {
-                    return Err(classify_ftp_retr_error(rc2, &rm2));
+                    let safe = self.sanitize_reply(&rm2);
+                    return Err(classify_ftp_retr_error(rc2, &safe));
                 }
             } else {
-                return Err(classify_ftp_retr_error(retr_code, &retr_msg));
+                let safe = self.sanitize_reply(&retr_msg);
+                return Err(classify_ftp_retr_error(retr_code, &safe));
             }
         }
         let data_stream = self.upgrade_data_stream(data_tcp).await?;
@@ -1249,8 +1284,9 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
                 if opts.pause_token.load(Ordering::Relaxed) {
                     return Err(NetError::Paused);
                 }
+                let safe = ctl.sanitize_reply(&msg);
                 return Err(NetError::Other(format!(
-                    "FTP transfer did not complete cleanly ({code}): {msg}"
+                    "FTP transfer did not complete cleanly ({code}): {safe}"
                 )));
             }
         }
@@ -1791,6 +1827,12 @@ pub fn sanitize_ytdlp_output_stem(filename: &str) -> String {
 /// Download media using `yt-dlp` with structured progress parsing, cooperative process-tree
 /// cancellation, DVR fallback, and cookie-less retry fallback.
 pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
+    if opts.cancel_token.load(Ordering::Relaxed) {
+        return Err(NetError::Cancelled);
+    }
+    if opts.pause_token.load(Ordering::Relaxed) {
+        return Err(NetError::Paused);
+    }
     let target_url = opts.url.trim();
     let parsed_target_url = Url::parse(target_url)
         .map_err(|e| NetError::Other(format!("Invalid yt-dlp URL: {e}")))?;
@@ -1924,6 +1966,7 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
 
         async move {
             let mut args: Vec<String> = vec![
+                "--ignore-config".into(),
                 "--newline".into(),
                 "--progress".into(),
                 "--no-warnings".into(),
@@ -2038,30 +2081,17 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                 cmd.env_remove(var);
             }
             cmd.args(&args)
+                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             configure_async_background_command(&mut cmd);
             #[cfg(unix)]
             cmd.process_group(0);
 
-            struct ChildPidGuard {
-                pid: Option<u32>,
-            }
-            impl Drop for ChildPidGuard {
-                fn drop(&mut self) {
-                    if let Some(p) = self.pid.take() {
-                        kill_process_tree(p);
-                    }
-                }
-            }
-
             let mut child = spawn_async_command_retry_busy(&mut cmd)
                 .await
                 .map_err(|e| NetError::Other(format!("Failed to start yt-dlp: {e}")))?;
-            let pid = child.id().unwrap_or(0);
-            let mut pid_guard = ChildPidGuard {
-                pid: (pid != 0).then_some(pid),
-            };
+            let mut proc_guard = ChildProcessTreeGuard::attach(child.id().unwrap_or(0));
 
             let stdout = child.stdout.take().unwrap();
             let stderr = child.stderr.take().unwrap();
@@ -2112,18 +2142,17 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                 }
             };
 
+            let mut exit_status: Option<std::process::ExitStatus> = None;
+            let mut post_exit_deadline: Option<tokio::time::Instant> = None;
+
             while !out_done || !err_done {
                 if opts.cancel_token.load(Ordering::Relaxed) {
-                    if let Some(p) = pid_guard.pid.take() {
-                        kill_process_tree_async(p).await;
-                    }
+                    proc_guard.terminate_async().await;
                     let _ = child.wait().await;
                     return Err(NetError::Cancelled);
                 }
                 if opts.pause_token.load(Ordering::Relaxed) {
-                    if let Some(p) = pid_guard.pid.take() {
-                        kill_process_tree_async(p).await;
-                    }
+                    proc_guard.terminate_async().await;
                     let _ = child.wait().await;
                     return Err(NetError::Paused);
                 }
@@ -2131,15 +2160,30 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                 tokio::select! {
                     biased;
                     _ = &mut stop_fut => {
-                        if let Some(p) = pid_guard.pid.take() {
-                            kill_process_tree_async(p).await;
-                        }
+                        proc_guard.terminate_async().await;
                         let _ = child.wait().await;
                         return Err(if opts.cancel_token.load(Ordering::Relaxed) {
                             NetError::Cancelled
                         } else {
                             NetError::Paused
                         });
+                    }
+                    _ = async {
+                        if let Some(dl) = post_exit_deadline {
+                            tokio::time::sleep_until(dl).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if post_exit_deadline.is_some() => {
+                        // A leaked grandchild (e.g. ffmpeg helper) kept stdout/stderr open past
+                        // yt-dlp exit — terminate the whole process tree so we never hang!
+                        proc_guard.terminate_async().await;
+                        break;
+                    }
+                    res = child.wait(), if exit_status.is_none() => {
+                        let st = res.map_err(|e| NetError::Other(format!("Failed waiting for yt-dlp: {e}")))?;
+                        exit_status = Some(st);
+                        post_exit_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                     }
                     res = out_lines.next_line(), if !out_done => {
                         match res {
@@ -2180,11 +2224,27 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                 }
             }
 
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| NetError::Other(format!("Failed waiting for yt-dlp: {e}")))?;
-            pid_guard.pid = None;
+            let status = if let Some(st) = exit_status {
+                proc_guard.disarm();
+                st
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_fut => {
+                        proc_guard.terminate_async().await;
+                        let _ = child.wait().await;
+                        return Err(if opts.cancel_token.load(Ordering::Relaxed) {
+                            NetError::Cancelled
+                        } else {
+                            NetError::Paused
+                        });
+                    }
+                    res = child.wait() => {
+                        proc_guard.disarm();
+                        res.map_err(|e| NetError::Other(format!("Failed waiting for yt-dlp: {e}")))?
+                    }
+                }
+            };
 
             if opts.cancel_token.load(Ordering::Relaxed) {
                 return Err(NetError::Cancelled);
@@ -2208,10 +2268,31 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                 }));
             }
 
+            let is_safe_saved_file = |cand: &Path| -> bool {
+                let Ok(meta) = fs::symlink_metadata(win_long_fs_path(cand)) else {
+                    return false;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return false;
+                }
+                let Ok(canon_save) = fs::canonicalize(win_long_fs_path(&opts.save_dir)) else {
+                    return false;
+                };
+                let Ok(canon_cand) = fs::canonicalize(win_long_fs_path(cand)) else {
+                    return false;
+                };
+                canon_cand.starts_with(&canon_save)
+            };
+
             if !final_file.is_empty() {
                 let cand = PathBuf::from(&final_file);
-                if win_long_fs_path(&cand).exists() {
+                if is_safe_saved_file(&cand) {
                     return Ok(cand);
+                }
+                if fs::symlink_metadata(win_long_fs_path(&cand)).is_ok() {
+                    return Err(NetError::Other(
+                        "yt-dlp reported an unsafe or out-of-directory output file path".into(),
+                    ));
                 }
             }
             // Fallback: locate output file matching `<stem>.*`
@@ -2219,11 +2300,18 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                 ".mp3", ".flac", ".mp4", ".mkv", ".webm", ".m4a", ".opus", ".ogg", ".ts",
             ] {
                 let cand = opts.save_dir.join(format!("{stem}{ext}"));
-                if win_long_fs_path(&cand).exists() {
+                if is_safe_saved_file(&cand) {
                     return Ok(cand);
                 }
             }
-            Ok(opts.save_dir.join(&clean_name))
+            let default_cand = opts.save_dir.join(&clean_name);
+            if is_safe_saved_file(&default_cand) {
+                return Ok(default_cand);
+            }
+            Err(NetError::Other(
+                "yt-dlp exited without producing a valid regular output file inside save_dir"
+                    .into(),
+            ))
         }
     };
 
@@ -2715,6 +2803,7 @@ mod tests {
                 peer_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 is_ftps: true,
                 tls_connector: Some(build_webpki_tls_connector().unwrap()),
+                ftp_secrets: Vec::new(),
             }
         };
 
@@ -4330,6 +4419,58 @@ mod tests {
         assert!(
             !argv.contains("<-f>\n"),
             "yt-dlp must never receive separate -f flag, got:\n{argv}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ytdlp_fails_closed_when_output_path_is_symlink_or_outside_save_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let save_dir = dir.path().join("downloads");
+        fs::create_dir_all(&save_dir).unwrap();
+        let outside = dir.path().join("outside_secret.txt");
+        fs::write(&outside, b"top-secret").unwrap();
+        let sym_clip = save_dir.join("clip.mp4");
+        std::os::unix::fs::symlink(&outside, &sym_clip).unwrap();
+
+        let mock_bin = dir.path().join("mock-yt-dlp-sym");
+        let script = format!(
+            "#!/bin/sh\necho 'AETHER_FILE:{}'\nexit 0\n",
+            sym_clip.display()
+        );
+        fs::write(&mock_bin, script).unwrap();
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = download_ytdlp(YtdlpOptions {
+            url: "https://example.com/watch?v=sym".into(),
+            save_dir: save_dir.clone(),
+            filename: "clip.mp4".into(),
+            format_id: "best".into(),
+            ydl_format_spec: String::new(),
+            container: "auto".into(),
+            codec: "auto".into(),
+            is_live: false,
+            live_from_start: false,
+            cookies_browser: "none".into(),
+            cookies_file: String::new(),
+            route: RouteSpec::direct(),
+            chunks_per_download: 1,
+            speed_limit_kbps: 0,
+            known_total_bytes: 0,
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
+            on_progress: None,
+            ytdlp_bin_override: Some(mock_bin),
+        })
+        .await
+        .expect_err("symlinked AETHER_FILE output must fail closed");
+        assert!(
+            err.to_string().contains("unsafe or out-of-directory"),
+            "unexpected error: {err}"
         );
     }
 }

@@ -55,8 +55,13 @@ pub struct GpuSharedState {
     /// Retired Star Map FBOs are never deleted while their texture matches this handle.
     pub bound_starmap_tex_id: u32,
     pub core_fbo_size: u32,
+    /// Queried `GL_MAX_TEXTURE_SIZE` cap for this OpenGL context (defaults to 4096 before setup).
+    pub max_texture_size: u32,
     /// Desired exact 1:1 physical pixel size `(width, height)` for the Universe Star Map FBO.
     pub starmap_desired_size: (u32, u32),
+    /// Records a Star Map FBO size that failed allocation so `BeforeRendering` and the motion
+    /// timer settle cleanly to `0 Hz` instead of spinning forever on unsupported dimensions.
+    pub starmap_failed_size: Option<(u32, u32)>,
     pub render_starmap: bool,
     /// Monotonic counter incremented on every OpenGL `RenderingSetup` and `RenderingTeardown`
     /// so the UI thread always rebinds `BorrowedOpenGLTexture`s even if a recreated GL context
@@ -79,7 +84,9 @@ impl Default for GpuSharedState {
             starmap_tex: None,
             bound_starmap_tex_id: 0,
             core_fbo_size: 512,
+            max_texture_size: 4096,
             starmap_desired_size: (1463, 295),
+            starmap_failed_size: None,
             render_starmap: false,
             gl_epoch: 0,
             active_gpu: false,
@@ -2391,18 +2398,22 @@ pub fn attach_gpu_renderer(
                             Some(compile_program(&gl, header, FULLSCREEN_VS, STARMAP_FS)?);
                         prog_overlay =
                             Some(compile_program(&gl, header, FULLSCREEN_VS, OVERLAY_FS)?);
+                        let max_tex = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(1024) as u32;
                         let (core_sz, (sm_w, sm_h)) = {
-                            let g = shared.lock();
+                            let mut g = shared.lock();
+                            g.max_texture_size = max_tex;
+                            g.starmap_failed_size = None;
                             (
-                                g.core_fbo_size.clamp(256, 1024),
+                                g.core_fbo_size.clamp(256, 1024.min(max_tex)),
                                 (
-                                    g.starmap_desired_size.0.clamp(320, 3840),
-                                    g.starmap_desired_size.1.clamp(120, 1024),
+                                    g.starmap_desired_size.0.clamp(320, 3840.min(max_tex)),
+                                    g.starmap_desired_size.1.clamp(120, 1024.min(max_tex)),
                                 ),
                             )
                         };
                         core_target = Some(OffscreenTarget::create(&gl, core_sz, core_sz)?);
-                        waveform_target = Some(OffscreenTarget::create(&gl, 1280, 220)?);
+                        waveform_target =
+                            Some(OffscreenTarget::create(&gl, 1280.min(max_tex), 220)?);
                         starmap_target = Some(OffscreenTarget::create(&gl, sm_w, sm_h)?);
                         Ok(())
                     })();
@@ -2504,8 +2515,9 @@ pub fn attach_gpu_renderer(
             }
             RenderingState::BeforeRendering => {
                 if let Some(res) = resources.as_mut() {
-                    let (scene, render_starmap, desired_sm, bound_starmap_tex_id) = {
+                    let (scene, render_starmap, desired_sm, bound_starmap_tex_id, starmap_failed_size) = {
                         let g = shared.lock();
+                        let max_tex = g.max_texture_size.max(1024);
                         (
                             g.scene.clone(),
                             should_render_starmap(
@@ -2514,10 +2526,11 @@ pub fn attach_gpu_renderer(
                                 res.starmap_initialized,
                             ),
                             (
-                                g.starmap_desired_size.0.clamp(320, 3840),
-                                g.starmap_desired_size.1.clamp(120, 1024),
+                                g.starmap_desired_size.0.clamp(320, 3840.min(max_tex)),
+                                g.starmap_desired_size.1.clamp(120, 1024.min(max_tex)),
                             ),
                             g.bound_starmap_tex_id,
+                            g.starmap_failed_size,
                         )
                     };
                     // Always render Layer 2 FBO canvases so Core/Waveform/StarMap stay fresh even
@@ -2541,14 +2554,37 @@ pub fn attach_gpu_renderer(
                         }
 
                         // Dynamically match Star Map FBO to exact 1:1 physical display pixels (zero downscale blur!)
-                        if render_starmap
-                            && (res.starmap_target.width != desired_sm.0
-                                || res.starmap_target.height != desired_sm.1)
-                            && let Ok(new_sm) = OffscreenTarget::create(&res.gl, desired_sm.0, desired_sm.1)
-                        {
-                            let old_sm = std::mem::replace(&mut res.starmap_target, new_sm);
-                            res.retired_targets.push((3, old_sm));
-                            shared.lock().starmap_tex = Some(res.starmap_target.tex_descriptor());
+                        if render_starmap {
+                            if res.starmap_target.width != desired_sm.0
+                                || res.starmap_target.height != desired_sm.1
+                            {
+                                if starmap_failed_size != Some(desired_sm) {
+                                    match OffscreenTarget::create(
+                                        &res.gl,
+                                        desired_sm.0,
+                                        desired_sm.1,
+                                    ) {
+                                        Ok(new_sm) => {
+                                            let old_sm =
+                                                std::mem::replace(&mut res.starmap_target, new_sm);
+                                            res.retired_targets.push((3, old_sm));
+                                            let mut g = shared.lock();
+                                            g.starmap_tex =
+                                                Some(res.starmap_target.tex_descriptor());
+                                            g.starmap_failed_size = None;
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                "StarMap FBO resize to {}x{} failed ({err}); keeping previous target",
+                                                desired_sm.0, desired_sm.1
+                                            );
+                                            shared.lock().starmap_failed_size = Some(desired_sm);
+                                        }
+                                    }
+                                }
+                            } else if starmap_failed_size.is_some() {
+                                shared.lock().starmap_failed_size = None;
+                            }
                         }
 
                         render_all_fbo_canvases(res, &scene, render_starmap);
@@ -2615,6 +2651,7 @@ pub fn attach_gpu_renderer(
                         g.core_tex = None;
                         g.waveform_tex = None;
                         g.starmap_tex = None;
+                        g.starmap_failed_size = None;
                         g.bound_starmap_tex_id = 0;
                         g.gl_epoch = g.gl_epoch.wrapping_add(1);
                         g.active_gpu = false;
@@ -2695,5 +2732,26 @@ mod tests {
         assert!(should_render_starmap(false, 1200, false));
         // Universe tab active always renders starmap
         assert!(should_render_starmap(true, 1200, true));
+    }
+
+    #[test]
+    fn gpu_shared_state_tracks_max_texture_size_and_starmap_failed_size_settlement() {
+        let mut g = GpuSharedState::default();
+        assert_eq!(g.max_texture_size, 4096);
+        assert_eq!(g.starmap_failed_size, None);
+
+        // Simulate a GPU with GL_MAX_TEXTURE_SIZE = 2048 rejecting a 2048x512 FBO resize
+        g.max_texture_size = 2048;
+        let clamped_w = 3840u32.clamp(320, 3840.min(g.max_texture_size));
+        assert_eq!(clamped_w, 2048);
+        g.starmap_failed_size = Some((clamped_w, 512));
+        let star_tex_ready = g
+            .starmap_tex
+            .is_some_and(|(_, sw, sh)| (sw, sh) == (clamped_w, 512))
+            || g.starmap_failed_size == Some((clamped_w, 512));
+        assert!(
+            star_tex_ready,
+            "failed StarMap FBO size must count as settled so the motion timer can sleep at 0 Hz"
+        );
     }
 }

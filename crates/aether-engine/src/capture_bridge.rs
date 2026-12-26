@@ -841,15 +841,14 @@ impl AetherEngine {
         let mut tokens_to_clean: Vec<(String, u64)> = Vec::new();
         {
             let mut map = self.downloads.write();
-            let drained: Vec<(String, String)> = self.browser_stream_ids.lock().drain().collect();
-            self.download_stream_guids.lock().clear();
+            let drained: Vec<(String, String)> = self.coord.lock().drain_all_browser_streams();
             if drained.is_empty() {
                 return;
             }
             for (_, dl_id) in drained {
                 if let Some(it) = map.get_mut(&dl_id) {
                     if it.status == DownloadStatus::Downloading {
-                        let cur_rid = self.worker_run_ids.lock().get(&dl_id).copied();
+                        let cur_rid = self.coord.lock().current_worker_run_id(&dl_id);
                         if let Some(rid) = cur_rid {
                             tokens_to_clean.push((dl_id.clone(), rid));
                         }
@@ -865,7 +864,7 @@ impl AetherEngine {
                         changed = true;
                     }
                 } else {
-                    let cur_rid = self.worker_run_ids.lock().get(&dl_id).copied();
+                    let cur_rid = self.coord.lock().current_worker_run_id(&dl_id);
                     if let Some(rid) = cur_rid {
                         tokens_to_clean.push((dl_id, rid));
                     }
@@ -881,11 +880,7 @@ impl AetherEngine {
     }
 
     fn has_live_active_task(&self, id: &str) -> bool {
-        self.active_tasks
-            .lock()
-            .get(id)
-            .map(|list| list.iter().any(|t| !t.exit.is_done()))
-            .unwrap_or(false)
+        self.coord.lock().has_live_active_task(id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -937,6 +932,24 @@ impl AetherEngine {
         probe_hint: Option<&ProbeResult>,
         verdict_tx: Option<oneshot::Sender<CapturePreInterceptVerdict>>,
     ) -> Option<String> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            if let Some(tx) = verdict_tx {
+                let _ = tx.send(CapturePreInterceptVerdict::Rejected {
+                    reason: "engine shutting down".into(),
+                });
+            }
+            return None;
+        }
+        let Some(rt) = self.runtime_handle() else {
+            warn!("enqueue_captured_http_download called without a Tokio runtime handle");
+            if let Some(tx) = verdict_tx {
+                let _ = tx.send(CapturePreInterceptVerdict::Rejected {
+                    reason: "engine runtime unavailable".into(),
+                });
+            }
+            return None;
+        };
+
         let settings = self.settings.read().clone();
         let eff_hk = if !host_key.is_empty() {
             host_key
@@ -960,6 +973,11 @@ impl AetherEngine {
             filename.trim()
         });
 
+        // If replacing an existing item that still owns a BitTorrent GID, park it in `Paused`
+        // (never publishing an intermediate `Queued` state) and remove the old torrent handle
+        // BEFORE atomically transitioning directly to `Downloading` + registering the worker.
+        // Loop up to 3 times so a concurrent re-assignment of `torrent_gid` while awaiting
+        // `torrents.remove` is also re-parked and removed before `can_replace` succeeds.
         let mut dir_cache: HashMap<String, String> = {
             let mut distinct: HashSet<String> = {
                 let map = self.downloads.read();
@@ -973,253 +991,286 @@ impl AetherEngine {
             c
         };
 
-        let (dl_id, old_torrent_gid, old_resolved_url, created_new) = {
-            let mut map = self.downloads.write();
-            if self.shutting_down.load(Ordering::Acquire) {
-                drop(map);
-                if let Some(tx) = verdict_tx {
-                    let _ = tx.send(CapturePreInterceptVerdict::Rejected {
-                        reason: "engine shutting down".into(),
-                    });
+        let mut park_attempts = 0u8;
+        let (dl_id, old_resolved_url, reg) = loop {
+            let parked_torrent_gid = {
+                let mut map = self.downloads.write();
+                if self.shutting_down.load(Ordering::Acquire) {
+                    drop(map);
+                    if let Some(tx) = verdict_tx {
+                        let _ = tx.send(CapturePreInterceptVerdict::Rejected {
+                            reason: "engine shutting down".into(),
+                        });
+                    }
+                    return None;
                 }
-                return None;
-            }
-            let can_replace = meta.replace_download_id.as_ref().is_some_and(|replace_id| {
-                map.get(replace_id).is_some_and(|existing| {
-                    matches!(
+                if park_attempts < 3
+                    && let Some(ref replace_id) = meta.replace_download_id
+                    && let Some(existing) = map.get_mut(replace_id)
+                    && matches!(
                         existing.status,
                         DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Queued
-                    ) && !self.has_live_active_task(replace_id)
-                })
-            });
-            if can_replace && let Some(ref replace_id) = meta.replace_download_id {
-                let replace_name = if !safe_name.is_empty() && safe_name != "download" {
-                    let existing_dir_str = map[replace_id].save_dir.clone();
-                    let existing_dir = PathBuf::from(&existing_dir_str);
-                    let dir_key = normalized_save_dir_key_cached(&mut dir_cache, &existing_dir_str);
-                    let name_key = normalized_filename_key(&safe_name);
-                    let collides = map.values().any(|other| {
-                        other.id != *replace_id
-                            && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
-                                == dir_key
-                            && normalized_filename_key(&other.filename) == name_key
+                    )
+                    && !self.has_live_active_task(replace_id)
+                    && !existing.torrent_gid.is_empty()
+                {
+                    let gid = std::mem::take(&mut existing.torrent_gid);
+                    existing.status = DownloadStatus::Paused;
+                    self.coord.lock().torrent_gid_engines.remove(&gid);
+                    self.persist_download(existing, false);
+                    gid
+                } else {
+                    let can_replace = meta.replace_download_id.as_ref().is_some_and(|replace_id| {
+                        map.get(replace_id).is_some_and(|existing| {
+                            matches!(
+                                existing.status,
+                                DownloadStatus::Paused
+                                    | DownloadStatus::Failed
+                                    | DownloadStatus::Queued
+                            ) && !self.has_live_active_task(replace_id)
+                                && existing.torrent_gid.is_empty()
+                        })
                     });
-                    if collides {
-                        let occupied: HashSet<String> = map
-                            .values()
-                            .filter(|other| {
+                    if can_replace && let Some(ref replace_id) = meta.replace_download_id {
+                        let replace_name = if !safe_name.is_empty() && safe_name != "download" {
+                            let existing_dir_str = map[replace_id].save_dir.clone();
+                            let existing_dir = PathBuf::from(&existing_dir_str);
+                            let dir_key =
+                                normalized_save_dir_key_cached(&mut dir_cache, &existing_dir_str);
+                            let name_key = normalized_filename_key(&safe_name);
+                            let collides = map.values().any(|other| {
                                 other.id != *replace_id
                                     && normalized_save_dir_key_cached(
                                         &mut dir_cache,
                                         &other.save_dir,
                                     ) == dir_key
+                                    && normalized_filename_key(&other.filename) == name_key
+                            });
+                            if collides {
+                                let occupied: HashSet<String> = map
+                                    .values()
+                                    .filter(|other| {
+                                        other.id != *replace_id
+                                            && normalized_save_dir_key_cached(
+                                                &mut dir_cache,
+                                                &other.save_dir,
+                                            ) == dir_key
+                                    })
+                                    .map(|other| normalized_filename_key(&other.filename))
+                                    .collect();
+                                Some(unique_filename_avoiding_set(
+                                    &existing_dir,
+                                    &safe_name,
+                                    &occupied,
+                                ))
+                            } else {
+                                Some(safe_name.clone())
+                            }
+                        } else {
+                            None
+                        };
+                        let mut old_resolved_url = String::new();
+                        let other_owns_old_path = {
+                            let existing_ref = &map[replace_id];
+                            let old_dir_key = normalized_save_dir_key_cached(
+                                &mut dir_cache,
+                                &existing_ref.save_dir,
+                            );
+                            let old_name_key = normalized_filename_key(&existing_ref.filename);
+                            map.values().any(|other| {
+                                other.id != *replace_id
+                                    && normalized_save_dir_key_cached(
+                                        &mut dir_cache,
+                                        &other.save_dir,
+                                    ) == old_dir_key
+                                    && normalized_filename_key(&other.filename) == old_name_key
+                            })
+                        };
+                        if let Some(existing) = map.get_mut(replace_id) {
+                            let probe_conflicts = probe_hint.is_some_and(|p| {
+                                let etag_conflict = !p.etag.is_empty()
+                                    && !existing.etag.is_empty()
+                                    && p.etag != existing.etag;
+                                let lm_conflict = !p.last_modified.is_empty()
+                                    && !existing.last_modified.is_empty()
+                                    && p.last_modified != existing.last_modified;
+                                let len_conflict = p.content_length > 0
+                                    && ((existing.total_bytes > 0
+                                        && p.content_length != existing.total_bytes)
+                                        || (existing.downloaded_bytes > 0
+                                            && p.content_length < existing.downloaded_bytes));
+                                let range_lost =
+                                    existing.downloaded_bytes > 0 && !p.supports_range;
+                                etag_conflict || lm_conflict || len_conflict || range_lost
+                            });
+                            let reset_transfer_state =
+                                !existing.engine.eq_ignore_ascii_case("http")
+                                    || replace_name.as_ref().is_some_and(|new_name| {
+                                        normalized_filename_key(new_name)
+                                            != normalized_filename_key(&existing.filename)
+                                    })
+                                    || probe_conflicts;
+                            old_resolved_url = std::mem::replace(
+                                &mut existing.resolved_url,
+                                resolved_url.clone(),
+                            );
+                            if reset_transfer_state {
+                                // Unlink stale `.aetherpart` BEFORE starting the new HTTP worker so it
+                                // never resumes against conflicting/stale partial bytes.
+                                if !other_owns_old_path {
+                                    let save_root = PathBuf::from(&existing.save_dir);
+                                    let old_target =
+                                        save_root.join(sanitize_filename(&existing.filename));
+                                    let old_part = part_path(&old_target);
+                                    if let Ok(canon_root) =
+                                        fs::canonicalize(win_long_fs_path(&save_root))
+                                    {
+                                        safe_delete_contained_path(&old_part, &canon_root, false);
+                                    }
+                                }
+                                existing.downloaded_bytes = 0;
+                                existing.total_bytes = 0;
+                                existing.chunks.clear();
+                                existing.etag.clear();
+                                existing.last_modified.clear();
+                                existing.supports_range = false;
+                                existing.speed_bps = 0.0;
+                                existing.upload_bps = 0.0;
+                                existing.eta_seconds = 0;
+                                existing.uploaded_bytes = 0;
+                                existing.seeding_elapsed_secs = 0.0;
+                                existing.share_ratio = 0.0;
+                                existing.seeders = 0;
+                                existing.peers = 0;
+                                existing.is_live = false;
+                                existing.live_from_start = false;
+                                existing.bitrate_kbps = 0;
+                                existing.password_protected = false;
+                                existing.format_id = "best".into();
+                                existing.container = "auto".into();
+                                existing.codec = "auto".into();
+                                existing.ydl_format_spec.clear();
+                                // Preserves global `downloads -> coord` lock order.
+                                self.coord.lock().clear_item_password(replace_id);
+                            }
+                            if let Some(p) = probe_hint {
+                                existing.supports_range = p.supports_range;
+                                if p.content_length > 0 {
+                                    existing.total_bytes = p.content_length;
+                                }
+                                if !p.etag.is_empty() {
+                                    existing.etag = p.etag.clone();
+                                }
+                                if !p.last_modified.is_empty() {
+                                    existing.last_modified = p.last_modified.clone();
+                                }
+                            }
+                            existing.completed_at = None;
+                            existing.sha256.clear();
+                            existing.extracted_dir.clear();
+                            {
+                                let mut coord = self.coord.lock();
+                                coord.set_downloaded_ready(replace_id, false);
+                                coord.set_stop_seed(replace_id, false);
+                            }
+
+                            if let Some(new_name) = replace_name {
+                                existing.category = infer_category(&new_name, "");
+                                existing.filename = new_name;
+                            }
+                            existing.engine = "http".into();
+                            existing.quality_label = "Captured".into();
+                            existing.extra_headers = headers.clone();
+                            existing.host_key = eff_hk.clone();
+                            existing.route_id = eff_route_id.clone();
+                            existing.route_label = eff_route_label.clone();
+                            existing.error.clear();
+                            existing.quota_reset_at = 0.0;
+                            // Register `verdict_tx`, transition directly to `Downloading`, persist, and
+                            // register the worker task atomically under ONE `downloads.write()` lock so
+                            // the scheduler can never steal an intermediate `Queued` state.
+                            if let Some(tx) = verdict_tx
+                                && let Some(old_tx) =
+                                    self.preintercept_txs.lock().insert(replace_id.clone(), tx)
+                            {
+                                let _ = old_tx.send(CapturePreInterceptVerdict::Rejected {
+                                    reason: "Replaced by newer capture pre-intercept".into(),
+                                });
+                            }
+                            existing.status = DownloadStatus::Downloading;
+                            self.persist_download(existing, false);
+                        }
+                        let reg = self.register_worker_task(replace_id);
+                        break (replace_id.clone(), old_resolved_url, reg);
+                    } else {
+                        let meta_dir_str = meta.save_dir.to_string_lossy().into_owned();
+                        let dir_key = normalized_save_dir_key_cached(&mut dir_cache, &meta_dir_str);
+                        let occupied: HashSet<String> = map
+                            .values()
+                            .filter(|other| {
+                                normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
+                                    == dir_key
                             })
                             .map(|other| normalized_filename_key(&other.filename))
                             .collect();
-                        Some(unique_filename_avoiding_set(
-                            &existing_dir,
-                            &safe_name,
-                            &occupied,
-                        ))
-                    } else {
-                        Some(safe_name.clone())
-                    }
-                } else {
-                    None
-                };
-                let mut old_torrent_gid = String::new();
-                let mut old_resolved_url = String::new();
-                let other_owns_old_path = {
-                    let existing_ref = &map[replace_id];
-                    let old_dir_key =
-                        normalized_save_dir_key_cached(&mut dir_cache, &existing_ref.save_dir);
-                    let old_name_key = normalized_filename_key(&existing_ref.filename);
-                    map.values().any(|other| {
-                        other.id != *replace_id
-                            && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
-                                == old_dir_key
-                            && normalized_filename_key(&other.filename) == old_name_key
-                    })
-                };
-                if let Some(existing) = map.get_mut(replace_id) {
-                    let probe_conflicts = probe_hint.is_some_and(|p| {
-                        let etag_conflict = !p.etag.is_empty()
-                            && !existing.etag.is_empty()
-                            && p.etag != existing.etag;
-                        let lm_conflict = !p.last_modified.is_empty()
-                            && !existing.last_modified.is_empty()
-                            && p.last_modified != existing.last_modified;
-                        let len_conflict = p.content_length > 0
-                            && ((existing.total_bytes > 0
-                                && p.content_length != existing.total_bytes)
-                                || (existing.downloaded_bytes > 0
-                                    && p.content_length < existing.downloaded_bytes));
-                        let range_lost = existing.downloaded_bytes > 0 && !p.supports_range;
-                        etag_conflict || lm_conflict || len_conflict || range_lost
-                    });
-                    let reset_transfer_state = !existing.engine.eq_ignore_ascii_case("http")
-                        || replace_name.as_ref().is_some_and(|new_name| {
-                            normalized_filename_key(new_name)
-                                != normalized_filename_key(&existing.filename)
-                        })
-                        || probe_conflicts;
-                    old_torrent_gid = std::mem::take(&mut existing.torrent_gid);
-                    old_resolved_url =
-                        std::mem::replace(&mut existing.resolved_url, resolved_url.clone());
-                    if reset_transfer_state {
-                        // Unlink stale `.aetherpart` BEFORE transitioning to `Queued` so no
-                        // newly launched worker can resume against conflicting/stale partial bytes.
-                        if !other_owns_old_path {
-                            let save_root = PathBuf::from(&existing.save_dir);
-                            let old_target =
-                                save_root.join(sanitize_filename(&existing.filename));
-                            let old_part = part_path(&old_target);
-                            if let Ok(canon_root) = fs::canonicalize(win_long_fs_path(&save_root)) {
-                                safe_delete_contained_path(&old_part, &canon_root, false);
-                            }
+                        let unique_name =
+                            unique_filename_avoiding_set(&meta.save_dir, &safe_name, &occupied);
+                        let mut item = DownloadItem::new(
+                            meta.orig_url.clone(),
+                            unique_name,
+                            meta_dir_str,
+                        );
+                        item.resolved_url = resolved_url;
+                        item.engine = "http".into();
+                        item.quality_label = "Captured".into();
+                        item.package_name = "Captured Downloads".into();
+                        item.extra_headers = headers;
+                        if let Some(p) = probe_hint {
+                            item.supports_range = p.supports_range;
+                            item.total_bytes = p.content_length;
+                            item.etag = p.etag.clone();
+                            item.last_modified = p.last_modified.clone();
                         }
-                        existing.downloaded_bytes = 0;
-                        existing.total_bytes = 0;
-                        existing.chunks.clear();
-                        existing.etag.clear();
-                        existing.last_modified.clear();
-                        existing.supports_range = false;
-                        existing.speed_bps = 0.0;
-                        existing.upload_bps = 0.0;
-                        existing.eta_seconds = 0;
-                        existing.uploaded_bytes = 0;
-                        existing.seeding_elapsed_secs = 0.0;
-                        existing.share_ratio = 0.0;
-                        existing.seeders = 0;
-                        existing.peers = 0;
-                        existing.is_live = false;
-                        existing.live_from_start = false;
-                        existing.bitrate_kbps = 0;
-                        existing.password_protected = false;
-                        existing.format_id = "best".into();
-                        existing.container = "auto".into();
-                        existing.codec = "auto".into();
-                        existing.ydl_format_spec.clear();
-                        // Preserves global `downloads -> item_passwords` lock order.
-                        self.item_passwords.lock().remove(replace_id);
-                    }
-                    if let Some(p) = probe_hint {
-                        existing.supports_range = p.supports_range;
-                        if p.content_length > 0 {
-                            existing.total_bytes = p.content_length;
+                        item.host_key = eff_hk;
+                        item.route_id = eff_route_id;
+                        item.route_label = eff_route_label;
+                        item.auto_extract = settings.auto_extract;
+                        let id = item.id.clone();
+                        // Register `verdict_tx`, publish directly as `Downloading`, and register the
+                        // worker task atomically under ONE `downloads.write()` lock.
+                        if let Some(tx) = verdict_tx {
+                            self.preintercept_txs.lock().insert(id.clone(), tx);
                         }
-                        if !p.etag.is_empty() {
-                            existing.etag = p.etag.clone();
-                        }
-                        if !p.last_modified.is_empty() {
-                            existing.last_modified = p.last_modified.clone();
-                        }
+                        self.coord.lock().set_stop_seed(&id, false);
+                        item.status = DownloadStatus::Downloading;
+                        self.persist_download(&item, true);
+                        map.insert(id.clone(), item);
+                        let reg = self.register_worker_task(&id);
+                        break (id, String::new(), reg);
                     }
-                    existing.completed_at = None;
-                    existing.sha256.clear();
-                    existing.extracted_dir.clear();
-                    self.downloaded_ready_ids.lock().remove(replace_id);
-
-                    if let Some(new_name) = replace_name {
-                        existing.category = infer_category(&new_name, "");
-                        existing.filename = new_name;
-                    }
-                    existing.engine = "http".into();
-                    existing.quality_label = "Captured".into();
-                    existing.extra_headers = headers.clone();
-                    existing.host_key = eff_hk.clone();
-                    existing.route_id = eff_route_id.clone();
-                    existing.route_label = eff_route_label.clone();
-                    existing.error.clear();
-                    existing.quota_reset_at = 0.0;
-                    // Register `verdict_tx` BEFORE marking Queued and releasing `downloads.write()`
-                    // (preserving the global `downloads -> preintercept_txs` lock ordering).
-                    if let Some(tx) = verdict_tx
-                        && let Some(old_tx) =
-                            self.preintercept_txs.lock().insert(replace_id.clone(), tx)
-                    {
-                        let _ = old_tx.send(CapturePreInterceptVerdict::Rejected {
-                            reason: "Replaced by newer capture pre-intercept".into(),
-                        });
-                    }
-                    existing.status = DownloadStatus::Queued;
-                    self.persist_download(existing, false);
                 }
-                (replace_id.clone(), old_torrent_gid, old_resolved_url, false)
-            } else {
-                let meta_dir_str = meta.save_dir.to_string_lossy().into_owned();
-                let dir_key = normalized_save_dir_key_cached(&mut dir_cache, &meta_dir_str);
-                let occupied: HashSet<String> = map
-                    .values()
-                    .filter(|other| {
-                        normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir) == dir_key
-                    })
-                    .map(|other| normalized_filename_key(&other.filename))
-                    .collect();
-                let unique_name =
-                    unique_filename_avoiding_set(&meta.save_dir, &safe_name, &occupied);
-                let mut item = DownloadItem::new(
-                    meta.orig_url.clone(),
-                    unique_name,
-                    meta_dir_str,
-                );
-                item.resolved_url = resolved_url;
-                item.engine = "http".into();
-                item.quality_label = "Captured".into();
-                item.package_name = "Captured Downloads".into();
-                item.extra_headers = headers;
-                if let Some(p) = probe_hint {
-                    item.supports_range = p.supports_range;
-                    item.total_bytes = p.content_length;
-                    item.etag = p.etag.clone();
-                    item.last_modified = p.last_modified.clone();
-                }
-                item.host_key = eff_hk;
-                item.route_id = eff_route_id;
-                item.route_label = eff_route_label;
-                item.auto_extract = settings.auto_extract;
-                let id = item.id.clone();
-                // Register `verdict_tx` BEFORE publishing Queued item and releasing `downloads.write()`.
-                if let Some(tx) = verdict_tx {
-                    self.preintercept_txs.lock().insert(id.clone(), tx);
-                }
-                item.status = DownloadStatus::Queued;
-                self.persist_download(&item, true);
-                map.insert(id.clone(), item);
-                (id, String::new(), String::new(), true)
+            };
+            park_attempts = park_attempts.saturating_add(1);
+            if !parked_torrent_gid.is_empty() {
+                let _ = self.torrents.remove(&parked_torrent_gid, false).await;
             }
         };
 
         if !old_resolved_url.is_empty() {
             self.cleanup_orphan_torrent_file(&old_resolved_url);
         }
-        if !old_torrent_gid.is_empty() {
-            self.torrent_gid_engines.lock().remove(&old_torrent_gid);
-            let _ = self.torrents.remove(&old_torrent_gid, false).await;
-        }
 
         if let Some(ref gid) = meta.grabbed_id {
             self.grabber_remove_item(gid);
         }
 
-        // Launch native HTTP transfer immediately so pre-intercept verdict / handoff starts
-        // without queue delay! If force-start fails (e.g. engine shutting down or no runtime
-        // handle), immediately reject any pre-intercept channel and report None so handoff
-        // callers return `false` and keep Chromium's stream alive.
-        if !self.force_start_download(&dl_id) {
-            let pending_tx = self.preintercept_txs.lock().remove(&dl_id);
-            if let Some(tx) = pending_tx {
-                let _ = tx.send(CapturePreInterceptVerdict::Rejected {
-                    reason: "engine shutting down".into(),
-                });
-            }
-            if probe_hint.is_some() {
-                if created_new {
-                    let _ = self.remove_download(&dl_id, false).await;
-                }
-                return None;
-            }
-        }
+        self.sync_sleep_inhibitor(1);
+        self.emit_downloads_updated(true);
+        let eng = Arc::clone(self);
+        let worker_id = dl_id.clone();
+        rt.spawn(async move {
+            eng.run_download_worker(worker_id, reg).await;
+        });
         Some(dl_id)
     }
 
@@ -1305,14 +1356,11 @@ impl AetherEngine {
             let dl_id = item.id.clone();
             self.persist_download(&item, true);
             map.insert(dl_id.clone(), item);
-            self.browser_stream_ids
-                .lock()
-                .insert(guid.clone(), dl_id.clone());
-            self.download_stream_guids
-                .lock()
-                .insert(dl_id.clone(), guid);
-            // Register cooperative pause/cancel tokens so Pause and Remove work on webkit streams
-            let _ = self.register_browser_stream_tokens(&dl_id);
+            let run_id = self.next_run_id.fetch_add(1, Ordering::SeqCst);
+            let mut coord = self.coord.lock();
+            coord.bind_browser_stream(guid, dl_id.clone());
+            // Register cooperative pause/cancel tokens atomically so Pause and Remove work on webkit streams
+            let _ = coord.register_browser_stream_tokens(&dl_id, run_id);
         }
 
         if self.shutting_down.load(Ordering::Acquire) {
@@ -1335,24 +1383,16 @@ impl AetherEngine {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let Some(dl_id) = self.browser_stream_ids.lock().get(guid).cloned() else {
-            return;
+        let dl_id = {
+            let coord = self.coord.lock();
+            let Some(dl_id) = coord.browser_stream_download_id(guid) else {
+                return;
+            };
+            if coord.is_worker_cancelled_or_paused(&dl_id) {
+                return;
+            }
+            dl_id
         };
-        let paused_or_cancelled = self
-            .workers
-            .lock()
-            .get(&dl_id)
-            .map(|c| c.load(Ordering::Acquire))
-            .unwrap_or(false)
-            || self
-                .pause_tokens
-                .lock()
-                .get(&dl_id)
-                .map(|p| p.load(Ordering::Acquire))
-                .unwrap_or(false);
-        if paused_or_cancelled {
-            return;
-        }
         let updated = {
             let mut map = self.downloads.write();
             if self.shutting_down.load(Ordering::Acquire) {
@@ -1361,20 +1401,26 @@ impl AetherEngine {
             if let Some(it) = map.get_mut(&dl_id)
                 && it.status == DownloadStatus::Downloading
             {
-                self.last_progress_at
-                    .lock()
-                    .insert(dl_id.clone(), Instant::now());
-                it.downloaded_bytes = received_bytes;
-                if total_bytes > 0 {
-                    it.total_bytes = total_bytes;
-                }
-                it.speed_bps = speed_bps.max(0.0);
-                it.eta_seconds = if total_bytes > received_bytes && speed_bps > 1.0 {
-                    ((total_bytes - received_bytes) as f64 / speed_bps) as u64
+                let mut coord = self.coord.lock();
+                if coord.browser_stream_download_id(guid).as_deref() != Some(dl_id.as_str())
+                    || coord.is_worker_cancelled_or_paused(&dl_id)
+                {
+                    false
                 } else {
-                    0
-                };
-                true
+                    coord.touch_progress(&dl_id, Instant::now());
+                    drop(coord);
+                    it.downloaded_bytes = received_bytes;
+                    if total_bytes > 0 {
+                        it.total_bytes = total_bytes;
+                    }
+                    it.speed_bps = speed_bps.max(0.0);
+                    it.eta_seconds = if total_bytes > received_bytes && speed_bps > 1.0 {
+                        ((total_bytes - received_bytes) as f64 / speed_bps) as u64
+                    } else {
+                        0
+                    };
+                    true
+                }
             } else {
                 false
             }
@@ -1400,33 +1446,31 @@ impl AetherEngine {
             }
         };
 
-        // Acquire `downloads.write()` BEFORE locking `browser_stream_ids` (matching global
-        // `downloads -> browser_stream_ids -> db` lock ordering used across manager & capture_bridge)
-        // so claiming the stream, checking state, pausing on shutdown, and registering the worker
-        // barrier are atomic.
+        // Acquire `downloads.write()` BEFORE locking `coord` (matching global `downloads -> coord`
+        // lock ordering used across manager & capture_bridge) so claiming the stream, checking
+        // state, pausing on shutdown, and registering the worker barrier are atomic.
         let claimed = {
             let mut map = self.downloads.write();
-            let Some(dl_id) = self.browser_stream_ids.lock().remove(guid) else {
-                drop(map);
-                unlink_staging();
-                return None;
+            let (dl_id, cancelled, paused, cur_run_if_no_task) = {
+                let mut coord = self.coord.lock();
+                let Some(dl_id) = coord.unbind_browser_stream_by_guid(guid) else {
+                    drop(coord);
+                    drop(map);
+                    unlink_staging();
+                    return None;
+                };
+                let cancelled = coord.is_worker_cancelled(&dl_id);
+                let paused = coord.is_worker_paused(&dl_id);
+                let cur_run_if_no_task = if !coord.has_live_active_task(&dl_id) {
+                    coord.current_worker_run_id(&dl_id)
+                } else {
+                    None
+                };
+                (dl_id, cancelled, paused, cur_run_if_no_task)
             };
-            self.download_stream_guids.lock().remove(&dl_id);
-            let cancelled = self
-                .workers
-                .lock()
-                .get(&dl_id)
-                .map(|c| c.load(Ordering::Acquire))
-                .unwrap_or(false);
-            let paused = self
-                .pause_tokens
-                .lock()
-                .get(&dl_id)
-                .map(|p| p.load(Ordering::Acquire))
-                .unwrap_or(false);
             let shutting_down = self.shutting_down.load(Ordering::Acquire);
             let Some(it) = map.get_mut(&dl_id) else {
-                let cur_run = self.worker_run_ids.lock().get(&dl_id).copied();
+                let cur_run = self.coord.lock().current_worker_run_id(&dl_id);
                 drop(map);
                 if let Some(rid) = cur_run {
                     self.cleanup_worker_tokens(&dl_id, rid);
@@ -1442,14 +1486,8 @@ impl AetherEngine {
                     it.error = "Browser capture interrupted by shutdown.".into();
                     self.persist_download(it, false);
                 }
-                let has_live_active_task = self.has_live_active_task(&dl_id);
-                let cur_run = if !has_live_active_task {
-                    self.worker_run_ids.lock().get(&dl_id).copied()
-                } else {
-                    None
-                };
                 drop(map);
-                if let Some(rid) = cur_run {
+                if let Some(rid) = cur_run_if_no_task {
                     self.cleanup_worker_tokens(&dl_id, rid);
                 }
                 unlink_staging();
@@ -1570,7 +1608,7 @@ impl AetherEngine {
             && !is_current
             && {
                 let map = self.downloads.read();
-                self.worker_run_ids.lock().contains_key(&dl_id)
+                self.coord.lock().has_worker(&dl_id)
                     && map.get(&dl_id).is_some_and(|it| {
                         it.completed_at.is_none()
                             && it.engine.eq_ignore_ascii_case("webkit")
@@ -1601,18 +1639,55 @@ impl AetherEngine {
             c
         };
         let dir_key = normalized_save_dir_key(&save_dir);
-        let occupied: HashSet<String> = {
-            let map = self.downloads.read();
-            map.values()
-                .filter(|other| {
-                    other.id != dl_id
-                        && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
-                            == dir_key
-                })
-                .map(|other| normalized_filename_key(&other.filename))
-                .collect()
+
+        // Atomically re-verify ownership and reserve `final_name` inside `downloads.write()`
+        // BEFORE spawning the blocking move so two concurrent browser streams finishing in
+        // the same directory can never claim the same target filename.
+        let reserved: Option<(String, String)> = {
+            let mut map = self.downloads.write();
+            let cancelled_now = cancel_tok.load(Ordering::Acquire);
+            let shutting_down_now = self.shutting_down.load(Ordering::Acquire);
+            let is_current_now = self.is_current_worker(&dl_id, run_id);
+            let can_commit_now = !cancelled_now
+                && !shutting_down_now
+                && (is_current_now
+                    || (self.coord.lock().has_worker(&dl_id)
+                        && map.get(&dl_id).is_some_and(|it| {
+                            it.completed_at.is_none()
+                                && it.engine.eq_ignore_ascii_case("webkit")
+                                && !matches!(
+                                    it.status,
+                                    DownloadStatus::Completed | DownloadStatus::Extracting
+                                )
+                        })));
+            if !can_commit_now {
+                None
+            } else {
+                let occupied: HashSet<String> = map
+                    .values()
+                    .filter(|other| {
+                        other.id != dl_id
+                            && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
+                                == dir_key
+                    })
+                    .map(|other| normalized_filename_key(&other.filename))
+                    .collect();
+                let final_name =
+                    unique_filename_avoiding_set(&save_dir, &desired_name, &occupied);
+                let prev_filename = map
+                    .get_mut(&dl_id)
+                    .map(|it| std::mem::replace(&mut it.filename, final_name.clone()))
+                    .unwrap_or_default();
+                Some((final_name, prev_filename))
+            }
         };
-        let final_name = unique_filename_avoiding_set(&save_dir, &desired_name, &occupied);
+        let Some((final_name, prev_filename)) = reserved else {
+            unlink_staging();
+            if self.shutting_down.load(Ordering::Acquire) {
+                self.pause_browser_stream_on_shutdown_if_current(&dl_id, run_id);
+            }
+            return;
+        };
         let final_dest = save_dir.join(&final_name);
 
         let src_move = staging_path.clone();
@@ -1642,6 +1717,28 @@ impl AetherEngine {
         let final_sz = match moved {
             Ok(sz) => sz,
             Err(e) => {
+                if !prev_filename.is_empty() {
+                    let save_dir_key = normalized_save_dir_key(&save_dir);
+                    let prev_name_key = normalized_filename_key(&prev_filename);
+                    let mut map = self.downloads.write();
+                    let mut dir_cache = HashMap::new();
+                    let sibling_owns_prev = map.iter().any(|(oid, o)| {
+                        oid != &dl_id
+                            && normalized_save_dir_key_cached(&mut dir_cache, &o.save_dir)
+                                == save_dir_key
+                            && normalized_filename_key(&o.filename) == prev_name_key
+                    });
+                    if !sibling_owns_prev
+                        && let Some(it) = map.get_mut(&dl_id)
+                        && it.filename == final_name
+                        && !matches!(
+                            it.status,
+                            DownloadStatus::Completed | DownloadStatus::Extracting
+                        )
+                    {
+                        it.filename = prev_filename;
+                    }
+                }
                 unlink_staging();
                 // Load `cancel_tok` strictly BEFORE `shutting_down` so shutdown never marks
                 // the item `Failed` or leaves it stuck in `Downloading`.
@@ -1659,7 +1756,7 @@ impl AetherEngine {
             }
         };
 
-        let proceed_extract = self.finalize_moved_browser_stream(
+        let proceed_extract = self.finalize_moved_browser_stream_with_rollback(
             &dl_id,
             run_id,
             &cancel_tok,
@@ -1667,6 +1764,7 @@ impl AetherEngine {
             &final_name,
             &final_dest,
             final_sz,
+            (!prev_filename.is_empty()).then_some(prev_filename.as_str()),
         );
         // Only unlink `staging_path` (if copy fallback left it behind) AFTER commit/abort.
         unlink_staging();
@@ -1696,7 +1794,7 @@ impl AetherEngine {
                 return;
             }
             Err(other) => {
-                let mut outcome = ExtractOutcome::empty(Arc::clone(&self.extracting_sets));
+                let mut outcome = ExtractOutcome::empty(Arc::clone(&self.coord));
                 outcome.warning = format!(
                     "Download saved, but extraction failed: {}",
                     self.redact_error(&other.to_string(), None)
@@ -1737,7 +1835,7 @@ impl AetherEngine {
                             }
                             Err(other) => {
                                 let mut outcome =
-                                    ExtractOutcome::empty(Arc::clone(&self.extracting_sets));
+                                    ExtractOutcome::empty(Arc::clone(&self.coord));
                                 outcome.warning = format!(
                                     "Download saved, but extraction failed: {}",
                                     self.redact_error(&other.to_string(), None)
@@ -1803,6 +1901,7 @@ impl AetherEngine {
     /// Atomically commit or clean up a browser-stream file that has already been moved from
     /// staging to `final_dest`. Returns `true` when the caller should proceed to
     /// `maybe_extract_completed`, or `false` when the stream has finished or aborted.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finalize_moved_browser_stream(
         &self,
@@ -1813,6 +1912,23 @@ impl AetherEngine {
         final_name: &str,
         final_dest: &Path,
         final_sz: u64,
+    ) -> bool {
+        self.finalize_moved_browser_stream_with_rollback(
+            dl_id, run_id, cancel_tok, save_dir, final_name, final_dest, final_sz, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_moved_browser_stream_with_rollback(
+        &self,
+        dl_id: &str,
+        run_id: u64,
+        cancel_tok: &CancelToken,
+        save_dir: &Path,
+        final_name: &str,
+        final_dest: &Path,
+        final_sz: u64,
+        prev_filename: Option<&str>,
     ) -> bool {
         let (abort_unlink, completed_record_bytes, notify_completed, emit_updated, cleanup_run_id): (
             Option<bool>,
@@ -1831,7 +1947,7 @@ impl AetherEngine {
             if shutting_down
                 && let Some(it) = map.get_mut(dl_id)
                 && (is_current
-                    || (self.worker_run_ids.lock().contains_key(dl_id)
+                    || (self.coord.lock().has_worker(dl_id)
                         && it.completed_at.is_none()
                         && it.engine.eq_ignore_ascii_case("webkit")
                         && !matches!(
@@ -1870,7 +1986,7 @@ impl AetherEngine {
                     DownloadStatus::Completed | DownloadStatus::Extracting
                 )
                 && (is_current
-                    || (self.worker_run_ids.lock().contains_key(dl_id)
+                    || (self.coord.lock().has_worker(dl_id)
                         && it.engine.eq_ignore_ascii_case("webkit")))
             {
                 // Atomically commit `final_dest` / `final_sz` and transition out of
@@ -1891,23 +2007,26 @@ impl AetherEngine {
                     it.status = DownloadStatus::Extracting;
                     self.persist_download(it, false);
                     if !is_current {
-                        // Reclaim `worker_run_ids` so this finishing worker completes post-capture
-                        // extraction cleanly while any queued successor exits as a no-op after `prior_exits`.
-                        self.worker_run_ids
-                            .lock()
-                            .insert(dl_id.to_string(), run_id);
-                        self.workers
-                            .lock()
-                            .insert(dl_id.to_string(), Arc::clone(cancel_tok));
+                        // Reclaim worker ownership atomically so this finishing worker completes
+                        // post-capture extraction cleanly while any queued successor exits as a no-op.
+                        self.coord.lock().reclaim_worker_for_extract(
+                            dl_id,
+                            run_id,
+                            Arc::clone(cancel_tok),
+                            None,
+                        );
                     }
                     (None, None, false, true, None)
                 } else {
                     it.completed_at = Some(unix_now_f64());
                     it.status = DownloadStatus::Completed;
                     let record_bytes = Some(it.total_bytes.max(it.downloaded_bytes));
-                    self.downloaded_ready_ids.lock().insert(dl_id.to_string());
+                    let cleanup_rid = {
+                        let mut coord = self.coord.lock();
+                        coord.set_downloaded_ready(dl_id, true);
+                        coord.current_worker_run_id(dl_id)
+                    };
                     self.persist_download(it, false);
-                    let cleanup_rid = self.worker_run_ids.lock().get(dl_id).copied();
                     (Some(false), record_bytes, true, true, cleanup_rid)
                 }
             } else {
@@ -1926,6 +2045,27 @@ impl AetherEngine {
                                 DownloadStatus::Completed | DownloadStatus::Extracting
                             ))
                 });
+                if let Some(prev_name) = prev_filename
+                    && !prev_name.is_empty()
+                {
+                    let prev_name_key = normalized_filename_key(prev_name);
+                    let sibling_owns_prev = map.iter().any(|(oid, o)| {
+                        oid != dl_id
+                            && normalized_save_dir_key_cached(&mut dir_cache, &o.save_dir)
+                                == save_dir_key
+                            && normalized_filename_key(&o.filename) == prev_name_key
+                    });
+                    if !sibling_owns_prev
+                        && let Some(it) = map.get_mut(dl_id)
+                        && it.filename == final_name
+                        && !matches!(
+                            it.status,
+                            DownloadStatus::Completed | DownloadStatus::Extracting
+                        )
+                    {
+                        it.filename = prev_name.to_string();
+                    }
+                }
                 (Some(!other_owns_final), None, false, false, None)
             }
         };
@@ -1972,13 +2112,12 @@ impl AetherEngine {
         let (dl_id, cur_run, updated, shutting_down, failed_name, err_body) = {
             let mut map = self.downloads.write();
             let shutting_down = self.shutting_down.load(Ordering::Acquire);
-            let Some(dl_id) = self.browser_stream_ids.lock().remove(guid) else {
+            let Some(dl_id) = self.coord.lock().unbind_browser_stream_by_guid(guid) else {
                 return;
             };
-            self.download_stream_guids.lock().remove(&dl_id);
             let (cur_run, updated, fname, err_body) = if let Some(it) = map.get_mut(&dl_id) {
                 if it.status == DownloadStatus::Downloading {
-                    let rid = self.worker_run_ids.lock().get(&dl_id).copied();
+                    let rid = self.coord.lock().current_worker_run_id(&dl_id);
                     it.status = if shutting_down {
                         DownloadStatus::Paused
                     } else {
@@ -1999,7 +2138,7 @@ impl AetherEngine {
                     (None, false, String::new(), String::new())
                 }
             } else {
-                let rid = self.worker_run_ids.lock().get(&dl_id).copied();
+                let rid = self.coord.lock().current_worker_run_id(&dl_id);
                 (rid, false, String::new(), String::new())
             };
             (dl_id, cur_run, updated, shutting_down, fname, err_body)
@@ -2278,15 +2417,11 @@ mod tests {
 
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.browser_stream_ids.lock().contains_key("guid-cancel-1")
+                engine.coord.lock().has_browser_stream("guid-cancel-1")
             })
             .await
         );
-        let dl_id1 = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-cancel-1")
-            .cloned()
+        let dl_id1 = engine.coord.lock().browser_stream_download_id("guid-cancel-1")
             .unwrap();
         assert_eq!(
             engine.downloads.read().get(&dl_id1).unwrap().status,
@@ -2296,7 +2431,7 @@ mod tests {
         tx1.send(CaptureEvent::Cancelled).unwrap();
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.browser_stream_ids.lock().is_empty()
+                !engine.coord.lock().has_any_browser_stream()
                     && engine
                         .downloads
                         .read()
@@ -2324,21 +2459,17 @@ mod tests {
         .unwrap();
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.browser_stream_ids.lock().contains_key("guid-drop-2")
+                engine.coord.lock().has_browser_stream("guid-drop-2")
             })
             .await
         );
-        let dl_id2 = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-drop-2")
-            .cloned()
+        let dl_id2 = engine.coord.lock().browser_stream_download_id("guid-drop-2")
             .unwrap();
 
         drop(tx2);
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.browser_stream_ids.lock().is_empty()
+                !engine.coord.lock().has_any_browser_stream()
                     && engine
                         .downloads
                         .read()
@@ -2375,14 +2506,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let dl_rem = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-rem")
-            .cloned()
+        let dl_rem = engine.coord.lock().browser_stream_download_id("guid-rem")
             .unwrap();
-        assert!(engine.workers.lock().contains_key(&dl_rem));
-        assert!(engine.pause_tokens.lock().contains_key(&dl_rem));
+        assert!(engine.has_active_worker(&dl_rem));
+        assert!(engine.has_active_worker(&dl_rem));
 
         assert!(engine.remove_download(&dl_rem, true).await);
 
@@ -2408,11 +2535,7 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let dl_pause = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-pause")
-            .cloned()
+        let dl_pause = engine.coord.lock().browser_stream_download_id("guid-pause")
             .unwrap();
         assert!(engine.pause_download(&dl_pause));
         engine.handle_browser_stream_progress("guid-pause", 250, 500, 100.0);
@@ -2485,11 +2608,7 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let dl_id = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-zip")
-            .cloned()
+        let dl_id = engine.coord.lock().browser_stream_download_id("guid-zip")
             .unwrap();
 
         // Simulate shutdown occurring right as post-capture finish runs
@@ -2552,15 +2671,11 @@ mod tests {
 
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.browser_stream_ids.lock().contains_key("guid-s2-live")
+                engine.coord.lock().has_browser_stream("guid-s2-live")
             })
             .await
         );
-        let dl_id2 = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-s2-live")
-            .cloned()
+        let dl_id2 = engine.coord.lock().browser_stream_download_id("guid-s2-live")
             .unwrap();
 
         // Drain events emitted by Session 2 startup
@@ -2583,7 +2698,7 @@ mod tests {
 
         // Session 2's live browser stream & capture pill MUST be completely untouched!
         assert!(
-            engine.browser_stream_ids.lock().contains_key("guid-s2-live"),
+            engine.coord.lock().has_browser_stream("guid-s2-live"),
             "superseded bridge Cancelled/EOF must NOT drain live browser_stream_ids"
         );
         {
@@ -2609,7 +2724,7 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert!(
-            engine.browser_stream_ids.lock().contains_key("guid-s2-live"),
+            engine.coord.lock().has_browser_stream("guid-s2-live"),
             "superseded bridge EOF must NOT drain live browser_stream_ids"
         );
         assert_eq!(
@@ -2621,7 +2736,7 @@ mod tests {
         tx3.send(CaptureEvent::Cancelled).unwrap();
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.browser_stream_ids.lock().is_empty()
+                !engine.coord.lock().has_any_browser_stream()
                     && engine
                         .downloads
                         .read()
@@ -2860,7 +2975,7 @@ mod tests {
             .expect("closed-port worker must finish promptly");
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.active_tasks.lock().is_empty()
+                !engine.coord.lock().is_any_active_task_registered()
             })
             .await
         );
@@ -2889,11 +3004,7 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let stream_id = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-dedup")
-            .cloned()
+        let stream_id = engine.coord.lock().browser_stream_download_id("guid-dedup")
             .unwrap();
         assert_eq!(
             engine.downloads.read().get(&stream_id).unwrap().filename,
@@ -2942,15 +3053,11 @@ mod tests {
         .unwrap();
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.browser_stream_ids.lock().contains_key("guid-seq-race")
+                engine.coord.lock().has_browser_stream("guid-seq-race")
             })
             .await
         );
-        let dl_id = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-seq-race")
-            .cloned()
+        let dl_id = engine.coord.lock().browser_stream_download_id("guid-seq-race")
             .unwrap();
 
         // Simulate `start_capture(req).await` advancing `session_seq` BEFORE `spawn_capture_event_bridge`
@@ -2971,7 +3078,7 @@ mod tests {
         );
 
         assert!(
-            engine.browser_stream_ids.lock().contains_key("guid-seq-race"),
+            engine.coord.lock().has_browser_stream("guid-seq-race"),
             "old bridge whose session_seq was superseded MUST NOT drain browser_stream_ids even before capture_bridge_gen advances"
         );
         assert_eq!(
@@ -2987,7 +3094,7 @@ mod tests {
 
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.browser_stream_ids.lock().is_empty()
+                !engine.coord.lock().has_any_browser_stream()
                     && engine
                         .downloads
                         .read()
@@ -3025,19 +3132,15 @@ mod tests {
 
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.browser_stream_ids.lock().contains_key("guid-fail-1")
+                engine.coord.lock().has_browser_stream("guid-fail-1")
             })
             .await
         );
-        let dl_id = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-fail-1")
-            .cloned()
+        let dl_id = engine.coord.lock().browser_stream_download_id("guid-fail-1")
             .unwrap();
-        assert!(engine.worker_run_ids.lock().contains_key(&dl_id));
-        assert!(engine.workers.lock().contains_key(&dl_id));
-        assert!(engine.pause_tokens.lock().contains_key(&dl_id));
+        assert!(engine.has_active_worker(&dl_id));
+        assert!(engine.has_active_worker(&dl_id));
+        assert!(engine.has_active_worker(&dl_id));
 
         // Sending BrowserStreamFailed must NOT self-deadlock on worker_run_ids,
         // must transition the live Downloading item to Failed, and must clean up all tokens.
@@ -3049,11 +3152,11 @@ mod tests {
 
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                !engine.browser_stream_ids.lock().contains_key("guid-fail-1")
-                    && !engine.worker_run_ids.lock().contains_key(&dl_id)
-                    && !engine.workers.lock().contains_key(&dl_id)
-                    && !engine.pause_tokens.lock().contains_key(&dl_id)
-                    && !engine.last_progress_at.lock().contains_key(&dl_id)
+                !engine.coord.lock().has_browser_stream("guid-fail-1")
+                    && !engine.has_active_worker(&dl_id)
+                    && !engine.has_active_worker(&dl_id)
+                    && !engine.has_active_worker(&dl_id)
+                    && !engine.coord.lock().last_progress_at(&dl_id).is_some()
                     && engine
                         .downloads
                         .read()
@@ -3091,17 +3194,11 @@ mod tests {
         {
             let mut map = engine.downloads.write();
             map.insert(paused_id.clone(), paused_item);
-            engine
-                .browser_stream_ids
-                .lock()
-                .insert("guid-paused-race".into(), paused_id.clone());
+            engine.coord.lock().bind_browser_stream("guid-paused-race".into(), paused_id.clone());
         }
         engine.handle_browser_stream_failed("guid-paused-race", "late browser error");
         assert!(
-            !engine
-                .browser_stream_ids
-                .lock()
-                .contains_key("guid-paused-race")
+            !engine.coord.lock().has_browser_stream("guid-paused-race")
         );
         assert_eq!(
             engine.downloads.read().get(&paused_id).unwrap().status,
@@ -3132,11 +3229,7 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let live_id = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-live")
-            .cloned()
+        let live_id = engine.coord.lock().browser_stream_download_id("guid-live")
             .unwrap();
 
         // 2. Non-`Downloading` items (Paused & Extracting) that still have active worker tokens
@@ -3161,10 +3254,7 @@ mod tests {
             reg_paused.run_id,
             reg_paused.exit_guard,
         );
-        engine
-            .browser_stream_ids
-            .lock()
-            .insert("guid-stale-paused".into(), paused_id.clone());
+        engine.coord.lock().bind_browser_stream("guid-stale-paused".into(), paused_id.clone());
 
         let mut ext_item = DownloadItem::new(
             "https://cdn.example.com/archive.zip".into(),
@@ -3183,10 +3273,7 @@ mod tests {
             reg_ext.run_id,
             reg_ext.exit_guard,
         );
-        engine
-            .browser_stream_ids
-            .lock()
-            .insert("guid-stale-ext".into(), ext_id.clone());
+        engine.coord.lock().bind_browser_stream("guid-stale-ext".into(), ext_id.clone());
 
         // 3. Detached/paused browser stream that was restarted with a fresh active worker ->
         //    detached by `pause_download`, must remain completely untouched by drain.
@@ -3200,14 +3287,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let detached_id = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-detached")
-            .cloned()
+        let detached_id = engine.coord.lock().browser_stream_download_id("guid-detached")
             .unwrap();
         assert!(engine.pause_download(&detached_id));
-        assert!(!engine.browser_stream_ids.lock().contains_key("guid-detached"));
+        assert!(!engine.coord.lock().has_browser_stream("guid-detached"));
         let reg_restarted = {
             let mut map = engine.downloads.write();
             map.get_mut(&detached_id).unwrap().status = DownloadStatus::Downloading;
@@ -3224,10 +3307,7 @@ mod tests {
         //    token maps -> drain MUST still clean up its stale worker tokens cleanly.
         let missing_id = "dl-missing-orphan".to_string();
         let _ = engine.register_browser_stream_tokens(&missing_id);
-        engine
-            .browser_stream_ids
-            .lock()
-            .insert("guid-missing".into(), missing_id.clone());
+        engine.coord.lock().bind_browser_stream("guid-missing".into(), missing_id.clone());
 
         // 5. Verify strict lock ordering (`downloads.write()` acquired BEFORE draining
         //    `browser_stream_ids`): while another thread holds `downloads.write()`, calling
@@ -3240,7 +3320,7 @@ mod tests {
             locked_tx.send(()).unwrap();
             release_rx.recv().unwrap();
             // Verify `browser_stream_ids` is still untouched while we hold `downloads.write()`.
-            let still_present = eng_lock.browser_stream_ids.lock().contains_key("guid-live");
+            let still_present = eng_lock.coord.lock().has_browser_stream("guid-live");
             drop(_guard);
             still_present
         });
@@ -3268,7 +3348,7 @@ mod tests {
             .unwrap();
 
         // Post-conditions:
-        assert!(engine.browser_stream_ids.lock().is_empty());
+        assert!(!engine.coord.lock().has_any_browser_stream());
 
         // 1. Live Downloading item transitioned to Failed and its tokens were cleaned up.
         {
@@ -3278,10 +3358,10 @@ mod tests {
             assert_eq!(live.error, "capture session cancelled");
             assert_eq!(live.speed_bps, 0.0);
         }
-        assert!(!engine.worker_run_ids.lock().contains_key(&live_id));
-        assert!(!engine.workers.lock().contains_key(&live_id));
-        assert!(!engine.pause_tokens.lock().contains_key(&live_id));
-        assert!(!engine.last_progress_at.lock().contains_key(&live_id));
+        assert!(!engine.has_active_worker(&live_id));
+        assert!(!engine.has_active_worker(&live_id));
+        assert!(!engine.has_active_worker(&live_id));
+        assert!(!engine.coord.lock().last_progress_at(&live_id).is_some());
 
         // 2. Non-Downloading items were NOT clobbered and their active worker tokens remain intact.
         assert_eq!(
@@ -3290,8 +3370,8 @@ mod tests {
         );
         assert!(engine.downloads.read().get(&paused_id).unwrap().error.is_empty());
         assert!(engine.is_current_worker(&paused_id, reg_paused.run_id));
-        assert!(engine.workers.lock().contains_key(&paused_id));
-        assert!(engine.pause_tokens.lock().contains_key(&paused_id));
+        assert!(engine.has_active_worker(&paused_id));
+        assert!(engine.has_active_worker(&paused_id));
 
         assert_eq!(
             engine.downloads.read().get(&ext_id).unwrap().status,
@@ -3299,8 +3379,8 @@ mod tests {
         );
         assert!(engine.downloads.read().get(&ext_id).unwrap().error.is_empty());
         assert!(engine.is_current_worker(&ext_id, reg_ext.run_id));
-        assert!(engine.workers.lock().contains_key(&ext_id));
-        assert!(engine.pause_tokens.lock().contains_key(&ext_id));
+        assert!(engine.has_active_worker(&ext_id));
+        assert!(engine.has_active_worker(&ext_id));
 
         // 3. Detached/restarted item stayed Downloading with its active worker tokens intact.
         assert_eq!(
@@ -3308,14 +3388,14 @@ mod tests {
             DownloadStatus::Downloading
         );
         assert!(engine.is_current_worker(&detached_id, reg_restarted.run_id));
-        assert!(engine.workers.lock().contains_key(&detached_id));
-        assert!(engine.pause_tokens.lock().contains_key(&detached_id));
+        assert!(engine.has_active_worker(&detached_id));
+        assert!(engine.has_active_worker(&detached_id));
 
         // 4. Orphan missing-from-downloads entry had its stale worker tokens cleaned up.
-        assert!(!engine.worker_run_ids.lock().contains_key(&missing_id));
-        assert!(!engine.workers.lock().contains_key(&missing_id));
-        assert!(!engine.pause_tokens.lock().contains_key(&missing_id));
-        assert!(!engine.last_progress_at.lock().contains_key(&missing_id));
+        assert!(!engine.has_active_worker(&missing_id));
+        assert!(!engine.has_active_worker(&missing_id));
+        assert!(!engine.has_active_worker(&missing_id));
+        assert!(!engine.coord.lock().last_progress_at(&missing_id).is_some());
 
         // 6. Verify `as_paused = true` (shutdown mode) marks Downloading item Paused & cleans tokens.
         engine.handle_browser_stream_started(
@@ -3328,19 +3408,15 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let shutdown_id = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-shutdown")
-            .cloned()
+        let shutdown_id = engine.coord.lock().browser_stream_download_id("guid-shutdown")
             .unwrap();
         engine.drain_abandoned_browser_streams("shutdown interrupted", true);
         assert_eq!(
             engine.downloads.read().get(&shutdown_id).unwrap().status,
             DownloadStatus::Paused
         );
-        assert!(!engine.worker_run_ids.lock().contains_key(&shutdown_id));
-        assert!(!engine.workers.lock().contains_key(&shutdown_id));
+        assert!(!engine.has_active_worker(&shutdown_id));
+        assert!(!engine.has_active_worker(&shutdown_id));
 
         drop(guard_paused);
         drop(guard_ext);
@@ -3463,11 +3539,7 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let dl_id = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-lock-order")
-            .cloned()
+        let dl_id = engine.coord.lock().browser_stream_download_id("guid-lock-order")
             .unwrap();
         let staged = stage_dir.join("ordered.part");
         fs::write(&staged, b"ordered-data").unwrap();
@@ -3482,10 +3554,7 @@ mod tests {
             let _guard = eng_hold.downloads.write();
             locked_tx.send(()).unwrap();
             release_rx.recv().unwrap();
-            let still_tracked = eng_hold
-                .browser_stream_ids
-                .lock()
-                .contains_key("guid-lock-order");
+            let still_tracked = eng_hold.coord.lock().has_browser_stream("guid-lock-order");
             drop(_guard);
             still_tracked
         });
@@ -3518,13 +3587,10 @@ mod tests {
             .unwrap()
             .expect("live browser stream should be claimed");
         assert!(
-            !engine
-                .browser_stream_ids
-                .lock()
-                .contains_key("guid-lock-order")
+            !engine.coord.lock().has_browser_stream("guid-lock-order")
         );
         assert!(
-            engine.active_tasks.lock().contains_key(&dl_id),
+            engine.coord.lock().active_task_count(&dl_id) > 0,
             "claimed browser stream must immediately register active_tasks barrier"
         );
         engine.finish_claimed_browser_stream(claimed).await;
@@ -3553,18 +3619,11 @@ mod tests {
         .unwrap();
         assert!(
             wait_cond(Duration::from_secs(2), || {
-                engine
-                    .browser_stream_ids
-                    .lock()
-                    .contains_key("guid-bridge-async")
+                engine.coord.lock().has_browser_stream("guid-bridge-async")
             })
             .await
         );
-        let async_dl_id = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-bridge-async")
-            .cloned()
+        let async_dl_id = engine.coord.lock().browser_stream_download_id("guid-bridge-async")
             .unwrap();
         // Attach a synthetic prior task barrier on `async_dl_id` so `finish_claimed_browser_stream`
         // waits on `prior_exits` until we release it.
@@ -3951,7 +4010,7 @@ mod tests {
             .expect("maybe_extract_completed must succeed");
         let expected_ext_dir = extract_outcome.extracted_dir.clone();
         assert!(!expected_ext_dir.is_empty());
-        assert!(!engine.extracting_sets.lock().is_empty());
+        assert!(!(engine.extracting_set_count() == 0));
 
         // Simulate `AetherEngine::shutdown()` firing right after extraction returns:
         // sets BOTH `shutting_down` AND `cancel_tok`.
@@ -3966,7 +4025,7 @@ mod tests {
         );
         assert!(matches!(decision, PostExtractDecision::DoneSilent));
         assert!(
-            engine.extracting_sets.lock().is_empty(),
+            (engine.extracting_set_count() == 0),
             "extracting_sets must be released on post-extract shutdown"
         );
 
@@ -4029,11 +4088,7 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let dl_fail = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-sd-fail")
-            .cloned()
+        let dl_fail = engine.coord.lock().browser_stream_download_id("guid-sd-fail")
             .unwrap();
         while events_rx.try_recv().is_ok() {}
 
@@ -4056,7 +4111,7 @@ mod tests {
             .unwrap();
         assert_eq!(db_fail.status, DownloadStatus::Paused);
         assert_eq!(db_fail.error, "Browser capture interrupted by shutdown.");
-        assert!(!engine.worker_run_ids.lock().contains_key(&dl_fail));
+        assert!(!engine.has_active_worker(&dl_fail));
         assert!(
             events_rx.try_recv().is_err(),
             "handle_browser_stream_failed during shutdown must suppress DownloadsUpdated"
@@ -4075,11 +4130,7 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let dl_claim = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-sd-claim")
-            .cloned()
+        let dl_claim = engine.coord.lock().browser_stream_download_id("guid-sd-claim")
             .unwrap();
         let staged_claim = stage_dir.join("sd_claim.part");
         fs::write(&staged_claim, b"partial-staged").unwrap();
@@ -4111,7 +4162,7 @@ mod tests {
             .find(|d| d.id == dl_claim)
             .unwrap();
         assert_eq!(db_claim.status, DownloadStatus::Paused);
-        assert!(!engine.worker_run_ids.lock().contains_key(&dl_claim));
+        assert!(!engine.has_active_worker(&dl_claim));
 
         // 3. `finish_claimed_browser_stream` pre-move guard during shutdown -> Paused in memory & SQLite.
         engine.shutting_down.store(false, Ordering::Release);
@@ -4247,18 +4298,11 @@ mod tests {
             .unwrap();
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine
-                    .browser_stream_ids
-                    .lock()
-                    .contains_key("guid-sd-cancel-evt")
+                engine.coord.lock().has_browser_stream("guid-sd-cancel-evt")
             })
             .await
         );
-        let dl_cancel_evt = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-sd-cancel-evt")
-            .cloned()
+        let dl_cancel_evt = engine.coord.lock().browser_stream_download_id("guid-sd-cancel-evt")
             .unwrap();
         while events_rx.try_recv().is_ok() {}
 
@@ -4266,7 +4310,7 @@ mod tests {
         tx_sd.send(CaptureEvent::Cancelled).unwrap();
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.browser_stream_ids.lock().is_empty()
+                !engine.coord.lock().has_any_browser_stream()
                     && engine
                         .downloads
                         .read()
@@ -4328,8 +4372,8 @@ mod tests {
         );
         assert!(engine.downloads.read().is_empty());
         assert!(engine.db.load_downloads().unwrap().is_empty());
-        assert!(engine.browser_stream_ids.lock().is_empty());
-        assert!(engine.worker_run_ids.lock().is_empty());
+        assert!(!engine.coord.lock().has_any_browser_stream());
+        assert!((engine.active_worker_count() == 0));
         assert!(
             ev_rx.try_recv().is_err(),
             "handle_browser_stream_started during shutdown must not emit DownloadsUpdated"
@@ -4347,11 +4391,7 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let prog_dl_id = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-prog-sd")
-            .cloned()
+        let prog_dl_id = engine.coord.lock().browser_stream_download_id("guid-prog-sd")
             .unwrap();
         while ev_rx.try_recv().is_ok() {}
 
@@ -4403,11 +4443,7 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let clear_dl_id = engine
-            .browser_stream_ids
-            .lock()
-            .get("guid-clear-sd")
-            .cloned()
+        let clear_dl_id = engine.coord.lock().browser_stream_download_id("guid-clear-sd")
             .unwrap();
         while ev_rx.try_recv().is_ok() {}
 
@@ -4510,7 +4546,7 @@ mod tests {
                 .expect("worker must settle verdict");
             assert!(
                 wait_cond(Duration::from_secs(3), || {
-                    engine.active_tasks.lock().is_empty()
+                    !engine.coord.lock().is_any_active_task_registered()
                 })
                 .await
             );
@@ -4580,11 +4616,7 @@ mod tests {
             .expect("fallback worker for busy item must settle verdict");
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine
-                    .active_tasks
-                    .lock()
-                    .keys()
-                    .all(|k| k == &busy_id)
+                !engine.coord.lock().has_other_active_tasks(&busy_id)
             })
             .await
         );
@@ -4629,7 +4661,7 @@ mod tests {
         let wk_id = wk_item.id.clone();
         engine.db.upsert_download(&wk_item, true).unwrap();
         engine.downloads.write().insert(wk_id.clone(), wk_item);
-        engine.downloaded_ready_ids.lock().insert(wk_id.clone());
+        engine.coord.lock().set_downloaded_ready(&wk_id, true);
 
         let before_wk = engine.downloads.read().len();
         let mut meta_wk = test_meta(dl_dir.clone());
@@ -4655,7 +4687,7 @@ mod tests {
             .expect("replaced webkit worker must settle verdict");
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.active_tasks.lock().is_empty()
+                !engine.coord.lock().is_any_active_task_registered()
             })
             .await
         );
@@ -4664,7 +4696,7 @@ mod tests {
             before_wk,
             "Failed webkit item without live tasks should be replaced in place"
         );
-        assert!(!engine.downloaded_ready_ids.lock().contains(&wk_id));
+        assert!(!engine.coord.lock().is_downloaded_ready(&wk_id));
         {
             let map = engine.downloads.read();
             let it = map.get(&wk_id).unwrap();
@@ -4722,7 +4754,7 @@ mod tests {
             .downloads
             .write()
             .insert(rename_id.clone(), rename_item);
-        engine.downloaded_ready_ids.lock().insert(rename_id.clone());
+        engine.coord.lock().set_downloaded_ready(&rename_id, true);
 
         let before_rn = engine.downloads.read().len();
         let mut meta_rn = test_meta(dl_dir.clone());
@@ -4748,12 +4780,12 @@ mod tests {
             .expect("renamed http worker must settle verdict");
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.active_tasks.lock().is_empty()
+                !engine.coord.lock().is_any_active_task_registered()
             })
             .await
         );
         assert_eq!(engine.downloads.read().len(), before_rn);
-        assert!(!engine.downloaded_ready_ids.lock().contains(&rename_id));
+        assert!(!engine.coord.lock().is_downloaded_ready(&rename_id));
         {
             let map = engine.downloads.read();
             let it = map.get(&rename_id).unwrap();
@@ -4796,7 +4828,7 @@ mod tests {
         let same_id = same_item.id.clone();
         engine.db.upsert_download(&same_item, true).unwrap();
         engine.downloads.write().insert(same_id.clone(), same_item);
-        engine.downloaded_ready_ids.lock().insert(same_id.clone());
+        engine.coord.lock().set_downloaded_ready(&same_id, true);
 
         let before_same = engine.downloads.read().len();
         let mut meta_same = test_meta(dl_dir.clone());
@@ -4822,12 +4854,12 @@ mod tests {
             .expect("same-filename http worker must settle verdict");
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.active_tasks.lock().is_empty()
+                !engine.coord.lock().is_any_active_task_registered()
             })
             .await
         );
         assert_eq!(engine.downloads.read().len(), before_same);
-        assert!(!engine.downloaded_ready_ids.lock().contains(&same_id));
+        assert!(!engine.coord.lock().is_downloaded_ready(&same_id));
         {
             let map = engine.downloads.read();
             let it = map.get(&same_id).unwrap();
@@ -4922,11 +4954,8 @@ mod tests {
         let stale_id = stale.id.clone();
         engine.db.upsert_download(&stale, true).unwrap();
         engine.downloads.write().insert(stale_id.clone(), stale);
-        engine
-            .item_passwords
-            .lock()
-            .insert(stale_id.clone(), "top-secret".into());
-        engine.downloaded_ready_ids.lock().insert(stale_id.clone());
+        engine.coord.lock().set_item_password(&stale_id, "top-secret".into());
+        engine.coord.lock().set_downloaded_ready(&stale_id, true);
 
         let mut meta_rep = test_meta(dl_dir.clone());
         meta_rep.replace_download_id = Some(stale_id.clone());
@@ -4952,7 +4981,7 @@ mod tests {
             .expect("replaced item worker must settle verdict");
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.active_tasks.lock().is_empty()
+                !engine.coord.lock().is_any_active_task_registered()
             })
             .await
         );
@@ -4961,10 +4990,10 @@ mod tests {
             "in-place replacement must clean up orphaned torrent-file:// cache entry"
         );
         assert!(
-            !engine.item_passwords.lock().contains_key(&stale_id),
+            !engine.coord.lock().item_password(&stale_id).is_some(),
             "in-place replacement must clear stale item_passwords entry"
         );
-        assert!(!engine.downloaded_ready_ids.lock().contains(&stale_id));
+        assert!(!engine.coord.lock().is_downloaded_ready(&stale_id));
         {
             let map = engine.downloads.read();
             let it = map.get(&stale_id).unwrap();
@@ -5063,7 +5092,7 @@ mod tests {
             .expect("attempt 1 verdict must settle");
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.active_tasks.lock().is_empty()
+                !engine.coord.lock().is_any_active_task_registered()
             })
             .await
         );
@@ -5098,7 +5127,7 @@ mod tests {
             .expect("attempt 2 verdict must settle");
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.active_tasks.lock().is_empty()
+                !engine.coord.lock().is_any_active_task_registered()
             })
             .await
         );
@@ -5139,7 +5168,7 @@ mod tests {
                     .read()
                     .get(&first_card_id)
                     .is_some_and(|d| d.status == DownloadStatus::Completed)
-                    && engine.active_tasks.lock().is_empty()
+                    && !engine.coord.lock().is_any_active_task_registered()
             })
             .await,
             "PreInterceptRetry must complete on the original card; got: {:?}",
@@ -5494,24 +5523,24 @@ mod tests {
             "direct".into(),
         );
 
-        let dl_a = engine.browser_stream_ids.lock().get("guid-sib-a").cloned().unwrap();
-        let dl_b = engine.browser_stream_ids.lock().get("guid-sib-b").cloned().unwrap();
+        let dl_a = engine.coord.lock().browser_stream_download_id("guid-sib-a").unwrap();
+        let dl_b = engine.coord.lock().browser_stream_download_id("guid-sib-b").unwrap();
         assert_eq!(
-            engine.download_stream_guids.lock().get(&dl_a).map(String::as_str),
+            engine.coord.lock().download_stream_guid(&dl_a),
             Some("guid-sib-a")
         );
         assert_eq!(
-            engine.download_stream_guids.lock().get(&dl_b).map(String::as_str),
+            engine.coord.lock().download_stream_guid(&dl_b),
             Some("guid-sib-b")
         );
 
         // Pause ONLY `dl_a` -> `guid-sib-a` detached while sibling `guid-sib-b` continues untouched!
         assert!(engine.pause_download(&dl_a));
-        assert!(!engine.browser_stream_ids.lock().contains_key("guid-sib-a"));
-        assert!(!engine.download_stream_guids.lock().contains_key(&dl_a));
-        assert!(engine.browser_stream_ids.lock().contains_key("guid-sib-b"));
+        assert!(!engine.coord.lock().has_browser_stream("guid-sib-a"));
+        assert!(!engine.coord.lock().download_stream_guid(&dl_a).is_some());
+        assert!(engine.coord.lock().has_browser_stream("guid-sib-b"));
         assert_eq!(
-            engine.download_stream_guids.lock().get(&dl_b).map(String::as_str),
+            engine.coord.lock().download_stream_guid(&dl_b),
             Some("guid-sib-b")
         );
         engine.handle_browser_stream_progress("guid-sib-b", 1234, 2000, 500.0);
@@ -5525,8 +5554,8 @@ mod tests {
 
         // Remove `dl_b` -> cleans up `guid-sib-b`
         assert!(engine.remove_download(&dl_b, false).await);
-        assert!(engine.browser_stream_ids.lock().is_empty());
-        assert!(engine.download_stream_guids.lock().is_empty());
+        assert!(!engine.coord.lock().has_any_browser_stream());
+        assert!(!engine.coord.lock().has_any_browser_stream());
 
         engine.shutdown().await;
     }
@@ -5648,7 +5677,7 @@ mod tests {
             .find(|d| d.id == dl_id)
             .unwrap();
         assert_eq!(db_item.status, DownloadStatus::Extracting);
-        assert!(engine.active_tasks.lock().is_empty());
+        assert!(!engine.coord.lock().is_any_active_task_registered());
     }
 
     #[tokio::test]
@@ -5738,7 +5767,7 @@ mod tests {
             .await;
         assert_eq!(res1.as_deref(), Some(etag_id.as_str()));
         let _ = tokio::time::timeout(Duration::from_secs(5), vrx1).await;
-        assert!(wait_cond(Duration::from_secs(3), || engine.active_tasks.lock().is_empty()).await);
+        assert!(wait_cond(Duration::from_secs(3), || !engine.coord.lock().is_any_active_task_registered()).await);
         assert!(
             !etag_part.exists(),
             "stale .aetherpart must be unlinked when probe_hint ETag conflicts"
@@ -5798,7 +5827,7 @@ mod tests {
             .await;
         assert_eq!(res2.as_deref(), Some(len_id.as_str()));
         let _ = tokio::time::timeout(Duration::from_secs(5), vrx2).await;
-        assert!(wait_cond(Duration::from_secs(3), || engine.active_tasks.lock().is_empty()).await);
+        assert!(wait_cond(Duration::from_secs(3), || !engine.coord.lock().is_any_active_task_registered()).await);
         assert!(
             !len_part.exists(),
             "stale .aetherpart must be unlinked when probe_hint content_length conflicts"
@@ -5859,7 +5888,7 @@ mod tests {
             .await;
         assert_eq!(res3.as_deref(), Some(match_id.as_str()));
         let _ = tokio::time::timeout(Duration::from_secs(5), vrx3).await;
-        assert!(wait_cond(Duration::from_secs(3), || engine.active_tasks.lock().is_empty()).await);
+        assert!(wait_cond(Duration::from_secs(3), || !engine.coord.lock().is_any_active_task_registered()).await);
         assert!(
             match_part.exists(),
             "matching validators must preserve valid .aetherpart for HTTP resume"
@@ -6002,7 +6031,7 @@ mod tests {
         // Wait for the resumed worker to finish its clean no-op exit.
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.active_tasks.lock().is_empty()
+                !engine.coord.lock().is_any_active_task_registered()
             })
             .await,
             "resumed successor worker should exit cleanly as a no-op"
@@ -6084,7 +6113,7 @@ mod tests {
         assert!(engine.pause_download(&dl_bin));
         assert!(engine.force_start_download(&dl_bin));
         assert!(!engine.is_current_worker(&dl_bin, claimed_bin.run_id));
-        assert!(engine.worker_run_ids.lock().contains_key(&dl_bin));
+        assert!(engine.has_active_worker(&dl_bin));
 
         // Simulate `shutdown()` setting `shutting_down` and cancelling active task tokens while
         // preserving `worker_run_ids`.
@@ -6108,7 +6137,7 @@ mod tests {
 
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.active_tasks.lock().is_empty()
+                !engine.coord.lock().is_any_active_task_registered()
             })
             .await,
             "resumed successor worker should unblock and exit cleanly during shutdown"
@@ -6188,7 +6217,7 @@ mod tests {
 
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.active_tasks.lock().is_empty()
+                !engine.coord.lock().is_any_active_task_registered()
             })
             .await
         );
@@ -6234,7 +6263,7 @@ mod tests {
         let final_cancel = dl_dir.join("gap_a_cancel.bin");
         fs::rename(&staged_cancel, &final_cancel).unwrap();
         let _ = engine.cancel_all_tasks_for(&claimed_cancel.dl_id);
-        assert!(!engine.worker_run_ids.lock().contains_key(&claimed_cancel.dl_id));
+        assert!(!engine.has_active_worker(&claimed_cancel.dl_id));
         engine.shutting_down.store(true, Ordering::Release);
         assert!(!engine.finalize_moved_browser_stream(
             &claimed_cancel.dl_id,
@@ -6318,7 +6347,7 @@ mod tests {
         engine.finish_claimed_browser_stream(claimed_bin).await;
         assert!(
             wait_cond(Duration::from_secs(3), || {
-                engine.active_tasks.lock().is_empty()
+                !engine.coord.lock().is_any_active_task_registered()
             })
             .await,
             "resumed successor worker should exit cleanly after finishing stream completes"
@@ -6394,7 +6423,7 @@ mod tests {
         engine.finish_claimed_browser_stream(claimed_zip).await;
         assert!(
             wait_cond(Duration::from_secs(5), || {
-                engine.active_tasks.lock().is_empty()
+                !engine.coord.lock().is_any_active_task_registered()
             })
             .await
         );
@@ -6496,7 +6525,7 @@ mod tests {
             "non-extractable browser stream must atomically complete inside finalize_moved_browser_stream"
         );
         assert!(
-            !engine.worker_run_ids.lock().contains_key(&dl_bin),
+            !engine.has_active_worker(&dl_bin),
             "worker_run_ids must be cleared once Completed is committed"
         );
         // Resume / ForceStart MUST now be rejected because the item is already Completed!

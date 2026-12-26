@@ -15,8 +15,7 @@ use aether_core::models::{
 };
 use aether_core::quotas::{HostQuotaCard, QuotaSnapshot};
 use aether_i18n::{Translator, SUPPORTED_LANGUAGES};
-use aether_resolvers::analyzer::expand_url_pattern;
-use aether_resolvers::is_file_host;
+use aether_engine::{expand_url_pattern, is_file_host};
 use chrono::{DateTime, Local};
 use slint::{ModelRc, SharedString, VecModel};
 

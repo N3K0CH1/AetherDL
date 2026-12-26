@@ -490,10 +490,14 @@ impl ResolverContext {
         if has_valid_proxy {
             return false;
         }
-        self.proxy_required_check
-            .as_ref()
-            .map(|cb| cb(target_url))
-            .unwrap_or(false)
+        if let Some(ref cb) = self.proxy_required_check {
+            return cb(target_url);
+        }
+        self.settings
+            .proxy_mode
+            .trim()
+            .eq_ignore_ascii_case("always_proxy")
+            && !aether_core::security::is_loopback_url(target_url)
     }
 }
 
@@ -907,7 +911,6 @@ pub(crate) fn make_proxy_hop_guard_for(
     origin_url: &str,
     target_url: &str,
 ) -> Option<ProxyHopGuard> {
-    let check = ctx.proxy_required_check.as_ref()?.clone();
     let client_has_proxy = !is_loopback_url(origin_url)
         && !is_loopback_url(target_url)
         && ctx
@@ -920,13 +923,30 @@ pub(crate) fn make_proxy_hop_guard_for(
     if client_has_proxy {
         return None;
     }
-    Some(Box::new(move |hop_url: &str| {
-        if check(hop_url) {
-            Err(ALWAYS_PROXY_BLOCK_MSG.to_string())
-        } else {
-            Ok(())
-        }
-    }))
+    if let Some(check) = ctx.proxy_required_check.as_ref().cloned() {
+        return Some(Box::new(move |hop_url: &str| {
+            if check(hop_url) {
+                Err(ALWAYS_PROXY_BLOCK_MSG.to_string())
+            } else {
+                Ok(())
+            }
+        }));
+    }
+    if ctx
+        .settings
+        .proxy_mode
+        .trim()
+        .eq_ignore_ascii_case("always_proxy")
+    {
+        return Some(Box::new(move |hop_url: &str| {
+            if !is_loopback_url(hop_url) {
+                Err(ALWAYS_PROXY_BLOCK_MSG.to_string())
+            } else {
+                Ok(())
+            }
+        }));
+    }
+    None
 }
 
 pub(crate) fn check_proxy_hop(
@@ -2098,5 +2118,47 @@ mod tests {
             hdrs_cross_site.get("Cookie").map(String::as_str),
             Some("jar_cookie=1")
         );
+    }
+
+    #[test]
+    fn check_proxy_required_fails_closed_under_always_proxy_without_callback() {
+        let settings = AppSettings {
+            proxy_mode: "always_proxy".into(),
+            ..AppSettings::default()
+        };
+        let ctx = ResolverContext {
+            settings,
+            proxy_url: None,
+            proxy_required_check: None,
+            ..ResolverContext::default()
+        };
+        assert!(
+            ctx.check_proxy_required("https://example.com/file.zip"),
+            "always_proxy with no proxy_url and no callback must fail closed on remote URLs"
+        );
+        assert!(
+            !ctx.check_proxy_required("http://127.0.0.1:8080/local.bin"),
+            "loopback URLs must remain exempt from always_proxy"
+        );
+
+        // Even when `proxy_url` is set and `proxy_required_check` is None, a loopback initial
+        // request uses an unproxied client and MUST install a hop guard blocking external 3xx!
+        let ctx_with_proxy = ResolverContext {
+            settings: AppSettings {
+                proxy_mode: "always_proxy".into(),
+                ..AppSettings::default()
+            },
+            proxy_url: Some("http://127.0.0.1:9999".into()),
+            proxy_required_check: None,
+            ..ResolverContext::default()
+        };
+        let guard = make_proxy_hop_guard_for(
+            &ctx_with_proxy,
+            "http://127.0.0.1:8080/start",
+            "http://127.0.0.1:8080/start",
+        )
+        .expect("loopback origin under always_proxy must still install hop guard");
+        assert!(guard("http://127.0.0.1:8080/next").is_ok());
+        assert!(guard("https://public.example.com/leak").is_err());
     }
 }

@@ -119,7 +119,7 @@ fn make_downloads(p1: f32, p2: f32, p3: f32, spd1: f32, spd2: f32, spd3: f32, se
             downloaded_text: s(&format!("{:.1} GB", 5.8 * p1)),
             size_summary: s(&format!("{:.1} GB / 5.8 GB", 5.8 * p1)),
             speed_text: s(&format!("{spd1:.1} MB/s")),
-            eta_text: s("24s"),
+            eta_text: s("ETA ~24s"),
             progress: p1,
             percent_text: s(&format!("{}%", (p1 * 100.0).round() as i32)),
             error: s(""),
@@ -159,7 +159,7 @@ fn make_downloads(p1: f32, p2: f32, p3: f32, spd1: f32, spd2: f32, spd3: f32, se
             downloaded_text: s(&format!("{:.1} GB", 3.4 * p2)),
             size_summary: s(&format!("{:.1} GB / 3.4 GB", 3.4 * p2)),
             speed_text: s(&format!("{spd2:.1} MB/s")),
-            eta_text: s("31s"),
+            eta_text: s("ETA ~31s"),
             progress: p2,
             percent_text: s(&format!("{}%", (p2 * 100.0).round() as i32)),
             error: s(""),
@@ -199,7 +199,7 @@ fn make_downloads(p1: f32, p2: f32, p3: f32, spd1: f32, spd2: f32, spd3: f32, se
             downloaded_text: s(&format!("{:.1} GB", 2.6 * p3)),
             size_summary: s(&format!("{:.1} GB / 2.6 GB", 2.6 * p3)),
             speed_text: s(&format!("{spd3:.1} MB/s")),
-            eta_text: s("42s"),
+            eta_text: s("ETA ~42s"),
             progress: p3,
             percent_text: s(&format!("{}%", (p3 * 100.0).round() as i32)),
             error: s(""),
@@ -702,7 +702,7 @@ fn main() {
 
     let tr = Translator::new("en");
     apply_translations(&window, tr);
-    window.set_app_version(s("3.0.3"));
+    window.set_app_version(s("3.1.0"));
     window.global::<Theme>().set_dark_mode(true);
     window.global::<Theme>().set_glow_intensity(s("vivid"));
     window.global::<Theme>().set_accent_variant(s("prism"));
@@ -724,18 +724,20 @@ fn main() {
     let (hist_rows, stars) = sample_history_and_stars();
     window.set_history_items(ModelRc::new(VecModel::from(hist_rows)));
     window.set_total_history_count(6);
-    window.set_quotas(ModelRc::new(VecModel::from(sample_quotas())));
+    window.global::<QuotasStore>().set_quotas(ModelRc::new(VecModel::from(sample_quotas())));
     window.set_cooling_count_compat();
-    window.set_grabbed_items(ModelRc::new(VecModel::from(sample_grabbed())));
-    window.set_grabber_total_count(2);
-    window.set_grabber_ready_count(2);
-    window.set_grabber_selected_count(2);
-    window.set_grabber_selected_size_text(s("6.9 GB"));
-    window.set_grabber_summary_text(s("2 links ready · 6.9 GB"));
-    window.set_grabber_all_selected(true);
+    let gs = window.global::<GrabberStore>();
+    gs.set_items(ModelRc::new(VecModel::from(sample_grabbed())));
+    gs.set_total_count(2);
+    gs.set_ready_count(2);
+    gs.set_selected_count(2);
+    gs.set_selected_size_text(s("6.9 GB"));
+    gs.set_summary_text(s("2 links ready · 6.9 GB"));
+    gs.set_all_selected(true);
 
     // Seed Settings
-    let mut settings = window.get_settings();
+    let ss = window.global::<SettingsStore>();
+    let mut settings = ss.get_settings();
     settings.download_dir = s("/home/alex/Downloads");
     settings.max_concurrent = 4;
     settings.chunks_per_download = 8;
@@ -746,7 +748,7 @@ fn main() {
     settings.auto_extract = true;
     settings.show_speed_graph = true;
     settings.proxy_mode = s("auto_rotate");
-    window.set_settings(settings);
+    ss.set_settings(settings);
 
     let mut motion = MotionEngine::new();
     motion.scene.stars = stars;
@@ -1137,7 +1139,7 @@ fn main() {
             return;
         }
         const TOTAL_VIDEO_FRAMES: u32 = 1140;
-        const VIDEO_WARMUP_FRAMES: u32 = 2;
+        const VIDEO_WARMUP_FRAMES: u32 = 18;
         if cur_f >= TOTAL_VIDEO_FRAMES {
             if let Some(mut child) = ffmpeg_child.lock().take() {
                 drop(child.stdin.take());
@@ -1148,7 +1150,7 @@ fn main() {
             return;
         }
 
-        // Reset Shot 14 state cleanly and run a 2-frame warm-up before sending frame 0 to ffmpeg
+        // Reset Shot 14 state cleanly and run an 18-frame warm-up before sending frame 0 to ffmpeg
         // so Slint layout + TitleBar pill settle completely to Living Sanctuary "0 B/s · Idle".
         {
             let mut warmup = video_warmup_frames.borrow_mut();
@@ -1193,6 +1195,9 @@ fn main() {
                     m.scene.speed_samples = sh.clone();
                     m.set_focus_mode(false);
                     m.set_throughput_bps(0.0, 214.8 * 1024.0 * 1024.0);
+                    for _ in 0..60 {
+                        m.tick(1.0 / 60.0);
+                    }
                 }
                 {
                     let mut m = motion_rc.borrow_mut();
@@ -1441,10 +1446,11 @@ trait QuotasCompat {
 
 impl QuotasCompat for AppWindow {
     fn set_cooling_count_compat(&self) {
-        self.set_quotas_cooling_count(1);
-        self.set_quotas_with_usage_count(6);
-        self.set_quotas_kpi_cooldowns(s("1 host"));
-        self.set_quotas_kpi_usage(s("104.6 GB"));
-        self.set_quotas_kpi_proxies(s("3 / 3 ready"));
+        let qs = self.global::<QuotasStore>();
+        qs.set_cooling_count(1);
+        qs.set_with_usage_count(6);
+        qs.set_kpi_cooldowns(s("1 host"));
+        qs.set_kpi_usage(s("104.6 GB"));
+        qs.set_kpi_proxies(s("3 / 3 ready"));
     }
 }

@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+import { Theme } from "../theme.slint";
+import { Tokens } from "tokens_generated.slint";
+import { Tr } from "../i18n.slint";
+import {
+    GlassSurface, GlassChip, IconButton, UiFocusState, TooltipState
+} from "../widgets.slint";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AETHER CORE HORIZON HERO (164px cinema band · collapses to 64px slim bar)
+// ═══════════════════════════════════════════════════════════════════════════
+export component AetherCoreHorizon inherits GlassSurface {
+    in property <bool> is-active: true;
+    in property <bool> show-graph: true;
+    in property <bool> live: false;
+    in property <bool> compact: false;
+    in property <string> speed-text: "0 B/s";
+    in property <string> active-queued-text: "";
+    in property <string> peak-text: "";
+    in property <string> record-badge-text: "";
+    in property <bool> speed-record-active: false;
+    in property <string> queue-eta-text: "";
+    in property <image> core-image;
+    in property <image> sparkline;
+    in property <length> pane-width: 1000px;
+    in property <length> window-height: 820px;
+    in property <int> active-count: 0;
+    in property <int> queued-count: 0;
+    in property <int> failed-count: 0;
+
+    callback core-clicked;
+    callback core-double-clicked;
+    callback toggle-compact;
+
+    // Live exact orb center coordinates bound directly to the rendered orb geometry
+    out property <length> orb-abs-x: root.compact
+        ? (compact-orb.absolute-position.x + compact-orb.width / 2)
+        : (full-orb.absolute-position.x + full-orb.width / 2);
+    out property <length> orb-abs-y: root.compact
+        ? (compact-orb.absolute-position.y + compact-orb.height / 2)
+        : (full-orb.absolute-position.y + full-orb.height / 2);
+
+    property <bool> roomy: root.pane-width >= 720px;
+    property <bool> error-alert: Theme.error-blend > 0.08 && !root.speed-record-active;
+    property <float> pulse: (root.live && Theme.motion-enabled)
+        ? (0.5 + 0.5 * sin(mod(animation-tick() / 1400ms, 1.0) * 360deg))
+        : 1.0;
+
+    changed is-active => {
+        if (!root.is-active) {
+            single-click-timer.running = false;
+            TooltipState.hide-if(Tr.horizon-core-tooltip);
+        }
+    }
+
+    changed compact => {
+        single-click-timer.running = false;
+        TooltipState.hide-if(Tr.horizon-core-tooltip);
+    }
+
+    single-click-timer := Timer {
+        interval: 240ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (root.is-active && !UiFocusState.overlay-active) {
+                root.core-clicked();
+            }
+        }
+    }
+
+    accessible-role: groupbox;
+    accessible-label: Tr.widget-live-throughput + " " + root.speed-text;
+
+    height: root.compact ? Tokens.hero-compact-height : (root.roomy ? Tokens.hero-height : 144px);
+    corner-radius: Theme.radius-lg;
+    clip-content: !root.compact && self.height < (root.roomy ? (Tokens.hero-height - 2px) : 142px);
+    surface-bg: Theme.chrome-bg;
+    surface-border: root.speed-record-active
+        ? Theme.accent-gold.with-alpha(0.75)
+        : (root.error-alert
+            ? Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.62 : 0.45)
+            : (root.live ? Theme.border-strong : Theme.border-chrome));
+    drop-shadow-blur: Theme.high-contrast ? 0px
+        : (root.speed-record-active
+            ? (28px * Theme.glow-strength + 10px)
+            : (root.error-alert
+                ? (24px * Theme.glow-strength + 8px)
+                : (Theme.dark-mode ? 20px : 24px)));
+    drop-shadow-offset-y: Theme.high-contrast ? 0px : 6px;
+    drop-shadow-color: Theme.high-contrast ? transparent
+        : (root.speed-record-active
+            ? Theme.glow-gold
+            : (root.error-alert
+                ? Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.34 : 0.16)
+                : (Theme.dark-mode ? rgba(0, 0, 0, 0.45) : rgba(20, 22, 34, 0.08))));
+
+    animate height { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+    // GPU Living Velocity Waveform emerging seamlessly from behind the Core telemetry
+    if root.show-graph && !root.compact: Image {
+        x: parent.width * (root.roomy ? 0.34 : 0.42);
+        y: 12px;
+        width: parent.width - self.x - 8px;
+        height: parent.height - 16px;
+        source: root.sparkline;
+        image-fit: fill;
+        accessible-role: none;
+    }
+
+    // ── Compact 64px Telemetry Strip ──────────────────────────────────────
+    Rectangle {
+        visible: root.compact;
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: Tokens.hero-compact-height;
+        background: transparent;
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 12px;
+            alignment: stretch;
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                compact-orb := Rectangle {
+                    width: 48px;
+                    height: 48px;
+                    Image {
+                        width: 48px;
+                        height: 48px;
+                        source: root.core-image;
+                        image-fit: contain;
+                        accessible-role: none;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                TooltipState.show(Tr.horizon-core-tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                            } else {
+                                TooltipState.hide-if(Tr.horizon-core-tooltip);
+                            }
+                        }
+                        clicked => {
+                            TooltipState.hide();
+                            if (single-click-timer.running) {
+                                single-click-timer.restart();
+                            } else {
+                                single-click-timer.running = true;
+                            }
+                        }
+                        double-clicked => {
+                            single-click-timer.running = false;
+                            TooltipState.hide();
+                            root.core-double-clicked();
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: root.speed-text;
+                font-family: Theme.font-display;
+                font-size: 24px;
+                font-weight: 700;
+                letter-spacing: -0.7px;
+                color: root.speed-record-active ? Theme.accent-gold : Theme.text-primary;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.active-queued-text != ""
+                    ? root.active-queued-text
+                    : (root.active-count + " " + Tr.dl-filter-active + " · " + root.queued-count + " " + Tr.dl-filter-queued);
+                font-size: 12px;
+                font-family: Theme.font-mono;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            if root.queue-eta-text != "": VerticalLayout {
+                alignment: center;
+                GlassChip { text: root.queue-eta-text; tone: "cyan"; monospace: true; }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 5px;
+                    IconButton {
+                        btn-size: 28px;
+                        tooltip: Tr.focus-enter-btn;
+                        icon-commands: "M15 3h6v6 M9 21H3v-6 M21 3l-7 7 M3 21l7-7";
+                        clicked => { root.core-clicked(); }
+                    }
+                    if root.window-height >= 700px: IconButton {
+                        btn-size: 28px;
+                        tooltip: Tr.horizon-expand-tooltip;
+                        icon-commands: "M6 9l6 6 6-6";
+                        clicked => { root.toggle-compact(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Full 164px Optical Aether Core Horizon ────────────────────────────
+    Rectangle {
+        visible: !root.compact;
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 14px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 14px;
+
+            // Left: Live Raymarched 3D Aether Core + Satellites + 60-tick Bezel
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                full-orb := Rectangle {
+                    width: root.roomy ? 148px : 126px;
+                    height: root.roomy ? 148px : 126px;
+                    background: transparent;
+
+                    Image {
+                        width: parent.width;
+                        height: parent.height;
+                        source: root.core-image;
+                        image-fit: contain;
+                        accessible-role: none;
+                    }
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                TooltipState.show(Tr.horizon-core-tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                            } else {
+                                TooltipState.hide-if(Tr.horizon-core-tooltip);
+                            }
+                        }
+                        clicked => {
+                            TooltipState.hide();
+                            if (single-click-timer.running) {
+                                single-click-timer.restart();
+                            } else {
+                                single-click-timer.running = true;
+                            }
+                        }
+                        double-clicked => {
+                            single-click-timer.running = false;
+                            TooltipState.hide();
+                            root.core-double-clicked();
+                        }
+                    }
+                }
+            }
+
+            // Center-Left: Focal Space Grotesk Speed Readout + Honest Telemetry
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                spacing: 2px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 4px;
+                            background: root.speed-record-active
+                                ? Theme.accent-gold
+                                : (root.error-alert ? Theme.accent-rose : (root.live ? Theme.accent-cyan : Theme.text-muted));
+                            opacity: 0.45 + 0.55 * root.pulse;
+                            drop-shadow-blur: (root.live || root.speed-record-active || root.error-alert) ? (5px + 6px * root.pulse) * Theme.halo-strength : 0px;
+                            drop-shadow-color: root.speed-record-active
+                                ? Theme.accent-gold
+                                : (root.error-alert ? Theme.accent-rose : Theme.accent-cyan);
+                        }
+                    }
+
+                    Text {
+                        text: root.speed-record-active ? ("⚡ " + Tr.horizon-speed-record) : Tr.widget-live-throughput.to-uppercase();
+                        font-size: 10px;
+                        font-weight: 750;
+                        letter-spacing: 1.5px;
+                        color: root.speed-record-active
+                            ? Theme.accent-gold
+                            : (root.error-alert ? Theme.accent-rose : Theme.text-muted);
+                        vertical-alignment: center;
+                    }
+
+                    if root.speed-record-active && root.record-badge-text != "": GlassChip {
+                        text: root.record-badge-text;
+                        tone: "gold";
+                        monospace: true;
+                    }
+
+                    if !root.speed-record-active && root.failed-count > 0: GlassChip {
+                        text: root.failed-count + " " + Tr.dl-filter-failed;
+                        tone: "rose";
+                        dot: true;
+                    }
+                }
+
+                // Giant Iconic Space Grotesk Focal Readout
+                Text {
+                    text: root.speed-text;
+                    font-family: Theme.font-display;
+                    font-size: root.roomy ? 48px : 38px;
+                    font-weight: 700;
+                    letter-spacing: -1.6px;
+                    color: root.speed-record-active ? (Theme.high-contrast ? Theme.accent-gold : Theme.gold-record-grad) : Theme.text-primary;
+                }
+
+                // Secondary Precision Instrument Telemetry Row
+                HorizontalLayout {
+                    spacing: 14px;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Text {
+                            text: root.active-count;
+                            font-size: 13px;
+                            font-weight: 700;
+                            font-family: Theme.font-mono;
+                            color: root.active-count > 0 ? Theme.accent-cyan : Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: Tr.dl-filter-active.to-uppercase();
+                            font-size: 9.5px;
+                            font-weight: 700;
+                            letter-spacing: 1.1px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Text {
+                            text: root.queued-count;
+                            font-size: 13px;
+                            font-weight: 700;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: Tr.dl-filter-queued.to-uppercase();
+                            font-size: 9.5px;
+                            font-weight: 700;
+                            letter-spacing: 1.1px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.peak-text != "": Text {
+                        text: root.peak-text;
+                        font-size: 11px;
+                        font-weight: 600;
+                        font-family: Theme.font-mono;
+                        color: root.speed-record-active ? Theme.accent-gold : Theme.accent-indigo;
+                        vertical-alignment: center;
+                    }
+
+                    if root.queue-eta-text != "": Text {
+                        text: "· " + root.queue-eta-text;
+                        font-size: 11px;
+                        font-weight: 600;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            // Top-right Horizon Controls (disk free lives cleanly in bottom status bar)
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: start;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+
+                    IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.focus-enter-btn;
+                        icon-commands: "M15 3h6v6 M9 21H3v-6 M21 3l-7 7 M3 21l7-7";
+                        clicked => { root.core-clicked(); }
+                    }
+
+                    IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.horizon-collapse-tooltip;
+                        icon-commands: "M18 15l-6-6-6 6";
+                        clicked => { root.toggle-compact(); }
+                    }
+                }
+            }
+        }
+    }
+}
+

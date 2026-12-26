@@ -314,24 +314,27 @@ impl CaptureSessionManager {
     }
 
     pub(super) async fn kill_popup_target(&self, tid: &str) {
-        let (cdp, primary_tid, primary_sid, can_activate) = {
+        let (cdp, evicted_sid, primary_tid, primary_sid, can_activate) = {
             let mut inner = self.shared.inner.lock();
-            inner.allowed_page_targets.remove(tid);
-            inner.allowed_target_sessions.remove(tid);
-            inner.sub_target_eval_failures.remove(tid);
-            inner.configured_targets.remove(tid);
-            inner.grace_popup_targets.remove(tid);
+            let evicted_sid = inner.targets.remove_non_primary(tid);
+            if let Some(ref sid) = evicted_sid {
+                inner.evict_session_id(sid);
+            }
             inner.last_popup_blocked_at = Some(Instant::now());
             inner.stuck_ticks = 0;
             inner.next_poll_interval = Duration::from_millis(450);
             (
                 inner.cdp.clone(),
-                inner.primary_target_id.clone(),
-                inner.primary_session_id.clone(),
+                evicted_sid,
+                inner.targets.primary_id().to_string(),
+                inner.targets.primary_session().to_string(),
                 !(inner.window_hidden || inner.window_minimized || inner.headless_mode),
             )
         };
         let Some(client) = cdp else { return };
+        if let Some(ref sid) = evicted_sid {
+            client.clear_isolated_world_cache(Some(sid));
+        }
         if client.is_closed() {
             return;
         }
@@ -370,22 +373,18 @@ impl CaptureSessionManager {
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             let should_kill = {
-                let mut inner = mgr.shared.inner.lock();
+                let inner = mgr.shared.inner.lock();
                 if inner.shut_down
                     || inner.session_seq != cur_seq
                     || inner.preintercept_claimed
-                    || inner.primary_target_id == tid_s
-                    || inner.allowed_page_targets.contains(&tid_s)
-                    || !inner.grace_popup_targets.contains_key(&tid_s)
                     || inner
                         .live_downloads
                         .values()
                         .any(|d| d.session_seq == cur_seq)
                 {
-                    inner.grace_popup_targets.remove(&tid_s);
                     false
                 } else {
-                    true
+                    inner.targets.is_grace_popup_expired(&tid_s, Instant::now())
                 }
             };
             if should_kill {
@@ -411,13 +410,23 @@ impl CaptureSessionManager {
             return;
         }
         let turl_low = turl.trim().to_ascii_lowercase();
-        let (kill_it, cfg_cdp, do_cfg, do_hide, spawn_reap, cur_seq) = {
+        let (kill_it, cfg_cdp, do_cfg, do_hide, spawn_reap, cur_seq, evicted_sids) = {
             let mut inner = self.shared.inner.lock();
-            if tid == inner.primary_target_id {
-                inner.primary_session_id = sid.to_string();
-                inner.grace_popup_targets.remove(tid);
-                inner.sub_target_eval_failures.remove(tid);
-                (false, None, false, false, false, 0)
+            if inner.targets.is_primary(tid) {
+                let (need_cfg, prev_sid) = inner.targets.attach_primary_session(tid, sid);
+                let mut evicted = Vec::new();
+                if let Some(old_sid) = prev_sid {
+                    inner.evict_session_id(&old_sid);
+                    evicted.push(old_sid);
+                }
+                let do_cfg = need_cfg || !inner.configured_sessions.contains_key(sid);
+                let do_hide = inner.window_hidden;
+                let c = if do_cfg || do_hide || !evicted.is_empty() {
+                    inner.cdp.clone()
+                } else {
+                    None
+                };
+                (false, c, do_cfg, do_hide, false, 0, evicted)
             } else {
                 let orig = inner.context.orig_url.clone();
                 let is_unwrap_magnet = inner.unwrap_mode && turl_low.starts_with("magnet:");
@@ -431,77 +440,103 @@ impl CaptureSessionManager {
                 let is_explicit_allowed = !is_blank
                     && !is_ad_or_tracker_url(turl)
                     && is_allowed_capture_navigation(turl, &orig);
-                let in_grace = !bad && inner.grace_popup_targets.contains_key(tid);
-                let already_allowed = inner.allowed_page_targets.contains(tid) && !in_grace;
-                // Only promote into `allowed_page_targets` / `allowed_target_sessions` once an
-                // explicit non-blank allowed URL is reported (or attach completes for a target
-                // already explicitly promoted and not demoted into grace).
+                let in_grace = !bad && inner.targets.is_grace_popup(tid);
+                let already_allowed = inner.targets.is_allowed_step(tid)
+                    || inner.targets.is_demoted_primary(tid);
+                // Only promote into `AllowedStep` once an explicit non-blank allowed URL is
+                // reported (or attach completes for a target already explicitly promoted).
                 let ok = !bad && (is_explicit_allowed || (already_allowed && is_blank));
                 if bad {
-                    (true, None, false, false, false, 0)
+                    (true, None, false, false, false, 0, Vec::new())
                 } else if ok {
-                    let was_grace = inner.grace_popup_targets.remove(tid).is_some();
-                    inner.allowed_page_targets.insert(tid.to_string());
-                    inner
-                        .allowed_target_sessions
-                        .insert(tid.to_string(), sid.to_string());
+                    let (_was_grace, need_cfg, prev_sid) =
+                        inner.targets.promote_allowed_step(tid, Some(sid));
+                    let mut evicted = Vec::new();
+                    if let Some(old_sid) = prev_sid {
+                        inner.evict_session_id(&old_sid);
+                        evicted.push(old_sid);
+                    }
                     let hide = inner.window_hidden;
-                    let need_cfg = inner.configured_targets.insert(tid.to_string()) || was_grace;
-                    let c = if need_cfg || hide {
+                    let c = if need_cfg || hide || !evicted.is_empty() {
                         inner.cdp.clone()
                     } else {
                         None
                     };
-                    (false, c, need_cfg, hide, false, 0)
+                    (false, c, need_cfg, hide, false, 0, evicted)
                 } else if is_blank || in_grace {
-                    // Route brand-new blank non-primary targets through `grace_popup_targets`
-                    // (never `allowed_page_targets` / `allowed_target_sessions`), and never
-                    // re-promote a target already demoted into `grace_popup_targets`.
-                    // In `unwrap_mode`, skip `grace_popup_targets` so intermediate shortener
-                    // HTML pages are never reaped while still staying out of `allowed_*`.
-                    let do_reap = if !inner.unwrap_mode {
-                        let already_grace = inner.grace_popup_targets.contains_key(tid);
-                        if !already_grace {
-                            inner
-                                .grace_popup_targets
-                                .insert(tid.to_string(), Instant::now() + Duration::from_secs(6));
+                    let mut evicted = Vec::new();
+                    let (do_reap, sid_changed) = if !inner.unwrap_mode {
+                        let (reap, changed, prev_sid) = inner.targets.mark_grace_popup(
+                            tid,
+                            Instant::now() + Duration::from_secs(6),
+                            Some(sid),
+                        );
+                        if let Some(old_sid) = prev_sid {
+                            inner.evict_session_id(&old_sid);
+                            evicted.push(old_sid);
                         }
-                        !already_grace
+                        (reap, changed)
                     } else {
-                        inner.grace_popup_targets.remove(tid);
-                        false
+                        let (changed, prev_sid) =
+                            inner.targets.mark_unwrap_intermediate(tid, Some(sid));
+                        if let Some(old_sid) = prev_sid {
+                            inner.evict_session_id(&old_sid);
+                            evicted.push(old_sid);
+                        }
+                        (false, changed)
                     };
                     let hide = inner.window_hidden;
-                    let need_cfg = !inner.creating_primary_target
-                        && (!inner.browser_fetch_enabled || inner.unwrap_mode)
-                        && inner.configured_targets.insert(tid.to_string());
-                    let c = if need_cfg || hide {
+                    let allow_cfg = !inner.targets.is_creating_primary()
+                        && (!inner.browser_fetch_enabled || inner.unwrap_mode);
+                    let need_cfg = allow_cfg
+                        && (inner.targets.mark_configured(tid)
+                            || sid_changed
+                            || !inner.configured_sessions.contains_key(sid));
+                    let c = if need_cfg || hide || !evicted.is_empty() {
                         inner.cdp.clone()
                     } else {
                         None
                     };
-                    (false, c, need_cfg, hide, do_reap, inner.session_seq)
+                    (false, c, need_cfg, hide, do_reap, inner.session_seq, evicted)
                 } else if inner.unwrap_mode && !is_ad_or_tracker_url(turl) {
-                    inner.allowed_page_targets.remove(tid);
-                    inner.allowed_target_sessions.remove(tid);
-                    inner.sub_target_eval_failures.remove(tid);
-                    inner.grace_popup_targets.remove(tid);
+                    let mut evicted = Vec::new();
+                    let (sid_changed, prev_sid) =
+                        inner.targets.mark_unwrap_intermediate(tid, Some(sid));
+                    if let Some(old_sid) = prev_sid {
+                        inner.evict_session_id(&old_sid);
+                        evicted.push(old_sid);
+                    }
                     let hide = inner.window_hidden;
-                    let need_cfg = inner.configured_targets.insert(tid.to_string());
-                    let c = if need_cfg || hide {
+                    let need_cfg = inner.targets.mark_configured(tid)
+                        || sid_changed
+                        || !inner.configured_sessions.contains_key(sid);
+                    let c = if need_cfg || hide || !evicted.is_empty() {
                         inner.cdp.clone()
                     } else {
                         None
                     };
-                    (false, c, need_cfg, hide, false, 0)
+                    (false, c, need_cfg, hide, false, 0, evicted)
                 } else {
-                    inner.allowed_page_targets.remove(tid);
-                    inner.allowed_target_sessions.remove(tid);
-                    inner.sub_target_eval_failures.remove(tid);
-                    (false, None, false, false, false, 0)
+                    let mut evicted = Vec::new();
+                    if let Some(prev_sid) = inner.targets.remove_non_primary(tid) {
+                        inner.evict_session_id(&prev_sid);
+                        evicted.push(prev_sid);
+                    }
+                    inner.evict_session_id(sid);
+                    if !evicted.iter().any(|s| s == sid) {
+                        evicted.push(sid.to_string());
+                    }
+                    (false, inner.cdp.clone(), false, false, false, 0, evicted)
                 }
             }
         };
+        if !evicted_sids.is_empty()
+            && let Some(ref client) = cfg_cdp
+        {
+            for s in &evicted_sids {
+                client.clear_isolated_world_cache(Some(s));
+            }
+        }
         if kill_it {
             self.kill_popup_target(tid).await;
             return;
@@ -509,7 +544,9 @@ impl CaptureSessionManager {
         if spawn_reap {
             self.spawn_grace_popup_reap_timer(tid.to_string(), cur_seq);
         }
-        if let Some(client) = cfg_cdp {
+        if (do_cfg || do_hide)
+            && let Some(client) = cfg_cdp
+        {
             let mgr = self.clone();
             let tid_s = tid.to_string();
             let sid_s = sid.to_string();
@@ -533,32 +570,16 @@ impl CaptureSessionManager {
             .get("targetId")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let cdp = {
+        let (cdp, evicted_sids) = {
             let mut inner = self.shared.inner.lock();
-            if (!sid.is_empty() && sid == inner.primary_session_id)
-                || (!tid.is_empty() && tid == inner.primary_target_id)
-            {
-                inner.primary_session_id.clear();
-            }
-            let detached_tids: Vec<String> = inner
-                .allowed_target_sessions
-                .iter()
-                .filter(|(k, v)| k.as_str() == tid || (!sid.is_empty() && v.as_str() == sid))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for dt in detached_tids {
-                inner.allowed_target_sessions.remove(&dt);
-                inner.sub_target_eval_failures.remove(&dt);
-            }
-            if !tid.is_empty() {
-                inner.sub_target_eval_failures.remove(tid);
-            }
-            inner.cdp.clone()
+            let evicted = inner.targets.detach_session(tid, sid);
+            inner.evict_session_ids(&evicted);
+            (inner.cdp.clone(), evicted)
         };
-        if let Some(client) = cdp
-            && !sid.is_empty()
-        {
-            client.clear_isolated_world_cache(Some(sid));
+        if let Some(client) = cdp {
+            for s in evicted_sids {
+                client.clear_isolated_world_cache(Some(&s));
+            }
         }
     }
 
@@ -594,23 +615,12 @@ impl CaptureSessionManager {
                     || turl_low.starts_with("javascript:")
                     || is_blocked_internal_capture_target(turl, &orig_url)
                     || is_ad_or_tracker_url(turl));
-            let nb = if !inner.creating_primary_target
-                && inner.primary_target_id.is_empty()
-                && !dangerous_or_untrusted_adopt
-            {
-                inner.primary_target_id = tid.to_string();
-                inner.grace_popup_targets.remove(tid);
-                inner.sub_target_eval_failures.remove(tid);
-                true
+            let nb = if !dangerous_or_untrusted_adopt {
+                inner.targets.adopt_primary_if_empty(tid)
             } else {
                 false
             };
-            (
-                nb,
-                tid == inner.primary_target_id,
-                orig_url,
-                inner.unwrap_mode,
-            )
+            (nb, inner.targets.is_primary(tid), orig_url, inner.unwrap_mode)
         };
         if need_bind {
             let mgr = self.clone();
@@ -618,10 +628,10 @@ impl CaptureSessionManager {
             tokio::spawn(async move {
                 let should_bind = {
                     let inner = mgr.shared.inner.lock();
-                    !inner.creating_primary_target
-                        && inner.primary_target_id == tid_s
-                        && inner.primary_session_id.is_empty()
-                        && inner.primary_binding_target.as_deref() != Some(tid_s.as_str())
+                    !inner.targets.is_creating_primary()
+                        && inner.targets.is_primary(&tid_s)
+                        && inner.targets.primary_session().is_empty()
+                        && !inner.targets.is_attaching_primary(&tid_s)
                 };
                 if should_bind {
                     mgr.bind_primary_target(&tid_s).await;
@@ -657,14 +667,12 @@ impl CaptureSessionManager {
                 if is_ad_or_tracker_url(turl) {
                     self.kill_popup_target(tid).await;
                 } else if is_allowed_capture_navigation(turl, &orig_url) {
-                    let need_bind_allowed = {
-                        let mut inner = self.shared.inner.lock();
-                        let was_grace = inner.grace_popup_targets.remove(tid).is_some();
-                        inner.allowed_page_targets.insert(tid.to_string());
-                        inner.configured_targets.insert(tid.to_string())
-                            || was_grace
-                            || !inner.allowed_target_sessions.contains_key(tid)
-                    };
+                    let (_, need_bind_allowed, _) = self
+                        .shared
+                        .inner
+                        .lock()
+                        .targets
+                        .promote_allowed_step(tid, None);
                     if need_bind_allowed {
                         let mgr = self.clone();
                         let tid_s = tid.to_string();
@@ -673,12 +681,6 @@ impl CaptureSessionManager {
                         });
                     }
                 } else if !unwrap {
-                    // Route third-party `allow_cdn_popup` targets AND recent-click third-party
-                    // redirect popups strictly through `grace_popup_targets` (NEVER into
-                    // `allowed_page_targets` or `allowed_target_sessions`) so HTML-serving
-                    // third-party `.zip`/`.exe` popups are reaped immediately, Flow Assistant
-                    // never adopts untrusted domains, and `is_subframe` /
-                    // `is_allowed_subframe_download` cannot be bypassed.
                     let (in_grace, spawn_reap, need_bind_sub, cur_seq) = {
                         let mut inner = self.shared.inner.lock();
                         let now = Instant::now();
@@ -687,21 +689,18 @@ impl CaptureSessionManager {
                             || last_act
                                 .map(|t| now.saturating_duration_since(t) <= Duration::from_secs(6))
                                 .unwrap_or(false);
-                        let already = inner.grace_popup_targets.contains_key(tid);
-                        if grace {
-                            inner.allowed_page_targets.remove(tid);
-                            inner.allowed_target_sessions.remove(tid);
-                            inner.sub_target_eval_failures.remove(tid);
-                            if !already {
-                                inner
-                                    .grace_popup_targets
-                                    .insert(tid.to_string(), now + Duration::from_secs(6));
-                            }
-                        }
+                        let newly_grace = if grace {
+                            inner
+                                .targets
+                                .mark_grace_popup(tid, now + Duration::from_secs(6), None)
+                                .0
+                        } else {
+                            false
+                        };
                         let nb_sub = grace
                             && !inner.browser_fetch_enabled
-                            && inner.configured_targets.insert(tid.to_string());
-                        (grace, grace && !already, nb_sub, inner.session_seq)
+                            && inner.targets.mark_configured(tid);
+                        (grace, newly_grace, nb_sub, inner.session_seq)
                     };
                     if in_grace {
                         if spawn_reap {
@@ -718,16 +717,10 @@ impl CaptureSessionManager {
                         self.kill_popup_target(tid).await;
                     }
                 } else {
-                    // In unwrap mode, allow intermediate third-party link-shortener tabs without
-                    // elevating them into `allowed_page_targets` / `allowed_target_sessions`,
-                    // while always configuring ad-blocking, overlay guards, unwrap flag, and UA.
                     let need_bind_unwrap = {
                         let mut inner = self.shared.inner.lock();
-                        inner.allowed_page_targets.remove(tid);
-                        inner.allowed_target_sessions.remove(tid);
-                        inner.sub_target_eval_failures.remove(tid);
-                        inner.grace_popup_targets.remove(tid);
-                        inner.configured_targets.insert(tid.to_string())
+                        inner.targets.mark_unwrap_intermediate(tid, None);
+                        inner.targets.mark_configured(tid)
                     };
                     if need_bind_unwrap {
                         let mgr = self.clone();
@@ -738,32 +731,31 @@ impl CaptureSessionManager {
                     }
                 }
             } else {
-                // Brand-new blank / `about:blank` non-primary target: route strictly through
-                // `grace_popup_targets` (where `is_subframe(tid) == true`, not polled by Flow
-                // Assistant) and promote only once an explicit non-blank allowed URL arrives.
                 let (spawn_reap, need_bind_sub, cur_seq) = {
                     let mut inner = self.shared.inner.lock();
-                    if inner.allowed_page_targets.contains(tid) {
-                        let nb = inner.configured_targets.insert(tid.to_string())
-                            || !inner.allowed_target_sessions.contains_key(tid);
+                    if inner.targets.is_allowed_step(tid) {
+                        let nb = inner.targets.mark_configured(tid)
+                            || inner.targets.is_allowed_step_detached(tid);
                         (false, nb, inner.session_seq)
+                    } else if inner.targets.is_demoted_primary(tid) {
+                        (false, false, inner.session_seq)
                     } else {
                         let do_reap = if !inner.unwrap_mode {
-                            let already = inner.grace_popup_targets.contains_key(tid);
-                            if !already {
-                                inner.grace_popup_targets.insert(
-                                    tid.to_string(),
+                            inner
+                                .targets
+                                .mark_grace_popup(
+                                    tid,
                                     Instant::now() + Duration::from_secs(6),
-                                );
-                            }
-                            !already
+                                    None,
+                                )
+                                .0
                         } else {
-                            inner.grace_popup_targets.remove(tid);
+                            let _ = inner.targets.mark_unwrap_intermediate(tid, None);
                             false
                         };
-                        let nb_sub = !inner.creating_primary_target
+                        let nb_sub = !inner.targets.is_creating_primary()
                             && (!inner.browser_fetch_enabled || inner.unwrap_mode)
-                            && inner.configured_targets.insert(tid.to_string());
+                            && inner.targets.mark_configured(tid);
                         (do_reap, nb_sub, inner.session_seq)
                     }
                 };
@@ -858,58 +850,41 @@ impl CaptureSessionManager {
             .get("targetId")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let (cdp, evict_sids, should_close, seq) = {
+        let (cdp, evict_sids, should_close, seq, rebind_primary_tid) = {
             let mut inner = self.shared.inner.lock();
-            inner.allowed_page_targets.remove(tid);
-            inner.configured_targets.remove(tid);
-            inner.grace_popup_targets.remove(tid);
-            inner.sub_target_eval_failures.remove(tid);
-            let old_sid = inner.allowed_target_sessions.remove(tid);
-            let mut evict = Vec::new();
-            if let Some(s) = old_sid {
-                inner.unwrap_flag_script_ids.remove(&s);
-                inner.guard_script_ids.remove(&s);
-                evict.push(s);
-            }
-            let is_primary = !tid.is_empty() && tid == inner.primary_target_id;
-            let mut promoted = false;
-            if is_primary {
-                if !inner.primary_session_id.is_empty() {
-                    let ps = inner.primary_session_id.clone();
-                    inner.unwrap_flag_script_ids.remove(&ps);
-                    inner.guard_script_ids.remove(&ps);
-                    evict.push(ps);
-                }
-                if let Some((pt, ps)) = inner
-                    .allowed_target_sessions
-                    .iter()
-                    .next()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                {
-                    inner.primary_target_id = pt.clone();
-                    inner.primary_session_id = ps;
-                    inner.allowed_page_targets.insert(pt.clone());
-                    inner.visited_primary_targets.insert(pt.clone());
-                    inner.grace_popup_targets.remove(&pt);
-                    promoted = true;
-                } else if let Some(pt) = inner.allowed_page_targets.iter().next().cloned() {
-                    inner.primary_target_id = pt.clone();
-                    inner.primary_session_id.clear();
-                    inner.visited_primary_targets.insert(pt.clone());
-                    inner.grace_popup_targets.remove(&pt);
-                    promoted = true;
-                } else {
-                    inner.primary_target_id.clear();
-                    inner.primary_session_id.clear();
-                }
-            }
-            let close_it = is_primary && !promoted && !inner.has_active_stream();
-            (inner.cdp.clone(), evict, close_it, inner.session_seq)
+            let outcome = inner.targets.destroy_target(tid);
+            inner.evict_session_ids(&outcome.evicted_sids);
+            let close_it =
+                outcome.was_primary && !outcome.promoted_new_primary && !inner.has_active_stream();
+            let rebind_tid = if outcome.promoted_new_primary
+                && !inner.shut_down
+                && inner.cdp.is_some()
+                && inner.targets.primary_session().is_empty()
+                && !inner.targets.primary_id().is_empty()
+                && !inner.targets.is_attaching_primary(inner.targets.primary_id())
+            {
+                Some(inner.targets.primary_id().to_string())
+            } else {
+                None
+            };
+            (
+                inner.cdp.clone(),
+                outcome.evicted_sids,
+                close_it,
+                inner.session_seq,
+                rebind_tid,
+            )
         };
         if let Some(client) = cdp {
             for s in evict_sids {
                 client.clear_isolated_world_cache(Some(&s));
             }
+        }
+        if let Some(new_tid) = rebind_primary_tid {
+            let mgr = self.clone();
+            tokio::spawn(async move {
+                mgr.bind_primary_target(&new_tid).await;
+            });
         }
         if should_close {
             self.emit_activity(false, "idle", "", 0, 0, Some(false));
@@ -1252,10 +1227,8 @@ impl CaptureSessionManager {
                     && !is_allowed_html_nav
                     && !inner.unwrap_mode
                     && !frame_id.is_empty()
-                    && !inner.primary_target_id.is_empty()
-                    && frame_id != inner.primary_target_id
-                    && !inner.allowed_page_targets.contains(frame_id)
-                    && inner.grace_popup_targets.contains_key(frame_id)
+                    && !inner.targets.primary_id().is_empty()
+                    && inner.targets.is_grace_popup(frame_id)
                     && !matches!(resp_status, 301 | 302 | 303 | 307 | 308)
                     && ctype.to_ascii_lowercase().contains("html")
                 {
@@ -1715,7 +1688,7 @@ impl CaptureSessionManager {
             }
             (same, other)
         };
-        if same_session {
+        if same_session && !has_other_stream {
             self.emit_activity(false, "idle", "", 0, 0, Some(false));
         }
         if has_other_stream {
@@ -2333,15 +2306,13 @@ mod tests {
             inner.cdp = Some(cdp.clone());
             inner.session_seq = 1;
             inner.headless_mode = true;
-            inner.primary_target_id = "TID-PRIMARY".into();
-            inner.allowed_page_targets.insert("TID-PRIMARY".into());
-            inner.allowed_page_targets.insert("TID-ALLOWED".into());
+            inner.targets.set_primary("TID-PRIMARY", None);
+            inner.targets.promote_allowed_step("TID-ALLOWED", None);
             inner.context.orig_url = "https://1fichier.com/?abc".into();
-            // Simulate stale grace entries (e.g., race before promotion) alongside a true popup
+            // Attempting to mark Primary or AllowedStep as GracePopup is ignored by TargetRegistry
             let exp = Instant::now() + Duration::from_secs(6);
-            inner.grace_popup_targets.insert("TID-PRIMARY".into(), exp);
-            inner.grace_popup_targets.insert("TID-ALLOWED".into(), exp);
-            inner.grace_popup_targets.insert("TID-EVIL".into(), exp);
+            assert!(!inner.targets.mark_grace_popup("TID-PRIMARY", exp, None).0);
+            inner.targets.mark_grace_popup("TID-EVIL", exp, None);
         }
 
         // 1. HTML response on primary or allowed tab MUST NEVER close them even if a stale
@@ -2383,14 +2354,15 @@ mod tests {
             );
         }
 
-        // 2. Grace popup reap timer MUST abort without closing primary/allowed targets and purge
-        //    stale grace entries, while still closing an unpromoted third-party popup.
+        // 2. Grace popup reap timer MUST abort without closing primary/allowed targets or
+        //    unexpired popups, while still closing an expired unpromoted third-party popup.
         {
             let mut inner = mgr.shared.inner.lock();
-            let exp = Instant::now() + Duration::from_secs(6);
-            inner.grace_popup_targets.insert("TID-PRIMARY".into(), exp);
-            inner.grace_popup_targets.insert("TID-ALLOWED".into(), exp);
-            inner.grace_popup_targets.insert("TID-EVIL-TIMER".into(), exp);
+            let short_exp = Instant::now() + Duration::from_millis(15);
+            let long_exp = Instant::now() + Duration::from_secs(6);
+            assert!(!inner.targets.mark_grace_popup("TID-PRIMARY", short_exp, None).0);
+            inner.targets.mark_grace_popup("TID-EVIL-TIMER", short_exp, None);
+            inner.targets.mark_grace_popup("TID-NOT-EXPIRED", long_exp, None);
         }
         mgr.spawn_grace_popup_reap_timer_with_delay(
             "TID-PRIMARY".into(),
@@ -2407,6 +2379,11 @@ mod tests {
             1,
             Duration::from_millis(20),
         );
+        mgr.spawn_grace_popup_reap_timer_with_delay(
+            "TID-NOT-EXPIRED".into(),
+            1,
+            Duration::from_millis(20),
+        );
         tokio::time::sleep(Duration::from_millis(90)).await;
 
         {
@@ -2414,15 +2391,20 @@ mod tests {
             assert!(!closed.contains(&"TID-PRIMARY".to_string()));
             assert!(!closed.contains(&"TID-ALLOWED".to_string()));
             assert!(
+                !closed.contains(&"TID-NOT-EXPIRED".to_string()),
+                "stale reap timer must not close a grace popup whose expires_at has not elapsed"
+            );
+            assert!(
                 closed.contains(&"TID-EVIL-TIMER".to_string()),
                 "unpromoted grace popup must still be reaped on timer expiry"
             );
         }
         {
             let inner = mgr.shared.inner.lock();
-            assert!(!inner.grace_popup_targets.contains_key("TID-PRIMARY"));
-            assert!(!inner.grace_popup_targets.contains_key("TID-ALLOWED"));
-            assert!(!inner.grace_popup_targets.contains_key("TID-EVIL-TIMER"));
+            assert!(!inner.targets.is_grace_popup("TID-PRIMARY"));
+            assert!(!inner.targets.is_grace_popup("TID-ALLOWED"));
+            assert!(!inner.targets.is_grace_popup("TID-EVIL-TIMER"));
+            assert!(inner.targets.is_grace_popup("TID-NOT-EXPIRED"));
         }
 
         cdp.close().await;
@@ -2481,7 +2463,7 @@ mod tests {
             inner.unwrap_mode = true;
             inner.browser_fetch_enabled = true;
             inner.headless_mode = true;
-            inner.primary_target_id = "MAIN-1".into();
+            inner.targets.set_primary("MAIN-1", None);
             inner.context.orig_url = "https://ouo.io/short123".into();
         }
 
@@ -2499,18 +2481,18 @@ mod tests {
         {
             let inner = mgr.shared.inner.lock();
             assert!(
-                inner.configured_targets.contains("TAB-SHORT"),
+                inner.targets.is_configured("TAB-SHORT"),
                 "unwrap_mode intermediate shortener tab must qualify for bind_allowed_target even when browser_fetch_enabled == true"
             );
             assert!(
-                !inner.allowed_page_targets.contains("TAB-SHORT"),
+                !inner.targets.is_allowed_page("TAB-SHORT"),
                 "unwrap_mode intermediate third-party tab must stay out of allowed_page_targets"
             );
             assert!(
-                !inner.allowed_target_sessions.contains_key("TAB-SHORT"),
+                inner.targets.allowed_step_session("TAB-SHORT").is_none(),
                 "unwrap_mode intermediate third-party tab must stay out of allowed_target_sessions"
             );
-            assert!(!inner.grace_popup_targets.contains_key("TAB-SHORT"));
+            assert!(!inner.targets.is_grace_popup("TAB-SHORT"));
         }
 
         // 2. Blank intermediate tab arriving via Target.attachedToTarget in unwrap_mode also
@@ -2529,8 +2511,8 @@ mod tests {
             mgr.shared
                 .inner
                 .lock()
-                .configured_targets
-                .contains("TAB-BLANK-UNWRAP"),
+                .targets
+                .is_configured("TAB-BLANK-UNWRAP"),
             "unwrap_mode blank intermediate tab must configure guards even when browser_fetch_enabled == true"
         );
 
@@ -2617,19 +2599,12 @@ mod tests {
             let mut inner = mgr.shared.inner.lock();
             inner.cdp = Some(cdp.clone());
             inner.context.orig_url = "https://1fichier.com/?abc123".into();
-            inner.primary_target_id = "TID-PRIMARY".into();
-            inner.primary_session_id = "SID-PRIMARY".into();
-            inner.allowed_page_targets.insert("TID-PRIMARY".into());
-            // Newly opened blank tabs awaiting commit in grace_popup_targets:
-            inner
-                .grace_popup_targets
-                .insert("TID-STEP2".into(), Instant::now() + Duration::from_secs(6));
-            inner
-                .grace_popup_targets
-                .insert("TID-OAUTH".into(), Instant::now() + Duration::from_secs(6));
-            inner
-                .grace_popup_targets
-                .insert("TID-AD-POPUP".into(), Instant::now() + Duration::from_secs(6));
+            inner.targets.set_primary("TID-PRIMARY", Some("SID-PRIMARY"));
+            // Newly opened blank tabs awaiting commit in GracePopup:
+            let exp = Instant::now() + Duration::from_secs(6);
+            inner.targets.mark_grace_popup("TID-STEP2", exp, None);
+            inner.targets.mark_grace_popup("TID-OAUTH", exp, None);
+            inner.targets.mark_grace_popup("TID-AD-POPUP", exp, None);
         }
 
         // 1. Same-host Step-2 HTML response before Target.targetInfoChanged MUST NOT be killed
@@ -2738,11 +2713,11 @@ mod tests {
             let mut inner = mgr.shared.inner.lock();
             inner.cdp = Some(cdp.clone());
             inner.context.orig_url = "https://fileq.net/abc".into();
-            inner.creating_primary_target = true;
+            inner.targets.set_creating_primary(true);
             inner.unwrap_mode = true;
         }
 
-        // While creating_primary_target == true, blank targetCreated must NOT auto-adopt or spawn duplicate bind
+        // While creating_primary == true, blank targetCreated must NOT auto-adopt or spawn duplicate bind
         mgr.on_target_changed(&json!({
             "targetInfo": { "type": "page", "targetId": "TID-NEW", "url": "about:blank" }
         }))
@@ -2750,12 +2725,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         {
             let inner = mgr.shared.inner.lock();
-            assert!(inner.primary_target_id.is_empty());
-            assert!(!inner.configured_targets.contains("TID-NEW"));
+            assert!(inner.targets.primary_id().is_empty());
+            assert!(!inner.targets.is_configured("TID-NEW"));
         }
 
-        // Once creating_primary_target == false, dangerous/SSRF/ad URLs MUST NOT be auto-adopted into primary
-        mgr.shared.inner.lock().creating_primary_target = false;
+        // Once creating_primary == false, dangerous/SSRF/ad URLs MUST NOT be auto-adopted into primary
+        mgr.shared.inner.lock().targets.set_creating_primary(false);
         mgr.shared.inner.lock().unwrap_mode = false;
         for (tid, evil_url) in [
             ("TID-JS", "javascript:alert(1)"),
@@ -2769,7 +2744,7 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(
-            mgr.shared.inner.lock().primary_target_id.is_empty(),
+            mgr.shared.inner.lock().targets.primary_id().is_empty(),
             "dangerous/internal targets must never be adopted as primary_target_id"
         );
         {

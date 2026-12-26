@@ -17,8 +17,7 @@ use std::time::{Duration, Instant};
 
 use aether_core::models::AppSettings;
 use aether_core::platform::{
-    configure_async_background_command, kill_process_tree, kill_process_tree_async,
-    spawn_async_command_retry_busy,
+    configure_async_background_command, spawn_async_command_retry_busy, ChildProcessTreeGuard,
 };
 use aether_core::quotas::QuotaTracker;
 use aether_core::security::redact_proxy_secrets;
@@ -130,7 +129,7 @@ struct PendingReconnectGuard<'a> {
     hooks: &'a ReconnectHooks,
     shutdown_token: &'a CancelToken,
     temporarily_paused: Vec<String>,
-    active_child_pid: Option<u32>,
+    active_child_guard: Option<ChildProcessTreeGuard>,
 }
 
 impl<'a> PendingReconnectGuard<'a> {
@@ -145,22 +144,48 @@ impl<'a> PendingReconnectGuard<'a> {
             hooks,
             shutdown_token,
             temporarily_paused: Vec::new(),
-            active_child_pid: None,
+            active_child_guard: None,
         }
     }
 }
 
 impl Drop for PendingReconnectGuard<'_> {
     fn drop(&mut self) {
-        if let Some(pid) = self.active_child_pid.take() {
-            kill_process_tree(pid);
-        }
+        self.active_child_guard = None;
         self.pending.store(false, Ordering::Release);
         if !self.temporarily_paused.is_empty()
             && !self.shutdown_token.load(Ordering::Relaxed)
         {
             (self.hooks.resume_transfers)(&self.temporarily_paused);
         }
+    }
+}
+
+struct AbortTaskGuard<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortTaskGuard<T> {
+    fn new(handle: Option<tokio::task::JoinHandle<T>>) -> Self {
+        Self(handle)
+    }
+
+    fn as_mut_handle(&mut self) -> Option<&mut tokio::task::JoinHandle<T>> {
+        self.0.as_mut()
+    }
+
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.0.take()
+    }
+
+    fn abort(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+impl<T> Drop for AbortTaskGuard<T> {
+    fn drop(&mut self) {
+        self.abort();
     }
 }
 
@@ -652,30 +677,32 @@ impl ReconnectCoordinator {
         };
         let pid = child.id().unwrap_or(0);
         if pid != 0 {
-            pending_guard.active_child_pid = Some(pid);
+            pending_guard.active_child_guard = Some(ChildProcessTreeGuard::attach(pid));
         }
         // Drain stdout & stderr concurrently with 64 KiB cap so verbose scripts never deadlock on pipe buffers
-        let stdout_task = child
-            .stdout
-            .take()
-            .map(|so| drain_async_pipe_bounded(so, RECONNECT_PIPE_CAP_BYTES));
-        let stderr_task = child
-            .stderr
-            .take()
-            .map(|se| drain_async_pipe_bounded(se, RECONNECT_PIPE_CAP_BYTES));
+        let mut stdout_task = AbortTaskGuard::new(
+            child
+                .stdout
+                .take()
+                .map(|so| drain_async_pipe_bounded(so, RECONNECT_PIPE_CAP_BYTES)),
+        );
+        let mut stderr_task = AbortTaskGuard::new(
+            child
+                .stderr
+                .take()
+                .map(|se| drain_async_pipe_bounded(se, RECONNECT_PIPE_CAP_BYTES)),
+        );
         let deadline = Instant::now() + cmd_timeout;
 
         let exit_status = loop {
             if is_always_proxy_now() {
-                kill_process_tree_async(pid).await;
-                pending_guard.active_child_pid = None;
+                if let Some(ref mut g) = pending_guard.active_child_guard {
+                    g.terminate_async().await;
+                }
+                pending_guard.active_child_guard = None;
                 let _ = child.wait().await;
-                if let Some(t) = stdout_task {
-                    t.abort();
-                }
-                if let Some(t) = stderr_task {
-                    t.abort();
-                }
+                stdout_task.abort();
+                stderr_task.abort();
                 return ReconnectResult {
                     ok: false,
                     old_ip,
@@ -684,15 +711,13 @@ impl ReconnectCoordinator {
                 };
             }
             if is_stopped() {
-                kill_process_tree_async(pid).await;
-                pending_guard.active_child_pid = None;
+                if let Some(ref mut g) = pending_guard.active_child_guard {
+                    g.terminate_async().await;
+                }
+                pending_guard.active_child_guard = None;
                 let _ = child.wait().await;
-                if let Some(t) = stdout_task {
-                    t.abort();
-                }
-                if let Some(t) = stderr_task {
-                    t.abort();
-                }
+                stdout_task.abort();
+                stderr_task.abort();
                 return ReconnectResult {
                     ok: false,
                     old_ip,
@@ -702,20 +727,17 @@ impl ReconnectCoordinator {
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    pending_guard.active_child_pid = None;
                     break status;
                 }
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        kill_process_tree_async(pid).await;
-                        pending_guard.active_child_pid = None;
+                        if let Some(ref mut g) = pending_guard.active_child_guard {
+                            g.terminate_async().await;
+                        }
+                        pending_guard.active_child_guard = None;
                         let _ = child.wait().await;
-                        if let Some(t) = stdout_task {
-                            t.abort();
-                        }
-                        if let Some(t) = stderr_task {
-                            t.abort();
-                        }
+                        stdout_task.abort();
+                        stderr_task.abort();
                         return ReconnectResult {
                             ok: false,
                             old_ip,
@@ -729,14 +751,13 @@ impl ReconnectCoordinator {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 Err(e) => {
-                    kill_process_tree_async(pid).await;
-                    pending_guard.active_child_pid = None;
-                    if let Some(t) = stdout_task {
-                        t.abort();
+                    if let Some(ref mut g) = pending_guard.active_child_guard {
+                        g.terminate_async().await;
                     }
-                    if let Some(t) = stderr_task {
-                        t.abort();
-                    }
+                    pending_guard.active_child_guard = None;
+                    let _ = child.wait().await;
+                    stdout_task.abort();
+                    stderr_task.abort();
                     return ReconnectResult {
                         ok: false,
                         old_ip,
@@ -747,22 +768,50 @@ impl ReconnectCoordinator {
             }
         };
 
-        let stderr_bytes = match stderr_task {
-            Some(t) => tokio::time::timeout(Duration::from_secs(2), t)
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default(),
+        let stderr_bytes = match stderr_task.as_mut_handle() {
+            Some(t) => match tokio::time::timeout(Duration::from_secs(2), t).await {
+                Ok(Ok(bytes)) => {
+                    let _ = stderr_task.take();
+                    bytes
+                }
+                Ok(Err(_)) => {
+                    let _ = stderr_task.take();
+                    Vec::new()
+                }
+                Err(_) => {
+                    stderr_task.abort();
+                    if let Some(ref mut g) = pending_guard.active_child_guard {
+                        g.terminate_async().await;
+                    }
+                    Vec::new()
+                }
+            },
             None => Vec::new(),
         };
-        let stdout_bytes = match stdout_task {
-            Some(t) => tokio::time::timeout(Duration::from_secs(2), t)
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default(),
+        let stdout_bytes = match stdout_task.as_mut_handle() {
+            Some(t) => match tokio::time::timeout(Duration::from_secs(2), t).await {
+                Ok(Ok(bytes)) => {
+                    let _ = stdout_task.take();
+                    bytes
+                }
+                Ok(Err(_)) => {
+                    let _ = stdout_task.take();
+                    Vec::new()
+                }
+                Err(_) => {
+                    stdout_task.abort();
+                    if let Some(ref mut g) = pending_guard.active_child_guard {
+                        g.terminate_async().await;
+                    }
+                    Vec::new()
+                }
+            },
             None => Vec::new(),
         };
+        if let Some(ref mut g) = pending_guard.active_child_guard {
+            g.disarm();
+        }
+        pending_guard.active_child_guard = None;
 
         if !exit_status.success() {
             let err_buf = if !stderr_bytes.is_empty() {

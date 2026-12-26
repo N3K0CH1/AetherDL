@@ -30,6 +30,12 @@ export component CommandPaletteOverlay inherits Rectangle {
         cmd-input.focus();
     }
 
+    changed open => {
+        if (root.open) {
+            cmd-scroll.scroll-y = 0px;
+        }
+    }
+
     function ensure-selected-visible() {
         if (root.items.length <= 0 || root.selected-index <= 0) {
             cmd-scroll.scroll-y = 0px;
@@ -125,6 +131,7 @@ export component CommandPaletteOverlay inherits Rectangle {
                         font-size: 13.5px;
                         color: Theme.text-primary;
                         selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                        selection-foreground-color: Theme.text-primary;
                         vertical-alignment: center;
                         single-line: true;
 
@@ -235,7 +242,6 @@ export component CommandPaletteOverlay inherits Rectangle {
                             accessible-role: list-item;
                             accessible-label: item.title;
                             accessible-item-selected: idx == root.selected-index;
-                            property <bool> is-hi: idx == root.selected-index || row-ta.has-hover;
                             background: idx == root.selected-index
                                 ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.17 : 0.12)
                                 : (row-ta.has-hover ? Theme.pill-bg : transparent);
@@ -340,7 +346,7 @@ component AutoFocusTextInput inherits GlassTextInput {
 // ═══════════════════════════════════════════════════════════════════════════
 export component ModalOverlay inherits Rectangle {
     in property <string> active-modal: "none"; // shortcuts|batch|capture|updater|engines|archive-password|about
-    in property <string> app-version: "3.0.3";
+    in property <string> app-version: "3.1.0";
 
     // 1. Shortcuts
     in property <[ShortcutRow]> shortcuts: [];
@@ -623,8 +629,9 @@ export component ModalOverlay inherits Rectangle {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 8px;
+                FlexboxLayout {
+                    spacing-horizontal: 8px;
+                    spacing-vertical: 8px;
                     alignment: end;
                     GlassButton {
                         in-overlay: true;
@@ -905,6 +912,7 @@ export component ModalOverlay inherits Rectangle {
                         GlassSwitch {
                             in-overlay: true;
                             checked: root.pw-modal-save-to-list;
+                            a11y-label: Tr.modal-pw-save-title;
                             toggled(v) => { root.pw-modal-save-to-list = v; }
                         }
                     }
@@ -1217,6 +1225,7 @@ export component TelemetryPopoverOverlay inherits Rectangle {
                     horizontal-stretch: 1;
                     compact: true;
                     monospace: true;
+                    invalid: root.custom-speed-input != "" && !root.custom-speed-valid;
                     text <=> root.custom-speed-input;
                     placeholder: Tr.tpop-custom-placeholder;
                     accepted(v) => {
@@ -1345,13 +1354,6 @@ export component ContextMenuOverlay inherits Rectangle {
             for item in root.items: Rectangle {
                 height: item.is-separator ? 9px : 30px;
                 border-radius: 7px;
-                accessible-role: button;
-                accessible-label: item.label;
-                accessible-action-default => {
-                    if (!item.is-separator) {
-                        root.item-clicked(item.id);
-                    }
-                }
                 border-width: (!item.is-separator && cfs.has-focus) ? 1.5px : 0px;
                 border-color: Theme.accent-cyan;
                 background: !item.is-separator && cta.pressed
@@ -1386,6 +1388,9 @@ export component ContextMenuOverlay inherits Rectangle {
                 }
 
                 if !item.is-separator: HorizontalLayout {
+                    accessible-role: button;
+                    accessible-label: item.label;
+                    accessible-action-default => { root.item-clicked(item.id); }
                     padding-left: 10px;
                     padding-right: 10px;
                     spacing: 8px;
@@ -1451,7 +1456,6 @@ export component ToastStackOverlay inherits Rectangle {
                                       Theme.accent-cyan;
             background: Theme.dropdown-bg;
             border-color: Theme.border-strong;
-            blur-amount: Theme.blur-overlay;
             drop-shadow-blur: 20px;
             drop-shadow-offset-y: 6px;
             drop-shadow-color: Theme.shadow-deep;
@@ -1527,8 +1531,15 @@ export component ToastStackOverlay inherits Rectangle {
 // 6. FULL-WINDOW DRAG-AND-DROP OVERLAY
 // ═══════════════════════════════════════════════════════════════════════════
 export component DragDropOverlay inherits Rectangle {
+    callback dismiss;
+
     background: Theme.scrim-bg;
     backdrop-blur: Theme.blur-overlay;
+
+    // Block pass-through pointer events while active and let clicking the scrim clear a stuck overlay
+    TouchArea {
+        clicked => { root.dismiss(); }
+    }
 
     GlassSurface {
         width: min(480px, parent.width - 64px);

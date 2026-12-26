@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Frosted optical glass surfaces, cards, status chips, and keyboard caps.
+
+import { Theme } from "../theme.slint";
+import { TooltipState, UiFocusState } from "focus_tooltip.slint";
+import { VectorIcon } from "icons.slint";
+
+// ── Frosted Liquid Glass Surface (Chrome, Sidebar, Inspector, Overlays) ───
+export component GlassSurface inherits Rectangle {
+    in property <length> corner-radius: Theme.radius-lg;
+    in property <color> surface-bg: Theme.glass-bg;
+    in property <color> surface-border: Theme.border-card;
+    in property <length> blur-amount: Theme.blur-chrome;
+    in property <bool> show-specular: true;
+    // Set false on surfaces hosting live BorrowedOpenGLTexture images so Slint's
+    // FemtoVG rounded-clip layer cache never freezes GPU-updated FBO textures.
+    in property <bool> clip-content: true;
+
+    border-radius: corner-radius;
+    background: surface-bg;
+    border-width: 1px;
+    border-color: surface-border;
+    backdrop-blur: blur-amount;
+    inner-shadow-blur: show-specular ? 1px : 0px;
+    inner-shadow-offset-y: show-specular ? 1px : 0px;
+    inner-shadow-color: show-specular ? Theme.specular-top : transparent;
+    drop-shadow-blur: Theme.surface-shadow-blur;
+    drop-shadow-offset-y: Theme.dark-mode ? 4px : 6px;
+    drop-shadow-color: Theme.surface-shadow-color;
+    clip: root.clip-content;
+
+    animate background, border-color { duration: 220ms; easing: ease-out; }
+
+    // Specular 1px top sheen
+    if show-specular && !Theme.high-contrast: Rectangle {
+        x: corner-radius * 0.6;
+        y: 0px;
+        width: max(0px, parent.width - corner-radius * 1.2);
+        height: 1px;
+        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+    }
+
+    @children
+}
+
+// ── Elevated Interactive Liquid Glass Card (GPU-Optimized: No Per-Card Blur) ──
+export component GlassCard inherits Rectangle {
+    in property <bool> hovered: false;
+    in property <bool> selected: false;
+    in property <bool> kb-focused: false;
+    in property <bool> show-accent: false;
+    in property <color> accent-color: Theme.accent-cyan;
+    in property <length> corner-radius: Theme.radius-md;
+    // Set false on cards hosting live BorrowedOpenGLTexture images so Slint's
+    // FemtoVG visit_clip rounded-clip layer cache never freezes live GPU FBO textures.
+    in property <bool> clip-content: true;
+
+    border-radius: corner-radius;
+    background: selected ? Theme.card-selected : (hovered ? Theme.card-hover : Theme.card-bg);
+    border-width: kb-focused ? 1.5px : 1px;
+    border-color: kb-focused
+        ? Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.85 : 0.72)
+        : (selected
+            ? Theme.aurora-edge
+            : (hovered ? Theme.border-strong : Theme.border-card));
+    // Hover/selection "lift": deeper, softer shadow (layouts own y, so depth is conveyed by shadow)
+    drop-shadow-blur: Theme.high-contrast ? 0px
+        : (selected
+            ? (18px * Theme.glow-strength + 6px)
+            : (hovered ? (Theme.dark-mode ? 18px : 26px) : Theme.card-shadow-blur));
+    drop-shadow-offset-y: Theme.high-contrast ? 0px : (selected || hovered ? 8px : Theme.card-shadow-y);
+    drop-shadow-color: Theme.high-contrast ? transparent
+        : (selected
+            ? Theme.glow-indigo
+            : (hovered ? Theme.shadow-deep : Theme.card-shadow-color));
+    clip: root.clip-content;
+
+    animate background, border-color { duration: 140ms; easing: ease-out; }
+    animate drop-shadow-blur, drop-shadow-offset-y { duration: 180ms; easing: ease-out; }
+
+    // Vertical glass sheen for depth (light from above; rounded so clip-content: false stays clean)
+    if !Theme.high-contrast: Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 46%);
+    }
+
+    // Semantic accent wash bleeding in from the left edge
+    if show-accent && Theme.dark-mode && !Theme.high-contrast: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width * 0.45;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(90deg,
+            accent-color.with-alpha(Theme.dark-mode ? 0.11 : 0.07) 0%,
+            transparent 100%);
+    }
+
+    // Top specular glass highlight
+    if !Theme.high-contrast: Rectangle {
+        x: corner-radius * 0.6;
+        y: 0px;
+        width: max(0px, parent.width - corner-radius * 1.2);
+        height: 1px;
+        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+    }
+
+    // Optional left semantic accent bar (neon glow)
+    if show-accent: Rectangle {
+        x: 0px;
+        y: 6px;
+        width: 3px;
+        height: max(0px, parent.height - 12px);
+        border-radius: 2px;
+        background: accent-color;
+        drop-shadow-blur: 8px * Theme.halo-strength;
+        drop-shadow-color: accent-color.with-alpha(0.75);
+    }
+
+    @children
+}
+
+// ── Semantic Glass Chip / Pill Badge ──────────────────────────────────────
+export component GlassChip inherits Rectangle {
+    in property <string> text;
+    in property <string> tone: "neutral"; // cyan|indigo|emerald|amber|rose|purple|pink|neutral
+    in property <string> icon-commands: "";
+    in property <string> tooltip: "";
+    in property <bool> clickable: false;
+    in property <bool> dismissible: false;
+    in property <bool> monospace: false;
+    in property <bool> elide-text: false;
+    // Leading status dot (optionally "breathing" for live states like Downloading)
+    in property <bool> dot: false;
+    in property <bool> pulse: false;
+    callback clicked;
+    callback dismissed;
+
+    property <string> last-shown-tooltip: "";
+    property <float> pulse-level: (root.pulse && Theme.motion-enabled)
+        ? (0.5 + 0.5 * sin(mod(animation-tick() / 1400ms, 1.0) * 360deg))
+        : 1.0;
+
+    changed tooltip => {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, ta.absolute-position.x + ta.width / 2, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    horizontal-stretch: 0;
+    height: 22px;
+    border-radius: Theme.radius-pill;
+    transform-scale: (root.clickable && ta.pressed) ? 0.95 : 1.0;
+    background: clickable && ta.has-hover
+        ? (Theme.dark-mode ? Theme.chip-bg(tone).brighter(0.20) : Theme.chip-bg(tone).darker(0.03))
+        : Theme.chip-bg(tone);
+    border-width: chip-fs.has-focus ? 1.5px : 1px;
+    border-color: chip-fs.has-focus
+        ? Theme.accent-cyan
+        : ((clickable && ta.has-hover) ? (Theme.high-contrast ? Theme.chip-fg(tone) : Theme.chip-fg(tone).with-alpha(0.55)) : Theme.chip-border(tone));
+    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.dark-mode ? rgba(255, 255, 255, 0.10) : rgba(255, 255, 255, 0.65);
+
+    animate background, border-color { duration: 110ms; easing: ease-out; }
+    animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+    if root.clickable && !root.dismissible: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        accessible-role: button;
+        accessible-label: root.tooltip != "" ? root.tooltip : root.text;
+        accessible-action-default => { root.clicked(); }
+    }
+
+    chip-fs := FocusScope {
+        enabled: root.clickable && !root.dismissible && !UiFocusState.overlay-active;
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                TooltipState.hide();
+                root.last-shown-tooltip = "";
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: (root.clickable && !root.dismissible) || root.tooltip != "";
+        mouse-cursor: root.clickable ? pointer : default;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
+        clicked => {
+            if (root.clickable && !root.dismissible) {
+                TooltipState.hide();
+                root.last-shown-tooltip = "";
+                root.clicked();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: dot ? 7px : 8px;
+        padding-right: dismissible ? 4px : 8px;
+        spacing: dot ? 5px : 4px;
+        alignment: center;
+
+        if dot: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.chip-fg(root.tone);
+                opacity: 0.45 + 0.55 * root.pulse-level;
+                drop-shadow-blur: root.pulse ? (3px + 5px * root.pulse-level) * Theme.halo-strength : 0px;
+                drop-shadow-color: Theme.chip-fg(root.tone);
+            }
+        }
+
+        if icon-commands != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            VectorIcon {
+                width: 11px;
+                height: 11px;
+                icon-stroke: 2.0px;
+                icon-color: Theme.chip-fg(tone);
+                commands: root.icon-commands;
+            }
+        }
+
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: 600;
+            font-family: root.monospace ? Theme.font-mono : "";
+            color: Theme.chip-fg(tone);
+            vertical-alignment: center;
+            overflow: root.elide-text ? elide : clip;
+        }
+
+        if dismissible: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                width: 15px;
+                height: 15px;
+                border-radius: 8px;
+                background: (dta.has-hover || dfs.has-focus) ? Theme.chip-fg(tone).with-alpha(0.22) : transparent;
+                border-width: dfs.has-focus ? 1.5px : 0px;
+                border-color: Theme.accent-cyan;
+                accessible-role: button;
+                accessible-label: root.text;
+                accessible-action-default => { root.dismissed(); }
+
+                dfs := FocusScope {
+                    enabled: !UiFocusState.overlay-active;
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Return || ev.text == " ") {
+                            TooltipState.hide();
+                            root.last-shown-tooltip = "";
+                            root.dismissed();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+
+                Text {
+                    text: "×";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: Theme.chip-fg(tone);
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                dta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        TooltipState.hide();
+                        root.last-shown-tooltip = "";
+                        root.dismissed();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Keyboard Shortcut KeyCap (Physical 3D Bevel) ──────────────────────────
+export component KeyCap inherits Rectangle {
+    in property <string> text;
+
+    height: 20px;
+    min-width: 24px;
+    border-radius: 6px;
+    background: Theme.high-contrast ? Theme.pill-bg : Theme.btn-glass-grad;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.specular-top;
+    drop-shadow-blur: Theme.high-contrast ? 0px : 2px;
+    drop-shadow-offset-y: Theme.high-contrast ? 0px : 1.5px;
+    drop-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.55) : rgba(20, 22, 34, 0.14);
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        alignment: center;
+        Text {
+            text: root.text;
+            font-size: 10.5px;
+            font-weight: 600;
+            font-family: Theme.font-mono;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+}

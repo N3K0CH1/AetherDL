@@ -14,12 +14,7 @@ use std::time::{Duration, Instant};
 
 use aether_core::models::GrabbedItem;
 use aether_core::security::is_valid_remote_http_url;
-use aether_net::client::{
-    get_or_build_http_client, send_with_redirects_guarded, HttpClientConfig,
-};
-use futures::StreamExt;
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
-use tracing::debug;
 
 use super::downloads::prune_keyboard_focus;
 use super::{
@@ -30,7 +25,7 @@ use crate::models_bridge::{
     build_context_menu_for_grabber_item, build_context_menu_for_package, format_bytes,
     grabbed_items_to_rows,
 };
-use crate::AppWindow;
+use crate::{AppWindow, GrabberStore, OverlayStore};
 
 pub(super) const THUMB_CACHE_CAPACITY: usize = 64;
 pub(super) const THUMB_MAX_CONCURRENT: usize = 6;
@@ -321,8 +316,9 @@ impl UiController {
         } else {
             String::new()
         };
-        window.set_grabber_exceeds_disk(exceeds_disk);
-        window.set_grabber_disk_warning(SharedString::from(disk_warning));
+        let gs = window.global::<GrabberStore>();
+        gs.set_exceeds_disk(exceeds_disk);
+        gs.set_disk_warning(SharedString::from(disk_warning));
     }
 
     pub(super) fn refresh_grabber_view(self: &Arc<Self>, window: &AppWindow) {
@@ -481,6 +477,7 @@ impl UiController {
             String::new()
         };
 
+        let gs = window.global::<GrabberStore>();
         let f_gid = window.get_focused_grabber_item_id();
         let still_present = !f_gid.is_empty()
             && rows
@@ -507,7 +504,7 @@ impl UiController {
             moved_by_reorder = reordered && slot_changed;
         } else {
             let model = Rc::new(VecModel::from(rows));
-            window.set_grabbed_items(ModelRc::from(model.clone()));
+            gs.set_items(ModelRc::from(model.clone()));
             GRABBER_MODEL.with(|cell| {
                 *cell.borrow_mut() = Some(model);
             });
@@ -517,19 +514,19 @@ impl UiController {
             window.invoke_restore_key_focus_from_grabber_item();
         }
         window.set_grabber_count(total_items as i32);
-        window.set_grabber_total_count(total_items as i32);
-        window.set_grabber_ready_count(ready_count as i32);
-        window.set_grabber_selected_count(selected_count as i32);
-        window.set_grabber_error_count(error_count as i32);
-        window.set_grabber_all_selected(all_selected);
-        window.set_grabber_filter_active(!search_trimmed.is_empty());
-        window.set_grabber_selected_size_text(SharedString::from(selected_size_str));
-        window.set_grabber_summary_text(SharedString::from(batch_summary));
-        window.set_grabber_analyzing_chip(SharedString::from(grab_analyzing_chip));
-        window.set_grabber_analyzing_title(SharedString::from(grab_analyzing_title));
-        window.set_grabber_no_match_desc(SharedString::from(no_match_desc));
-        window.set_grabber_exceeds_disk(exceeds_disk);
-        window.set_grabber_disk_warning(SharedString::from(disk_warning));
+        gs.set_total_count(total_items as i32);
+        gs.set_ready_count(ready_count as i32);
+        gs.set_selected_count(selected_count as i32);
+        gs.set_error_count(error_count as i32);
+        gs.set_all_selected(all_selected);
+        gs.set_filter_active(!search_trimmed.is_empty());
+        gs.set_selected_size_text(SharedString::from(selected_size_str));
+        gs.set_summary_text(SharedString::from(batch_summary));
+        gs.set_analyzing_chip(SharedString::from(grab_analyzing_chip));
+        gs.set_analyzing_title(SharedString::from(grab_analyzing_title));
+        gs.set_no_match_desc(SharedString::from(no_match_desc));
+        gs.set_exceeds_disk(exceeds_disk);
+        gs.set_disk_warning(SharedString::from(disk_warning));
 
         window.set_analyzing_count(grab.analyzing_count as i32);
         let analyzing_text = if grab.analyzing_count > 0 {
@@ -580,84 +577,13 @@ impl UiController {
                 return;
             };
 
-            let settings = ctrl.engine.get_settings();
-            let route = match ctrl.engine.proxies.pick_route(
-                &settings,
-                &ctrl.engine.quotas,
-                &url,
-                "",
-                "",
-                &HashSet::new(),
-                None,
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    debug!("Skipping thumbnail fetch for {url} (route policy): {e}");
-                    return;
-                }
-            };
-
-            let mut cfg = HttpClientConfig::for_target(
-                &url,
-                route.proxy_url.as_deref(),
-                route.local_address.as_deref(),
-            );
-            cfg.connect_timeout = Duration::from_secs(THUMB_TIMEOUT_SECS);
-            cfg.read_timeout = Some(Duration::from_secs(THUMB_TIMEOUT_SECS));
-            cfg.timeout = Some(Duration::from_secs(THUMB_TIMEOUT_SECS));
-            cfg.identity_encoding = false;
-            cfg.trust_env_proxy = false;
-
-            let Ok(client) = get_or_build_http_client(&cfg) else {
-                return;
-            };
-
-            let mut headers = HashMap::new();
-            headers.insert(
-                "Accept".to_string(),
-                "image/webp,image/jpeg,image/png,image/*;q=0.8".to_string(),
-            );
-
-            let Ok(rr) = send_with_redirects_guarded(
-                &client,
-                http::Method::GET,
-                &url,
-                &headers,
-                true,
-                route.proxy_url.as_deref(),
-                None,
-                None,
-            )
-            .await
+            let Some(bytes) = ctrl
+                .engine
+                .fetch_remote_thumbnail_bytes(&url, THUMB_MAX_BYTES, THUMB_TIMEOUT_SECS)
+                .await
             else {
                 return;
             };
-
-            if !rr.response.status().is_success() {
-                return;
-            }
-            if rr
-                .response
-                .content_length()
-                .is_some_and(|len| len > THUMB_MAX_BYTES as u64)
-            {
-                return;
-            }
-
-            let mut bytes = Vec::with_capacity(32 * 1024);
-            let mut stream = rr.response.bytes_stream();
-            while let Some(chunk_res) = stream.next().await {
-                let Ok(chunk) = chunk_res else {
-                    return;
-                };
-                if bytes.len().saturating_add(chunk.len()) > THUMB_MAX_BYTES {
-                    return;
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            if bytes.is_empty() {
-                return;
-            }
 
             let decoded = tokio::task::spawn_blocking(move || decode_thumbnail_rgba(&bytes))
                 .await
@@ -688,9 +614,11 @@ impl UiController {
     }
 
     pub(super) fn wire_grabber(self: &Arc<Self>, window: &AppWindow) {
+        let gs = window.global::<GrabberStore>();
+
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_search_changed(move |q| {
+        gs.on_search_changed(move |q| {
             ctrl.state.lock().grab_search = q.to_string();
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_grabber_view(&w);
@@ -699,7 +627,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_apply_batch_quality(move |q| {
+        gs.on_apply_batch_quality(move |q| {
             let mapped = match q.as_str() {
                 "mp3" => "audio_mp3",
                 "flac" => "audio_flac",
@@ -707,13 +635,13 @@ impl UiController {
             };
             ctrl.engine.grabber_batch_format(mapped);
             if let Some(w) = weak.upgrade() {
-                w.set_grabber_batch_quality(q);
+                w.global::<GrabberStore>().set_batch_quality(q);
             }
         });
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_sort_fastest_first(move || {
+        gs.on_sort_fastest_first(move || {
             ctrl.engine.grabber_sort_fastest();
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
@@ -722,7 +650,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_set_folder_for_all(move || {
+        gs.on_set_folder_for_all(move || {
             let tr = ctrl.translator();
             let title = tr.t_or(
                 "dialog.select_all_staged_dir",
@@ -741,7 +669,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_retry_failed(move || {
+        gs.on_retry_failed(move || {
             ctrl.engine.grabber_retry_failed();
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
@@ -750,7 +678,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_clear_errors(move || {
+        gs.on_clear_errors(move || {
             ctrl.engine.grabber_clear_errors();
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
@@ -759,7 +687,7 @@ impl UiController {
 
         // Scope Select All / Deselect All to visible filtered items when a search query is active
         let ctrl = Arc::clone(self);
-        window.on_grabber_toggle_select_all(move || {
+        gs.on_toggle_select_all(move || {
             let (search, visible_ids, all_sel) = {
                 let st = ctrl.state.lock();
                 let (ids, all_vis_sel) =
@@ -778,7 +706,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_clear_all(move || {
+        gs.on_clear_all(move || {
             let total = ctrl.state.lock().last_grabber.items.len();
             if total > 1 && !ctrl.state.lock().is_armed(ConfirmKey::ClearGrabber, None) {
                 ctrl.arm_confirmation(ConfirmKey::ClearGrabber, None);
@@ -796,6 +724,8 @@ impl UiController {
                 }
                 ctrl.engine.grabber_clear();
                 if let Some(w) = weak.upgrade() {
+                    w.global::<GrabberStore>()
+                        .set_batch_quality(SharedString::default());
                     ctrl.sync_armed_flags(&w);
                     w.invoke_restore_key_focus();
                 }
@@ -806,7 +736,7 @@ impl UiController {
         // Runs off the Slint UI thread via FIFO DB worker so SQLite/.torrent commits never stutter UI.
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_start_selected(move || {
+        gs.on_start_selected(move || {
             let (search, visible_sel_ids) = {
                 let st = ctrl.state.lock();
                 let ids =
@@ -876,7 +806,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_toggle_package_collapse(move |pkg| {
+        gs.on_toggle_package_collapse(move |pkg| {
             {
                 let mut st = ctrl.state.lock();
                 let p = pkg.to_string();
@@ -891,13 +821,13 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_grabber_toggle_package_select(move |pkg, val| {
+        gs.on_toggle_package_select(move |pkg, val| {
             ctrl.engine.grabber_toggle_package_select(pkg.as_str(), val);
         });
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_start_package(move |pkg| {
+        gs.on_start_package(move |pkg| {
             let pkg_str = pkg.to_string();
             let c = Arc::clone(&ctrl);
             let w_weak = weak.clone();
@@ -935,7 +865,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_set_package_folder(move |pkg| {
+        gs.on_set_package_folder(move |pkg| {
             let pkg_str = pkg.to_string();
             let tr = ctrl.translator();
             let title = tr.fmt_or(
@@ -956,7 +886,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_remove_package(move |pkg| {
+        gs.on_remove_package(move |pkg| {
             ctrl.engine.grabber_remove_package(pkg.as_str());
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
@@ -965,25 +895,26 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_package_context_menu(move |pkg, x, y| {
+        gs.on_package_context_menu(move |pkg, x, y| {
             if let Some(w) = weak.upgrade() {
                 let items = ctrl.state.lock().last_grabber.items.clone();
                 let tr = ctrl.translator();
                 let menu = build_context_menu_for_package(pkg.as_str(), &items, tr);
                 ctrl.state.lock().ctx_target = Some(CtxTarget::GrabberPackage(pkg.to_string()));
                 w.invoke_close_titlebar_menus();
-                w.set_telemetry_popover(SharedString::from("none"));
-                w.set_context_menu_items(ModelRc::new(VecModel::from(menu)));
-                w.set_context_menu_x(x);
-                w.set_context_menu_y(y);
-                w.set_context_menu_open(true);
+                let os = w.global::<OverlayStore>();
+                os.set_telemetry_popover(SharedString::from("none"));
+                os.set_context_menu_items(ModelRc::new(VecModel::from(menu)));
+                os.set_context_menu_x(x);
+                os.set_context_menu_y(y);
+                os.set_context_menu_open(true);
                 w.invoke_restore_key_focus();
             }
         });
 
         // Support Shift+Click contiguous range checkbox toggling
         let ctrl = Arc::clone(self);
-        window.on_grabber_toggle_item_select(move |id, val, shift| {
+        gs.on_toggle_item_select(move |id, val, shift| {
             let id_str = id.to_string();
             if shift {
                 let ordered = Self::visible_grabber_item_ids_from_model();
@@ -1016,7 +947,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_rename_item(move |id, name| {
+        gs.on_rename_item(move |id, name| {
             ctrl.engine.grabber_rename(id.as_str(), name.as_str());
             let snap = ctrl.engine.grabber_snapshot();
             ctrl.state.lock().last_grabber = snap;
@@ -1026,28 +957,28 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_grabber_select_format(move |id, fmt| {
+        gs.on_select_format(move |id, fmt| {
             ctrl.engine.grabber_set_format(id.as_str(), fmt.as_str());
         });
 
         let ctrl = Arc::clone(self);
-        window.on_grabber_select_container(move |id, cont| {
+        gs.on_select_container(move |id, cont| {
             ctrl.engine.grabber_set_container(id.as_str(), cont.as_str());
         });
 
         let ctrl = Arc::clone(self);
-        window.on_grabber_select_codec(move |id, codec| {
+        gs.on_select_codec(move |id, codec| {
             ctrl.engine.grabber_set_codec(id.as_str(), codec.as_str());
         });
 
         let ctrl = Arc::clone(self);
-        window.on_grabber_toggle_live_from_start(move |id, val| {
+        gs.on_toggle_live_from_start(move |id, val| {
             ctrl.engine.grabber_toggle_live_from_start(id.as_str(), val);
         });
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_start_item(move |id| {
+        gs.on_start_item(move |id| {
             let id_str = id.to_string();
             let c = Arc::clone(&ctrl);
             let w_weak = weak.clone();
@@ -1085,7 +1016,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_set_item_folder(move |id| {
+        gs.on_set_item_folder(move |id| {
             let id_str = id.to_string();
             let tr = ctrl.translator();
             let title = tr.t_or("dialog.select_item_dir", "Select Download Folder");
@@ -1102,7 +1033,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_remove_item(move |id| {
+        gs.on_remove_item(move |id| {
             ctrl.engine.grabber_remove_item(id.as_str());
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
@@ -1111,7 +1042,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_retry_item(move |id| {
+        gs.on_retry_item(move |id| {
             ctrl.engine.grabber_retry_item(id.as_str());
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
@@ -1120,7 +1051,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_verify_in_app(move |id| {
+        gs.on_verify_in_app(move |id| {
             let id_str = id.to_string();
             let url_opt = ctrl
                 .state
@@ -1142,7 +1073,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_grabber_open_in_browser(move |id| {
+        gs.on_open_in_browser(move |id| {
             let url_opt = ctrl
                 .state
                 .lock()
@@ -1158,7 +1089,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_grabber_item_context_menu(move |id, x, y| {
+        gs.on_item_context_menu(move |id, x, y| {
             let item_opt = ctrl
                 .state
                 .lock()
@@ -1172,11 +1103,12 @@ impl UiController {
                 let menu = build_context_menu_for_grabber_item(&item, tr);
                 ctrl.state.lock().ctx_target = Some(CtxTarget::GrabberItem(item.id));
                 w.invoke_close_titlebar_menus();
-                w.set_telemetry_popover(SharedString::from("none"));
-                w.set_context_menu_items(ModelRc::new(VecModel::from(menu)));
-                w.set_context_menu_x(x);
-                w.set_context_menu_y(y);
-                w.set_context_menu_open(true);
+                let os = w.global::<OverlayStore>();
+                os.set_telemetry_popover(SharedString::from("none"));
+                os.set_context_menu_items(ModelRc::new(VecModel::from(menu)));
+                os.set_context_menu_x(x);
+                os.set_context_menu_y(y);
+                os.set_context_menu_open(true);
                 w.invoke_restore_key_focus();
             }
         });

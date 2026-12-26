@@ -14,13 +14,15 @@ pub mod manager;
 
 mod archives_ctrl;
 mod capture_bridge;
+mod coordinator;
 mod grabber;
 mod worker;
 
 use serde::{Deserialize, Serialize};
 
 pub use aether_capture::{
-    CaptureActivity, CaptureBrowserDetection, CaptureBrowserOption, CookieBrowserInfo,
+    validate_capture_target_url, CaptureActivity, CaptureBrowserDetection, CaptureBrowserOption,
+    CookieBrowserInfo,
 };
 pub use aether_core::models::{
     AppSettings, ChunkState, DownloadItem, DownloadStatus, EngineStatusRow, GrabbedItem,
@@ -29,7 +31,9 @@ pub use aether_core::models::{
 pub use aether_core::quotas::{HostQuotaCard, QuotaSnapshot, RouteCooldownEntry};
 pub use aether_net::reconnect::ReconnectResult;
 pub use aether_net::updater::{UpdateCheckReport, UpdateProgressCallback};
+pub use aether_resolvers::analyzer::expand_url_pattern;
 pub use aether_resolvers::debrid::DebridAccountStatus;
+pub use aether_resolvers::{detect_torrent_engines, extract_urls, is_file_host};
 pub use manager::AetherEngine;
 pub use worker::{MAX_ROTATING_PROXY_CIRCUITS, MAX_ROUTE_FAILOVER_HOPS};
 

@@ -42,7 +42,12 @@ export component FocusModeOverlay inherits Rectangle {
     changed open => {
         if (!root.open) {
             single-click-timer.running = false;
+            TooltipState.hide();
         }
+    }
+
+    changed active-count => {
+        TooltipState.hide();
     }
 
     changed modal-above => {
@@ -201,11 +206,24 @@ export component FocusModeOverlay inherits Rectangle {
                                         height: 24px;
                                         border-radius: 12px;
                                         transform-scale: f-min-ta.pressed ? 0.90 : 1.0;
-                                        background: f-min-ta.pressed ? Theme.pill-hover.darker(0.10) : (f-min-ta.has-hover ? Theme.pill-hover : transparent);
+                                        background: f-min-ta.pressed ? Theme.pill-hover.darker(0.10) : ((f-min-ta.has-hover || f-min-fs.has-focus) ? Theme.pill-hover : transparent);
+                                        border-width: f-min-fs.has-focus ? 1.5px : 0px;
+                                        border-color: Theme.accent-cyan;
                                         animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                                         accessible-role: button;
                                         accessible-label: Tr.win-minimize;
                                         accessible-action-default => { root.minimize-window(); }
+                                        f-min-fs := FocusScope {
+                                            enabled: root.open && !root.modal-above;
+                                            key-pressed(ev) => {
+                                                if (ev.text == Key.Return || ev.text == " ") {
+                                                    TooltipState.hide();
+                                                    root.minimize-window();
+                                                    return accept;
+                                                }
+                                                return reject;
+                                            }
+                                        }
                                         VectorIcon {
                                             width: 11px;
                                             height: 11px;
@@ -233,11 +251,24 @@ export component FocusModeOverlay inherits Rectangle {
                                         height: 24px;
                                         border-radius: 12px;
                                         transform-scale: f-max-ta.pressed ? 0.90 : 1.0;
-                                        background: f-max-ta.pressed ? Theme.pill-hover.darker(0.10) : (f-max-ta.has-hover ? Theme.pill-hover : transparent);
+                                        background: f-max-ta.pressed ? Theme.pill-hover.darker(0.10) : ((f-max-ta.has-hover || f-max-fs.has-focus) ? Theme.pill-hover : transparent);
+                                        border-width: f-max-fs.has-focus ? 1.5px : 0px;
+                                        border-color: Theme.accent-cyan;
                                         animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                                         accessible-role: button;
                                         accessible-label: Theme.is-maximized ? Tr.win-restore : Tr.win-maximize;
                                         accessible-action-default => { root.toggle-maximize(); }
+                                        f-max-fs := FocusScope {
+                                            enabled: root.open && !root.modal-above;
+                                            key-pressed(ev) => {
+                                                if (ev.text == Key.Return || ev.text == " ") {
+                                                    TooltipState.hide();
+                                                    root.toggle-maximize();
+                                                    return accept;
+                                                }
+                                                return reject;
+                                            }
+                                        }
                                         VectorIcon {
                                             width: 11px;
                                             height: 11px;
@@ -281,17 +312,30 @@ export component FocusModeOverlay inherits Rectangle {
                                         border-radius: 12px;
                                         transform-scale: f-cls-ta.pressed ? 0.90 : 1.0;
                                         background: Theme.high-contrast
-                                            ? (f-cls-ta.pressed ? #7f1d1d : (f-cls-ta.has-hover ? #991b1b : transparent))
-                                            : (f-cls-ta.pressed ? #be123c : (f-cls-ta.has-hover ? #e11d48 : transparent));
+                                            ? (f-cls-ta.pressed ? #7f1d1d : ((f-cls-ta.has-hover || f-cls-fs.has-focus) ? #991b1b : transparent))
+                                            : (f-cls-ta.pressed ? #be123c : ((f-cls-ta.has-hover || f-cls-fs.has-focus) ? #e11d48 : transparent));
+                                        border-width: f-cls-fs.has-focus ? 1.5px : 0px;
+                                        border-color: Theme.focus-ring-on-fill;
                                         animate background { duration: 100ms; }
                                         animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                                         accessible-role: button;
                                         accessible-label: Tr.win-close;
                                         accessible-action-default => { root.close-window(); }
+                                        f-cls-fs := FocusScope {
+                                            enabled: root.open && !root.modal-above;
+                                            key-pressed(ev) => {
+                                                if (ev.text == Key.Return || ev.text == " ") {
+                                                    TooltipState.hide();
+                                                    root.close-window();
+                                                    return accept;
+                                                }
+                                                return reject;
+                                            }
+                                        }
                                         VectorIcon {
                                             width: 11px;
                                             height: 11px;
-                                            icon-color: (f-cls-ta.has-hover || f-cls-ta.pressed) ? #ffffff : Theme.text-secondary;
+                                            icon-color: (f-cls-ta.has-hover || f-cls-ta.pressed || f-cls-fs.has-focus) ? #ffffff : Theme.text-secondary;
                                             commands: "M18 6L6 18 M6 6l12 12";
                                         }
                                         f-cls-ta := TouchArea {

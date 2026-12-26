@@ -228,6 +228,42 @@ pub struct Aria2Rpc {
     pub(super) private_state: AsyncMutex<Aria2State>,
     pub(super) gid_is_private: SyncMutex<HashMap<String, bool>>,
     pub(super) gid_alias: SyncMutex<HashMap<String, String>>,
+    /// Maps lowercase infohash -> slot reservation & committed GID entry.
+    pub(super) infohash_slot: SyncMutex<HashMap<String, Aria2InfohashEntry>>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Aria2InfohashEntry {
+    pub(super) gids: HashSet<String>,
+    pub(super) is_private: bool,
+    pub(super) inflight: usize,
+}
+
+pub(super) struct Aria2SlotGuard<'a> {
+    rpc: &'a Aria2Rpc,
+    key: String,
+}
+
+impl Aria2SlotGuard<'_> {
+    pub(super) fn commit(self, normalized_gid: &str) {
+        let mut map = self.rpc.infohash_slot.lock();
+        if let Some(entry) = map.get_mut(&self.key) {
+            entry.gids.insert(normalized_gid.to_string());
+        }
+        // Drop decrements inflight while retaining the entry because gids is non-empty.
+    }
+}
+
+impl Drop for Aria2SlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.rpc.infohash_slot.lock();
+        if let Some(entry) = map.get_mut(&self.key) {
+            entry.inflight = entry.inflight.saturating_sub(1);
+            if entry.inflight == 0 && entry.gids.is_empty() {
+                map.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl Default for Aria2Rpc {
@@ -255,7 +291,39 @@ impl Aria2Rpc {
             private_state: AsyncMutex::new(Aria2State::empty()),
             gid_is_private: SyncMutex::new(HashMap::new()),
             gid_alias: SyncMutex::new(HashMap::new()),
+            infohash_slot: SyncMutex::new(HashMap::new()),
         }
+    }
+
+    pub(super) fn reserve_infohash_slot(
+        &self,
+        infohash_hex: &str,
+        is_priv: bool,
+    ) -> Result<Option<Aria2SlotGuard<'_>>, String> {
+        let canon = crate::bencode::canonical_infohash_key(infohash_hex);
+        if canon.is_empty() {
+            return Ok(None);
+        }
+        let mut map = self.infohash_slot.lock();
+        if let Some(entry) = map.get(&canon)
+            && entry.is_private != is_priv
+        {
+            return Err(format!(
+                "Torrent {} is already active in aria2c under a different privacy mode; remove the existing download first.",
+                infohash_hex.trim()
+            ));
+        }
+        map.entry(canon.clone())
+            .and_modify(|e| e.inflight += 1)
+            .or_insert(Aria2InfohashEntry {
+                gids: HashSet::new(),
+                is_private: is_priv,
+                inflight: 1,
+            });
+        Ok(Some(Aria2SlotGuard {
+            rpc: self,
+            key: canon,
+        }))
     }
 
     fn slot_for(&self, is_private: bool) -> &AsyncMutex<Aria2State> {
@@ -266,9 +334,18 @@ impl Aria2Rpc {
         }
     }
 
-    fn resolve_active_gid(&self, gid: &str) -> String {
+    fn normalize_gid(gid: &str) -> String {
+        let trimmed = gid.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub(super) fn resolve_active_gid(&self, gid: &str) -> String {
         let aliases = self.gid_alias.lock();
-        let mut cur = gid.to_string();
+        let mut cur = Self::normalize_gid(gid);
         for _ in 0..8 {
             match aliases.get(&cur) {
                 Some(next) if next != &cur => cur = next.clone(),
@@ -278,10 +355,12 @@ impl Aria2Rpc {
         cur
     }
 
-    fn is_gid_private(&self, orig_gid: &str, active_gid: &str) -> bool {
+    pub(super) fn is_gid_private(&self, orig_gid: &str, active_gid: &str) -> bool {
+        let orig_key = Self::normalize_gid(orig_gid);
+        let active_key = Self::normalize_gid(active_gid);
         let map = self.gid_is_private.lock();
-        map.get(active_gid)
-            .or_else(|| map.get(orig_gid))
+        map.get(&active_key)
+            .or_else(|| map.get(&orig_key))
             .copied()
             .unwrap_or(false)
     }
@@ -385,6 +464,15 @@ impl Aria2Rpc {
             }
             aliases.retain(|k, v| !dead_gids.contains(k) && !dead_gids.contains(v));
         }
+        {
+            let mut ih_map = self.infohash_slot.lock();
+            ih_map.retain(|_, entry| {
+                if entry.is_private == effective_private && !entry.gids.is_empty() {
+                    entry.gids.clear();
+                }
+                entry.inflight > 0 || !entry.gids.is_empty()
+            });
+        }
         if let Some(old_dir) = st.tmp_dir.take() {
             remove_dir_async(old_dir).await;
         }
@@ -487,11 +575,16 @@ impl Aria2Rpc {
         cfg: &NativeTorrentConfig,
         only_files: Option<&[usize]>,
     ) -> Result<String, String> {
-        let _meta = validate_magnet_uri(magnet_url).map_err(|e| e.to_string())?;
+        let meta = validate_magnet_uri(magnet_url).map_err(|e| e.to_string())?;
         let clean_url = magnet_url.trim_matches(' ');
         let (target_url, is_priv) = prepare_rpc_magnet_url(clean_url, cfg);
         let opts =
             build_aria2_add_options_with_files(save_dir, cfg, is_priv, true, only_files)?;
+        let slot_guard = if let Some(ih) = crate::bencode::normalize_infohash_hex(&meta.info_hash) {
+            self.reserve_infohash_slot(&ih, is_priv)?
+        } else {
+            None
+        };
         self.ensure_running_for(cfg, is_priv).await?;
 
         let st = self.slot_for(is_priv).lock().await;
@@ -503,9 +596,13 @@ impl Aria2Rpc {
         .await?;
         let gid = res
             .as_str()
-            .map(str::to_string)
+            .map(Self::normalize_gid)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| "aria2c addUri did not return GID".to_string())?;
         self.gid_is_private.lock().insert(gid.clone(), is_priv);
+        if let Some(guard) = slot_guard {
+            guard.commit(&gid);
+        }
         Ok(gid)
     }
 
@@ -533,6 +630,7 @@ impl Aria2Rpc {
             .transpose()?;
         let opts =
             build_aria2_add_options_with_files(save_dir, cfg, is_priv, false, raw_only.as_deref())?;
+        let slot_guard = self.reserve_infohash_slot(&parsed.info_hash, is_priv)?;
         self.ensure_running_for(cfg, is_priv).await?;
 
         let st = self.slot_for(is_priv).lock().await;
@@ -548,15 +646,20 @@ impl Aria2Rpc {
         .await?;
         let gid = res
             .as_str()
-            .map(str::to_string)
+            .map(Self::normalize_gid)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| "aria2c addTorrent did not return GID".to_string())?;
         self.gid_is_private.lock().insert(gid.clone(), is_priv);
+        if let Some(guard) = slot_guard {
+            guard.commit(&gid);
+        }
         Ok(gid)
     }
 
     pub async fn poll_stats(&self, gid: &str) -> Result<TorrentLiveStats, String> {
-        let mut active_gid = self.resolve_active_gid(gid);
-        let is_priv = self.is_gid_private(gid, &active_gid);
+        let orig_key = Self::normalize_gid(gid);
+        let mut active_gid = self.resolve_active_gid(&orig_key);
+        let is_priv = self.is_gid_private(&orig_key, &active_gid);
         let st = self.slot_for(is_priv).lock().await;
         let keys = json!([
             "gid", "status", "totalLength", "completedLength", "uploadLength",
@@ -573,17 +676,16 @@ impl Aria2Rpc {
                 .and_then(Value::as_array)
                 .and_then(|arr| arr.first())
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != active_gid.as_str())
-                .map(str::to_string);
+                .map(Self::normalize_gid)
+                .filter(|s| !s.is_empty() && s.as_str() != active_gid.as_str());
             let Some(child_gid) = next_gid else {
                 break;
             };
             {
                 let mut aliases = self.gid_alias.lock();
                 aliases.insert(active_gid.clone(), child_gid.clone());
-                if gid != active_gid {
-                    aliases.insert(gid.to_string(), child_gid.clone());
+                if orig_key != active_gid {
+                    aliases.insert(orig_key.clone(), child_gid.clone());
                 }
             }
             self.gid_is_private.lock().insert(child_gid.clone(), is_priv);
@@ -605,7 +707,7 @@ impl Aria2Rpc {
         let total = parse_u64("totalLength");
         let done = parse_u64("completedLength");
         Ok(TorrentLiveStats {
-            gid: gid.to_string(),
+            gid: orig_key,
             name: v
                 .pointer("/bittorrent/info/name")
                 .and_then(Value::as_str)
@@ -640,8 +742,9 @@ impl Aria2Rpc {
         gid: &str,
         is_priv: bool,
     ) -> (String, Vec<String>) {
-        let mut chain = vec![gid.to_string()];
-        let mut cur = gid.to_string();
+        let orig_key = Self::normalize_gid(gid);
+        let mut chain = vec![orig_key.clone()];
+        let mut cur = orig_key.clone();
 
         {
             let aliases = self.gid_alias.lock();
@@ -671,9 +774,8 @@ impl Aria2Rpc {
                 .and_then(Value::as_array)
                 .and_then(|arr| arr.first())
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != cur.as_str())
-                .map(str::to_string);
+                .map(Self::normalize_gid)
+                .filter(|s| !s.is_empty() && s.as_str() != cur.as_str());
             let Some(child_gid) = next_gid else {
                 break;
             };
@@ -683,8 +785,8 @@ impl Aria2Rpc {
             {
                 let mut aliases = self.gid_alias.lock();
                 aliases.insert(cur.clone(), child_gid.clone());
-                if gid != cur {
-                    aliases.insert(gid.to_string(), child_gid.clone());
+                if orig_key != cur {
+                    aliases.insert(orig_key.clone(), child_gid.clone());
                 }
             }
             self.gid_is_private.lock().insert(child_gid.clone(), is_priv);
@@ -717,70 +819,89 @@ impl Aria2Rpc {
         let cached_gid = self.resolve_active_gid(gid);
         let is_priv = self.is_gid_private(gid, &cached_gid);
         let (delete_dir, delete_targets, chain) = {
-            let st = self.slot_for(is_priv).lock().await;
-            let (_active_gid, chain) = self.resolve_live_followed_by_chain(&st, gid, is_priv).await;
+            let mut st = self.slot_for(is_priv).lock().await;
+            let daemon_alive = if st.proc.is_some() {
+                child_is_alive(&mut st.proc)
+            } else {
+                st.client.is_some()
+            };
+            if !daemon_alive {
+                stop_child_async(&mut st.proc).await;
+                st.reset_state_locked();
+                if let Some(dir) = st.tmp_dir.take() {
+                    remove_dir_async(dir).await;
+                }
+                let orig_norm = Self::normalize_gid(gid);
+                let mut dead_chain = vec![orig_norm.clone()];
+                if cached_gid != orig_norm {
+                    dead_chain.push(cached_gid.clone());
+                }
+                (None, Vec::new(), dead_chain)
+            } else {
+                let (_active_gid, chain) = self.resolve_live_followed_by_chain(&st, gid, is_priv).await;
 
-            // Query `dir` + `files` BEFORE removing so we know the exact files to unlink.
-            let mut base_dir: Option<PathBuf> = None;
-            let mut file_paths: Vec<PathBuf> = Vec::new();
-            if delete_files {
-                for target_gid in chain.iter().rev() {
-                    if let Ok(info) = Self::call_locked(
-                        &st,
-                        "aria2.tellStatus",
-                        vec![json!(target_gid), json!(["dir", "files"])],
-                    )
-                    .await
-                    {
-                        if base_dir.is_none()
-                            && let Some(d) = info.get("dir").and_then(Value::as_str)
-                            && !d.trim().is_empty()
+                // Query `dir` + `files` BEFORE removing so we know the exact files to unlink.
+                let mut base_dir: Option<PathBuf> = None;
+                let mut file_paths: Vec<PathBuf> = Vec::new();
+                if delete_files {
+                    for target_gid in chain.iter().rev() {
+                        if let Ok(info) = Self::call_locked(
+                            &st,
+                            "aria2.tellStatus",
+                            vec![json!(target_gid), json!(["dir", "files"])],
+                        )
+                        .await
                         {
-                            base_dir = Some(PathBuf::from(d));
-                        }
-                        if let Some(files) = info.get("files").and_then(Value::as_array) {
-                            for f in files {
-                                if let Some(p) = f.get("path").and_then(Value::as_str)
-                                    && !p.trim().is_empty()
-                                {
-                                    let pb = PathBuf::from(p);
-                                    if !file_paths.contains(&pb) {
-                                        file_paths.push(pb);
+                            if base_dir.is_none()
+                                && let Some(d) = info.get("dir").and_then(Value::as_str)
+                                && !d.trim().is_empty()
+                            {
+                                base_dir = Some(PathBuf::from(d));
+                            }
+                            if let Some(files) = info.get("files").and_then(Value::as_array) {
+                                for f in files {
+                                    if let Some(p) = f.get("path").and_then(Value::as_str)
+                                        && !p.trim().is_empty()
+                                    {
+                                        let pb = PathBuf::from(p);
+                                        if !file_paths.contains(&pb) {
+                                            file_paths.push(pb);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            // Force-remove terminal active GID first, then any intermediate/root GIDs in the chain.
-            // Ignore only "not found / already removed" errors; propagate real RPC/transport failures.
-            let mut first_real_err: Option<String> = None;
-            for target_gid in chain.iter().rev() {
-                if let Err(e) =
-                    Self::call_locked(&st, "aria2.forceRemove", vec![json!(target_gid)]).await
-                    && !is_rpc_not_found_error(&e)
-                    && first_real_err.is_none()
-                {
-                    first_real_err = Some(e);
+                // Force-remove terminal active GID first, then any intermediate/root GIDs in the chain.
+                // Ignore only "not found / already removed" errors; propagate real RPC/transport failures.
+                let mut first_real_err: Option<String> = None;
+                for target_gid in chain.iter().rev() {
+                    if let Err(e) =
+                        Self::call_locked(&st, "aria2.forceRemove", vec![json!(target_gid)]).await
+                        && !is_rpc_not_found_error(&e)
+                        && first_real_err.is_none()
+                    {
+                        first_real_err = Some(e);
+                    }
+                    if let Err(e) = Self::call_locked(
+                        &st,
+                        "aria2.removeDownloadResult",
+                        vec![json!(target_gid)],
+                    )
+                    .await
+                        && !is_rpc_not_found_error(&e)
+                        && first_real_err.is_none()
+                    {
+                        first_real_err = Some(e);
+                    }
                 }
-                if let Err(e) = Self::call_locked(
-                    &st,
-                    "aria2.removeDownloadResult",
-                    vec![json!(target_gid)],
-                )
-                .await
-                    && !is_rpc_not_found_error(&e)
-                    && first_real_err.is_none()
-                {
-                    first_real_err = Some(e);
+                if let Some(err) = first_real_err {
+                    return Err(err);
                 }
+                (base_dir, file_paths, chain)
             }
-            if let Some(err) = first_real_err {
-                return Err(err);
-            }
-            (base_dir, file_paths, chain)
         };
 
         // Prune all chain GIDs plus any reverse-pointing aliases from both tracking maps.
@@ -804,6 +925,13 @@ impl Aria2Rpc {
         {
             let mut priv_map = self.gid_is_private.lock();
             priv_map.retain(|k, _| !pruned.contains(k));
+        }
+        {
+            let mut ih_map = self.infohash_slot.lock();
+            ih_map.retain(|_, entry| {
+                entry.gids.retain(|g| !pruned.contains(g));
+                entry.inflight > 0 || !entry.gids.is_empty()
+            });
         }
 
         if delete_files
@@ -929,6 +1057,7 @@ impl Aria2Rpc {
     pub async fn shutdown(&self) {
         self.gid_is_private.lock().clear();
         self.gid_alias.lock().clear();
+        self.infohash_slot.lock().clear();
         Self::shutdown_slot(&self.state).await;
         Self::shutdown_slot(&self.private_state).await;
     }

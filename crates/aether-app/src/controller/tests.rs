@@ -1427,3 +1427,28 @@ fn hover_and_unhover_history_star_preserves_universe_search_highlights() {
     assert!(stars_hover_only[1].highlighted);
     assert!(!stars_hover_only[2].highlighted);
 }
+
+#[test]
+fn should_stop_motion_timer_parks_at_zero_hz_only_when_truly_settled() {
+    use super::UiController;
+    // Truly idle, no rebind, no dirty frame, no pending record banner, no missing GPU FBOs -> stop.
+    assert!(UiController::should_stop_motion_timer(
+        true, false, false, false, false
+    ));
+    // Any active animation, rebind, dirty static scene, pending record banner, or unbound GPU FBO keeps running.
+    assert!(!UiController::should_stop_motion_timer(
+        false, false, false, false, false
+    ));
+    assert!(!UiController::should_stop_motion_timer(
+        true, true, false, false, false
+    ));
+    assert!(!UiController::should_stop_motion_timer(
+        true, false, true, false, false
+    ));
+    assert!(!UiController::should_stop_motion_timer(
+        true, false, false, true, false
+    ));
+    assert!(!UiController::should_stop_motion_timer(
+        true, false, false, false, true
+    ));
+}

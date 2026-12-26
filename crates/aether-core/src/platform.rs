@@ -134,6 +134,162 @@ pub fn attach_child_to_kill_on_close_job(pid: u32) -> bool {
     }
 }
 
+/// RAII process-tree lifetime guard for spawned background child processes.
+///
+/// On Windows, allocates a dedicated per-child Win32 Job Object with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (falling back to the process-wide job if nested job
+/// creation is unavailable). Terminating or dropping the guard reliably reaps the child and
+/// EVERY descendant grandchild — even if the direct child already exited and its PID was freed.
+/// On Unix, pairs with `process_group(0)` so `kill_process_tree` kills the child's entire PGID.
+pub struct ChildProcessTreeGuard {
+    pid: u32,
+    disarmed: bool,
+    #[cfg(windows)]
+    job: Option<isize>,
+}
+
+impl ChildProcessTreeGuard {
+    /// Attach to a spawned child process PID (`0` or unsafe PID creates an inert guard).
+    pub fn attach(pid: u32) -> Self {
+        if !is_safe_kill_target_pid(pid) {
+            return Self {
+                pid: 0,
+                disarmed: true,
+                #[cfg(windows)]
+                job: None,
+            };
+        }
+        #[cfg(windows)]
+        let job = {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows_sys::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            };
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+            };
+            let mut per_child_job: Option<isize> = None;
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if !h.is_null() {
+                    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    if SetInformationJobObject(
+                        h,
+                        JobObjectExtendedLimitInformation,
+                        &info as *const _ as *const std::ffi::c_void,
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    ) != 0
+                    {
+                        let proc_handle =
+                            OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                        if !proc_handle.is_null() {
+                            let ok = AssignProcessToJobObject(h, proc_handle);
+                            CloseHandle(proc_handle);
+                            if ok != 0 {
+                                per_child_job = Some(h as isize);
+                            }
+                        }
+                    }
+                    if per_child_job.is_none() {
+                        CloseHandle(h);
+                    }
+                }
+            }
+            if per_child_job.is_none() {
+                let _ = attach_child_to_kill_on_close_job(pid);
+            }
+            per_child_job
+        };
+        Self {
+            pid,
+            disarmed: false,
+            #[cfg(windows)]
+            job,
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Synchronously terminate the child and all of its descendants.
+    /// Strictly idempotent: safe to call multiple times without ever re-signaling a freed PID.
+    pub fn terminate(&mut self) {
+        self.disarmed = true;
+        let pid = std::mem::take(&mut self.pid);
+        #[cfg(windows)]
+        {
+            if let Some(raw) = self.job.take() {
+                use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+                use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+                unsafe {
+                    let _ = TerminateJobObject(raw as HANDLE, 1);
+                    CloseHandle(raw as HANDLE);
+                }
+                return;
+            }
+        }
+        if pid != 0 {
+            kill_process_tree(pid);
+        }
+    }
+
+    /// Asynchronously terminate the child and all of its descendants without blocking Tokio.
+    /// Strictly idempotent: safe to call multiple times without ever re-signaling a freed PID.
+    pub async fn terminate_async(&mut self) {
+        self.disarmed = true;
+        let pid = std::mem::take(&mut self.pid);
+        #[cfg(windows)]
+        {
+            if let Some(raw) = self.job.take() {
+                use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+                use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+                unsafe {
+                    let _ = TerminateJobObject(raw as HANDLE, 1);
+                    CloseHandle(raw as HANDLE);
+                }
+                return;
+            }
+        }
+        if pid != 0 {
+            kill_process_tree_async(pid).await;
+        }
+    }
+
+    /// Mark the child as cleanly exited and drained so `Drop` will not signal its PGID on Unix.
+    /// On Windows, the per-child Job Object handle is closed on `Drop`, reaping any stray
+    /// grandchildren that survived child exit.
+    pub fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for ChildProcessTreeGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(raw) = self.job.take() {
+                use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+                use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+                unsafe {
+                    if !self.disarmed {
+                        let _ = TerminateJobObject(raw as HANDLE, 1);
+                    }
+                    // Closing a KILL_ON_JOB_CLOSE handle also reaps any surviving grandchildren.
+                    CloseHandle(raw as HANDLE);
+                }
+                return;
+            }
+        }
+        if !self.disarmed && self.pid != 0 {
+            kill_process_tree(self.pid);
+        }
+    }
+}
+
 /// Spawn a `std::process::Command`, briefly retrying transient Linux `ETXTBSY`
 /// (`ErrorKind::ExecutableFileBusy`) errors that can occur when another thread
 /// forks while a newly created executable/script file is closing.
@@ -1875,6 +2031,7 @@ fn read_ipc_payload_bounded(
 fn handle_ipc_connection(
     mut stream: TcpStream,
     token: &str,
+    stop_flag: &AtomicBool,
     read_deadline: Duration,
     cb: &(dyn Fn(Vec<String>) + Send + Sync),
 ) {
@@ -1882,6 +2039,9 @@ fn handle_ipc_connection(
         && let Ok(payload) = serde_json::from_slice::<SingleInstancePayload>(&buf)
         && constant_time_eq(payload.token.as_bytes(), token.as_bytes())
     {
+        if stop_flag.load(Ordering::Acquire) {
+            return;
+        }
         let ack = compute_ipc_ack(token, &payload.nonce);
         let _ = stream.write_all(ack.as_bytes());
         let _ = stream.flush();
@@ -1929,12 +2089,13 @@ where
                             continue;
                         };
                         let tok = token.clone();
+                        let stop = stop_flag.clone();
                         let cb = cb.clone();
                         let _ = std::thread::Builder::new()
                             .name("aether-ipc-conn".into())
                             .spawn(move || {
                                 let _guard = slot_guard;
-                                handle_ipc_connection(stream, &tok, read_deadline, &*cb);
+                                handle_ipc_connection(stream, &tok, &stop, read_deadline, &*cb);
                             });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
@@ -2168,12 +2329,20 @@ impl SingleInstanceGuard {
             _mutex_handle: mutex_handle,
         }))
     }
+
+    /// Stop accepting single-instance IPC handoffs and remove `instance.json` while keeping
+    /// the kernel lock held until `Drop`. Call immediately when UI teardown starts so new
+    /// launches wait for shutdown to finish instead of receiving an ACK and losing their args.
+    /// Idempotent.
+    pub fn stop_ipc(&self) {
+        remove_instance_meta_if_owned(&self.meta_path, self.pid, &self.token);
+        wake_ipc_listener_for_shutdown(self.port, &self.stop_flag);
+    }
 }
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        wake_ipc_listener_for_shutdown(self.port, &self.stop_flag);
-        remove_instance_meta_if_owned(&self.meta_path, self.pid, &self.token);
+        self.stop_ipc();
         // `_lock_file` (Unix) / `_mutex_handle` (Windows RAII `WinMutexHandle`) drops right after.
     }
 }
@@ -3119,5 +3288,53 @@ mod tests {
 
         wake_ipc_listener_for_shutdown(real_port, &stop);
         real_thread.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_instance_stop_ipc_rejects_handoffs_while_holding_lock_until_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_path = dir.path().join("instance.json");
+        let guard = SingleInstanceGuard::acquire_or_forward_in_dir(
+            dir.path(),
+            &[],
+            1,
+            |_| {},
+        )
+        .unwrap()
+        .expect("must become primary");
+        assert!(meta_path.exists());
+
+        // Stopping IPC removes instance.json and shuts down listener while lock stays held
+        guard.stop_ipc();
+        assert!(!meta_path.exists(), "stop_ipc must remove instance.json");
+        let stale_meta = InstanceMeta {
+            pid: guard.pid,
+            port: guard.port,
+            token: guard.token.clone(),
+        };
+        assert!(
+            !try_forward_to_instance(&stale_meta, &["https://example.com/during-shutdown".into()]),
+            "stopped IPC listener must NOT ACK forwarded args during teardown"
+        );
+        // Kernel lock is still held until `drop(guard)` -> second acquire fails with TimedOut (no silent drop!)
+        let second = SingleInstanceGuard::acquire_or_forward_in_dir(
+            dir.path(),
+            &["https://example.com/wait".into()],
+            1,
+            |_| {},
+        );
+        assert!(matches!(second, Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut));
+
+        drop(guard);
+        // Once dropped, a new primary acquires cleanly!
+        let next = SingleInstanceGuard::acquire_or_forward_in_dir(
+            dir.path(),
+            &[],
+            1,
+            |_| {},
+        )
+        .unwrap();
+        assert!(next.is_some());
     }
 }

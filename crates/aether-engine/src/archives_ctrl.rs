@@ -23,24 +23,25 @@ use aether_net::{CancelToken, NetError, NetResult};
 use tokio::sync::Notify;
 use tracing::warn;
 
+use crate::coordinator::CoordinatorState;
 use crate::manager::{safe_delete_contained_path, ActiveTaskGuard, AetherEngine};
 use crate::ArchivePasswordOutcome;
 
 const MAX_MID_EXTRACT_PW_RETRIES: usize = 3;
 
 pub(crate) struct ExtractingSetGuard {
-    sets: Arc<parking_lot::Mutex<HashSet<String>>>,
+    coord: Arc<parking_lot::Mutex<CoordinatorState>>,
     key: String,
 }
 
 impl ExtractingSetGuard {
-    pub(crate) fn new(sets: Arc<parking_lot::Mutex<HashSet<String>>>, key: String) -> Self {
-        Self { sets, key }
+    pub(crate) fn new(coord: Arc<parking_lot::Mutex<CoordinatorState>>, key: String) -> Self {
+        Self { coord, key }
     }
 
-    pub(crate) fn empty(sets: Arc<parking_lot::Mutex<HashSet<String>>>) -> Self {
+    pub(crate) fn empty(coord: Arc<parking_lot::Mutex<CoordinatorState>>) -> Self {
         Self {
-            sets,
+            coord,
             key: String::new(),
         }
     }
@@ -52,7 +53,7 @@ impl ExtractingSetGuard {
     /// Explicitly remove the claimed key from `extracting_sets` (idempotent; `Drop` becomes a no-op).
     pub(crate) fn release(&mut self) {
         if !self.key.is_empty() {
-            self.sets.lock().remove(&self.key);
+            self.coord.lock().extracting_sets.remove(&self.key);
             self.key.clear();
         }
     }
@@ -80,12 +81,12 @@ pub(crate) struct ExtractOutcome {
 }
 
 impl ExtractOutcome {
-    pub(crate) fn empty(sets: Arc<parking_lot::Mutex<HashSet<String>>>) -> Self {
+    pub(crate) fn empty(coord: Arc<parking_lot::Mutex<CoordinatorState>>) -> Self {
         Self {
             warning: String::new(),
             extracted_dir: String::new(),
             password_prompt_filename: None,
-            set_guard: ExtractingSetGuard::empty(sets),
+            set_guard: ExtractingSetGuard::empty(coord),
             remaining_targets: Vec::new(),
             succeeded_targets: Vec::new(),
             split_base_for_siblings: None,
@@ -480,15 +481,22 @@ impl AetherEngine {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
 
-        if let Some(pw) = self.item_passwords.lock().get(download_id).cloned()
-            && !pw.is_empty() && seen.insert(pw.clone()) {
+        {
+            let coord = self.coord.lock();
+            if let Some(pw) = coord.item_password(download_id)
+                && !pw.is_empty()
+                && seen.insert(pw.clone())
+            {
                 out.push(pw);
             }
-        if let Some(sk) = set_key
-            && let Some(pw) = self.set_passwords.lock().get(sk).cloned()
-                && !pw.is_empty() && seen.insert(pw.clone()) {
-                    out.push(pw);
-                }
+            if let Some(sk) = set_key
+                && let Some(pw) = coord.set_passwords.get(sk).cloned()
+                && !pw.is_empty()
+                && seen.insert(pw.clone())
+            {
+                out.push(pw);
+            }
+        }
         for pw in &self.settings.read().archive_passwords {
             if !pw.is_empty() && seen.insert(pw.clone()) {
                 out.push(pw.clone());
@@ -582,7 +590,7 @@ impl AetherEngine {
         base_key: &str,
         exclude_download_id: &str,
         downloads: &std::collections::HashMap<String, aether_core::models::DownloadItem>,
-        ready_ids: &HashSet<String>,
+        coord: &CoordinatorState,
     ) -> Option<PathBuf> {
         let mut dir_cache = HashMap::new();
         self.find_ready_multipart_volume1_locked_cached(
@@ -590,7 +598,7 @@ impl AetherEngine {
             base_key,
             exclude_download_id,
             downloads,
-            ready_ids,
+            coord,
             &mut dir_cache,
             None,
             None,
@@ -604,7 +612,7 @@ impl AetherEngine {
         base_key: &str,
         exclude_download_id: &str,
         downloads: &std::collections::HashMap<String, aether_core::models::DownloadItem>,
-        ready_ids: &HashSet<String>,
+        coord: &CoordinatorState,
         dir_cache: &mut HashMap<String, String>,
         pre_scanned_entries: Option<&[String]>,
         pre_multipart_group: Option<&[PathBuf]>,
@@ -633,8 +641,8 @@ impl AetherEngine {
                 pre_scanned_entries,
             ) && other_base == base_key
             {
-                let is_ready =
-                    other.status == DownloadStatus::Completed || ready_ids.contains(&other.id);
+                let is_ready = other.status == DownloadStatus::Completed
+                    || coord.is_downloaded_ready(&other.id);
                 if !is_ready {
                     return None;
                 }
@@ -758,7 +766,8 @@ impl AetherEngine {
         if set_key.is_empty() {
             return;
         }
-        let mut sp = self.set_passwords.lock();
+        let mut coord = self.coord.lock();
+        let sp = &mut coord.set_passwords;
         let should_remove = match tried {
             None => true,
             Some(tried_set) => sp
@@ -890,8 +899,8 @@ impl AetherEngine {
         // Atomic critical section: mark `download_id` ready + check multi-part siblings + claim `extracting_sets`!
         {
             let downloads = self.downloads.read();
-            let mut ready_ids = self.downloaded_ready_ids.lock();
-            ready_ids.insert(download_id.to_string());
+            let mut coord = self.coord.lock();
+            coord.set_downloaded_ready(download_id, true);
 
             let item = downloads.get(download_id);
             let shutting_down = self.shutting_down.load(Ordering::Acquire);
@@ -907,7 +916,6 @@ impl AetherEngine {
                     .collect();
 
                 if do_extract && is_file && is_extractable_archive_name(&fname) {
-                    let mut sets = self.extracting_sets.lock();
                     if let Some((base_key, _vol)) = split_set_info_for_name_with_entries(
                         &fname,
                         parent_dir,
@@ -915,34 +923,31 @@ impl AetherEngine {
                         Some(&parent_entries),
                     ) {
                         let set_k = format!("{parent_canon}::{base_key}");
-                        if !sets.contains(&set_k)
+                        if !coord.extracting_sets.contains(&set_k)
                             && let Some(vol1) = self.find_ready_multipart_volume1_locked_cached(
                                 final_path,
                                 &base_key,
                                 download_id,
                                 &downloads,
-                                &ready_ids,
+                                &coord,
                                 &mut dir_cache,
                                 Some(&parent_entries),
                                 Some(&pre_multipart_group),
                             )
                         {
-                            sets.insert(set_k.clone());
+                            coord.extracting_sets.insert(set_k.clone());
                             claimed_set_key = set_k;
                             split_base_for_siblings = Some((parent_dir.to_path_buf(), base_key));
                             extract_targets.push(vol1);
                         }
-                    } else if sets.insert(single_file_set_k.clone()) {
+                    } else if coord.extracting_sets.insert(single_file_set_k.clone()) {
                         claimed_set_key = single_file_set_k;
                         extract_targets.push(final_path.to_path_buf());
                     }
                 } else if do_extract && is_dir {
-                    if !pre_dir_targets.is_empty() {
-                        let mut sets = self.extracting_sets.lock();
-                        if sets.insert(pre_dir_set_k.clone()) {
-                            claimed_set_key = pre_dir_set_k;
-                            extract_targets = pre_dir_targets;
-                        }
+                    if !pre_dir_targets.is_empty() && coord.extracting_sets.insert(pre_dir_set_k.clone()) {
+                        claimed_set_key = pre_dir_set_k;
+                        extract_targets = pre_dir_targets;
                     }
                 } else if shutting_down && want_extract {
                     if is_file && is_extractable_archive_name(&fname) {
@@ -958,7 +963,7 @@ impl AetherEngine {
                                     &base_key,
                                     download_id,
                                     &downloads,
-                                    &ready_ids,
+                                    &coord,
                                     &mut dir_cache,
                                     Some(&parent_entries),
                                     Some(&pre_multipart_group),
@@ -988,7 +993,7 @@ impl AetherEngine {
 
         // Guard guarantees `extracting_sets` is always released even on panic/early return,
         // and is returned inside `ExtractOutcome` so the caller can release it inside `downloads.write()`.
-        let set_guard = ExtractingSetGuard::new(Arc::clone(&self.extracting_sets), claimed_set_key);
+        let set_guard = ExtractingSetGuard::new(Arc::clone(&self.coord), claimed_set_key);
 
         if let Some(enc_path) = check_enc_only {
             let is_enc = match self.runtime_handle() {
@@ -1112,8 +1117,7 @@ impl AetherEngine {
             outcome.remaining_targets.clear();
             return Ok(());
         };
-        let cancel_notify: Option<Arc<Notify>> =
-            self.cancel_notifiers.lock().get(download_id).cloned();
+        let cancel_notify: Option<Arc<Notify>> = self.coord.lock().worker_cancel_notify(download_id);
 
         outcome.warning.clear();
         outcome.password_prompt_filename = None;
@@ -1371,6 +1375,7 @@ impl AetherEngine {
         let mut already_extracting = false;
         let mut extract_task_reg = None;
         let mut save_root_for_cleanup = PathBuf::new();
+        let mut applied = false;
 
         // Pre-canonicalize distinct save_dir paths & inspect archive filesystem state OUTSIDE
         // `downloads.write()` so nested locks are never held across disk or SQLite settings I/O.
@@ -1436,6 +1441,14 @@ impl AetherEngine {
             let mut need_retry = false;
             {
                 let mut downloads = self.downloads.write();
+                if self.shutting_down.load(Ordering::Acquire) {
+                    return ArchivePasswordOutcome {
+                        ok: false,
+                        settings_updated: false,
+                        extracting: false,
+                        error: Some("Application is shutting down.".into()),
+                    };
+                }
                 let item_status = match downloads.get(id) {
                     Some(it) => {
                         if it.filename != snap_filename || it.save_dir != snap_save_dir {
@@ -1474,30 +1487,26 @@ impl AetherEngine {
                         .as_ref()
                         .map(|(bk, _)| format!("{save_canon}::{bk}"));
 
-                    // Global lock order:
-                    // `downloads -> downloaded_ready_ids -> extracting_sets -> item_passwords -> set_passwords`
-                    // Holding `downloads.write()` + `extracting_sets` across both password writes
-                    // and the set-membership check guarantees atomic handoff with active extractors.
-                    // Disk inspection, `settings.write()`, and `db.save_settings()` happen OUTSIDE!
+                    // Global lock order: `downloads -> coord`.
+                    // Holding `downloads.write()` + `coord.lock()` across password writes,
+                    // `extracting_sets` claim, and auxiliary task registration guarantees atomic
+                    // handoff with active extractors. Disk inspection, `settings.write()`, and
+                    // `db.save_settings()` happen OUTSIDE!
                     {
-                        let ready_ids = self.downloaded_ready_ids.lock();
-                        let mut sets = self.extracting_sets.lock();
-
-                        self.item_passwords
-                            .lock()
-                            .insert(id.to_string(), clean_pw.clone());
+                        let mut coord = self.coord.lock();
+                        coord.set_item_password(id, clean_pw.clone());
                         if let Some(ref sk) = split_key_opt {
-                            self.set_passwords.lock().insert(sk.clone(), clean_pw.clone());
+                            coord.set_passwords.insert(sk.clone(), clean_pw.clone());
                         }
                         if let Some(item) = downloads.get_mut(id) {
                             item.password_protected = true;
                         }
 
                         // Never spawn a competing manual extraction while the primary worker is still in
-                        // `Downloading` (even if `downloaded_ready_ids` already contains `id`).
+                        // `Downloading` (even if `downloaded_ready` is already true).
                         let want_extract_now = item_status == DownloadStatus::Completed
                             || (item_status == DownloadStatus::Extracting
-                                && ready_ids.contains(id));
+                                && coord.is_downloaded_ready(id));
 
                         if want_extract_now {
                             if rt_opt.is_none() {
@@ -1512,7 +1521,7 @@ impl AetherEngine {
                                 if is_file && is_extractable_archive_name(&snap_filename) {
                                     if let Some((ref base_key, _)) = split_info {
                                         let set_k = format!("{save_canon}::{base_key}");
-                                        if sets.contains(&set_k) {
+                                        if coord.extracting_sets.contains(&set_k) {
                                             already_extracting = true;
                                         } else if let Some(vol1) =
                                             self.find_ready_multipart_volume1_locked_cached(
@@ -1520,29 +1529,29 @@ impl AetherEngine {
                                                 base_key,
                                                 id,
                                                 &downloads,
-                                                &ready_ids,
+                                                &coord,
                                                 &mut dir_cache,
                                                 Some(&pre_entries),
                                                 Some(&pre_multipart_group),
                                             )
                                         {
-                                            sets.insert(set_k.clone());
+                                            coord.extracting_sets.insert(set_k.clone());
                                             extract_set_key = set_k;
                                             split_base = Some((save_root.clone(), base_key.clone()));
                                             extract_targets.push(vol1);
                                         }
-                                    } else if sets.contains(&single_file_set_k) {
+                                    } else if coord.extracting_sets.contains(&single_file_set_k) {
                                         already_extracting = true;
                                     } else {
-                                        sets.insert(single_file_set_k.clone());
+                                        coord.extracting_sets.insert(single_file_set_k.clone());
                                         extract_set_key = single_file_set_k;
                                         extract_targets.push(cand_path.clone());
                                     }
                                 } else if is_dir && !pre_dir_targets.is_empty() {
-                                    if sets.contains(&pre_dir_set_k) {
+                                    if coord.extracting_sets.contains(&pre_dir_set_k) {
                                         already_extracting = true;
                                     } else {
-                                        sets.insert(pre_dir_set_k.clone());
+                                        coord.extracting_sets.insert(pre_dir_set_k.clone());
                                         extract_set_key = pre_dir_set_k;
                                         extract_targets = pre_dir_targets;
                                     }
@@ -1554,7 +1563,9 @@ impl AetherEngine {
                                         it2.error.clear();
                                         self.persist_download(it2, false);
                                     }
-                                    extract_task_reg = Some(self.register_auxiliary_task(id));
+                                    let run_id = self.next_run_id.fetch_add(1, Ordering::SeqCst);
+                                    let (pt, ct, cn, eg) = coord.register_auxiliary_task(id, run_id);
+                                    extract_task_reg = Some((run_id, pt, ct, cn, eg));
                                 } else if let Some(it2) = downloads.get_mut(id) {
                                     self.persist_download(it2, false);
                                 }
@@ -1604,8 +1615,18 @@ impl AetherEngine {
                 }
             }
             if !need_retry {
+                applied = true;
                 break;
             }
+        }
+
+        if !applied {
+            return ArchivePasswordOutcome {
+                ok: false,
+                settings_updated: false,
+                extracting: false,
+                error: Some("Download changed while saving password; please retry.".into()),
+            };
         }
 
         // Persist newly saved archive password to settings strictly OUTSIDE `downloads.write()`,
@@ -1650,7 +1671,7 @@ impl AetherEngine {
                 let _task_guard =
                     ActiveTaskGuard::auxiliary(Arc::clone(&eng), did.clone(), run_id, exit_guard);
                 let mut set_guard =
-                    ExtractingSetGuard::new(Arc::clone(&eng.extracting_sets), set_k.clone());
+                    ExtractingSetGuard::new(Arc::clone(&eng.coord), set_k.clone());
                 let mut extracted_dir = String::new();
                 let mut succeeded_targets: Vec<(PathBuf, PathBuf)> = Vec::new();
                 let mut tried_pwds: HashSet<String> = HashSet::new();
@@ -2053,7 +2074,7 @@ mod tests {
 
         // 1. Item status changed (e.g. parked to Paused by `redownload_item`) before completion lock:
         //    BOTH success and error branches MUST skip mutating item, DB, sibling flags, and toasts!
-        let mut guard1 = ExtractingSetGuard::empty(Arc::clone(&engine.extracting_sets));
+        let mut guard1 = ExtractingSetGuard::empty(Arc::clone(&engine.coord));
         let empty_tried = HashSet::new();
         assert_eq!(
             engine.finalize_manual_archive_extraction(
@@ -2182,13 +2203,13 @@ mod tests {
         engine.shutting_down.store(true, Ordering::Release);
         cancel_tok.store(true, Ordering::Release);
         let sd_err_key = format!("{}::pack_err", canonical_dir_string(&save_dir));
-        engine.extracting_sets.lock().insert(sd_err_key.clone());
-        engine
-            .item_passwords
-            .lock()
-            .insert(id1.clone(), "untried_during_shutdown".into());
+        {
+            let mut coord = engine.coord.lock();
+            coord.extracting_sets.insert(sd_err_key.clone());
+            coord.set_item_password(&id1, "untried_during_shutdown".into());
+        }
         let mut sd_err_guard =
-            ExtractingSetGuard::new(Arc::clone(&engine.extracting_sets), sd_err_key.clone());
+            ExtractingSetGuard::new(Arc::clone(&engine.coord), sd_err_key.clone());
         assert_eq!(
             engine.finalize_manual_archive_extraction(
                 &id1,
@@ -2204,7 +2225,7 @@ mod tests {
             ManualFinalizeOutcome::Finalized
         );
         assert!(
-            !engine.extracting_sets.lock().contains(&sd_err_key),
+            !engine.coord.lock().extracting_sets.contains(&sd_err_key),
             "shutdown finalization must release extracting_sets"
         );
         drop(sd_err_guard);
@@ -2250,9 +2271,9 @@ mod tests {
             engine.db.upsert_download(it2, false).unwrap();
         }
         let sd_set_key = format!("{}::pack", canonical_dir_string(&save_dir));
-        engine.extracting_sets.lock().insert(sd_set_key.clone());
+        engine.coord.lock().extracting_sets.insert(sd_set_key.clone());
         let mut sd_guard =
-            ExtractingSetGuard::new(Arc::clone(&engine.extracting_sets), sd_set_key.clone());
+            ExtractingSetGuard::new(Arc::clone(&engine.coord), sd_set_key.clone());
         let sd_ext_out = save_dir.join("pack_sd").to_string_lossy().into_owned();
         assert_eq!(
             engine.finalize_manual_archive_extraction(
@@ -2269,7 +2290,7 @@ mod tests {
             ManualFinalizeOutcome::Finalized
         );
         assert!(
-            !engine.extracting_sets.lock().contains(&sd_set_key),
+            !engine.coord.lock().extracting_sets.contains(&sd_set_key),
             "shutdown finalization must release extracting_sets"
         );
         drop(sd_guard);
@@ -2320,9 +2341,9 @@ mod tests {
             engine.db.upsert_download(it2, false).unwrap();
         }
         let set_key = format!("{}::pack", canonical_dir_string(&save_dir));
-        engine.extracting_sets.lock().insert(set_key.clone());
+        engine.coord.lock().extracting_sets.insert(set_key.clone());
         let mut live_guard =
-            ExtractingSetGuard::new(Arc::clone(&engine.extracting_sets), set_key.clone());
+            ExtractingSetGuard::new(Arc::clone(&engine.coord), set_key.clone());
         let ext_out = save_dir.join("pack").to_string_lossy().into_owned();
         assert_eq!(
             engine.finalize_manual_archive_extraction(
@@ -2339,7 +2360,7 @@ mod tests {
             ManualFinalizeOutcome::Finalized
         );
         assert!(
-            !engine.extracting_sets.lock().contains(&set_key),
+            !engine.coord.lock().extracting_sets.contains(&set_key),
             "extracting_sets must already be released before finalize_manual_archive_extraction returns"
         );
         drop(live_guard);
@@ -2400,9 +2421,9 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        engine.extracting_sets.lock().insert(set_key.clone());
+        engine.coord.lock().extracting_sets.insert(set_key.clone());
         let mut set_guard =
-            ExtractingSetGuard::new(Arc::clone(&engine.extracting_sets), set_key.clone());
+            ExtractingSetGuard::new(Arc::clone(&engine.coord), set_key.clone());
         let cancel_tok = Arc::new(AtomicBool::new(false));
 
         // 1. Atomic handoff check: if an untried password arrived before release on a password
@@ -2410,14 +2431,11 @@ mod tests {
         //    retain `set_guard`, and NOT wipe the untried password from `set_passwords`!
         let mut tried = HashSet::new();
         tried.insert("wrong1".to_string());
-        engine
-            .item_passwords
-            .lock()
-            .insert(id.clone(), "corrected2".into());
-        engine
-            .set_passwords
-            .lock()
-            .insert(set_key.clone(), "corrected2".into());
+        {
+            let mut coord = engine.coord.lock();
+            coord.set_item_password(&id, "corrected2".into());
+            coord.set_passwords.insert(set_key.clone(), "corrected2".into());
+        }
         assert_eq!(
             engine.finalize_manual_archive_extraction(
                 &id,
@@ -2432,11 +2450,14 @@ mod tests {
             ),
             ManualFinalizeOutcome::RetryWithNewPassword
         );
-        assert!(engine.extracting_sets.lock().contains(&set_key));
-        assert_eq!(
-            engine.set_passwords.lock().get(&set_key).map(String::as_str),
-            Some("corrected2")
-        );
+        {
+            let coord = engine.coord.lock();
+            assert!(coord.extracting_sets.contains(&set_key));
+            assert_eq!(
+                coord.set_passwords.get(&set_key).map(String::as_str),
+                Some("corrected2")
+            );
+        }
         assert_eq!(
             engine.downloads.read().get(&id).unwrap().status,
             DownloadStatus::Extracting
@@ -2462,14 +2483,17 @@ mod tests {
             ),
             ManualFinalizeOutcome::Finalized
         );
-        assert!(
-            !engine.extracting_sets.lock().contains(&set_key),
-            "extracting_sets must be released BEFORE finalize returns (while set_guard is still alive)"
-        );
-        assert!(
-            !engine.set_passwords.lock().contains_key(&set_key),
-            "already-tried transient set_passwords entry must be evicted"
-        );
+        {
+            let coord = engine.coord.lock();
+            assert!(
+                !coord.extracting_sets.contains(&set_key),
+                "extracting_sets must be released BEFORE finalize returns (while set_guard is still alive)"
+            );
+            assert!(
+                !coord.set_passwords.contains_key(&set_key),
+                "already-tried transient set_passwords entry must be evicted"
+            );
+        }
         assert_eq!(
             engine.downloads.read().get(&id).unwrap().status,
             DownloadStatus::Completed
@@ -2539,7 +2563,7 @@ mod tests {
         engine.downloads.write().insert(id.clone(), item);
         // Simulate `maybe_extract_completed` having inserted `id` into `downloaded_ready_ids`
         // while the primary worker has not yet transitioned `status` out of `Downloading`.
-        engine.downloaded_ready_ids.lock().insert(id.clone());
+        engine.coord.lock().set_downloaded_ready(&id, true);
 
         let out = engine.set_archive_password(&id, "my_pw_123", false).await;
         assert!(out.ok);
@@ -2547,12 +2571,12 @@ mod tests {
             !out.extracting,
             "set_archive_password must NOT spawn manual extraction while status == Downloading"
         );
-        assert!(engine.extracting_sets.lock().is_empty());
-        assert!(!engine.active_tasks.lock().contains_key(&id));
-        assert_eq!(
-            engine.item_passwords.lock().get(&id).map(String::as_str),
-            Some("my_pw_123")
-        );
+        {
+            let coord = engine.coord.lock();
+            assert!(coord.extracting_sets.is_empty());
+            assert_eq!(coord.active_task_count(&id), 0);
+            assert_eq!(coord.item_password(&id).as_deref(), Some("my_pw_123"));
+        }
         {
             let map = engine.downloads.read();
             let it = map.get(&id).unwrap();
@@ -2954,7 +2978,7 @@ mod tests {
 
         // 1. Non-shutdown cancel (cancel_token=true, shutting_down=false) must NOT clear siblings.
         reg.cancel_token.store(true, Ordering::Release);
-        let mut outcome_cancel = ExtractOutcome::empty(Arc::clone(&engine.extracting_sets));
+        let mut outcome_cancel = ExtractOutcome::empty(Arc::clone(&engine.coord));
         outcome_cancel.extracted_dir = extracted_path.clone();
         outcome_cancel.split_base_for_siblings = Some((save_dir.clone(), "bundle".into()));
         engine
@@ -2969,7 +2993,7 @@ mod tests {
         // 2. Graceful shutdown (shutting_down=true, cancel_token=true) with current worker MUST
         //    clear sibling extraction warnings and stamp extracted_dir in memory & SQLite!
         engine.shutting_down.store(true, Ordering::Release);
-        let mut outcome_sd = ExtractOutcome::empty(Arc::clone(&engine.extracting_sets));
+        let mut outcome_sd = ExtractOutcome::empty(Arc::clone(&engine.coord));
         outcome_sd.extracted_dir = extracted_path.clone();
         outcome_sd.split_base_for_siblings = Some((save_dir.clone(), "bundle".into()));
         engine
@@ -3143,7 +3167,7 @@ mod tests {
             map.insert(m1_id.clone(), m1);
             map.insert(m2_id.clone(), m2);
         }
-        engine.downloaded_ready_ids.lock().insert(m1_id);
+        engine.coord.lock().set_downloaded_ready(&m1_id, true);
         let reg_m = engine.register_worker_task(&m2_id);
         let guard_m = ActiveTaskGuard::worker(
             Arc::clone(&engine),

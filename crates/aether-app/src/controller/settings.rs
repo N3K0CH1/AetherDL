@@ -13,13 +13,15 @@ use slint::{ComponentHandle, SharedString};
 
 use super::{new_file_dialog, ConfirmKey, UiController};
 use crate::models_bridge::{compute_settings_search_matches, merge_archive_passwords};
-use crate::AppWindow;
+use crate::{AppWindow, SettingsStore};
 
 impl UiController {
     pub(super) fn wire_settings(self: &Arc<Self>, window: &AppWindow) {
+        let ss = window.global::<SettingsStore>();
+
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_settings_category_changed(move |c| {
+        ss.on_category_changed(move |c| {
             ctrl.state.lock().settings_cat = c.to_string();
             if let Some(w) = weak.upgrade() {
                 w.invoke_restore_key_focus();
@@ -28,28 +30,29 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_settings_search_changed(move |q| {
+        ss.on_search_changed(move |q| {
             ctrl.state.lock().settings_search = q.to_string();
             let tr = ctrl.translator();
             let m = compute_settings_search_matches(q.as_str(), tr);
             if let Some(w) = weak.upgrade() {
-                w.set_settings_match_appearance(m.appearance);
-                w.set_settings_match_storage(m.storage);
-                w.set_settings_match_speed(m.speed);
-                w.set_settings_match_passwords(m.passwords);
-                w.set_settings_match_proxies(m.proxies);
-                w.set_settings_match_browser(m.browser);
-                w.set_settings_match_media(m.media);
-                w.set_settings_match_torrent(m.torrent);
-                w.set_settings_match_debrid(m.debrid);
-                w.set_settings_match_updater(m.updater);
+                let ss = w.global::<SettingsStore>();
+                ss.set_match_appearance(m.appearance);
+                ss.set_match_storage(m.storage);
+                ss.set_match_speed(m.speed);
+                ss.set_match_passwords(m.passwords);
+                ss.set_match_proxies(m.proxies);
+                ss.set_match_browser(m.browser);
+                ss.set_match_media(m.media);
+                ss.set_match_torrent(m.torrent);
+                ss.set_match_debrid(m.debrid);
+                ss.set_match_updater(m.updater);
             }
         });
 
         // ── Appearance & Tray ─────────────────────────────────────────────
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_set_language(move |lang| {
+        ss.on_set_language(move |lang| {
             if let Some(w) = weak.upgrade() {
                 ctrl.apply_language_change(&w, lang.as_str());
             }
@@ -57,16 +60,17 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_set_theme(move |theme| {
+        ss.on_set_theme(move |theme| {
             if let Some(w) = weak.upgrade() {
                 ctrl.apply_theme_change(&w, theme.as_str());
             }
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_accent_variant(move |accent| {
+        ss.on_set_accent_variant(move |accent| {
             let val = accent.to_string();
             ctrl.motion.lock().wake();
+            ctrl.wake_motion_timer();
             ctrl.update_settings_async(
                 move |s| s.accent_variant = val,
                 |c, w, ns| {
@@ -79,8 +83,9 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_high_contrast(move |hc| {
+        ss.on_set_high_contrast(move |hc| {
             ctrl.motion.lock().wake();
+            ctrl.wake_motion_timer();
             ctrl.update_settings_async(
                 move |s| s.high_contrast = hc,
                 |c, w, ns| {
@@ -93,9 +98,10 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_glow_intensity(move |g| {
+        ss.on_set_glow_intensity(move |g| {
             let val = g.to_string();
             ctrl.motion.lock().wake();
+            ctrl.wake_motion_timer();
             ctrl.update_settings_async(
                 move |s| s.glow_intensity = val,
                 |c, w, ns| {
@@ -108,7 +114,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_card_density(move |d| {
+        ss.on_set_card_density(move |d| {
             let val = d.to_string();
             ctrl.update_settings_async(
                 move |s| s.card_density = val,
@@ -120,7 +126,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_notifications(move |v| {
+        ss.on_set_notifications(move |v| {
             ctrl.update_settings_async(
                 move |s| s.notifications = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -128,7 +134,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_show_speed_graph(move |v| {
+        ss.on_set_show_speed_graph(move |v| {
             ctrl.update_settings_async(
                 move |s| s.show_speed_graph = v,
                 |c, w, ns| {
@@ -139,7 +145,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_close_to_tray(move |v| {
+        ss.on_set_close_to_tray(move |v| {
             ctrl.update_settings_async(
                 move |s| s.close_to_tray = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -147,7 +153,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_minimize_to_tray(move |v| {
+        ss.on_set_minimize_to_tray(move |v| {
             ctrl.update_settings_async(
                 move |s| s.minimize_to_tray = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -157,7 +163,7 @@ impl UiController {
         // ── Storage & Extraction ──────────────────────────────────────────
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_browse_download_dir(move || {
+        ss.on_browse_download_dir(move || {
             let tr = ctrl.translator();
             let title = tr.t_or(
                 "dialog.select_download_dir",
@@ -184,9 +190,9 @@ impl UiController {
             });
         });
 
-        // Preserve spaces while typing and never overwrite window.set_settings mid-typing!
+        // Preserve spaces while typing and never overwrite SettingsStore.settings mid-typing!
         let ctrl = Arc::clone(self);
-        window.on_set_download_dir(move |d| {
+        ss.on_set_download_dir(move |d| {
             if d.is_empty() {
                 return;
             }
@@ -197,7 +203,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_auto_extract(move |v| {
+        ss.on_set_auto_extract(move |v| {
             ctrl.update_settings_async(
                 move |s| s.auto_extract = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -205,7 +211,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_delete_archive_after_extract(move |v| {
+        ss.on_set_delete_archive_after_extract(move |v| {
             ctrl.update_settings_async(
                 move |s| s.delete_archive_after_extract = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -214,7 +220,7 @@ impl UiController {
 
         // ── Speed & Multi-Chunk ───────────────────────────────────────────
         let ctrl = Arc::clone(self);
-        window.on_set_max_concurrent(move |n| {
+        ss.on_set_max_concurrent(move |n| {
             let clamped = n.clamp(1, 10) as u32;
             ctrl.update_settings_async(
                 move |s| s.max_concurrent = clamped,
@@ -226,7 +232,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_chunks_per_download(move |n| {
+        ss.on_set_chunks_per_download(move |n| {
             let clamped = n.clamp(1, 32) as u32;
             ctrl.update_settings_async(
                 move |s| s.chunks_per_download = clamped,
@@ -235,12 +241,13 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_speed_limit_kbps(move |k| {
+        ss.on_set_speed_limit_kbps(move |k| {
             let val = k.max(0) as u64;
             ctrl.update_settings_async(
                 move |s| s.speed_limit_kbps = val,
                 |c, w, ns| {
-                    w.set_speed_limit_input(SharedString::from(ns.speed_limit_kbps.to_string()));
+                    w.global::<SettingsStore>()
+                        .set_speed_limit_input(SharedString::from(ns.speed_limit_kbps.to_string()));
                     c.sync_settings_to_window(w, &ns, false);
                     c.refresh_telemetry_and_sparkline(w);
                 },
@@ -248,7 +255,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_speed_limit_text(move |txt| {
+        ss.on_set_speed_limit_text(move |txt| {
             let trimmed = txt.trim();
             let parsed = if trimmed.is_empty() {
                 Some(0u64)
@@ -259,10 +266,11 @@ impl UiController {
                 ctrl.update_settings_async(
                     move |s| s.speed_limit_kbps = val,
                     |c, w, ns| {
-                        let mut slint_s = w.get_settings();
+                        let ss = w.global::<SettingsStore>();
+                        let mut slint_s = ss.get_settings();
                         slint_s.speed_limit_kbps =
                             ns.speed_limit_kbps.min(i32::MAX as u64) as i32;
-                        w.set_settings(slint_s);
+                        ss.set_settings(slint_s);
                         c.refresh_telemetry_and_sparkline(w);
                     },
                 );
@@ -270,7 +278,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_quota_auto_resume(move |v| {
+        ss.on_set_quota_auto_resume(move |v| {
             ctrl.update_settings_async(
                 move |s| s.quota_auto_resume = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -279,7 +287,7 @@ impl UiController {
 
         // ── Archive Passwords ─────────────────────────────────────────────
         let ctrl = Arc::clone(self);
-        window.on_add_archive_password(move |pw| {
+        ss.on_add_archive_password(move |pw| {
             if pw.trim().is_empty() {
                 return;
             }
@@ -293,7 +301,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_remove_archive_password(move |pw| {
+        ss.on_remove_archive_password(move |pw| {
             let target = pw.to_string();
             ctrl.update_settings_async(
                 move |s| s.archive_passwords.retain(|x| x != &target),
@@ -303,7 +311,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_clear_archive_passwords(move || {
+        ss.on_clear_archive_passwords(move || {
             if !ctrl.state.lock().is_armed(ConfirmKey::ClearPasswords, None) {
                 ctrl.arm_confirmation(ConfirmKey::ClearPasswords, None);
                 if let Some(w) = weak.upgrade() {
@@ -323,7 +331,7 @@ impl UiController {
 
         // ── Proxies & IP Rotation ─────────────────────────────────────────
         let ctrl = Arc::clone(self);
-        window.on_set_proxy_mode(move |m| {
+        ss.on_set_proxy_mode(move |m| {
             let val = m.to_string();
             ctrl.update_settings_async(
                 move |s| s.proxy_mode = val,
@@ -336,7 +344,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_add_proxy_preset(move |preset| {
+        ss.on_add_proxy_preset(move |preset| {
             let mapped = match preset.as_str() {
                 "tor" => "tor_local",
                 "socks5" => "socks5_local",
@@ -390,7 +398,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_add_bulk_proxies(move |bulk| {
+        ss.on_add_bulk_proxies(move |bulk| {
             let raw = bulk.to_string();
             let c = Arc::clone(&ctrl);
             ctrl.run_bg_db(move |eng| {
@@ -440,9 +448,9 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_scan_local_proxies(move || {
+        ss.on_scan_local_proxies(move || {
             if let Some(w) = weak.upgrade() {
-                w.set_proxy_scanning(true);
+                w.global::<SettingsStore>().set_proxy_scanning(true);
             }
             let c = Arc::clone(&ctrl);
             ctrl.rt.spawn(async move {
@@ -450,7 +458,7 @@ impl UiController {
                 let c2 = Arc::clone(&c);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = c2.window_weak.upgrade() {
-                        w.set_proxy_scanning(false);
+                        w.global::<SettingsStore>().set_proxy_scanning(false);
                     }
                 });
                 let tr = c.translator();
@@ -485,7 +493,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_test_all_proxies(move || {
+        ss.on_test_all_proxies(move || {
             {
                 let mut st = ctrl.state.lock();
                 let ids: Vec<String> = st.last_proxies.iter().map(|p| p.id.clone()).collect();
@@ -494,7 +502,7 @@ impl UiController {
                 }
             }
             if let Some(w) = weak.upgrade() {
-                w.set_proxy_testing_all(true);
+                w.global::<SettingsStore>().set_proxy_testing_all(true);
                 ctrl.refresh_proxies_view(&w);
             }
             let c = Arc::clone(&ctrl);
@@ -506,7 +514,7 @@ impl UiController {
                 let c2 = Arc::clone(&c);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = c2.window_weak.upgrade() {
-                        w.set_proxy_testing_all(false);
+                        w.global::<SettingsStore>().set_proxy_testing_all(false);
                         c2.refresh_proxies_view(&w);
                     }
                 });
@@ -528,7 +536,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_clear_all_proxies(move || {
+        ss.on_clear_all_proxies(move || {
             if !ctrl.state.lock().is_armed(ConfirmKey::ClearProxies, None) {
                 ctrl.arm_confirmation(ConfirmKey::ClearProxies, None);
                 if let Some(w) = weak.upgrade() {
@@ -546,7 +554,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_toggle_proxy_enabled(move |id, enabled| {
+        ss.on_toggle_proxy_enabled(move |id, enabled| {
             let pid = id.to_string();
             ctrl.run_bg_db(move |eng| {
                 let _ = eng.toggle_proxy(&pid, enabled);
@@ -555,7 +563,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_test_single_proxy(move |id| {
+        ss.on_test_single_proxy(move |id| {
             let id_str = id.to_string();
             ctrl.state.lock().testing_proxy_ids.insert(id_str.clone());
             if let Some(w) = weak.upgrade() {
@@ -599,7 +607,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_remove_proxy(move |id| {
+        ss.on_remove_proxy(move |id| {
             let pid = id.to_string();
             ctrl.run_bg_db(move |eng| {
                 let _ = eng.remove_proxy(&pid);
@@ -607,7 +615,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_proxy_bypass_debrid(move |v| {
+        ss.on_set_proxy_bypass_debrid(move |v| {
             ctrl.update_settings_async(
                 move |s| s.proxy_bypass_debrid = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -615,7 +623,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_proxy_capture_affinity(move |v| {
+        ss.on_set_proxy_capture_affinity(move |v| {
             ctrl.update_settings_async(
                 move |s| s.proxy_capture_affinity = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -623,7 +631,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_capture_auto_advance(move |v| {
+        ss.on_set_capture_auto_advance(move |v| {
             ctrl.update_settings_async(
                 move |s| s.capture_auto_advance = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -631,7 +639,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_dual_stack_failover(move |v| {
+        ss.on_set_dual_stack_failover(move |v| {
             ctrl.update_settings_async(
                 move |s| s.dual_stack_failover = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -639,7 +647,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_auto_discover_proxies(move |v| {
+        ss.on_set_auto_discover_proxies(move |v| {
             ctrl.update_settings_async(
                 move |s| s.auto_discover_local_proxies = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -647,7 +655,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_proxy_hosts_filter(move |f| {
+        ss.on_set_proxy_hosts_filter(move |f| {
             let val = f.to_string();
             ctrl.run_bg_db(move |eng| {
                 let _ = eng.update_settings(|s| s.proxy_hosts_filter = val);
@@ -655,7 +663,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_reconnect_enabled(move |v| {
+        ss.on_set_reconnect_enabled(move |v| {
             ctrl.update_settings_async(
                 move |s| s.reconnect_enabled = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -663,7 +671,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_reconnect_wait_active(move |v| {
+        ss.on_set_reconnect_wait_active(move |v| {
             ctrl.update_settings_async(
                 move |s| s.reconnect_wait_for_active = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -671,7 +679,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_reconnect_command(move |cmd| {
+        ss.on_set_reconnect_command(move |cmd| {
             let val = cmd.to_string();
             ctrl.run_bg_db(move |eng| {
                 let _ = eng.update_settings(|s| s.reconnect_command = val);
@@ -679,7 +687,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_test_reconnect_command(move || {
+        ss.on_test_reconnect_command(move || {
             let c = Arc::clone(&ctrl);
             let tr = ctrl.translator();
             ctrl.push_toast(
@@ -718,7 +726,7 @@ impl UiController {
 
         // ── Browser Capture & Cookies ─────────────────────────────────────
         let ctrl = Arc::clone(self);
-        window.on_set_auto_open_capture(move |v| {
+        ss.on_set_auto_open_capture(move |v| {
             ctrl.update_settings_async(
                 move |s| s.auto_open_capture = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -726,7 +734,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_capture_browser(move |b| {
+        ss.on_set_capture_browser(move |b| {
             let val = b.to_string();
             ctrl.update_settings_async(
                 move |s| s.capture_browser = val,
@@ -738,7 +746,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_clear_capture_session(move || {
+        ss.on_clear_capture_session(move || {
             let c = Arc::clone(&ctrl);
             ctrl.rt.spawn(async move {
                 let tr = c.translator();
@@ -771,14 +779,15 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_cookies_browser(move |b| {
+        ss.on_set_cookies_browser(move |b| {
             let val = b.to_string();
             let was_file = ctrl.engine.get_settings().cookies_browser == "file";
             let hid_file_input = was_file && val != "file";
             ctrl.update_settings_async(
                 move |s| s.cookies_browser = val,
                 move |c, w, ns| {
-                    w.set_cookies_status_text(SharedString::default());
+                    w.global::<SettingsStore>()
+                        .set_cookies_status_text(SharedString::default());
                     c.sync_settings_to_window(w, &ns, false);
                     if hid_file_input {
                         w.invoke_restore_key_focus();
@@ -788,7 +797,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_cookies_file(move |p| {
+        ss.on_set_cookies_file(move |p| {
             let val = p.to_string();
             ctrl.run_bg_db(move |eng| {
                 let _ = eng.update_settings(|s| s.cookies_file = val);
@@ -797,7 +806,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_browse_cookies_file(move || {
+        ss.on_browse_cookies_file(move || {
             let tr = ctrl.translator();
             let title = tr.t_or("dialog.select_cookies_title", "Select Netscape cookies.txt File");
             let win_opt = weak.upgrade();
@@ -819,9 +828,9 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_test_cookies(move || {
+        ss.on_test_cookies(move || {
             if let Some(w) = weak.upgrade() {
-                w.set_cookies_testing(true);
+                w.global::<SettingsStore>().set_cookies_testing(true);
             }
             let c = Arc::clone(&ctrl);
             ctrl.rt.spawn(async move {
@@ -831,8 +840,9 @@ impl UiController {
                 let msg = res.message.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = weak2.upgrade() {
-                        w.set_cookies_testing(false);
-                        w.set_cookies_status_text(SharedString::from(&msg));
+                        let ss = w.global::<SettingsStore>();
+                        ss.set_cookies_testing(false);
+                        ss.set_cookies_status_text(SharedString::from(&msg));
                     }
                 });
                 let tr = c.translator();
@@ -849,7 +859,7 @@ impl UiController {
 
         // ── LinkGrabber & Media ───────────────────────────────────────────
         let ctrl = Arc::clone(self);
-        window.on_set_clipboard_monitor(move |v| {
+        ss.on_set_clipboard_monitor(move |v| {
             // Notify clipboard actor immediately so enable re-seeds and disable sleeps at 0 wakeups!
             ctrl.clipboard.set_enabled(v);
             ctrl.update_settings_async(
@@ -859,7 +869,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_deep_page_scan(move |v| {
+        ss.on_set_deep_page_scan(move |v| {
             ctrl.update_settings_async(
                 move |s| s.deep_page_scan = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -867,7 +877,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_auto_start_direct(move |v| {
+        ss.on_set_auto_start_direct(move |v| {
             ctrl.update_settings_async(
                 move |s| s.auto_start_direct = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -875,7 +885,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_default_quality(move |q| {
+        ss.on_set_default_quality(move |q| {
             let mapped = match q.as_str() {
                 "mp3" => "audio_mp3",
                 "flac" => "audio_flac",
@@ -890,7 +900,7 @@ impl UiController {
 
         // ── BitTorrent ────────────────────────────────────────────────────
         let ctrl = Arc::clone(self);
-        window.on_set_torrent_engine(move |e| {
+        ss.on_set_torrent_engine(move |e| {
             let mapped = match e.as_str() {
                 "librqbit" | "libtorrent" => "native",
                 "aria2" => "aria2c",
@@ -907,7 +917,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_torrent_upload_limit_text(move |txt| {
+        ss.on_set_torrent_upload_limit_text(move |txt| {
             let trimmed = txt.trim();
             let val = if trimmed.is_empty() {
                 Some(0u64)
@@ -922,7 +932,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_torrent_seed_ratio(move |r| {
+        ss.on_set_torrent_seed_ratio(move |r| {
             let ratio = if r.as_str() == "unlimited" {
                 999.0
             } else {
@@ -935,7 +945,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_torrent_seed_time_text(move |txt| {
+        ss.on_set_torrent_seed_time_text(move |txt| {
             let trimmed = txt.trim();
             let val = if trimmed.is_empty() {
                 Some(0u32)
@@ -950,7 +960,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_torrent_max_peers_text(move |txt| {
+        ss.on_set_torrent_max_peers_text(move |txt| {
             if let Ok(v) = txt.trim().parse::<u32>() {
                 ctrl.run_bg_db(move |eng| {
                     let _ = eng.update_settings(|s| s.torrent_max_peers = v);
@@ -959,7 +969,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_torrent_listen_port_text(move |txt| {
+        ss.on_set_torrent_listen_port_text(move |txt| {
             if let Ok(v) = txt.trim().parse::<u16>() {
                 ctrl.run_bg_db(move |eng| {
                     let _ = eng.update_settings(|s| s.torrent_listen_port = v);
@@ -968,7 +978,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_torrent_dht(move |v| {
+        ss.on_set_torrent_dht(move |v| {
             ctrl.update_settings_async(
                 move |s| s.torrent_enable_dht = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -976,7 +986,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_torrent_encryption(move |v| {
+        ss.on_set_torrent_encryption(move |v| {
             ctrl.update_settings_async(
                 move |s| s.torrent_require_encryption = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -984,7 +994,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_torrent_sequential(move |v| {
+        ss.on_set_torrent_sequential(move |v| {
             ctrl.update_settings_async(
                 move |s| s.torrent_sequential = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
@@ -993,13 +1003,14 @@ impl UiController {
 
         // ── Debrid & Multi-Hoster ─────────────────────────────────────────
         let ctrl = Arc::clone(self);
-        window.on_set_debrid_provider(move |p| {
+        ss.on_set_debrid_provider(move |p| {
             let val = p.to_string();
             ctrl.update_settings_async(
                 move |s| s.debrid_provider = val,
                 |c, w, ns| {
-                    w.set_debrid_connected(false);
-                    w.set_debrid_status_text(SharedString::default());
+                    let ss = w.global::<SettingsStore>();
+                    ss.set_debrid_connected(false);
+                    ss.set_debrid_status_text(SharedString::default());
                     c.sync_settings_to_window(w, &ns, false);
                     c.refresh_telemetry_and_sparkline(w);
                     if ns.debrid_provider == "none" {
@@ -1009,14 +1020,14 @@ impl UiController {
             );
         });
 
-        // Do NOT overwrite window.set_settings mid-typing on Debrid API key!
+        // Do NOT overwrite SettingsStore.settings mid-typing on Debrid API key!
         let ctrl = Arc::clone(self);
-        window.on_set_debrid_api_key(move |k| {
+        ss.on_set_debrid_api_key(move |k| {
             let val = k.to_string();
             ctrl.update_settings_async(
                 move |s| s.debrid_api_key = val,
                 |c, w, _| {
-                    w.set_debrid_connected(false);
+                    w.global::<SettingsStore>().set_debrid_connected(false);
                     c.refresh_telemetry_and_sparkline(w);
                 },
             );
@@ -1024,9 +1035,9 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_test_debrid_key(move || {
+        ss.on_test_debrid_key(move || {
             if let Some(w) = weak.upgrade() {
-                w.set_debrid_testing(true);
+                w.global::<SettingsStore>().set_debrid_testing(true);
             }
             let c = Arc::clone(&ctrl);
             ctrl.rt.spawn(async move {
@@ -1051,9 +1062,10 @@ impl UiController {
                 let msg2 = msg.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = weak2.upgrade() {
-                        w.set_debrid_testing(false);
-                        w.set_debrid_connected(connected);
-                        w.set_debrid_status_text(SharedString::from(&msg2));
+                        let ss = w.global::<SettingsStore>();
+                        ss.set_debrid_testing(false);
+                        ss.set_debrid_connected(connected);
+                        ss.set_debrid_status_text(SharedString::from(&msg2));
                     }
                 });
                 c.push_toast(
@@ -1072,7 +1084,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_set_premium_multi_chunk(move |v| {
+        ss.on_set_premium_multi_chunk(move |v| {
             ctrl.update_settings_async(
                 move |s| s.premium_multi_chunk = v,
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),

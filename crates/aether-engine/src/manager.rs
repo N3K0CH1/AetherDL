@@ -40,10 +40,13 @@ use aether_core::proxy::{
 };
 use aether_core::quotas::{host_key_from_url, is_ip_scoped_quota_host, QuotaTracker};
 use aether_core::security::{
-    extract_compound_ext, is_allowed_legal_doc, is_loopback_url, redact_proxy_secrets,
-    sanitize_filename,
+    extract_compound_ext, is_allowed_legal_doc, is_loopback_url, is_valid_remote_http_url,
+    redact_proxy_secrets, sanitize_filename,
 };
-use aether_net::client::{build_http_client, send_with_redirects, HttpClientConfig};
+use aether_net::client::{
+    build_http_client, clear_http_client_pool, get_or_build_http_client, send_with_redirects,
+    send_with_redirects_guarded, HttpClientConfig, RedirectHopGuard,
+};
 use aether_net::limiter::TokenBucketLimiter;
 use aether_net::reconnect::{
     parse_strict_ip_response, ReconnectCoordinator, ReconnectHooks, ReconnectResult,
@@ -58,7 +61,7 @@ use aether_resolvers::bencode::{resolve_local_torrent_path, torrents_store_dir};
 use aether_resolvers::debrid::{
     invalidate_domain_cache, test_account as test_debrid_account, DebridAccountStatus,
 };
-use aether_resolvers::{detect_torrent_engines, TorrentEngineKind, TorrentSession};
+use aether_resolvers::{detect_torrent_engines, TorrentSession};
 use anyhow::{anyhow, Result};
 use futures::future::join_all;
 use futures::stream::{self, StreamExt};
@@ -67,6 +70,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 use tracing::{debug, info, warn};
 
+use crate::coordinator::CoordinatorState;
 use crate::{
     CaptureActivity, CookieTestResult, EngineEvent, EngineSnapshot, GrabberSnapshot,
     ProxyTestResult, EMBEDDED_LICENSE, EMBEDDED_NOTICE,
@@ -195,52 +199,84 @@ impl ActiveTaskGuard {
 impl Drop for ActiveTaskGuard {
     fn drop(&mut self) {
         let abnormal_worker_exit = self.cleanup_worker_maps && !self.completed_normally;
-        let was_current = abnormal_worker_exit && self.engine.is_current_worker(&self.id, self.run_id);
+        let mut updated_failed = false;
+        let mut torrent_gid_to_pause: Option<String> = None;
 
-        if was_current {
-            let pending_tx = self.engine.preintercept_txs.lock().remove(&self.id);
+        if abnormal_worker_exit {
+            // Acquire `downloads.write()` FIRST and re-verify `is_current_worker` +
+            // `shutting_down` INSIDE the lock (preserving global `downloads -> coord` and
+            // `downloads -> preintercept_txs` lock order) so a stale/panicked worker can
+            // never clobber a newer worker or graceful shutdown state.
+            let (pending_tx, updated, tg_pause) = {
+                let mut map = self.engine.downloads.write();
+                if self.engine.is_current_worker(&self.id, self.run_id) {
+                    let tx = self.engine.preintercept_txs.lock().remove(&self.id);
+                    if !self.engine.shutting_down.load(Ordering::Acquire)
+                        && let Some(it) = map.get_mut(&self.id)
+                        && matches!(
+                            it.status,
+                            DownloadStatus::Downloading
+                                | DownloadStatus::Extracting
+                                | DownloadStatus::Seeding
+                        )
+                    {
+                        let pause_gid = if it.engine.eq_ignore_ascii_case("torrent")
+                            && !it.torrent_gid.is_empty()
+                        {
+                            Some(it.torrent_gid.clone())
+                        } else {
+                            None
+                        };
+                        it.status = DownloadStatus::Failed;
+                        it.speed_bps = 0.0;
+                        it.upload_bps = 0.0;
+                        it.eta_seconds = 0;
+                        if it.error.is_empty() {
+                            it.error = "Download worker terminated unexpectedly".into();
+                        }
+                        self.engine.persist_download(it, false);
+                        (tx, true, pause_gid)
+                    } else {
+                        (tx, false, None)
+                    }
+                } else {
+                    (None, false, None)
+                }
+            };
             if let Some(tx) = pending_tx {
                 let _ = tx.send(aether_capture::PreInterceptVerdict::Rejected {
                     reason: "Download worker terminated unexpectedly".into(),
                 });
             }
-            let updated = {
-                let mut map = self.engine.downloads.write();
-                if let Some(it) = map.get_mut(&self.id)
-                    && matches!(
-                        it.status,
-                        DownloadStatus::Downloading | DownloadStatus::Extracting
-                    )
-                {
-                    it.status = DownloadStatus::Failed;
-                    it.speed_bps = 0.0;
-                    it.eta_seconds = 0;
-                    if it.error.is_empty() {
-                        it.error = "Download worker terminated unexpectedly".into();
-                    }
-                    self.engine.persist_download(it, false);
-                    true
-                } else {
-                    false
-                }
-            };
-            if updated {
-                tracing::error!(
-                    id = %self.id,
-                    run_id = self.run_id,
-                    "Download worker exited abnormally (panic/abort); marked item Failed to preserve queue slots"
-                );
-                self.engine.emit_downloads_updated(true);
-            }
+            updated_failed = updated;
+            torrent_gid_to_pause = tg_pause;
         }
 
+        // Release worker maps, active task registration, and `exit_guard` BEFORE emitting
+        // callbacks or spawning best-effort torrent pause so listeners/waiters observe clean state.
         self.engine.release_io_owner(&self.id, self.run_id);
         if self.cleanup_worker_maps {
             self.engine.cleanup_worker_tokens(&self.id, self.run_id);
         }
         self.engine.unregister_active_task(&self.id, self.run_id);
-        // Drop exit_guard LAST so waiters only wake after all maps/handles are released.
         self.exit_guard.take();
+
+        if updated_failed {
+            tracing::error!(
+                id = %self.id,
+                run_id = self.run_id,
+                "Download worker exited abnormally (panic/abort); marked item Failed to preserve queue slots"
+            );
+            self.engine.emit_downloads_updated(true);
+        }
+        if let Some(gid) = torrent_gid_to_pause
+            && let Some(rt) = self.engine.runtime_handle()
+        {
+            let torrents = Arc::clone(&self.engine.torrents);
+            rt.spawn(async move {
+                let _ = torrents.pause(&gid).await;
+            });
+        }
 
         if abnormal_worker_exit {
             self.engine.refresh_sleep_inhibitor();
@@ -276,11 +312,10 @@ pub struct AetherEngine {
     pub capture: Arc<CaptureSessionManager>,
     pub reconnect: Arc<ReconnectCoordinator>,
     pub downloads: Arc<RwLock<HashMap<String, DownloadItem>>>,
-    /// Cooperative cancel tokens for active download workers (keyed by download ID).
-    pub workers: Arc<Mutex<HashMap<String, CancelToken>>>,
-    pub stop_seed_flags: Arc<Mutex<HashSet<String>>>,
-    pub extracting_sets: Arc<Mutex<HashSet<String>>>,
-    pub item_passwords: Arc<Mutex<HashMap<String, String>>>,
+    /// Cohesive single-lock runtime coordinator owning worker tokens, task barriers,
+    /// browser-stream bijection, ready/stop-seed/password maps, extraction barriers,
+    /// and BitTorrent GID/infohash reservations (lock order: `downloads -> coord`).
+    pub(crate) coord: Arc<Mutex<CoordinatorState>>,
     pub grabbed: Arc<RwLock<Vec<GrabbedItem>>>,
     pub grab_generation: Arc<AtomicU64>,
     pub analyzing_count: Arc<AtomicUsize>,
@@ -303,16 +338,7 @@ pub struct AetherEngine {
 
     // Internal coordination state
     pub(crate) imperative_tx: RwLock<Vec<mpsc::UnboundedSender<EngineEvent>>>,
-    pub(crate) pause_tokens: Arc<Mutex<HashMap<String, CancelToken>>>,
-    pub(crate) pause_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
-    pub(crate) cancel_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
-    pub(crate) worker_run_ids: Arc<Mutex<HashMap<String, u64>>>,
-    pub(crate) io_owner_run_ids: Arc<Mutex<HashMap<String, u64>>>,
-    pub(crate) active_tasks: Arc<Mutex<HashMap<String, Vec<ActiveTaskHandle>>>>,
     pub(crate) next_run_id: Arc<AtomicU64>,
-    pub(crate) set_passwords: Arc<Mutex<HashMap<String, String>>>,
-    pub(crate) downloaded_ready_ids: Arc<Mutex<HashSet<String>>>,
-    pub(crate) last_progress_at: Arc<Mutex<HashMap<String, Instant>>>,
     pub(crate) scheduler_notify: Arc<Notify>,
     pub(crate) bg_started: Arc<AtomicBool>,
     pub(crate) ticker_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -320,8 +346,6 @@ pub struct AetherEngine {
     pub(crate) grab_tasks: Arc<Mutex<Vec<GrabTaskEntry>>>,
     pub(crate) capture_bridge_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     pub(crate) capture_bridge_gen: AtomicU64,
-    pub(crate) active_torrent_infohashes: Arc<Mutex<HashMap<String, String>>>,
-    pub(crate) torrent_gid_engines: Arc<Mutex<HashMap<String, TorrentEngineKind>>>,
     pub(crate) auto_capture_launching: Arc<AtomicBool>,
     pub(crate) grabber_emit_dirty: Arc<AtomicBool>,
     pub(crate) grabber_emit_scheduled: Arc<AtomicBool>,
@@ -329,8 +353,6 @@ pub struct AetherEngine {
     pub(crate) had_active_cooldowns: Arc<AtomicBool>,
     pub(crate) preintercept_txs:
         Arc<Mutex<HashMap<String, oneshot::Sender<CapturePreInterceptVerdict>>>>,
-    pub(crate) browser_stream_ids: Arc<Mutex<HashMap<String, String>>>,
-    pub(crate) download_stream_guids: Arc<Mutex<HashMap<String, String>>>,
     pub(crate) capture_rot_state: Arc<Mutex<CaptureRotStateMap>>,
     pub(crate) capture_cooled_routes: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     pub(crate) capture_meta: Arc<Mutex<Option<CaptureSessionMeta>>>,
@@ -425,10 +447,7 @@ impl AetherEngine {
             capture,
             reconnect,
             downloads: Arc::new(RwLock::new(dl_map)),
-            workers: Arc::new(Mutex::new(HashMap::new())),
-            stop_seed_flags: Arc::new(Mutex::new(HashSet::new())),
-            extracting_sets: Arc::new(Mutex::new(HashSet::new())),
-            item_passwords: Arc::new(Mutex::new(HashMap::new())),
+            coord: Arc::new(Mutex::new(CoordinatorState::with_ready_ids(ready_ids))),
             grabbed: Arc::new(RwLock::new(Vec::new())),
             grab_generation: Arc::new(AtomicU64::new(1)),
             analyzing_count: Arc::new(AtomicUsize::new(0)),
@@ -443,16 +462,7 @@ impl AetherEngine {
             shutting_down: Arc::new(AtomicBool::new(false)),
             self_weak: OnceLock::new(),
             imperative_tx: RwLock::new(Vec::new()),
-            pause_tokens: Arc::new(Mutex::new(HashMap::new())),
-            pause_notifiers: Arc::new(Mutex::new(HashMap::new())),
-            cancel_notifiers: Arc::new(Mutex::new(HashMap::new())),
-            worker_run_ids: Arc::new(Mutex::new(HashMap::new())),
-            io_owner_run_ids: Arc::new(Mutex::new(HashMap::new())),
-            active_tasks: Arc::new(Mutex::new(HashMap::new())),
             next_run_id: Arc::new(AtomicU64::new(1)),
-            set_passwords: Arc::new(Mutex::new(HashMap::new())),
-            downloaded_ready_ids: Arc::new(Mutex::new(ready_ids)),
-            last_progress_at: Arc::new(Mutex::new(HashMap::new())),
             scheduler_notify: Arc::new(Notify::new()),
             bg_started: Arc::new(AtomicBool::new(false)),
             ticker_handle: Arc::new(Mutex::new(None)),
@@ -460,16 +470,12 @@ impl AetherEngine {
             grab_tasks: Arc::new(Mutex::new(Vec::new())),
             capture_bridge_handles: Arc::new(Mutex::new(Vec::new())),
             capture_bridge_gen: AtomicU64::new(0),
-            active_torrent_infohashes: Arc::new(Mutex::new(HashMap::new())),
-            torrent_gid_engines: Arc::new(Mutex::new(HashMap::new())),
             auto_capture_launching: Arc::new(AtomicBool::new(false)),
             grabber_emit_dirty: Arc::new(AtomicBool::new(false)),
             grabber_emit_scheduled: Arc::new(AtomicBool::new(false)),
             last_grabber_emit_at: Arc::new(Mutex::new(None)),
             had_active_cooldowns: Arc::new(AtomicBool::new(false)),
             preintercept_txs: Arc::new(Mutex::new(HashMap::new())),
-            browser_stream_ids: Arc::new(Mutex::new(HashMap::new())),
-            download_stream_guids: Arc::new(Mutex::new(HashMap::new())),
             capture_rot_state: Arc::new(Mutex::new(HashMap::new())),
             capture_cooled_routes: Arc::new(Mutex::new(HashMap::new())),
             capture_meta: Arc::new(Mutex::new(None)),
@@ -680,7 +686,6 @@ impl AetherEngine {
         let settings = Arc::clone(&self.settings);
         let shutting_down = Arc::clone(&self.shutting_down);
         let weak_self = self.self_weak.get().cloned();
-        let notify_on_complete = self.event_tx.receiver_count() > 0;
         rt.spawn_blocking(move || {
             struct Reset(Arc<AtomicBool>);
             impl Drop for Reset {
@@ -690,7 +695,7 @@ impl AetherEngine {
             }
             let reset = Reset(refreshing);
             let mut target_dir = initial_dir;
-            let mut updated_cache = false;
+            let mut updated_dir: Option<String> = None;
             for _ in 0..4 {
                 if shutting_down.load(Ordering::Acquire) {
                     break;
@@ -698,19 +703,22 @@ impl AetherEngine {
                 let (free, total) = disk_usage(Path::new(&target_dir)).unwrap_or((0, 0));
                 let cur_dir = settings.read().download_dir.clone();
                 if cur_dir == target_dir {
-                    *cache.lock() = Some((target_dir, free, total, Instant::now()));
-                    updated_cache = true;
+                    *cache.lock() = Some((target_dir.clone(), free, total, Instant::now()));
+                    updated_dir = Some(target_dir);
                     break;
                 }
                 target_dir = cur_dir;
             }
             drop(reset);
-            if updated_cache
-                && notify_on_complete
-                && !shutting_down.load(Ordering::Acquire)
+            if !shutting_down.load(Ordering::Acquire)
                 && let Some(eng) = weak_self.and_then(|w| w.upgrade())
             {
-                eng.emit_downloads_updated(false);
+                let latest_dir = settings.read().download_dir.clone();
+                if updated_dir.as_deref() != Some(latest_dir.as_str()) {
+                    eng.trigger_disk_usage_refresh(&latest_dir);
+                } else if eng.event_tx.receiver_count() > 0 {
+                    eng.emit_downloads_updated(false);
+                }
             }
         });
     }
@@ -730,47 +738,53 @@ impl AetherEngine {
         if self.sleep_inhibitor_acquiring.swap(true, Ordering::AcqRel) {
             return;
         }
+        struct SleepAcquireReset(Arc<AtomicBool>);
+        impl Drop for SleepAcquireReset {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
         if let Some(rt) = self.runtime_handle() {
             let slot = Arc::clone(&self.sleep_inhibitor);
             let acquiring = Arc::clone(&self.sleep_inhibitor_acquiring);
             let downloads = Arc::clone(&self.downloads);
             let shutting_down = Arc::clone(&self.shutting_down);
             rt.spawn_blocking(move || {
-                struct Reset(Arc<AtomicBool>);
-                impl Drop for Reset {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-                let _reset = Reset(acquiring);
+                let reset = SleepAcquireReset(acquiring);
                 if shutting_down.load(Ordering::Acquire) {
                     return;
                 }
                 let mut guard_opt = Some(SleepInhibitor::acquire("AetherDL active downloads"));
                 {
+                    // Acquire `downloads.read()` BEFORE `slot.lock()` to strictly preserve
+                    // global `downloads -> *` lock ordering across the engine.
+                    let dl_guard = downloads.read();
                     let mut lock = slot.lock();
                     if lock.is_none()
                         && !shutting_down.load(Ordering::Acquire)
-                        && downloads.read().values().any(|d| d.status.is_active())
+                        && dl_guard.values().any(|d| d.status.is_active())
                     {
                         *lock = guard_opt.take();
                     }
                 }
+                drop(reset);
                 drop(guard_opt);
             });
         } else {
+            let reset = SleepAcquireReset(Arc::clone(&self.sleep_inhibitor_acquiring));
             let mut guard_opt = Some(SleepInhibitor::acquire("AetherDL active downloads"));
             {
+                let dl_guard = self.downloads.read();
                 let mut lock = self.sleep_inhibitor.lock();
                 if lock.is_none()
                     && !self.shutting_down.load(Ordering::Acquire)
-                    && self.downloads.read().values().any(|d| d.status.is_active())
+                    && dl_guard.values().any(|d| d.status.is_active())
                 {
                     *lock = guard_opt.take();
                 }
             }
+            drop(reset);
             drop(guard_opt);
-            self.sleep_inhibitor_acquiring.store(false, Ordering::Release);
         }
     }
 
@@ -784,28 +798,24 @@ impl AetherEngine {
         self.sync_sleep_inhibitor(active);
     }
 
-    /// Detach all tracked Chromium browser-stream GUIDs associated with `download_id`
-    /// without disturbing sibling active browser streams.
-    pub(crate) fn detach_browser_stream_guids_for(&self, download_id: &str) -> Vec<String> {
-        let mut guids = Vec::new();
-        let primary_guid = self.download_stream_guids.lock().remove(download_id);
-        if let Some(g) = primary_guid {
-            guids.push(g);
-        }
-        {
-            let mut bs = self.browser_stream_ids.lock();
-            bs.retain(|guid, dl_id| {
-                if dl_id == download_id {
-                    if !guids.contains(guid) {
-                        guids.push(guid.clone());
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        guids
+    /// Number of currently registered active download workers.
+    pub fn active_worker_count(&self) -> usize {
+        self.coord.lock().active_worker_count()
+    }
+
+    /// True if `id` currently has an active worker registered.
+    pub fn has_active_worker(&self, id: &str) -> bool {
+        self.coord.lock().has_worker(id)
+    }
+
+    /// Number of multi-part archive sets currently holding an extraction barrier.
+    pub fn extracting_set_count(&self) -> usize {
+        self.coord.lock().extracting_sets.len()
+    }
+
+    /// True if a `stop_seeding` flag is currently pending for `id`.
+    pub fn has_stop_seed_flag(&self, id: &str) -> bool {
+        self.coord.lock().has_stop_seed(id)
     }
 
     /// Attach the Tokio runtime handle used when synchronous UI callbacks invoke engine methods
@@ -958,15 +968,15 @@ impl AetherEngine {
         let mut any_active_or_cooling = false;
         {
             let mut map = self.downloads.write();
-            let last_prog = self.last_progress_at.lock();
+            let coord = self.coord.lock();
             for item in map.values_mut() {
                 match item.status {
                     DownloadStatus::Downloading => {
                         active_count += 1;
                         any_active_or_cooling = true;
-                        let stalled = last_prog
-                            .get(&item.id)
-                            .map(|t| now_inst.saturating_duration_since(*t) >= stall_cutoff)
+                        let stalled = coord
+                            .last_progress_at(&item.id)
+                            .map(|t| now_inst.saturating_duration_since(t) >= stall_cutoff)
                             .unwrap_or(false);
                         if stalled {
                             item.speed_bps = 0.0;
@@ -978,9 +988,9 @@ impl AetherEngine {
                     DownloadStatus::Seeding => {
                         active_count += 1;
                         any_active_or_cooling = true;
-                        let stalled = last_prog
-                            .get(&item.id)
-                            .map(|t| now_inst.saturating_duration_since(*t) >= stall_cutoff)
+                        let stalled = coord
+                            .last_progress_at(&item.id)
+                            .map(|t| now_inst.saturating_duration_since(t) >= stall_cutoff)
                             .unwrap_or(false);
                         if stalled {
                             item.upload_bps = 0.0;
@@ -1190,6 +1200,9 @@ impl AetherEngine {
 
         {
             let mut map = self.downloads.write();
+            if self.shutting_down.load(Ordering::Acquire) {
+                return false;
+            }
             // Explicitly exclude `Seeding` (and `Extracting`) from concurrent download slot cap!
             let active_dl_slots = map
                 .values()
@@ -1246,213 +1259,64 @@ impl AetherEngine {
     /// still-exiting tasks for `id`.
     pub(crate) fn register_worker_task(&self, id: &str) -> WorkerRegistration {
         let run_id = self.next_run_id.fetch_add(1, Ordering::SeqCst);
-        let pause_token = Arc::new(AtomicBool::new(false));
-        let cancel_token = Arc::new(AtomicBool::new(false));
-        let pause_notify = Arc::new(Notify::new());
-        let cancel_notify = Arc::new(Notify::new());
-        let (exit_guard, exit_signal) = ExitSignal::pair();
-
-        let prior_exits = {
-            let mut tasks = self.active_tasks.lock();
-            let entry = tasks.entry(id.to_string()).or_default();
-            entry.retain(|t| !t.exit.is_done());
-            let mut priors = Vec::with_capacity(entry.len());
-            for existing in entry.iter() {
-                existing.pause_token.store(true, Ordering::Release);
-                existing.pause_notify.notify_waiters();
-                priors.push(existing.exit.clone());
-            }
-            entry.push(ActiveTaskHandle {
-                run_id,
-                cancel_token: Arc::clone(&cancel_token),
-                pause_token: Arc::clone(&pause_token),
-                pause_notify: Arc::clone(&pause_notify),
-                cancel_notify: Arc::clone(&cancel_notify),
-                exit: exit_signal,
-            });
-            priors
-        };
-
-        self.workers
-            .lock()
-            .insert(id.to_string(), Arc::clone(&cancel_token));
-        self.pause_tokens
-            .lock()
-            .insert(id.to_string(), Arc::clone(&pause_token));
-        self.pause_notifiers
-            .lock()
-            .insert(id.to_string(), Arc::clone(&pause_notify));
-        self.cancel_notifiers
-            .lock()
-            .insert(id.to_string(), Arc::clone(&cancel_notify));
-        self.worker_run_ids.lock().insert(id.to_string(), run_id);
-        self.last_progress_at
-            .lock()
-            .insert(id.to_string(), Instant::now());
-
-        WorkerRegistration {
-            run_id,
-            pause_token,
-            cancel_token,
-            pause_notify,
-            cancel_notify,
-            exit_guard,
-            prior_exits,
-        }
+        self.coord.lock().register_worker_task(id, run_id)
     }
 
     /// Register a tracked auxiliary task (e.g. `set_archive_password` extraction) for `id`
     /// so `remove_download` and `shutdown` can cancel and await it cleanly.
+    #[cfg(test)]
     pub(crate) fn register_auxiliary_task(
         &self,
         id: &str,
     ) -> (u64, CancelToken, CancelToken, Arc<Notify>, ExitGuard) {
         let run_id = self.next_run_id.fetch_add(1, Ordering::SeqCst);
-        let pause_token = Arc::new(AtomicBool::new(false));
-        let cancel_token = Arc::new(AtomicBool::new(false));
-        let pause_notify = Arc::new(Notify::new());
-        let cancel_notify = Arc::new(Notify::new());
-        let (exit_guard, exit_signal) = ExitSignal::pair();
-
-        {
-            let mut tasks = self.active_tasks.lock();
-            let entry = tasks.entry(id.to_string()).or_default();
-            entry.retain(|t| !t.exit.is_done());
-            entry.push(ActiveTaskHandle {
-                run_id,
-                cancel_token: Arc::clone(&cancel_token),
-                pause_token: Arc::clone(&pause_token),
-                pause_notify,
-                cancel_notify: Arc::clone(&cancel_notify),
-                exit: exit_signal,
-            });
-        }
-        (run_id, pause_token, cancel_token, cancel_notify, exit_guard)
+        let (pt, ct, cn, eg) = self.coord.lock().register_auxiliary_task(id, run_id);
+        (run_id, pt, ct, cn, eg)
     }
 
     /// Register cooperative pause/cancel tokens for a live `webkit` browser-stream download
     /// (without registering an `active_tasks` barrier until staging-finish extraction starts).
+    #[cfg(test)]
     pub(crate) fn register_browser_stream_tokens(
         &self,
         id: &str,
     ) -> (u64, CancelToken, CancelToken) {
         let run_id = self.next_run_id.fetch_add(1, Ordering::SeqCst);
-        let pause_token = Arc::new(AtomicBool::new(false));
-        let cancel_token = Arc::new(AtomicBool::new(false));
-        let pause_notify = Arc::new(Notify::new());
-        let cancel_notify = Arc::new(Notify::new());
-        self.workers
-            .lock()
-            .insert(id.to_string(), Arc::clone(&cancel_token));
-        self.pause_tokens
-            .lock()
-            .insert(id.to_string(), Arc::clone(&pause_token));
-        self.pause_notifiers
-            .lock()
-            .insert(id.to_string(), pause_notify);
-        self.cancel_notifiers
-            .lock()
-            .insert(id.to_string(), cancel_notify);
-        self.worker_run_ids.lock().insert(id.to_string(), run_id);
-        self.last_progress_at
-            .lock()
-            .insert(id.to_string(), Instant::now());
-        (run_id, pause_token, cancel_token)
+        let (pt, ct) = self.coord.lock().register_browser_stream_tokens(id, run_id);
+        (run_id, pt, ct)
     }
 
     pub(crate) fn unregister_active_task(&self, id: &str, run_id: u64) {
-        let mut tasks = self.active_tasks.lock();
-        if let Some(entry) = tasks.get_mut(id) {
-            entry.retain(|t| t.run_id != run_id && !t.exit.is_done());
-            if entry.is_empty() {
-                tasks.remove(id);
-            }
-        }
+        self.coord.lock().unregister_active_task(id, run_id);
     }
 
     /// Signal cancel & pause on every live task belonging to `id` (with instant `Notify`
     /// wakeups) and return their exit barriers. Unfinished handles remain registered in
-    /// `active_tasks` until their `ActiveTaskGuard` drops so `shutdown`, `is_transfer_running`,
-    /// and subsequent cancel/register calls keep visibility.
+    /// `CoordinatorState` until their `ActiveTaskGuard` drops so `shutdown`,
+    /// `is_transfer_running`, and subsequent cancel/register calls keep visibility.
+    #[cfg(test)]
     pub(crate) fn cancel_all_tasks_for(&self, id: &str) -> Vec<ExitSignal> {
-        let cancel_tok = self.workers.lock().remove(id);
-        if let Some(ct) = cancel_tok {
-            ct.store(true, Ordering::Release);
-        }
-        let cancel_notif = self.cancel_notifiers.lock().remove(id);
-        if let Some(cn) = cancel_notif {
-            cn.notify_waiters();
-        }
-        let pause_tok = self.pause_tokens.lock().remove(id);
-        if let Some(pt) = pause_tok {
-            pt.store(true, Ordering::Release);
-        }
-        let pause_notif = self.pause_notifiers.lock().remove(id);
-        if let Some(pn) = pause_notif {
-            pn.notify_waiters();
-        }
-        self.worker_run_ids.lock().remove(id);
-        self.last_progress_at.lock().remove(id);
-
-        let mut tasks = self.active_tasks.lock();
-        if let Some(list) = tasks.get_mut(id) {
-            list.retain(|h| !h.exit.is_done());
-            let mut exits = Vec::with_capacity(list.len());
-            for handle in list.iter() {
-                handle.cancel_token.store(true, Ordering::Release);
-                handle.pause_token.store(true, Ordering::Release);
-                handle.cancel_notify.notify_waiters();
-                handle.pause_notify.notify_waiters();
-                exits.push(handle.exit.clone());
-            }
-            if list.is_empty() {
-                tasks.remove(id);
-            }
-            exits
-        } else {
-            Vec::new()
-        }
+        self.coord.lock().cancel_all_tasks_for(id)
     }
 
     pub(crate) fn is_current_worker(&self, id: &str, run_id: u64) -> bool {
-        self.worker_run_ids
-            .lock()
-            .get(id)
-            .copied()
-            .map(|cur| cur == run_id)
-            .unwrap_or(false)
+        self.coord.lock().is_current_worker(id, run_id)
     }
 
     pub(crate) fn claim_io_owner(&self, id: &str, run_id: u64) {
-        self.io_owner_run_ids.lock().insert(id.to_string(), run_id);
+        self.coord.lock().claim_io_owner(id, run_id);
     }
 
     pub(crate) fn is_io_owner(&self, id: &str, run_id: u64) -> bool {
-        self.io_owner_run_ids
-            .lock()
-            .get(id)
-            .copied()
-            .map(|cur| cur == run_id)
-            .unwrap_or(false)
+        self.coord.lock().is_io_owner(id, run_id)
     }
 
     pub(crate) fn release_io_owner(&self, id: &str, run_id: u64) {
-        let mut owners = self.io_owner_run_ids.lock();
-        if owners.get(id).copied() == Some(run_id) {
-            owners.remove(id);
-        }
+        self.coord.lock().release_io_owner(id, run_id);
     }
 
     pub(crate) fn cleanup_worker_tokens(&self, id: &str, run_id: u64) {
-        let mut runs = self.worker_run_ids.lock();
-        if runs.get(id).copied() == Some(run_id) {
-            runs.remove(id);
-            self.workers.lock().remove(id);
-            self.pause_tokens.lock().remove(id);
-            self.pause_notifiers.lock().remove(id);
-            self.cancel_notifiers.lock().remove(id);
-            self.last_progress_at.lock().remove(id);
-        }
+        self.coord.lock().cleanup_worker_tokens(id, run_id);
     }
 
     // ── Snapshots & Event Emission ─────────────────────────────────────────
@@ -1872,44 +1736,11 @@ impl AetherEngine {
                 )
             });
             if is_pausable {
-                if let Some(pt) = self.pause_tokens.lock().get(id) {
-                    pt.store(true, Ordering::Release);
-                }
-                if let Some(pn) = self.pause_notifiers.lock().get(id) {
-                    pn.notify_waiters();
-                }
-                if let Some(list) = self.active_tasks.lock().get(id) {
-                    for handle in list {
-                        handle.pause_token.store(true, Ordering::Release);
-                        handle.pause_notify.notify_waiters();
-                    }
-                }
-                cancelled_guids = self.detach_browser_stream_guids_for(id);
-                let detached_stream = !cancelled_guids.is_empty();
                 let is_webkit = map
                     .get(id)
                     .map(|it| it.engine.eq_ignore_ascii_case("webkit"))
                     .unwrap_or(false);
-                let has_live_active_task = self
-                    .active_tasks
-                    .lock()
-                    .get(id)
-                    .map(|list| list.iter().any(|t| !t.exit.is_done()))
-                    .unwrap_or(false);
-                if (detached_stream || is_webkit) && !has_live_active_task {
-                    let removed_pt = self.pause_tokens.lock().remove(id);
-                    if let Some(pt) = removed_pt {
-                        pt.store(true, Ordering::Release);
-                    }
-                    let removed_pn = self.pause_notifiers.lock().remove(id);
-                    if let Some(pn) = removed_pn {
-                        pn.notify_waiters();
-                    }
-                    self.workers.lock().remove(id);
-                    self.cancel_notifiers.lock().remove(id);
-                    self.worker_run_ids.lock().remove(id);
-                    self.last_progress_at.lock().remove(id);
-                }
+                cancelled_guids = self.coord.lock().pause_download(id, is_webkit);
                 if let Some(item) = map.get_mut(id) {
                     item.status = DownloadStatus::Paused;
                     item.speed_bps = 0.0;
@@ -1967,45 +1798,11 @@ impl AetherEngine {
                 if !is_pausable {
                     continue;
                 }
-                if let Some(pt) = self.pause_tokens.lock().get(id) {
-                    pt.store(true, Ordering::Release);
-                }
-                if let Some(pn) = self.pause_notifiers.lock().get(id) {
-                    pn.notify_waiters();
-                }
-                if let Some(list) = self.active_tasks.lock().get(id) {
-                    for handle in list {
-                        handle.pause_token.store(true, Ordering::Release);
-                        handle.pause_notify.notify_waiters();
-                    }
-                }
-                let item_guids = self.detach_browser_stream_guids_for(id);
-                let detached_stream = !item_guids.is_empty();
-                cancelled_guids.extend(item_guids);
                 let is_webkit = map
                     .get(id)
                     .map(|it| it.engine.eq_ignore_ascii_case("webkit"))
                     .unwrap_or(false);
-                let has_live_active_task = self
-                    .active_tasks
-                    .lock()
-                    .get(id)
-                    .map(|list| list.iter().any(|t| !t.exit.is_done()))
-                    .unwrap_or(false);
-                if (detached_stream || is_webkit) && !has_live_active_task {
-                    let removed_pt = self.pause_tokens.lock().remove(id);
-                    if let Some(pt) = removed_pt {
-                        pt.store(true, Ordering::Release);
-                    }
-                    let removed_pn = self.pause_notifiers.lock().remove(id);
-                    if let Some(pn) = removed_pn {
-                        pn.notify_waiters();
-                    }
-                    self.workers.lock().remove(id);
-                    self.cancel_notifiers.lock().remove(id);
-                    self.worker_run_ids.lock().remove(id);
-                    self.last_progress_at.lock().remove(id);
-                }
+                cancelled_guids.extend(self.coord.lock().pause_download(id, is_webkit));
                 if let Some(item) = map.get_mut(id) {
                     item.status = DownloadStatus::Paused;
                     item.speed_bps = 0.0;
@@ -2046,7 +1843,7 @@ impl AetherEngine {
             let mut map = self.downloads.write();
             if let Some(item) = map.get_mut(id)
                 && matches!(item.status, DownloadStatus::Paused | DownloadStatus::Failed) {
-                    self.stop_seed_flags.lock().remove(id);
+                    self.coord.lock().set_stop_seed(id, false);
                     item.status = DownloadStatus::Queued;
                     item.error.clear();
                     item.quota_reset_at = 0.0;
@@ -2076,7 +1873,7 @@ impl AetherEngine {
         {
             let mut map = self.downloads.write();
             let mut to_persist: Vec<DownloadItem> = Vec::with_capacity(ids.len());
-            let mut stop_flags = self.stop_seed_flags.lock();
+            let mut coord = self.coord.lock();
             for raw_id in ids {
                 let id = raw_id.as_str();
                 if !seen.insert(id) {
@@ -2085,7 +1882,7 @@ impl AetherEngine {
                 if let Some(item) = map.get_mut(id)
                     && matches!(item.status, DownloadStatus::Paused | DownloadStatus::Failed)
                 {
-                    stop_flags.remove(id);
+                    coord.set_stop_seed(id, false);
                     item.status = DownloadStatus::Queued;
                     item.error.clear();
                     item.quota_reset_at = 0.0;
@@ -2093,7 +1890,7 @@ impl AetherEngine {
                     count += 1;
                 }
             }
-            drop(stop_flags);
+            drop(coord);
             if !to_persist.is_empty() {
                 self.persist_downloads_batch(&to_persist);
             }
@@ -2125,6 +1922,9 @@ impl AetherEngine {
         };
         let reg = {
             let mut map = self.downloads.write();
+            if self.shutting_down.load(Ordering::Acquire) {
+                return false;
+            }
             let Some(item) = map.get_mut(id) else {
                 return false;
             };
@@ -2137,7 +1937,7 @@ impl AetherEngine {
             ) {
                 return false;
             }
-            self.stop_seed_flags.lock().remove(id);
+            self.coord.lock().set_stop_seed(id, false);
             item.status = DownloadStatus::Downloading;
             item.error.clear();
             item.quota_reset_at = 0.0;
@@ -2299,7 +2099,7 @@ impl AetherEngine {
         if !is_seeding {
             return false;
         }
-        self.stop_seed_flags.lock().insert(id.to_string());
+        self.coord.lock().set_stop_seed(id, true);
         true
     }
 
@@ -2317,6 +2117,7 @@ impl AetherEngine {
         {
             let mut map = self.downloads.write();
             let mut to_persist: Vec<DownloadItem> = Vec::new();
+            let mut cleared_stop_seed_ids: Vec<String> = Vec::new();
             for item in map.values_mut() {
                 if !matches!(item.status, DownloadStatus::Paused | DownloadStatus::Failed) {
                     continue;
@@ -2360,8 +2161,15 @@ impl AetherEngine {
                 item.status = DownloadStatus::Queued;
                 item.error.clear();
                 item.quota_reset_at = 0.0;
+                cleared_stop_seed_ids.push(item.id.clone());
                 to_persist.push(item.clone());
                 count += 1;
+            }
+            if !cleared_stop_seed_ids.is_empty() {
+                let mut coord = self.coord.lock();
+                for id in &cleared_stop_seed_ids {
+                    coord.set_stop_seed(id, false);
+                }
             }
             if !to_persist.is_empty() {
                 self.persist_downloads_batch(&to_persist);
@@ -2442,7 +2250,7 @@ impl AetherEngine {
                 }
                 (save_dirs, ext_dirs)
             };
-            let need_set_prune = !self.set_passwords.lock().is_empty();
+            let need_set_prune = !self.coord.lock().set_passwords.is_empty();
             for sd in distinct.0 {
                 norm_dir_cache.insert(sd.clone(), normalized_save_dir_key(Path::new(&sd)));
                 if need_set_prune {
@@ -2479,17 +2287,18 @@ impl AetherEngine {
                 if let Some(item) = map.remove(id) {
                     raw_removed.push(item);
                 }
-                exits.extend(self.cancel_all_tasks_for(id));
-                self.stop_seed_flags.lock().remove(id);
-                self.item_passwords.lock().remove(id);
-                self.downloaded_ready_ids.lock().remove(id);
+                {
+                    let mut coord = self.coord.lock();
+                    exits.extend(coord.cancel_all_tasks_for(id));
+                    coord.clear_download_metadata(id);
+                    guids.extend(coord.detach_browser_stream_guids_for(id));
+                }
                 let pending_tx = self.preintercept_txs.lock().remove(id);
                 if let Some(tx) = pending_tx {
                     let _ = tx.send(CapturePreInterceptVerdict::Rejected {
                         reason: "Download cancelled by user".into(),
                     });
                 }
-                guids.extend(self.detach_browser_stream_guids_for(id));
                 self.persist_delete_download(id);
             }
 
@@ -2588,7 +2397,10 @@ impl AetherEngine {
 
             // Remove from BitTorrent backend if active
             if !item.torrent_gid.is_empty() {
-                self.torrent_gid_engines.lock().remove(&item.torrent_gid);
+                self.coord
+                    .lock()
+                    .torrent_gid_engines
+                    .remove(&item.torrent_gid);
                 let _ = self
                     .torrents
                     .remove(&item.torrent_gid, delete_file && !entry.other_owns_path)
@@ -2649,7 +2461,8 @@ impl AetherEngine {
         downloads: &HashMap<String, DownloadItem>,
         dir_cache: &mut HashMap<String, String>,
     ) {
-        let mut sp = self.set_passwords.lock();
+        let mut coord = self.coord.lock();
+        let sp = &mut coord.set_passwords;
         if sp.is_empty() {
             return;
         }
@@ -2710,7 +2523,7 @@ impl AetherEngine {
     /// cleanup, consistent lock ordering, and orphan torrent cleanup).
     pub fn clear_completed(&self) -> Result<usize> {
         let mut dir_cache: HashMap<String, String> = HashMap::new();
-        if !self.set_passwords.lock().is_empty() {
+        if !self.coord.lock().set_passwords.is_empty() {
             let distinct: HashSet<String> = {
                 let map = self.downloads.read();
                 map.values().map(|d| d.save_dir.clone()).collect()
@@ -2745,12 +2558,13 @@ impl AetherEngine {
                 if let Some(it) = map.remove(id) {
                     removed_resolved.push(it.resolved_url);
                 }
-                let _ = self.cancel_all_tasks_for(id);
-                self.downloaded_ready_ids.lock().remove(id);
-                self.item_passwords.lock().remove(id);
-                self.stop_seed_flags.lock().remove(id);
+                {
+                    let mut coord = self.coord.lock();
+                    let _ = coord.cancel_all_tasks_for(id);
+                    coord.clear_download_metadata(id);
+                    let _ = coord.detach_browser_stream_guids_for(id);
+                }
                 self.preintercept_txs.lock().remove(id);
-                let _ = self.detach_browser_stream_guids_for(id);
             }
             self.prune_orphaned_set_passwords_locked_with_cache(&map, &mut dir_cache);
             all_ids.len()
@@ -2797,16 +2611,20 @@ impl AetherEngine {
                 if !map.contains_key(id) {
                     return false;
                 }
-                let exits = self.cancel_all_tasks_for(id);
-                self.stop_seed_flags.lock().remove(id);
-                self.downloaded_ready_ids.lock().remove(id);
+                let (exits, cancelled_guids) = {
+                    let mut coord = self.coord.lock();
+                    let exits = coord.cancel_all_tasks_for(id);
+                    coord.set_stop_seed(id, false);
+                    coord.set_downloaded_ready(id, false);
+                    let guids = coord.detach_browser_stream_guids_for(id);
+                    (exits, guids)
+                };
                 let pending_tx = self.preintercept_txs.lock().remove(id);
                 if let Some(tx) = pending_tx {
                     let _ = tx.send(CapturePreInterceptVerdict::Rejected {
                         reason: "Download restarted by user".into(),
                     });
                 }
-                let cancelled_guids = self.detach_browser_stream_guids_for(id);
 
                 let old_gid = map
                     .get_mut(id)
@@ -2904,7 +2722,7 @@ impl AetherEngine {
                 false
             };
             if !old_gid.is_empty() {
-                self.torrent_gid_engines.lock().remove(&old_gid);
+                self.coord.lock().torrent_gid_engines.remove(&old_gid);
                 let _ = self.torrents.remove(&old_gid, false).await;
             }
 
@@ -3133,6 +2951,9 @@ impl AetherEngine {
 
     pub fn toggle_proxy(self: &Arc<Self>, id: &str, enabled: bool) -> Result<()> {
         self.proxies.toggle_proxy(id, enabled)?;
+        if !enabled {
+            clear_http_client_pool();
+        }
         self.emit_proxies_updated();
         self.reconcile_quota_auto_resume();
         self.schedule_queued_downloads();
@@ -3142,6 +2963,7 @@ impl AetherEngine {
 
     pub fn remove_proxy(self: &Arc<Self>, id: &str) -> Result<()> {
         self.proxies.remove_proxy(id)?;
+        clear_http_client_pool();
         self.quotas.clear_route_cooldowns(id);
         self.emit_proxies_updated();
         self.reconcile_quota_auto_resume();
@@ -3167,6 +2989,7 @@ impl AetherEngine {
             }
         }
         self.proxies.clear_all()?;
+        clear_http_client_pool();
         for rid in route_ids_to_clear {
             if !rid.is_empty() && !DUAL_STACK_DIRECT_IDS.contains(&rid.as_str()) {
                 self.quotas.clear_route_cooldowns(&rid);
@@ -3521,9 +3344,11 @@ impl AetherEngine {
             .map_err(|e| format!("Failed creating updates directory: {e}"))?;
         enforce_private_permissions(&dest_dir, true);
 
+        let trust_env_proxy = route.proxy_url.is_none() && settings.proxy_mode == "off";
         net_download_app_update(
             release_tag,
             &route,
+            trust_env_proxy,
             &dest_dir,
             &self.shutting_down,
             on_progress,
@@ -3626,15 +3451,7 @@ impl AetherEngine {
             pause_transfer: Arc::new(move |id| {
                 eng_pause.pause_download(id);
             }),
-            is_transfer_running: Arc::new(move |id| {
-                eng_running.workers.lock().contains_key(id)
-                    || eng_running
-                        .active_tasks
-                        .lock()
-                        .get(id)
-                        .map(|list| list.iter().any(|t| !t.exit.is_done()))
-                        .unwrap_or(false)
-            }),
+            is_transfer_running: Arc::new(move |id| eng_running.coord.lock().is_transfer_running(id)),
             resume_transfers: Arc::new(move |ids| {
                 for id in ids {
                     eng_resume.resume_download(id);
@@ -3727,47 +3544,13 @@ impl AetherEngine {
         // Clear capture handoff callback to avoid triggering new probes during teardown
         self.capture.set_download_handoff_callback(None);
 
-        // Pause & cancel all active workers and tracked extraction tasks (with instant Notify
-        // wakeups), collecting exit barriers
-        {
-            let pts = self.pause_tokens.lock();
-            for pt in pts.values() {
-                pt.store(true, Ordering::Release);
-            }
-        }
-        {
-            let pns = self.pause_notifiers.lock();
-            for pn in pns.values() {
-                pn.notify_waiters();
-            }
-        }
-        {
-            let cts = self.workers.lock();
-            for ct in cts.values() {
-                ct.store(true, Ordering::Release);
-            }
-        }
-        {
-            let cns = self.cancel_notifiers.lock();
-            for cn in cns.values() {
-                cn.notify_waiters();
-            }
-        }
+        // Hold `downloads.read()` barrier while signalling `coord` (preserving global lock order
+        // `downloads -> coord`) so any concurrent `schedule_queued_downloads`, `force_start_download`,
+        // or `set_archive_password` holding `downloads.write()` either finishes registering before
+        // `signal_shutdown_all()` or observes `shutting_down == true` inside `downloads.write()`.
         let task_exits: Vec<ExitSignal> = {
-            let tasks = self.active_tasks.lock();
-            let mut exits = Vec::new();
-            for list in tasks.values() {
-                for handle in list {
-                    handle.pause_token.store(true, Ordering::Release);
-                    handle.cancel_token.store(true, Ordering::Release);
-                    handle.pause_notify.notify_waiters();
-                    handle.cancel_notify.notify_waiters();
-                    if !handle.exit.is_done() {
-                        exits.push(handle.exit.clone());
-                    }
-                }
-            }
-            exits
+            let _downloads_barrier = self.downloads.read();
+            self.coord.lock().signal_shutdown_all()
         };
 
         // Abort all in-flight LinkGrabber analyzer tasks
@@ -3832,6 +3615,122 @@ impl AetherEngine {
         // Checkpoint SQLite WAL cleanly
         self.db.close_clean();
         debug!("AetherEngine shutdown complete");
+    }
+
+    /// Fetch remote image thumbnail bytes strictly obeying SSRF validation, active proxy route
+    /// policy, bounded timeouts, and a hard byte cap so UI frontends never depend on `aether-net`.
+    pub async fn fetch_remote_thumbnail_bytes(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        timeout_secs: u64,
+    ) -> Option<Vec<u8>> {
+        if self.shutting_down.load(Ordering::Acquire)
+            || !is_valid_remote_http_url(url)
+            || max_bytes == 0
+        {
+            return None;
+        }
+        let settings = self.get_settings();
+        let route = match self.proxies.pick_route(
+            &settings,
+            &self.quotas,
+            url,
+            "",
+            "",
+            &HashSet::new(),
+            None,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let scrubbed_url = url::Url::parse(url)
+                    .map(|mut u| {
+                        let _ = u.set_username("");
+                        let _ = u.set_password(None);
+                        u.set_query(None);
+                        u.set_fragment(None);
+                        u.to_string()
+                    })
+                    .unwrap_or_else(|_| "<url>".to_string());
+                let redacted_err = redact_proxy_secrets(&e.to_string(), &[]);
+                debug!("Skipping thumbnail fetch for {scrubbed_url} (route policy): {redacted_err}");
+                return None;
+            }
+        };
+
+        let mut cfg = HttpClientConfig::for_target(
+            url,
+            route.proxy_url.as_deref(),
+            route.local_address.as_deref(),
+        );
+        let timeout = Duration::from_secs(timeout_secs.max(1));
+        cfg.connect_timeout = timeout;
+        cfg.read_timeout = Some(timeout);
+        cfg.timeout = Some(timeout);
+        cfg.identity_encoding = false;
+        cfg.trust_env_proxy = false;
+
+        let client = get_or_build_http_client(&cfg).ok()?;
+        let mut headers = HashMap::new();
+        headers.insert(
+            "Accept".to_string(),
+            "image/webp,image/jpeg,image/png,image/*;q=0.8".to_string(),
+        );
+
+        let enforce_hop_guard =
+            settings.proxy_mode.eq_ignore_ascii_case("always_proxy") && route.proxy_url.is_none();
+        let bypass_debrid = settings.proxy_bypass_debrid;
+        let hop_guard_fn = move |hop: &str| -> std::result::Result<(), String> {
+            if is_loopback_url(hop) || (bypass_debrid && is_debrid_cdn_url(hop)) {
+                Ok(())
+            } else {
+                Err("Always Use Proxy Pool blocked unproxied redirect hop".to_string())
+            }
+        };
+        let hop_guard: Option<RedirectHopGuard<'_>> = if enforce_hop_guard {
+            Some(&hop_guard_fn as RedirectHopGuard<'_>)
+        } else {
+            None
+        };
+
+        let rr = send_with_redirects_guarded(
+            &client,
+            Method::GET,
+            url,
+            &headers,
+            true,
+            route.proxy_url.as_deref(),
+            None,
+            hop_guard,
+        )
+        .await
+        .ok()?;
+
+        if !rr.response.status().is_success() {
+            return None;
+        }
+        if rr
+            .response
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return None;
+        }
+
+        let mut bytes = Vec::with_capacity(32 * 1024);
+        let mut stream = rr.response.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.ok()?;
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(bytes)
+        }
     }
 }
 
@@ -4108,24 +4007,29 @@ mod tests {
 
         // Seed every auxiliary map with stale state for `id`
         let set_key = format!("{}::archive", crate::archives_ctrl::canonical_dir_string(&dl_dir));
-        engine.stop_seed_flags.lock().insert(id.clone());
-        engine.item_passwords.lock().insert(id.clone(), "pw123".into());
-        engine.set_passwords.lock().insert(set_key.clone(), "pw123".into());
-        engine.downloaded_ready_ids.lock().insert(id.clone());
+        {
+            let mut coord = engine.coord.lock();
+            coord.set_stop_seed(&id, true);
+            coord.set_item_password(&id, "pw123".into());
+            coord.set_passwords.insert(set_key.clone(), "pw123".into());
+            coord.set_downloaded_ready(&id, true);
+            coord.bind_browser_stream("g-stale".into(), id.clone());
+        }
         let _ = engine.register_browser_stream_tokens(&id);
-        engine.browser_stream_ids.lock().insert("g-stale".into(), id.clone());
 
         let cleared = engine.clear_completed().unwrap();
         assert_eq!(cleared, 1);
         assert!(engine.downloads.read().is_empty());
-        assert!(engine.stop_seed_flags.lock().is_empty());
-        assert!(engine.item_passwords.lock().is_empty());
-        assert!(engine.set_passwords.lock().is_empty());
-        assert!(engine.downloaded_ready_ids.lock().is_empty());
-        assert!(engine.workers.lock().is_empty());
-        assert!(engine.pause_tokens.lock().is_empty());
-        assert!(engine.worker_run_ids.lock().is_empty());
-        assert!(engine.browser_stream_ids.lock().is_empty());
+        {
+            let coord = engine.coord.lock();
+            assert!(!coord.has_any_stop_seed());
+            assert!(!coord.has_any_item_password());
+            assert!(coord.set_passwords.is_empty());
+            assert!(!coord.has_any_downloaded_ready());
+            assert_eq!(coord.active_worker_count(), 0);
+            assert!(!coord.has_any_browser_stream());
+            assert_eq!(coord.tracked_download_slots(), 0);
+        }
     }
 
     #[test]
@@ -4391,24 +4295,22 @@ mod tests {
             let mut map = engine.downloads.write();
             map.insert(pause_id.clone(), wk_pause);
             engine
-                .browser_stream_ids
+                .coord
                 .lock()
-                .insert("guid-pause-detach".into(), pause_id.clone());
+                .bind_browser_stream("guid-pause-detach".into(), pause_id.clone());
             let _ = engine.register_browser_stream_tokens(&pause_id);
         }
 
         assert!(engine.pause_download(&pause_id));
-        assert!(
-            !engine
-                .browser_stream_ids
-                .lock()
-                .contains_key("guid-pause-detach"),
-            "pause_download MUST detach browser_stream_ids"
-        );
-        assert!(!engine.workers.lock().contains_key(&pause_id));
-        assert!(!engine.pause_tokens.lock().contains_key(&pause_id));
-        assert!(!engine.worker_run_ids.lock().contains_key(&pause_id));
-        assert!(!engine.last_progress_at.lock().contains_key(&pause_id));
+        {
+            let coord = engine.coord.lock();
+            assert!(
+                !coord.has_browser_stream("guid-pause-detach"),
+                "pause_download MUST detach browser_stream_ids"
+            );
+            assert!(!coord.has_worker(&pause_id));
+            assert!(coord.last_progress_at(&pause_id).is_none());
+        }
         assert_eq!(
             engine.downloads.read().get(&pause_id).unwrap().status,
             DownloadStatus::Paused
@@ -4465,9 +4367,9 @@ mod tests {
             let mut map = engine.downloads.write();
             map.insert(redl_id.clone(), wk_redl);
             engine
-                .browser_stream_ids
+                .coord
                 .lock()
-                .insert("guid-redl-detach".into(), redl_id.clone());
+                .bind_browser_stream("guid-redl-detach".into(), redl_id.clone());
             let _ = engine.register_browser_stream_tokens(&redl_id);
         }
 
@@ -4488,9 +4390,9 @@ mod tests {
         assert!(engine.redownload_item(&http_id).await);
         assert!(
             !engine
-                .browser_stream_ids
+                .coord
                 .lock()
-                .contains_key("guid-redl-detach"),
+                .has_browser_stream("guid-redl-detach"),
             "redownload_item MUST detach browser_stream_ids"
         );
         {
@@ -4630,7 +4532,7 @@ mod tests {
             DownloadStatus::Queued,
             "schedule_queued_downloads without runtime must not wedge item in Downloading"
         );
-        assert!(engine.workers.lock().is_empty());
+        assert_eq!(engine.active_worker_count(), 0);
 
         let batch_flag = AtomicBool::new(false);
         assert!(!engine.maybe_trigger_auto_open_capture(
@@ -4914,9 +4816,9 @@ mod tests {
         engine.db.upsert_download(&stream_item, true).unwrap();
         engine.downloads.write().insert(stream_id.clone(), stream_item);
         engine
-            .browser_stream_ids
+            .coord
             .lock()
-            .insert("guid-sha-clear".into(), stream_id.clone());
+            .bind_browser_stream("guid-sha-clear".into(), stream_id.clone());
         let _ = engine.register_browser_stream_tokens(&stream_id);
 
         engine
@@ -5211,8 +5113,8 @@ mod tests {
             "is_transfer_running must remain true while cancelled tasks have not exited"
         );
         assert_eq!(
-            engine.active_tasks.lock().get(&id).map(Vec::len),
-            Some(2),
+            engine.coord.lock().active_task_count(&id),
+            2,
             "cancel_all_tasks_for must retain unfinished handles in active_tasks"
         );
 
@@ -5224,13 +5126,13 @@ mod tests {
         // Dropping the auxiliary guard cleans up only the auxiliary handle.
         drop(aux_guard);
         assert!((hooks.is_transfer_running)(&id));
-        assert_eq!(engine.active_tasks.lock().get(&id).map(Vec::len), Some(1));
+        assert_eq!(engine.coord.lock().active_task_count(&id), 1);
         assert_eq!(engine.cancel_all_tasks_for(&id).len(), 1);
 
         // Dropping the worker guard removes the final handle and key from `active_tasks`.
         drop(worker_guard);
         assert!(!(hooks.is_transfer_running)(&id));
-        assert!(!engine.active_tasks.lock().contains_key(&id));
+        assert_eq!(engine.coord.lock().active_task_count(&id), 0);
         assert!(engine.cancel_all_tasks_for(&id).is_empty());
 
         // Even if a raw ExitGuard drops without ActiveTaskGuard, `cancel_all_tasks_for` prunes it.
@@ -5239,12 +5141,12 @@ mod tests {
         drop(raw_aux_exit);
         assert!(!(hooks.is_transfer_running)(&id));
         assert!(engine.cancel_all_tasks_for(&id).is_empty());
-        assert!(!engine.active_tasks.lock().contains_key(&id));
+        assert_eq!(engine.coord.lock().active_task_count(&id), 0);
 
         let raw_reg = engine.register_worker_task(&id);
         drop(raw_reg.exit_guard);
         assert!(engine.cancel_all_tasks_for(&id).is_empty());
-        assert!(!engine.active_tasks.lock().contains_key(&id));
+        assert_eq!(engine.coord.lock().active_task_count(&id), 0);
         assert!(!(hooks.is_transfer_running)(&id));
 
         engine.shutdown().await;
@@ -5357,7 +5259,7 @@ mod tests {
         // Once the slow worker finally exits, `active_tasks` clears and a retry succeeds.
         drop(slow_guard);
         assert!(!(hooks.is_transfer_running)(&slow_id));
-        assert!(!engine.active_tasks.lock().contains_key(&slow_id));
+        assert_eq!(engine.coord.lock().active_task_count(&slow_id), 0);
         assert!(engine.redownload_item(&slow_id).await);
         assert!(!slow_part.exists());
         assert_eq!(
@@ -6522,7 +6424,7 @@ mod tests {
         assert_eq!(status_after.0, DownloadStatus::Failed);
         assert!(status_after.1.contains("terminated unexpectedly"));
         assert!(
-            !engine.workers.lock().contains_key("panic-item-1"),
+            !engine.has_active_worker("panic-item-1"),
             "worker slot token must be released after panic"
         );
 
@@ -6651,12 +6553,7 @@ mod tests {
             "M9: pause_download on Extracting item must NOT latch worker pause_token"
         );
         assert!(
-            !engine
-                .pause_tokens
-                .lock()
-                .get(&ext_id)
-                .unwrap()
-                .load(Ordering::Acquire),
+            !engine.coord.lock().is_worker_paused(&ext_id),
             "M9: pause_tokens map entry for Extracting item must remain false"
         );
 
@@ -6725,7 +6622,7 @@ mod tests {
                     reg.run_id,
                     reg.exit_guard,
                 );
-                let mut out = ExtractOutcome::empty(Arc::clone(&engine.extracting_sets));
+                let mut out = ExtractOutcome::empty(Arc::clone(&engine.coord));
                 let _ = engine.finalize_post_extract_step(&id, reg.run_id, &reg.cancel_token, &mut out);
                 guard.mark_finished();
                 drop(guard);

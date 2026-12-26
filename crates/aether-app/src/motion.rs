@@ -403,6 +403,11 @@ impl MotionEngine {
     pub fn set_orb_center(&mut self, center: [f32; 2]) {
         if center[0].is_finite() && center[1].is_finite() {
             let clamped = [center[0].clamp(0.01, 0.99), center[1].clamp(0.01, 0.99)];
+            if (self.scene.orb_center[0] - clamped[0]).abs() > 1e-3
+                || (self.scene.orb_center[1] - clamped[1]).abs() > 1e-3
+            {
+                self.scene_dirty = true;
+            }
             self.scene.orb_center = clamped;
             if self.scene.overlay.record_burst_active {
                 self.scene.overlay.record_burst_origin = clamped;
@@ -476,6 +481,9 @@ impl MotionEngine {
     }
 
     pub fn trigger_warp_in(&mut self, from: [f32; 2], to: [f32; 2], rgb: [f32; 3]) {
+        if self.scene.effects_tier == 0 || self.scene.high_contrast {
+            return;
+        }
         self.scene.overlay.warp_active = true;
         self.scene.overlay.warp_progress = 0.0;
         self.scene.overlay.warp_from = from;
@@ -485,6 +493,9 @@ impl MotionEngine {
     }
 
     pub fn trigger_supernova(&mut self, from: [f32; 2], to: [f32; 2], rgb: [f32; 3]) {
+        if self.scene.effects_tier == 0 || self.scene.high_contrast {
+            return;
+        }
         self.scene.overlay.supernova_active = true;
         self.scene.overlay.supernova_progress = 0.0;
         self.scene.overlay.supernova_from = from;
@@ -494,6 +505,9 @@ impl MotionEngine {
     }
 
     pub fn trigger_speed_record(&mut self, origin: [f32; 2]) {
+        if self.scene.effects_tier == 0 || self.scene.high_contrast {
+            return;
+        }
         self.record_spring.snap(1.0);
         self.record_spring.set_target(0.0);
         self.record_spring.impulse(1.8);
@@ -509,6 +523,9 @@ impl MotionEngine {
     }
 
     pub fn trigger_paste_portal(&mut self, origin: [f32; 2]) {
+        if self.scene.effects_tier == 0 || self.scene.high_contrast {
+            return;
+        }
         self.scene.overlay.portal_active = true;
         self.scene.overlay.portal_progress = 0.0;
         self.scene.overlay.portal_origin = origin;
@@ -597,57 +614,71 @@ impl MotionEngine {
             self.scene.time_secs += dt * time_rate;
         }
 
-        // Advance short-lived overlay FX (all <= 1.2s per guardrails)
-        if self.scene.overlay.warp_active {
-            self.scene.overlay.warp_progress += dt / 0.55;
-            if self.scene.overlay.warp_progress >= 1.0 {
-                self.scene.overlay.warp_active = false;
-                self.scene.overlay.warp_progress = 0.0;
-            }
-        }
-        if self.scene.overlay.supernova_active {
-            self.scene.overlay.supernova_progress += dt / 0.95;
-            if self.scene.overlay.supernova_progress >= 1.0 {
-                self.scene.overlay.supernova_active = false;
-                self.scene.overlay.supernova_progress = 0.0;
-            }
-        }
-        if self.scene.overlay.record_burst_active {
-            self.scene.overlay.record_burst_progress += dt / 1.15;
-            if self.scene.overlay.record_burst_progress >= 1.0 {
-                self.scene.overlay.record_burst_active = false;
-                self.scene.overlay.record_burst_progress = 0.0;
-            }
-        }
-        if self.scene.overlay.portal_active {
-            self.scene.overlay.portal_progress += dt / 0.65;
-            if self.scene.overlay.portal_progress >= 1.0 {
-                self.scene.overlay.portal_active = false;
-                self.scene.overlay.portal_progress = 0.0;
-            }
-        }
-
-        // Keep Aether Core molten Champagne Gold synchronized across the 1.15s shockwave
-        let burst_flare = if self.scene.overlay.record_burst_active {
-            let p = self.scene.overlay.record_burst_progress.clamp(0.0, 1.0);
-            if p < 0.08 {
-                p / 0.08
-            } else if p < 0.68 {
-                1.0
-            } else {
-                (1.0 - (p - 0.68) / 0.32).clamp(0.0, 1.0)
-            }
+        // Advance short-lived overlay FX (all <= 1.2s per guardrails), or immediately clear
+        // when Glow=None (`effects_tier == 0`) or High Contrast disables transient shaders.
+        if self.scene.effects_tier == 0 || self.scene.high_contrast {
+            self.scene.overlay.warp_active = false;
+            self.scene.overlay.warp_progress = 0.0;
+            self.scene.overlay.supernova_active = false;
+            self.scene.overlay.supernova_progress = 0.0;
+            self.scene.overlay.record_burst_active = false;
+            self.scene.overlay.record_burst_progress = 0.0;
+            self.scene.overlay.portal_active = false;
+            self.scene.overlay.portal_progress = 0.0;
+            self.scene.record_flare = 0.0;
         } else {
-            0.0
-        };
-        self.scene.record_flare = spring_flare.max(burst_flare).clamp(0.0, 1.35);
+            if self.scene.overlay.warp_active {
+                self.scene.overlay.warp_progress += dt / 0.55;
+                if self.scene.overlay.warp_progress >= 1.0 {
+                    self.scene.overlay.warp_active = false;
+                    self.scene.overlay.warp_progress = 0.0;
+                }
+            }
+            if self.scene.overlay.supernova_active {
+                self.scene.overlay.supernova_progress += dt / 0.95;
+                if self.scene.overlay.supernova_progress >= 1.0 {
+                    self.scene.overlay.supernova_active = false;
+                    self.scene.overlay.supernova_progress = 0.0;
+                }
+            }
+            if self.scene.overlay.record_burst_active {
+                self.scene.overlay.record_burst_progress += dt / 1.15;
+                if self.scene.overlay.record_burst_progress >= 1.0 {
+                    self.scene.overlay.record_burst_active = false;
+                    self.scene.overlay.record_burst_progress = 0.0;
+                }
+            }
+            if self.scene.overlay.portal_active {
+                self.scene.overlay.portal_progress += dt / 0.65;
+                if self.scene.overlay.portal_progress >= 1.0 {
+                    self.scene.overlay.portal_active = false;
+                    self.scene.overlay.portal_progress = 0.0;
+                }
+            }
+
+            // Keep Aether Core molten Champagne Gold synchronized across the 1.15s shockwave
+            let burst_flare = if self.scene.overlay.record_burst_active {
+                let p = self.scene.overlay.record_burst_progress.clamp(0.0, 1.0);
+                if p < 0.08 {
+                    p / 0.08
+                } else if p < 0.68 {
+                    1.0
+                } else {
+                    (1.0 - (p - 0.68) / 0.32).clamp(0.0, 1.0)
+                }
+            } else {
+                0.0
+            };
+            self.scene.record_flare = spring_flare.max(burst_flare).clamp(0.0, 1.35);
+        }
 
         let error_agitating = self.scene.has_error && self.error_agitation_secs > 0.0;
+        let starmap_animating = self.scene.starmap_active && !self.scene.high_contrast;
         if self.scene.active_downloads == 0
             && !self.scene.capture_active
             && !self.scene.focus_mode
             && !error_agitating
-            && !self.scene.starmap_active
+            && !starmap_animating
         {
             self.idle_secs += dt;
         } else {
@@ -932,5 +963,43 @@ mod tests {
         eng.mark_scene_dirty();
         assert!(eng.take_scene_dirty());
         assert!(!eng.take_scene_dirty());
+
+        // Orb center shift (e.g. Inspector open or compact-hero toggle) must dirty one frame,
+        // while sub-threshold noise must not wake idle frames.
+        eng.set_orb_center([0.42, 0.28]);
+        assert!(eng.take_scene_dirty());
+        eng.set_orb_center([0.4202, 0.2801]);
+        assert!(!eng.take_scene_dirty());
+    }
+
+    #[test]
+    fn transient_overlay_fx_and_starmap_respect_effects_tier_zero_and_high_contrast() {
+        let mut eng = MotionEngine::new();
+        eng.scene.effects_tier = 0;
+        eng.scene.high_contrast = false;
+        eng.trigger_warp_in([0.1, 0.1], [0.5, 0.5], [1.0, 1.0, 1.0]);
+        eng.trigger_supernova([0.2, 0.2], [0.6, 0.6], [1.0, 0.8, 0.2]);
+        eng.trigger_speed_record([0.5, 0.5]);
+        eng.trigger_paste_portal([0.3, 0.3]);
+        assert!(!eng.scene.overlay.warp_active);
+        assert!(!eng.scene.overlay.supernova_active);
+        assert!(!eng.scene.overlay.record_burst_active);
+        assert!(!eng.scene.overlay.portal_active);
+
+        // Switching to high_contrast mid-burst immediately clears active transient FX & lets starmap idle
+        eng.scene.effects_tier = 2;
+        eng.trigger_speed_record([0.5, 0.5]);
+        assert!(eng.scene.overlay.record_burst_active);
+        eng.scene.high_contrast = true;
+        eng.set_starmap_view(true, 4.0);
+        for _ in 0..250 {
+            eng.tick(0.02);
+        }
+        assert!(!eng.scene.overlay.record_burst_active);
+        assert_eq!(eng.scene.record_flare, 0.0);
+        assert!(
+            eng.is_idle_frozen(),
+            "starmap_active under high_contrast must settle into idle_frozen"
+        );
     }
 }

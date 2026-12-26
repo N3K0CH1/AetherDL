@@ -33,7 +33,7 @@ use aether_core::platform::{
 use aether_core::{APP_ID, APP_NAME, APP_VERSION};
 use aether_engine::AetherEngine;
 use aether_i18n::Translator;
-use aether_resolvers::extract_urls;
+use aether_engine::extract_urls;
 use clap::Parser;
 use parking_lot::Mutex;
 use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
@@ -349,6 +349,7 @@ fn capture_window_geometry(slint_win: &slint::Window, ctrl: &Arc<UiController>, 
         } else {
             if was_min {
                 ctrl.motion.lock().wake();
+                ctrl.wake_motion_timer();
                 if let Some(w) = weak.upgrade() {
                     w.window().request_redraw();
                 }
@@ -370,8 +371,16 @@ fn register_winit_window_events(window: &AppWindow, ctrl: &Arc<UiController>) {
 
     window.window().on_winit_window_event(move |slint_win, event| {
         match event {
-            WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::Occluded(_) => {
+            WindowEvent::Resized(_)
+            | WindowEvent::Moved(_)
+            | WindowEvent::Occluded(_)
+            | WindowEvent::ScaleFactorChanged { .. } => {
                 capture_window_geometry(slint_win, &c_ev, &weak);
+                if c_ev.window_visible.load(Ordering::Acquire)
+                    && !c_ev.window_minimized.load(Ordering::Acquire)
+                {
+                    c_ev.wake_motion_timer();
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some((w_px, h_px)) = slint_win.with_winit_window(|ww| {
@@ -380,27 +389,38 @@ fn register_winit_window_events(window: &AppWindow, ctrl: &Arc<UiController>) {
                 }) {
                     let nx = (position.x as f32 / w_px).clamp(0.0, 1.0);
                     let ny = (position.y as f32 / h_px).clamp(0.0, 1.0);
-                    c_ev.motion.lock().set_cursor(nx, ny);
+                    let wake_for_parallax = {
+                        let mut m = c_ev.motion.lock();
+                        m.set_cursor(nx, ny);
+                        m.scene.effects_tier > 0 && !m.scene.high_contrast
+                    };
+                    if wake_for_parallax {
+                        c_ev.wake_motion_timer();
+                    }
                 }
             }
             WindowEvent::Focused(true) => {
                 capture_window_geometry(slint_win, &c_ev, &weak);
+                c_ev.wake_motion_timer();
                 c_ev.refresh_clipboard_host_hint();
             }
             WindowEvent::HoveredFile(_) => {
                 c_ev.motion.lock().set_dragging(true);
+                c_ev.wake_motion_timer();
                 if let Some(w) = weak.upgrade() {
                     w.set_is_dragging_files(true);
                 }
             }
             WindowEvent::HoveredFileCancelled => {
                 c_ev.motion.lock().set_dragging(false);
+                c_ev.wake_motion_timer();
                 if let Some(w) = weak.upgrade() {
                     w.set_is_dragging_files(false);
                 }
             }
             WindowEvent::DroppedFile(path) => {
                 c_ev.motion.lock().set_dragging(false);
+                c_ev.wake_motion_timer();
                 if let Some(w) = weak.upgrade() {
                     w.set_is_dragging_files(false);
                 }
@@ -626,6 +646,7 @@ fn main() {
         Ok(w) => w,
         Err(err) => {
             error!("Failed to create AetherDL window: {err}");
+            instance_guard.stop_ipc();
             rt.block_on(engine.shutdown());
             drop(rt);
             drop(instance_guard);
@@ -707,6 +728,12 @@ fn main() {
     if let Err(err) = window.run() {
         error!("Slint event loop exited with error: {err}");
     }
+
+    // Detach the single-instance IPC callback AND stop accepting new IPC handoffs immediately
+    // while retaining the kernel lock until teardown finishes, so relaunches during shutdown wait
+    // cleanly instead of receiving an ACK and silently losing their forwarded URLs/args.
+    instance_guard.stop_ipc();
+    remote_slot.lock().controller = None;
 
     // Explicitly hide and drop any live SystemTrayIcon and Windows COM taskbar handle
     // immediately upon event-loop exit on the UI thread.

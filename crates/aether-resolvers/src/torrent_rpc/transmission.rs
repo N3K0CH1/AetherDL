@@ -22,7 +22,8 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::bencode::{
-    parse_torrent_bytes, translate_logical_file_indices, validate_magnet_uri,
+    normalize_infohash_hex, parse_torrent_bytes, translate_logical_file_indices,
+    validate_magnet_uri,
 };
 use crate::torrent_native::{NativeTorrentConfig, TorrentLiveStats};
 
@@ -202,6 +203,25 @@ pub struct TransmissionRpc {
     pub(super) state: AsyncMutex<TrState>,
     pub(super) private_state: AsyncMutex<TrState>,
     pub(super) gid_is_private: SyncMutex<HashMap<String, bool>>,
+    inflight_slots: SyncMutex<HashMap<String, (bool, usize)>>,
+}
+
+struct TrSlotGuard<'a> {
+    rpc: &'a TransmissionRpc,
+    key: String,
+}
+
+impl Drop for TrSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self.rpc.inflight_slots.lock();
+        if let Some((_, count)) = inflight.get_mut(&self.key) {
+            if *count <= 1 {
+                inflight.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 impl Default for TransmissionRpc {
@@ -228,6 +248,7 @@ impl TransmissionRpc {
             state: AsyncMutex::new(TrState::empty()),
             private_state: AsyncMutex::new(TrState::empty()),
             gid_is_private: SyncMutex::new(HashMap::new()),
+            inflight_slots: SyncMutex::new(HashMap::new()),
         }
     }
 
@@ -435,15 +456,54 @@ impl TransmissionRpc {
         Err("Timed out waiting for transmission-daemon RPC".into())
     }
 
+    fn reserve_slot(&self, hash_key: &str, is_priv: bool) -> Result<TrSlotGuard<'_>, String> {
+        let canon = crate::bencode::canonical_infohash_key(hash_key);
+        let mut inflight = self.inflight_slots.lock();
+        if let Some(&(prev, _)) = inflight.get(&canon)
+            && prev != is_priv
+        {
+            return Err(format!(
+                "Torrent {hash_key} is already being added to Transmission under a different privacy mode; remove the existing download first."
+            ));
+        }
+        {
+            let priv_map = self.gid_is_private.lock();
+            if let Some(&prev) = priv_map.get(&canon).or_else(|| {
+                priv_map
+                    .iter()
+                    .find(|(k, _)| crate::bencode::canonical_infohash_key(k) == canon)
+                    .map(|(_, v)| v)
+            }) && prev != is_priv
+            {
+                return Err(format!(
+                    "Torrent {hash_key} is already active in Transmission under a different privacy mode; remove the existing download first."
+                ));
+            }
+        }
+        inflight
+            .entry(canon.clone())
+            .and_modify(|(_, count)| *count += 1)
+            .or_insert((is_priv, 1));
+        Ok(TrSlotGuard {
+            rpc: self,
+            key: canon,
+        })
+    }
+
     pub async fn add_magnet(
         &self,
         magnet_url: &str,
         save_dir: &Path,
         cfg: &NativeTorrentConfig,
     ) -> Result<String, String> {
-        let _meta = validate_magnet_uri(magnet_url).map_err(|e| e.to_string())?;
+        let meta = validate_magnet_uri(magnet_url).map_err(|e| e.to_string())?;
         let clean_url = magnet_url.trim_matches(' ');
         let (target_url, is_priv) = prepare_rpc_magnet_url(clean_url, cfg);
+        let _slot_guard = if let Some(ih) = normalize_infohash_hex(&meta.info_hash) {
+            Some(self.reserve_slot(&Self::normalize_gid(&ih), is_priv)?)
+        } else {
+            None
+        };
         self.ensure_running_for(cfg, is_priv).await?;
         let mut st = self.slot_for(is_priv).lock().await;
         let res = Self::rpc_call_locked(
@@ -502,6 +562,7 @@ impl TransmissionRpc {
     ) -> Result<String, String> {
         let parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
         let (payload, is_priv) = prepare_rpc_torrent_bytes(raw, cfg);
+        let _slot_guard = self.reserve_slot(&Self::normalize_gid(&parsed.info_hash), is_priv)?;
         let b64_meta = B64_STD.encode(&payload);
         let raw_only = only_files
             .map(|logical| translate_logical_file_indices(&parsed, logical))
@@ -551,7 +612,7 @@ impl TransmissionRpc {
             &mut st,
             "torrent-get",
             Some(json!({
-                "ids": [gid],
+                "ids": [&key],
                 "fields": [
                     "hashString", "name", "status", "totalSize", "sizeWhenDone",
                     "leftUntilDone", "uploadedEver", "rateDownload", "rateUpload",
@@ -567,7 +628,7 @@ impl TransmissionRpc {
             .and_then(|a| a.first())
         else {
             return Ok(TorrentLiveStats {
-                gid: gid.to_string(),
+                gid: key,
                 state: "removed".into(),
                 ..TorrentLiveStats::default()
             });
@@ -575,7 +636,7 @@ impl TransmissionRpc {
         let err_code = t.get("error").and_then(Value::as_i64).unwrap_or(0);
         if err_code >= 3 {
             return Ok(TorrentLiveStats {
-                gid: gid.to_string(),
+                gid: key,
                 state: "error".into(),
                 error: t
                     .get("errorString")
@@ -605,7 +666,7 @@ impl TransmissionRpc {
             _ => "active",
         };
         Ok(TorrentLiveStats {
-            gid: gid.to_string(),
+            gid: key,
             name: t
                 .get("name")
                 .and_then(Value::as_str)
@@ -628,7 +689,7 @@ impl TransmissionRpc {
         let key = Self::normalize_gid(gid);
         let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
-        Self::rpc_call_locked(&mut st, "torrent-stop", Some(json!({ "ids": [gid] }))).await?;
+        Self::rpc_call_locked(&mut st, "torrent-stop", Some(json!({ "ids": [&key] }))).await?;
         Ok(())
     }
 
@@ -636,7 +697,7 @@ impl TransmissionRpc {
         let key = Self::normalize_gid(gid);
         let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
-        Self::rpc_call_locked(&mut st, "torrent-start", Some(json!({ "ids": [gid] }))).await?;
+        Self::rpc_call_locked(&mut st, "torrent-start", Some(json!({ "ids": [&key] }))).await?;
         Ok(())
     }
 
@@ -644,10 +705,25 @@ impl TransmissionRpc {
         let key = Self::normalize_gid(gid);
         let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
+        let daemon_alive = if st.proc.is_some() {
+            child_is_alive(&mut st.proc)
+        } else {
+            st.client.is_some()
+        };
+        if !daemon_alive {
+            stop_child_async(&mut st.proc).await;
+            st.reset_state_locked();
+            if let Some(dir) = st.tmp_dir.take() {
+                remove_dir_async(dir).await;
+            }
+            drop(st);
+            self.gid_is_private.lock().remove(&key);
+            return Ok(());
+        }
         match Self::rpc_call_locked(
             &mut st,
             "torrent-remove",
-            Some(json!({ "ids": [gid], "delete-local-data": delete_files })),
+            Some(json!({ "ids": [&key], "delete-local-data": delete_files })),
         )
         .await
         {
@@ -736,6 +812,7 @@ impl TransmissionRpc {
 
     pub async fn shutdown(&self) {
         self.gid_is_private.lock().clear();
+        self.inflight_slots.lock().clear();
         Self::shutdown_slot(&self.state).await;
         Self::shutdown_slot(&self.private_state).await;
     }

@@ -3,16 +3,22 @@
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
 //! Headless Slint software-renderer screenshot generator for visual UI/UX verification
-//! and `docs/screenshots/*.png` generation of AetherDL 3.0.3 across Obsidian Studio,
+//! and `docs/screenshots/*.png` generation of AetherDL 3.1.0 across Obsidian Studio,
 //! Light Pearl, LinkGrabber (with video thumbnail), Host Quotas, Proxies Settings,
 //! Command Palette, and German Localization.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 slint::include_modules!();
 #[path = "../src/sparkline.rs"]
 mod sparkline;
+#[path = "../src/motion.rs"]
+mod motion;
+#[path = "../src/software_canvas.rs"]
+mod software_canvas;
 #[allow(dead_code)]
 #[path = "../src/i18n_sync.rs"]
 mod i18n_sync;
@@ -28,6 +34,10 @@ use slint::{
 };
 use sparkline::render_sparkline;
 
+thread_local! {
+    static VIRTUAL_CLOCK: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
 struct HeadlessPlatform {
     window: Rc<MinimalSoftwareWindow>,
 }
@@ -36,11 +46,21 @@ impl Platform for HeadlessPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(self.window.clone())
     }
+
+    fn duration_since_start(&self) -> Duration {
+        VIRTUAL_CLOCK.with(Cell::get)
+    }
 }
 
 fn save_frame(win: &MinimalSoftwareWindow, w: u32, h: u32, out_path: &PathBuf) {
     win.set_size(PhysicalSize::new(w, h));
     slint::platform::update_timers_and_animations();
+    // Advance virtual clock across two steps (+300ms each = +600ms total) so every
+    // Slint view/theme/drawer/spring animation (<= 320ms) settles deterministically.
+    for _ in 0..2 {
+        VIRTUAL_CLOCK.with(|c| c.set(c.get() + Duration::from_millis(300)));
+        slint::platform::update_timers_and_animations();
+    }
     let mut pixels = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
     win.request_redraw();
     win.draw_if_needed(|renderer| {
@@ -355,7 +375,7 @@ fn main() {
         })
         .collect();
 
-    app.set_app_version(s("3.0.3"));
+    app.set_app_version(s("3.1.0"));
     app.set_speed_text(s("129.4 MB/s"));
     app.set_active_status_text(s("4 active"));
     app.set_has_active_downloads(true);
@@ -363,7 +383,6 @@ fn main() {
     app.set_peak_speed_text(s("Peak: 141 MB/s"));
     app.set_downloads_count(5);
     app.set_grabber_count(3);
-    app.set_history_count(1);
     app.set_quota_cooldown_count(2);
     app.set_cat_all_count(5);
     app.set_cat_video_count(1);
@@ -371,7 +390,7 @@ fn main() {
     app.set_cat_software_count(2);
     app.set_active_count(4);
     app.set_completed_count(1);
-    app.set_total_downloads_count(4);
+    app.set_total_downloads_count(5);
     app.set_downloads(ModelRc::new(VecModel::from(dls)));
     app.set_inspector_open(true);
     app.set_inspected_item(inspected);
@@ -408,31 +427,49 @@ fn main() {
         debrid_provider: s("none"),
         ..SettingsState::default()
     };
-    app.set_settings(st);
+    app.global::<SettingsStore>().set_settings(st);
+
+    let make_core = |dark: bool| {
+        let sc = motion::VisualSceneState {
+            dark_mode: dark,
+            dark_blend: if dark { 1.0 } else { 0.0 },
+            speed_norm: 0.62,
+            active_downloads: 4,
+            time_secs: 2.4,
+            ..Default::default()
+        };
+        software_canvas::render_core_software(&sc, 256)
+    };
+    let core_dark = make_core(true);
+    let core_light = make_core(false);
 
     // 1. Hero Dark
     app.global::<Theme>().set_dark_mode(true);
     app.global::<Theme>().set_is_downloading(true);
+    app.set_core_image(core_dark.clone());
     app.set_sparkline_image(render_sparkline(&spark_samples, true, 1.0));
     save_frame(&sw, 1280, 820, &out_dir.join("hero-dark.png"));
 
     // 2. Hero Light
     app.global::<Theme>().set_dark_mode(false);
+    app.set_core_image(core_light.clone());
     app.set_sparkline_image(render_sparkline(&spark_samples, false, 1.0));
     save_frame(&sw, 1280, 820, &out_dir.join("hero-light.png"));
 
     // 3. LinkGrabber Dark (with crisp rounded video thumbnail + multi-part archive package)
     app.global::<Theme>().set_dark_mode(true);
+    app.set_core_image(core_dark.clone());
     app.set_sparkline_image(render_sparkline(&spark_samples, true, 1.0));
     app.set_inspector_open(false);
     app.set_active_view(s("grabber"));
-    app.set_grabber_total_count(3);
-    app.set_grabber_ready_count(3);
-    app.set_grabber_selected_count(3);
-    app.set_grabber_selected_size_text(s("7.5 GB"));
-    app.set_grabber_summary_text(s("3 of 3 ready selected • 7.5 GB"));
-    app.set_grabber_all_selected(true);
-    app.set_grabbed_items(ModelRc::new(VecModel::from(vec![
+    let gs = app.global::<GrabberStore>();
+    gs.set_total_count(3);
+    gs.set_ready_count(3);
+    gs.set_selected_count(3);
+    gs.set_selected_size_text(s("7.5 GB"));
+    gs.set_summary_text(s("3 of 3 ready selected • 7.5 GB"));
+    gs.set_all_selected(true);
+    gs.set_items(ModelRc::new(VecModel::from(vec![
         GrabbedRow {
             id: s("g0"),
             url: s("https://www.youtube.com/watch?v=Y-rmzh0PI3c"),
@@ -583,12 +620,13 @@ fn main() {
 
     // 4. Host Quotas Dark
     app.set_active_view(s("quotas"));
-    app.set_quotas_cooling_count(2);
-    app.set_quotas_with_usage_count(6);
-    app.set_quotas_kpi_cooldowns(s("2"));
-    app.set_quotas_kpi_usage(s("14.2 GB"));
-    app.set_quotas_kpi_proxies(s("3 / 3"));
-    app.set_quotas(ModelRc::new(VecModel::from(vec![
+    let qs = app.global::<QuotasStore>();
+    qs.set_cooling_count(2);
+    qs.set_with_usage_count(6);
+    qs.set_kpi_cooldowns(s("2"));
+    qs.set_kpi_usage(s("14.2 GB"));
+    qs.set_kpi_proxies(s("3 / 3"));
+    qs.set_quotas(ModelRc::new(VecModel::from(vec![
         QuotaRow {
             host: s("mega"),
             label: s("MEGA.nz"),
@@ -690,13 +728,14 @@ fn main() {
 
     // 5. Settings (Proxies & Capture) Dark
     app.set_active_view(s("settings"));
-    app.set_settings_category(s("network"));
-    app.set_proxy_pool_badge(s("3/3 ready"));
-    app.set_proxy_pool_badge_tone(s("emerald"));
-    app.set_capture_browser_status(s(
+    let ss = app.global::<SettingsStore>();
+    ss.set_category(s("network"));
+    ss.set_proxy_pool_badge(s("3/3 ready"));
+    ss.set_proxy_pool_badge_tone(s("emerald"));
+    ss.set_capture_browser_status(s(
         "Active: Chromium (CDP Stealth + Proxy Affinity) • Full Cloudflare Turnstile support",
     ));
-    app.set_proxies(ModelRc::new(VecModel::from(vec![
+    ss.set_proxies(ModelRc::new(VecModel::from(vec![
         ProxyRow {
             id: s("p1"),
             label: s("Mullvad DE (Frankfurt)"),
@@ -728,9 +767,10 @@ fn main() {
 
     // 6. Command Palette Dark
     app.set_active_view(s("downloads"));
-    app.set_command_palette_open(true);
-    app.set_command_selected_index(3);
-    app.set_command_items(ModelRc::new(VecModel::from(vec![
+    let os = app.global::<OverlayStore>();
+    os.set_command_palette_open(true);
+    os.set_command_selected_index(3);
+    os.set_command_items(ModelRc::new(VecModel::from(vec![
         CommandRow { id: s("nav.downloads"), group: s("NAVIGATION"), title: s("Downloads"), shortcut: s("Ctrl+1"), active: true, badge: s("") },
         CommandRow { id: s("tx.import"), group: s("TRANSFERS"), title: s("Import Links or .torrent…"), shortcut: s("Ctrl+I"), active: false, badge: s("") },
         CommandRow { id: s("proxy.mode.auto_rotate"), group: s("PROXIES & CAPTURE"), title: s("Auto-Rotate on Quota / Cooldown (Recommended)"), shortcut: s(""), active: true, badge: s("") },
@@ -743,11 +783,13 @@ fn main() {
     save_frame(&sw, 1280, 820, &out_dir.join("command-palette-dark.png"));
 
     // 7. German Localization Showcase (1280x820 Dark + Inspector)
-    app.set_command_palette_open(false);
+    os.set_command_palette_open(false);
     app.set_active_view(s("downloads"));
     app.global::<Theme>().set_dark_mode(true);
+    app.set_core_image(core_dark.clone());
     app.set_sparkline_image(render_sparkline(&spark_samples, true, 1.0));
     i18n_sync::apply_translations(&app, aether_i18n::Translator::new("de"));
+    app.set_route_shield_label(s("Direkt"));
     let mut dls_de = sample_downloads();
     dls_de[0].status_label = s("Wird geladen");
     dls_de[0].eta_text = s("Restzeit 30s");
@@ -776,6 +818,8 @@ fn main() {
     // Optional extra Light Pearl frames for design reviews (not part of docs/screenshots)
     if std::env::var_os("AETHER_EXTRA_LIGHT_PREVIEWS").is_some() {
         i18n_sync::apply_translations(&app, aether_i18n::Translator::new("en"));
+        app.set_route_shield_label(s("Direct"));
+        app.set_core_image(core_light);
         app.set_downloads(ModelRc::new(VecModel::from(sample_downloads())));
         app.set_active_status_text(s("4 active"));
         app.set_active_queued_text(s("4 active • 0 queued"));

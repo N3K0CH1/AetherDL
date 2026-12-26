@@ -23,7 +23,7 @@ use super::{
 use crate::models_bridge::{
     build_context_menu_for_download, download_item_to_row, format_bytes, format_duration_short,
 };
-use crate::AppWindow;
+use crate::{AppWindow, GrabberStore, OverlayStore};
 
 /// Pure helper computing updated multi-selection state for `Ctrl+Click` / `Shift+Click`.
 pub(super) fn apply_multi_select_click(
@@ -406,7 +406,6 @@ impl UiController {
 
         window.set_downloads_count(downloads_all.len() as i32);
         window.set_total_downloads_count(downloads_all.len() as i32);
-        window.set_history_count(completed_cnt);
         window.set_total_history_count(completed_cnt);
         window.set_active_count(active_cnt);
         window.set_queued_count(queued_cnt);
@@ -797,14 +796,6 @@ impl UiController {
                 w.set_downloads_search_query(SharedString::default());
                 ctrl.refresh_downloads_and_history(&w);
                 w.invoke_restore_key_focus();
-            }
-        });
-
-        let ctrl = Arc::clone(self);
-        let weak = window.as_weak();
-        window.on_select_download(move |id| {
-            if let Some(w) = weak.upgrade() {
-                ctrl.toggle_inspect_download(&w, id.as_str());
             }
         });
 
@@ -1477,11 +1468,12 @@ impl UiController {
                     is_history,
                 });
                 w.invoke_close_titlebar_menus();
-                w.set_telemetry_popover(SharedString::from("none"));
-                w.set_context_menu_items(ModelRc::new(VecModel::from(menu)));
-                w.set_context_menu_x(x);
-                w.set_context_menu_y(y);
-                w.set_context_menu_open(true);
+                let os = w.global::<OverlayStore>();
+                os.set_telemetry_popover(SharedString::from("none"));
+                os.set_context_menu_items(ModelRc::new(VecModel::from(menu)));
+                os.set_context_menu_x(x);
+                os.set_context_menu_y(y);
+                os.set_context_menu_open(true);
                 w.invoke_restore_key_focus();
             }
         });
@@ -1604,9 +1596,10 @@ impl UiController {
         let active_view = self.state.lock().active_view.clone();
         if active_view == "grabber" {
             let ordered = Self::visible_grabber_item_ids_from_model();
+            let gs = window.global::<GrabberStore>();
             match action {
                 "select_all" => {
-                    window.invoke_grabber_toggle_select_all();
+                    gs.invoke_toggle_select_all();
                 }
                 "up" | "down" => {
                     let next = {
@@ -1622,11 +1615,7 @@ impl UiController {
                     if let Some(id) = next
                         && shift
                     {
-                        window.invoke_grabber_toggle_item_select(
-                            SharedString::from(id),
-                            true,
-                            true,
-                        );
+                        gs.invoke_toggle_item_select(SharedString::from(id), true, true);
                     }
                     self.refresh_grabber_view(window);
                 }
@@ -1645,11 +1634,7 @@ impl UiController {
                             .find(|g| g.id == id)
                             .map(|g| g.selected)
                             .unwrap_or(false);
-                        window.invoke_grabber_toggle_item_select(
-                            SharedString::from(id),
-                            !cur,
-                            shift,
-                        );
+                        gs.invoke_toggle_item_select(SharedString::from(id), !cur, shift);
                     }
                 }
                 "enter" => {
@@ -1658,7 +1643,7 @@ impl UiController {
                         &ordered,
                     );
                     if let Some(id) = focused_opt {
-                        window.invoke_grabber_start_item(SharedString::from(id));
+                        gs.invoke_start_item(SharedString::from(id));
                     }
                 }
                 "delete" => {
@@ -1667,7 +1652,7 @@ impl UiController {
                         &ordered,
                     );
                     if let Some(id) = focused_opt {
-                        window.invoke_grabber_remove_item(SharedString::from(id));
+                        gs.invoke_remove_item(SharedString::from(id));
                     }
                 }
                 _ => {}

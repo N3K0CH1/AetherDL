@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Crisp 24x24 vector icon wrapper and category medallion icon.
+
+import { Theme } from "../theme.slint";
+
+// ── Crisp Vector Icon Wrapper (24x24 viewBox) ─────────────────────────────
+export component VectorIcon inherits Path {
+    in property <color> icon-color: Theme.text-secondary;
+    in property <length> icon-stroke: 1.8px;
+    in property <bool> filled: false;
+
+    width: 16px;
+    height: 16px;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: filled ? transparent : icon-color;
+    stroke-width: filled ? 0px : icon-stroke;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: filled ? icon-color : transparent;
+}
+
+// ── Category Colored Square Icon Badge (Colorblind-Safe Shape + Optical Rim) ─
+export component CategoryIcon inherits Rectangle {
+    in property <string> category: "other";
+    in property <length> box-size: 36px;
+    in property <bool> vivid: true;
+
+    property <color> tone: Theme.category-color(category);
+    property <string> shape-glyph: Theme.category-shape(category);
+    property <color> vivid-a:
+        category == "video"    ? #f45b84 :
+        category == "audio"    ? #8b5cf6 :
+        category == "archive"  ? #3b82f6 :
+        category == "software" ? #06b6d4 :
+        category == "document" ? #f59e0b :
+        category == "image"    ? #10b981 :
+                                 #64748b;
+    property <color> vivid-b:
+        category == "video"    ? #9d174d :
+        category == "audio"    ? #5b21b6 :
+        category == "archive"  ? #1d4ed8 :
+        category == "software" ? #0e7490 :
+        category == "document" ? #b45309 :
+        category == "image"    ? #047857 :
+                                 #334155;
+    property <color> glyph-color: Theme.high-contrast
+        ? (Theme.dark-mode ? #ffffff : #000000)
+        : (root.vivid ? #ffffff : root.tone);
+
+    width: box-size;
+    height: box-size;
+    border-radius: box-size * 0.30;
+    background: Theme.high-contrast
+        ? (Theme.dark-mode ? #12151f : #ffffff)
+        : (root.vivid
+            ? @linear-gradient(145deg, root.vivid-a 0%, root.vivid-b 100%)
+            : @linear-gradient(145deg,
+                tone.with-alpha(Theme.dark-mode ? 0.24 : 0.14) 0%,
+                tone.with-alpha(Theme.dark-mode ? 0.06 : 0.04) 100%));
+    border-width: Theme.high-contrast ? 1.5px : 1px;
+    border-color: Theme.high-contrast
+        ? (Theme.dark-mode ? #ffffff : #000000)
+        : (root.vivid ? rgba(255, 255, 255, 0.22) : tone.with-alpha(Theme.dark-mode ? 0.36 : 0.25));
+    inner-shadow-blur: (!Theme.high-contrast && root.vivid) ? 1px : 0px;
+    inner-shadow-offset-y: (!Theme.high-contrast && root.vivid) ? 1px : 0px;
+    inner-shadow-color: (!Theme.high-contrast && root.vivid) ? rgba(255, 255, 255, 0.32) : transparent;
+    drop-shadow-blur: Theme.high-contrast ? 0px
+        : (Theme.dark-mode ? ((root.vivid ? 10px : 6px) * Theme.glow-strength) : (root.vivid ? 8px : 0px));
+    drop-shadow-offset-y: Theme.high-contrast ? 0px : (Theme.dark-mode ? 3px : 2px);
+    drop-shadow-color: Theme.high-contrast ? transparent
+        : (Theme.dark-mode
+            ? (root.vivid ? root.vivid-a.with-alpha(0.32) : tone.with-alpha(0.16))
+            : rgba(20, 22, 34, 0.14));
+
+    // Subtle colorblind geometric corner shape stamp (crisp in Dark, Porcelain Light & AAA)
+    if box-size >= 34px: Text {
+        x: parent.width - 9px;
+        y: parent.height - 9.5px;
+        text: root.shape-glyph;
+        font-size: 6.5px;
+        color: Theme.high-contrast
+            ? (Theme.dark-mode ? #ffffff : #000000)
+            : (root.vivid ? rgba(255, 255, 255, 0.82) : root.tone.with-alpha(0.88));
+    }
+
+    // Glassy top highlight on vivid tiles
+    if root.vivid && !Theme.high-contrast: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 52%;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.30) 0%, rgba(255, 255, 255, 0.0) 100%);
+    }
+
+    // Video camera / film
+    if category == "video": VectorIcon {
+        icon-color: root.glyph-color;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M23 7l-7 5 7 5V7z M3 5h11a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z";
+    }
+    // Audio note
+    if category == "audio": VectorIcon {
+        icon-color: root.glyph-color;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M9 18V5l12-2v13 M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M18 19a3 3 0 1 0 0-6 3 3 0 0 0 0 6z";
+    }
+    // Archive box
+    if category == "archive": VectorIcon {
+        icon-color: root.glyph-color;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M21 8v13H3V8 M1 3h22v5H1V3z M10 12h4";
+    }
+    // Software layers / cube
+    if category == "software": VectorIcon {
+        icon-color: root.glyph-color;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M12 2L2 7l10 5 10-5-10-5z M2 17l10 5 10-5 M2 12l10 5 10-5";
+    }
+    // Document page
+    if category == "document": VectorIcon {
+        icon-color: root.glyph-color;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M8 13h8 M8 17h6";
+    }
+    // Image frame
+    if category == "image": VectorIcon {
+        icon-color: root.glyph-color;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z M21 15l-5-5L5 21";
+    }
+    // Generic file / globe
+    if category != "video" && category != "audio" && category != "archive" && category != "software" && category != "document" && category != "image": VectorIcon {
+        icon-color: root.glyph-color;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z M13 2v7h7";
+    }
+}

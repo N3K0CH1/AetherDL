@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Domain-scoped Slint global stores slimming AppWindow's Rust<->UI bridge surface.
+
+import {
+    GrabbedRow, QuotaRow, ProxyRow, EngineRow, UpdateRow, CommandRow,
+    ToastRow, ContextMenuItem, ShortcutRow, SettingsState
+} from "types.slint";
+
+// ── 1. LinkGrabber Domain Store ───────────────────────────────────────────
+export global GrabberStore {
+    in-out property <[GrabbedRow]> items: [];
+    in-out property <int> total-count: 0;
+    in-out property <int> ready-count: 0;
+    in-out property <int> selected-count: 0;
+    in-out property <int> error-count: 0;
+    in-out property <string> selected-size-text: "";
+    in-out property <string> summary-text: "";
+    in-out property <string> analyzing-chip: "";
+    in-out property <string> analyzing-title: "";
+    in-out property <string> no-match-desc: "";
+    in-out property <bool> exceeds-disk: false;
+    in-out property <string> disk-warning: "";
+    in-out property <bool> all-selected: false;
+    in-out property <bool> filter-active: false;
+    in-out property <bool> clear-armed: false;
+    in-out property <string> search-query: "";
+    in-out property <string> batch-quality: "";
+
+    callback search-changed(string);
+    callback apply-batch-quality(string);
+    callback sort-fastest-first;
+    callback set-folder-for-all;
+    callback retry-failed;
+    callback clear-errors;
+    callback toggle-select-all;
+    callback clear-all;
+    callback start-selected;
+    callback toggle-package-collapse(string);
+    callback toggle-package-select(string, bool);
+    callback start-package(string);
+    callback set-package-folder(string);
+    callback remove-package(string);
+    callback package-context-menu(string, length, length);
+    callback toggle-item-select(string, bool, bool);
+    callback rename-item(string, string);
+    callback select-format(string, string);
+    callback select-container(string, string);
+    callback select-codec(string, string);
+    callback toggle-live-from-start(string, bool);
+    callback start-item(string);
+    callback set-item-folder(string);
+    callback remove-item(string);
+    callback retry-item(string);
+    callback verify-in-app(string);
+    callback open-in-browser(string);
+    callback item-context-menu(string, length, length);
+}
+
+// ── 2. Host Quotas Domain Store ───────────────────────────────────────────
+export global QuotasStore {
+    in-out property <[QuotaRow]> quotas: [];
+    in-out property <string> filter-mode: "all";
+    in-out property <int> cooling-count: 0;
+    in-out property <int> with-usage-count: 0;
+    in-out property <string> search-query: "";
+    in-out property <string> kpi-cooldowns: "0";
+    in-out property <string> kpi-usage: "0 B";
+    in-out property <string> kpi-proxies: "0 / 0";
+
+    callback set-filter(string);
+    callback search-changed(string);
+    callback refresh;
+    callback reset-host-counter(string);
+    callback clear-host-cooldown(string);
+}
+
+// ── 3. Settings & Preferences Domain Store ────────────────────────────────
+export global SettingsStore {
+    in-out property <SettingsState> settings;
+    in-out property <string> category: "all";
+    in-out property <string> search-query: "";
+    in-out property <bool> match-appearance: true;
+    in-out property <bool> match-storage: true;
+    in-out property <bool> match-speed: true;
+    in-out property <bool> match-passwords: true;
+    in-out property <bool> match-proxies: true;
+    in-out property <bool> match-browser: true;
+    in-out property <bool> match-media: true;
+    in-out property <bool> match-torrent: true;
+    in-out property <bool> match-debrid: true;
+    in-out property <bool> match-updater: true;
+
+    in-out property <[string]> archive-passwords: [];
+    in-out property <bool> clear-passwords-armed: false;
+    in-out property <[ProxyRow]> proxies: [];
+    in-out property <string> proxy-pool-badge: "Direct Only";
+    in-out property <string> proxy-pool-badge-tone: "neutral";
+    in-out property <bool> proxy-scanning: false;
+    in-out property <bool> proxy-testing-all: false;
+    in-out property <bool> clear-proxies-armed: false;
+    in-out property <string> capture-browser-status: "";
+    in-out property <string> cookies-status-text: "";
+    in-out property <bool> cookies-testing: false;
+    in-out property <string> torrent-status-badge: "librqbit ready";
+    in-out property <string> torrent-status-badge-tone: "emerald";
+    in-out property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
+    in-out property <string> debrid-status-text: "";
+    in-out property <bool> debrid-connected: false;
+    in-out property <bool> debrid-testing: false;
+    in-out property <string> updater-summary-text: "";
+    in-out property <string> speed-limit-input: "0";
+    in-out property <string> torrent-upload-input: "0";
+    in-out property <string> torrent-seed-time-input: "0";
+    in-out property <string> torrent-max-peers-input: "120";
+    in-out property <string> torrent-listen-port-input: "6881";
+
+    callback category-changed(string);
+    callback search-changed(string);
+    callback set-language(string);
+    callback set-theme(string);
+    callback set-accent-variant(string);
+    callback set-high-contrast(bool);
+    callback set-glow-intensity(string);
+    callback set-card-density(string);
+    callback set-notifications(bool);
+    callback set-show-speed-graph(bool);
+    callback set-close-to-tray(bool);
+    callback set-minimize-to-tray(bool);
+    callback browse-download-dir;
+    callback set-download-dir(string);
+    callback set-auto-extract(bool);
+    callback set-delete-archive-after-extract(bool);
+    callback set-max-concurrent(int);
+    callback set-chunks-per-download(int);
+    callback set-speed-limit-kbps(int);
+    callback set-speed-limit-text(string);
+    callback set-quota-auto-resume(bool);
+    callback add-archive-password(string);
+    callback remove-archive-password(string);
+    callback clear-archive-passwords;
+    callback set-proxy-mode(string);
+    callback add-proxy-preset(string);
+    callback add-bulk-proxies(string);
+    callback scan-local-proxies;
+    callback test-all-proxies;
+    callback clear-all-proxies;
+    callback toggle-proxy-enabled(string, bool);
+    callback test-single-proxy(string);
+    callback remove-proxy(string);
+    callback set-proxy-bypass-debrid(bool);
+    callback set-proxy-capture-affinity(bool);
+    callback set-capture-auto-advance(bool);
+    callback set-dual-stack-failover(bool);
+    callback set-auto-discover-proxies(bool);
+    callback set-proxy-hosts-filter(string);
+    callback set-reconnect-enabled(bool);
+    callback set-reconnect-wait-active(bool);
+    callback set-reconnect-command(string);
+    callback test-reconnect-command;
+    callback set-auto-open-capture(bool);
+    callback set-capture-browser(string);
+    callback clear-capture-session;
+    callback set-cookies-browser(string);
+    callback set-cookies-file(string);
+    callback browse-cookies-file;
+    callback test-cookies;
+    callback set-clipboard-monitor(bool);
+    callback set-deep-page-scan(bool);
+    callback set-auto-start-direct(bool);
+    callback set-default-quality(string);
+    callback set-torrent-engine(string);
+    callback set-torrent-upload-limit-text(string);
+    callback set-torrent-seed-ratio(string);
+    callback set-torrent-seed-time-text(string);
+    callback set-torrent-max-peers-text(string);
+    callback set-torrent-listen-port-text(string);
+    callback set-torrent-dht(bool);
+    callback set-torrent-encryption(bool);
+    callback set-torrent-sequential(bool);
+    callback set-debrid-provider(string);
+    callback set-debrid-api-key(string);
+    callback test-debrid-key;
+    callback set-premium-multi-chunk(bool);
+}
+
+// ── 4. Overlays, Modals, Palette, Menus & Toasts Store ────────────────────
+export global OverlayStore {
+    in-out property <bool> command-palette-open: false;
+    in-out property <[CommandRow]> command-items: [];
+    in-out property <string> command-query: "";
+    in-out property <int> command-selected-index: 0;
+
+    in-out property <string> active-modal: "none";
+    in-out property <[ShortcutRow]> shortcuts-list: [];
+    in-out property <string> batch-pattern: "";
+    in-out property <[string]> batch-preview: [];
+    in-out property <int> batch-total-count: 0;
+    in-out property <string> batch-hint: "";
+    in-out property <string> capture-modal-url: "";
+    in-out property <string> capture-modal-browser-label: "Chromium";
+    in-out property <string> capture-modal-desc: "";
+    in-out property <string> capture-modal-hint: "";
+    in-out property <[UpdateRow]> update-rows: [];
+    in-out property <bool> updater-checking: false;
+    in-out property <bool> updater-busy: false;
+    in-out property <string> updater-status-text: "";
+    in-out property <[EngineRow]> engine-rows: [];
+    in-out property <string> pw-modal-download-id: "";
+    in-out property <string> pw-modal-filename: "";
+    in-out property <string> pw-modal-desc: "";
+    in-out property <bool> pw-modal-is-completed: false;
+    in-out property <bool> pw-modal-can-pause: false;
+    in-out property <string> pw-modal-input: "";
+    in-out property <string> legal-doc-mode: "";
+    in-out property <string> legal-doc-title: "";
+    in-out property <string> legal-doc-text: "";
+
+    in-out property <string> telemetry-popover: "none"; // none | speed | slots
+    in-out property <length> telemetry-popover-x: 320px;
+    in-out property <bool> context-menu-open: false;
+    in-out property <[ContextMenuItem]> context-menu-items: [];
+    in-out property <length> context-menu-x: 0px;
+    in-out property <length> context-menu-y: 0px;
+
+    in-out property <[ToastRow]> toasts: [];
+
+    callback command-query-changed(string);
+    callback run-command(string);
+    callback batch-pattern-changed(string);
+    callback batch-send-grabber(string);
+    callback batch-download-now(string);
+    callback capture-modal-submit(string);
+    callback updater-check-again;
+    callback updater-install-item(string);
+    callback updater-open-releases;
+    callback pw-modal-submit(string, string, bool);
+    callback pw-modal-pause(string);
+    callback about-open-legal(string);
+    callback context-menu-action(string);
+    callback toast-clicked(string);
+    callback toast-dismissed(string);
+}

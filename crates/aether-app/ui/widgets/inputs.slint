@@ -1,0 +1,911 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Switches, checkboxes, sliders, text inputs/areas, and smart-flip glass dropdowns.
+
+import { Theme } from "../theme.slint";
+import { Tr } from "../i18n.slint";
+import { TooltipState, UiFocusState } from "focus_tooltip.slint";
+import { VectorIcon } from "icons.slint";
+import { GlassScrollView } from "progress.slint";
+
+// ── Animated Liquid Glass Switch ──────────────────────────────────────────
+export component GlassSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <bool> in-overlay: false;
+    in property <string> a11y-label: "";
+    in property <string> tooltip: "";
+    callback toggled(bool);
+
+    property <string> last-shown-tooltip: "";
+
+    changed tooltip => {
+        if (sw-ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, sw-ta.absolute-position.x + sw-ta.width / 2, sw-ta.absolute-position.y, sw-ta.height);
+        } else if (root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    changed enabled => {
+        if (!root.enabled && root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : root.tooltip;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) { root.toggled(!root.checked); }
+    }
+
+    width: 38px;
+    height: 21px;
+    border-radius: 11px;
+    opacity: enabled ? 1.0 : 0.48;
+    background: checked
+        ? Theme.switch-checked-grad
+        : Theme.track-bg;
+    border-width: fs.has-focus ? (checked ? 2px : 1.5px) : 1px;
+    border-color: fs.has-focus
+        ? (checked ? Theme.focus-ring-on-fill : Theme.accent-cyan)
+        : (checked
+            ? Theme.accent-cyan.with-alpha(sw-ta.has-hover ? 0.80 : 0.55)
+            : (sw-ta.has-hover ? Theme.border-strong : Theme.border-card));
+    inner-shadow-blur: Theme.high-contrast ? 0px : (checked ? 1px : 3px);
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent
+        : (checked
+            ? rgba(255, 255, 255, 0.28)
+            : (Theme.dark-mode ? rgba(0, 0, 0, 0.48) : rgba(20, 22, 34, 0.14)));
+    drop-shadow-blur: (!Theme.high-contrast && checked)
+        ? (Theme.dark-mode ? (10px * Theme.glow-strength) : 6px)
+        : 0px;
+    drop-shadow-color: checked ? Theme.glow-cyan : transparent;
+
+    animate background, border-color, drop-shadow-blur { duration: 150ms; easing: ease-out; }
+
+    if fs.has-focus && checked: Rectangle {
+        x: 2px;
+        y: 2px;
+        width: max(0px, parent.width - 4px);
+        height: max(0px, parent.height - 4px);
+        border-radius: max(0px, parent.border-radius - 2px);
+        border-width: 1px;
+        border-color: Theme.focus-ring-inner;
+        background: transparent;
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                TooltipState.hide();
+                root.last-shown-tooltip = "";
+                root.toggled(!root.checked);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        x: root.checked ? (parent.width - self.width - 3px) : 3px;
+        y: (parent.height - self.height) / 2;
+        width: sw-ta.pressed ? 18px : 15px;
+        height: 15px;
+        border-radius: 8px;
+        background: #ffffff;
+        border-width: Theme.high-contrast ? 1px : 0px;
+        border-color: Theme.border-strong;
+        drop-shadow-blur: Theme.high-contrast ? 0px : 4px;
+        drop-shadow-color: Theme.high-contrast ? transparent : rgba(0, 0, 0, 0.30);
+
+        animate x { duration: 210ms; easing: cubic-bezier(0.34, 1.45, 0.64, 1.0); }
+        animate width { duration: 120ms; easing: ease-out; }
+    }
+
+    sw-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
+        clicked => {
+            TooltipState.hide();
+            root.last-shown-tooltip = "";
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+// ── Glass Checkbox (with Shift+Click Range Support) ───────────────────────
+export component GlassCheckbox inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <bool> in-overlay: false;
+    in property <string> a11y-label: "";
+    callback toggled(bool);
+    callback toggled-with-shift(bool, bool);
+
+    property <bool> pressed-with-shift: false;
+
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-label: root.a11y-label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.toggled(!root.checked);
+            root.toggled-with-shift(!root.checked, false);
+        }
+    }
+
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    transform-scale: !root.enabled ? 1.0 : (cb-ta.pressed ? 0.90 : (cb-ta.has-hover ? 1.05 : 1.0));
+    opacity: enabled ? 1.0 : 0.48;
+    background: checked ? Theme.cta-gradient : Theme.input-bg;
+    border-width: fs.has-focus ? (checked ? 2px : 1.5px) : 1px;
+    border-color: fs.has-focus
+        ? (checked ? Theme.focus-ring-on-fill : Theme.accent-cyan)
+        : (checked
+            ? (cb-ta.has-hover ? rgba(255, 255, 255, 0.48) : Theme.accent-cyan)
+            : (cb-ta.has-hover ? Theme.accent-cyan.with-alpha(0.75) : Theme.border-strong));
+    inner-shadow-blur: Theme.high-contrast ? 0px : (checked ? 1px : 2px);
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent
+        : (checked
+            ? rgba(255, 255, 255, 0.30)
+            : (Theme.dark-mode ? rgba(0, 0, 0, 0.42) : rgba(20, 22, 34, 0.08)));
+    drop-shadow-blur: (!Theme.high-contrast && checked)
+        ? (Theme.dark-mode ? (8px * Theme.glow-strength) : 5px)
+        : 0px;
+    drop-shadow-color: checked ? Theme.glow-cyan : transparent;
+
+    animate background, border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+    animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+    if fs.has-focus && checked: Rectangle {
+        x: 2px;
+        y: 2px;
+        width: max(0px, parent.width - 4px);
+        height: max(0px, parent.height - 4px);
+        border-radius: max(0px, parent.border-radius - 2px);
+        border-width: 1px;
+        border-color: Theme.focus-ring-inner;
+        background: transparent;
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.toggled(!root.checked);
+                root.toggled-with-shift(!root.checked, false);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if checked: VectorIcon {
+        width: 12px;
+        height: 12px;
+        icon-color: #ffffff;
+        icon-stroke: 2.6px;
+        commands: "M20 6L9 17l-5-5";
+    }
+
+    cb-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.pressed-with-shift = ev.modifiers.shift;
+            }
+        }
+        clicked => {
+            root.toggled(!root.checked);
+            root.toggled-with-shift(!root.checked, root.pressed-with-shift);
+        }
+    }
+}
+
+// ── Interactive Range Glass Slider ────────────────────────────────────────
+export component GlassSlider inherits Rectangle {
+    in property <int> minimum: 1;
+    in property <int> maximum: 10;
+    in property <int> value: 4;
+    in property <bool> in-overlay: false;
+    in property <string> a11y-label: "";
+    callback changed(int);
+
+    property <float> ratio: clamp(
+        (root.value - root.minimum) / max(1, root.maximum - root.minimum),
+        0.0, 1.0
+    );
+
+    accessible-role: slider;
+    accessible-label: root.a11y-label;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: 1;
+    accessible-action-increment => {
+        if (root.value < root.maximum) { root.changed(root.value + 1); }
+    }
+    accessible-action-decrement => {
+        if (root.value > root.minimum) { root.changed(root.value - 1); }
+    }
+
+    height: 24px;
+    min-width: 110px;
+
+    fs := FocusScope {
+        enabled: !UiFocusState.overlay-active || root.in-overlay;
+        key-pressed(ev) => {
+            if (ev.text == Key.RightArrow || ev.text == Key.UpArrow) {
+                if (root.value < root.maximum) { root.changed(root.value + 1); }
+                return accept;
+            }
+            if (ev.text == Key.LeftArrow || ev.text == Key.DownArrow) {
+                if (root.value > root.minimum) { root.changed(root.value - 1); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // Background track (subtle recessed well)
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        width: parent.width;
+        height: 6px;
+        border-radius: 3px;
+        background: Theme.track-bg;
+        inner-shadow-blur: Theme.high-contrast ? 0px : 2px;
+        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+        inner-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.48) : rgba(20, 22, 34, 0.14);
+
+        // Filled active gradient track
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width * root.ratio;
+            height: parent.height;
+            border-radius: 3px;
+            background: Theme.high-contrast ? Theme.cta-start : Theme.progress-grad;
+        }
+    }
+
+    // High-contrast keyboard focus ring around the slider knob (clearly visible in Dark, Light & HC)
+    if fs.has-focus: Rectangle {
+        x: clamp(parent.width * root.ratio - 8px, 0px, parent.width - 16px) - 3px;
+        y: (parent.height - self.height) / 2;
+        width: 22px;
+        height: 22px;
+        border-radius: 11px;
+        background: transparent;
+        border-width: 2px;
+        border-color: Theme.focus-ring-on-fill;
+    }
+
+    // Glowing handle knob with spring scale & drag halo
+    Rectangle {
+        x: clamp(parent.width * root.ratio - self.width / 2, 0px, parent.width - self.width);
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        transform-scale: ta.pressed ? 1.18 : ((ta.has-hover || fs.has-focus) ? 1.10 : 1.0);
+        background: #ffffff;
+        border-width: fs.has-focus || ta.pressed ? 2.5px : 2px;
+        border-color: Theme.accent-cyan;
+        drop-shadow-blur: Theme.high-contrast ? 0px
+            : ((ta.pressed ? 15px : ((ta.has-hover || fs.has-focus) ? 12px : 8px)) * max(Theme.dark-mode ? 0.35 : 0.65, Theme.glow-strength));
+        drop-shadow-color: Theme.glow-cyan;
+
+        animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+        animate drop-shadow-blur { duration: 120ms; easing: ease-out; }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+
+        pure function value-for-x(px: length) -> int {
+            return clamp(
+                round(root.minimum + (px / root.width) * (root.maximum - root.minimum)),
+                root.minimum,
+                root.maximum
+            );
+        }
+
+        function update-from-x(px: length) {
+            if (root.width > 0px && value-for-x(px) != root.value) {
+                root.changed(value-for-x(px));
+            }
+        }
+
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                update-from-x(self.mouse-x);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                update-from-x(self.mouse-x);
+            }
+        }
+    }
+}
+
+// ── Frosted Text Input ────────────────────────────────────────────────────
+export component GlassTextInput inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    in property <bool> is-password: false;
+    in property <bool> monospace: false;
+    in property <bool> clearable: true;
+    in property <bool> compact: false;
+    in property <bool> invalid: false;
+    in property <bool> in-overlay: false;
+    in property <string> leading-icon-commands: "";
+    out property <bool> has-focus: inp.has-focus;
+    callback edited(string);
+    callback accepted(string);
+    callback cleared;
+    callback focus-changed(bool);
+
+    public function focus-input() {
+        inp.focus();
+    }
+
+    height: compact ? 30px : 34px;
+    border-radius: 9px;
+    background: Theme.input-bg;
+    border-width: root.invalid ? 1.5px : 1px;
+    border-color: root.invalid
+        ? Theme.accent-rose
+        : (inp.has-focus ? Theme.accent-cyan : (inp-hover.has-hover ? Theme.border-strong : Theme.border-card));
+    inner-shadow-blur: Theme.high-contrast ? 0px : 3px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent
+        : (Theme.dark-mode ? rgba(0, 0, 0, 0.42) : rgba(20, 22, 34, 0.07));
+    drop-shadow-blur: Theme.high-contrast ? 0px
+        : (root.invalid
+            ? (8px * max(0.5, Theme.glow-strength))
+            : (inp.has-focus ? (10px * max(0.45, Theme.glow-strength)) : 0px));
+    drop-shadow-color: root.invalid ? Theme.accent-rose.with-alpha(0.35) : Theme.glow-cyan;
+
+    animate border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+
+    inp-hover := TouchArea {
+        enabled: !UiFocusState.overlay-active || root.in-overlay;
+        mouse-cursor: MouseCursor.text;
+        clicked => { inp.focus(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 6px;
+        spacing: 7px;
+        alignment: stretch;
+
+        if leading-icon-commands != "": VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                width: 14px;
+                height: 14px;
+                icon-color: root.invalid ? Theme.accent-rose : (inp.has-focus ? Theme.accent-cyan : Theme.text-muted);
+                commands: root.leading-icon-commands;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            if root.text == "": Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                font-size: compact ? 12px : 12.5px;
+                font-family: root.monospace ? Theme.font-mono : "";
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            inp := TextInput {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                enabled: !UiFocusState.overlay-active || root.in-overlay;
+                text <=> root.text;
+                font-size: compact ? 12px : 12.5px;
+                font-family: root.monospace ? Theme.font-mono : "";
+                color: Theme.text-primary;
+                selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                selection-foreground-color: Theme.text-primary;
+                vertical-alignment: center;
+                single-line: true;
+                input-type: root.is-password ? InputType.password : InputType.text;
+                accessible-placeholder-text: root.placeholder;
+
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); }
+                changed has-focus => { root.focus-changed(self.has-focus); }
+            }
+        }
+
+        if clearable && root.text != "": VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                background: cta.has-hover ? Theme.pill-hover : transparent;
+                accessible-role: button;
+                accessible-label: Tr.omnibar-clear-title;
+                accessible-action-default => {
+                    root.text = "";
+                    root.edited("");
+                    root.cleared();
+                }
+                Text {
+                    text: "×";
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                cta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.text = "";
+                        root.edited("");
+                        root.cleared();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Multiline Frosted TextArea ────────────────────────────────────────────
+export component GlassTextArea inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    in property <bool> monospace: true;
+    in property <bool> in-overlay: false;
+    out property <bool> has-focus: area.has-focus;
+    callback edited(string);
+    callback focus-changed(bool);
+
+    min-height: 76px;
+    border-radius: 10px;
+    background: Theme.input-bg;
+    border-width: 1px;
+    border-color: area.has-focus ? Theme.accent-cyan : (area-hover.has-hover ? Theme.border-strong : Theme.border-card);
+    inner-shadow-blur: Theme.high-contrast ? 0px : 3px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent
+        : (Theme.dark-mode ? rgba(0, 0, 0, 0.42) : rgba(20, 22, 34, 0.07));
+    drop-shadow-blur: (!Theme.high-contrast && area.has-focus) ? (10px * max(0.45, Theme.glow-strength)) : 0px;
+    drop-shadow-color: Theme.glow-cyan;
+    clip: true;
+
+    animate border-color, drop-shadow-blur { duration: 130ms; easing: ease-out; }
+
+    area-hover := TouchArea {
+        enabled: !UiFocusState.overlay-active || root.in-overlay;
+        mouse-cursor: MouseCursor.text;
+        clicked => { area.focus(); }
+    }
+
+    if root.text == "": Text {
+        x: 10px;
+        y: 8px;
+        width: parent.width - 20px;
+        text: root.placeholder;
+        font-size: 11.5px;
+        font-family: root.monospace ? Theme.font-mono : "";
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+
+    Flickable {
+        x: 8px;
+        y: 6px;
+        width: parent.width - 16px;
+        height: parent.height - 12px;
+        content-width: self.width;
+        content-height: max(self.height, area.preferred-height + 8px);
+
+        area := TextInput {
+            width: parent.width;
+            height: max(parent.height, self.preferred-height + 4px);
+            enabled: !UiFocusState.overlay-active || root.in-overlay;
+            text <=> root.text;
+            font-size: 11.5px;
+            font-family: root.monospace ? Theme.font-mono : "";
+            color: Theme.text-primary;
+            selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+            selection-foreground-color: Theme.text-primary;
+            single-line: false;
+            wrap: word-wrap;
+            accessible-placeholder-text: root.placeholder;
+            edited => { root.edited(self.text); }
+            changed has-focus => { root.focus-changed(self.has-focus); }
+        }
+    }
+}
+
+// ── Inline Glass Dropdown Selector (PopupWindow + Smart Upward-Flip) ──────
+export component DropdownCycleButton inherits Rectangle {
+    in property <string> current-value: "";
+    in property <string> display-label: "";
+    in property <string> tooltip: "";
+    in property <string> a11y-label: "";
+    in property <[string]> options: [];
+    in property <[string]> option-labels: [];
+    in property <bool> compact: false;
+    in property <bool> in-overlay: false;
+    in property <bool> align-right: false;
+    in property <bool> open-upward: false;
+    in property <length> window-height: 0px;
+    in property <length> popup-min-width: 190px;
+    callback selected(string);
+
+    property <string> shown-text: display-label != "" ? display-label : current-value;
+    property <string> last-shown-tooltip: "";
+    property <int> highlighted-index: 0;
+    property <length> popup-scroll-y: 0px;
+    property <length> desired-popup-h: min(290px, root.options.length * 32px + 12px);
+    property <length> space-below: root.window-height > 0px
+        ? max(0px, root.window-height - (self.absolute-position.y + self.height + 8px))
+        : 290px;
+    property <length> space-above: root.window-height > 0px
+        ? max(0px, self.absolute-position.y - 8px)
+        : 290px;
+    property <bool> flip-up: root.open-upward
+        || (root.window-height > 0px
+            && root.desired-popup-h > root.space-below
+            && root.space-above > root.space-below);
+    property <length> available-space: root.flip-up ? root.space-above : root.space-below;
+    property <length> popup-h: root.window-height > 0px
+        ? min(root.desired-popup-h, max(120px, root.available-space))
+        : root.desired-popup-h;
+    property <length> popup-view-h: max(32px, root.popup-h - 10px);
+
+    function open-popup() {
+        TooltipState.hide();
+        root.last-shown-tooltip = "";
+        if (root.options.length > 0) {
+            root.highlighted-index = 0;
+            root.popup-scroll-y = 0px;
+            popup.show();
+        }
+    }
+
+    function ensure-highlighted-visible() {
+        // Slint Flickable `content-y` (`popup-scroll-y`) is non-positive (`0px` at top,
+        // negative as the list scrolls downward), so visible viewport is `[-scroll-y .. -scroll-y + view-h]`.
+        if (root.highlighted-index * 32px < -root.popup-scroll-y) {
+            root.popup-scroll-y = clamp(
+                -(root.highlighted-index * 32px),
+                min(0px, root.popup-view-h - max(root.popup-view-h, root.options.length * 32px)),
+                0px
+            );
+        } else if (root.highlighted-index * 32px + 30px > -root.popup-scroll-y + root.popup-view-h) {
+            root.popup-scroll-y = clamp(
+                -(root.highlighted-index * 32px + 30px - root.popup-view-h),
+                min(0px, root.popup-view-h - max(root.popup-view-h, root.options.length * 32px)),
+                0px
+            );
+        }
+    }
+
+    changed tooltip => {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "" && !popup.is-open) {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, ta.absolute-position.x + ta.width / 2, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    accessible-role: combobox;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : (root.tooltip != "" ? root.tooltip : root.shown-text);
+    accessible-value: root.shown-text;
+    accessible-expandable: true;
+    accessible-expanded: popup.is-open;
+    accessible-action-expand => {
+        root.open-popup();
+    }
+
+    height: compact ? 27px : 32px;
+    border-radius: 9px;
+    transform-scale: ta.pressed ? 0.98 : 1.0;
+    background: ta.pressed
+        ? Theme.btn-glass-pressed-grad
+        : (popup.is-open || ta.has-hover ? Theme.btn-glass-hover-grad : Theme.input-glass-grad);
+    border-width: fs.has-focus ? 1.5px : 1px;
+    border-color: fs.has-focus
+        ? Theme.accent-cyan
+        : (popup.is-open ? Theme.accent-cyan : (ta.has-hover ? Theme.border-strong : Theme.border-card));
+    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent : Theme.specular-top;
+    drop-shadow-blur: Theme.high-contrast ? 0px
+        : (popup.is-open
+            ? (Theme.dark-mode ? (10px * Theme.glow-strength) : 10px)
+            : (Theme.dark-mode ? 0px : (ta.has-hover ? 8px : 5px)));
+    drop-shadow-offset-y: Theme.high-contrast ? 0px : (Theme.dark-mode ? 0px : 2px);
+    drop-shadow-color: Theme.high-contrast ? transparent
+        : (popup.is-open ? Theme.glow-cyan : rgba(20, 22, 34, 0.075));
+
+    animate background, border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+    animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+    fs := FocusScope {
+        enabled: !UiFocusState.overlay-active || root.in-overlay;
+        key-pressed(ev) => {
+            if (popup.is-open) {
+                if (ev.text == Key.Escape) {
+                    popup.close();
+                    return accept;
+                }
+                if (root.options.length > 0) {
+                    if (ev.text == Key.DownArrow) {
+                        root.highlighted-index = mod(root.highlighted-index + 1, root.options.length);
+                        root.ensure-highlighted-visible();
+                        return accept;
+                    }
+                    if (ev.text == Key.UpArrow) {
+                        root.highlighted-index = mod(root.highlighted-index + root.options.length - 1, root.options.length);
+                        root.ensure-highlighted-visible();
+                        return accept;
+                    }
+                    if (ev.text == Key.Home) {
+                        root.highlighted-index = 0;
+                        root.ensure-highlighted-visible();
+                        return accept;
+                    }
+                    if (ev.text == Key.End) {
+                        root.highlighted-index = root.options.length - 1;
+                        root.ensure-highlighted-visible();
+                        return accept;
+                    }
+                    if (ev.text == Key.Return || ev.text == " ") {
+                        popup.close();
+                        root.selected(root.options[clamp(root.highlighted-index, 0, root.options.length - 1)]);
+                        return accept;
+                    }
+                }
+            }
+            if (ev.text == Key.Return || ev.text == " " || ev.text == Key.DownArrow || ev.text == Key.UpArrow) {
+                root.open-popup();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: compact ? 9px : 11px;
+        padding-right: compact ? 7px : 9px;
+        spacing: 6px;
+        alignment: space-between;
+
+        Text {
+            text: root.shown-text;
+            font-size: compact ? 11.5px : 12px;
+            font-weight: 550;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            VectorIcon {
+                width: 12px;
+                height: 12px;
+                icon-color: (popup.is-open || ta.has-hover) ? Theme.accent-cyan : Theme.text-muted;
+                commands: popup.is-open ? "M18 15l-6-6-6 6" : "M6 9l6 6 6-6";
+            }
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "" && !popup.is-open) {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
+        clicked => {
+            root.open-popup();
+        }
+    }
+
+    popup := PopupWindow {
+        x: root.align-right ? min(0px, root.width - max(root.width, root.popup-min-width)) : 0px;
+        y: root.flip-up ? -(root.popup-h + 4px) : (root.height + 4px);
+        width: max(root.width, root.popup-min-width);
+        height: root.popup-h;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 12px;
+            background: Theme.dropdown-bg;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            backdrop-blur: Theme.blur-overlay;
+            inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+            inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+            inner-shadow-color: Theme.specular-top;
+            drop-shadow-blur: Theme.high-contrast ? 0px : 24px;
+            drop-shadow-offset-y: Theme.high-contrast ? 0px : 8px;
+            drop-shadow-color: Theme.shadow-deep;
+            clip: true;
+
+            init => {
+                popup-fs.focus();
+            }
+
+            popup-fs := FocusScope {
+                key-pressed(ev) => {
+                    if (ev.text == Key.Escape) {
+                        popup.close();
+                        fs.focus();
+                        return accept;
+                    }
+                    if (root.options.length > 0) {
+                        if (ev.text == Key.DownArrow) {
+                            root.highlighted-index = mod(root.highlighted-index + 1, root.options.length);
+                            root.ensure-highlighted-visible();
+                            return accept;
+                        }
+                        if (ev.text == Key.UpArrow) {
+                            root.highlighted-index = mod(root.highlighted-index + root.options.length - 1, root.options.length);
+                            root.ensure-highlighted-visible();
+                            return accept;
+                        }
+                        if (ev.text == Key.Home) {
+                            root.highlighted-index = 0;
+                            root.ensure-highlighted-visible();
+                            return accept;
+                        }
+                        if (ev.text == Key.End) {
+                            root.highlighted-index = root.options.length - 1;
+                            root.ensure-highlighted-visible();
+                            return accept;
+                        }
+                        if (ev.text == Key.Return || ev.text == " ") {
+                            popup.close();
+                            root.selected(root.options[clamp(root.highlighted-index, 0, root.options.length - 1)]);
+                            fs.focus();
+                            return accept;
+                        }
+                    }
+                    return reject;
+                }
+            }
+
+            if !Theme.high-contrast: Rectangle {
+                x: 8px;
+                y: 0px;
+                width: max(0px, parent.width - 16px);
+                height: 1px;
+                background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+            }
+
+            dd-scroll := GlassScrollView {
+                x: 5px;
+                y: 5px;
+                width: parent.width - 10px;
+                height: parent.height - 10px;
+                content-height: opts-col.preferred-height;
+                scroll-y <=> root.popup-scroll-y;
+
+                opts-col := VerticalLayout {
+                    width: parent.width - 14px;
+                    spacing: 2px;
+
+                    for opt[idx] in root.options: Rectangle {
+                        height: 30px;
+                        border-radius: 7px;
+                        property <bool> is-cur: opt == root.current-value;
+                        property <bool> is-hl: idx == root.highlighted-index && (popup-fs.has-focus || fs.has-focus);
+                        property <string> lbl: idx < root.option-labels.length ? root.option-labels[idx] : opt;
+
+                        accessible-role: list-item;
+                        accessible-label: lbl;
+                        accessible-item-selected: is-cur;
+
+                        border-width: is-hl ? 1px : 0px;
+                        border-color: is-hl ? Theme.accent-cyan : transparent;
+                        background: row-ta.pressed
+                            ? Theme.pill-hover.darker(0.10)
+                            : (is-cur
+                                ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.18 : 0.12)
+                                : ((row-ta.has-hover || is-hl) ? Theme.pill-hover : transparent));
+
+                        animate background { duration: 90ms; easing: ease-out; }
+
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 9px;
+                            spacing: 6px;
+
+                            Text {
+                                text: lbl;
+                                font-size: 12px;
+                                font-weight: is-cur ? 650 : 500;
+                                color: is-cur ? Theme.accent-cyan : Theme.text-primary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+
+                            if is-cur: VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                VectorIcon {
+                                    width: 13px;
+                                    height: 13px;
+                                    icon-color: Theme.accent-cyan;
+                                    icon-stroke: 2.3px;
+                                    commands: "M20 6L9 17l-5-5";
+                                }
+                            }
+                        }
+
+                        row-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            changed has-hover => {
+                                if (self.has-hover) {
+                                    root.highlighted-index = idx;
+                                }
+                            }
+                            clicked => {
+                                popup.close();
+                                root.selected(opt);
+                                fs.focus();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

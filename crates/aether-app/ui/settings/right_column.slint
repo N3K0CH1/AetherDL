@@ -1,0 +1,779 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+import { Theme } from "../theme.slint";
+import { Tr } from "../i18n.slint";
+import { SettingsState } from "../types.slint";
+import {
+    GlassCard, GlassButton, GlowButton, DangerButton,
+    GlassTextInput, GlassChip, DropdownCycleButton, VectorIcon, UiFocusState
+} from "../widgets.slint";
+import { SettingCardHeader, SettingToggleRow } from "helpers.slint";
+
+// ── Right Column Settings Cards (Storage, Passwords, Browser, Torrent, Updater) ──
+export component SettingsRightColumn inherits VerticalLayout {
+    in-out property <SettingsState> settings;
+    in property <length> window-height: 0px;
+    in property <bool> show-storage: true;
+    in property <bool> show-passwords: true;
+    in property <bool> show-browser: true;
+    in property <bool> show-torrent: true;
+    in property <bool> show-updater: true;
+
+    in property <[string]> archive-passwords: [];
+    in-out property <bool> reveal-passwords: false;
+    in-out property <string> new-password-input: "";
+    in property <bool> clear-passwords-armed: false;
+    in property <string> capture-browser-status: "";
+    in property <string> cookies-status-text: "";
+    in property <bool> cookies-testing: false;
+    in property <string> torrent-status-badge: "librqbit ready";
+    in property <string> torrent-status-badge-tone: "emerald";
+    in property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
+    in-out property <bool> show-advanced-torrent: false;
+    in property <string> updater-summary-text: "";
+    in property <string> app-version: "3.1.0";
+    in-out property <string> torrent-upload-input: "0";
+    in-out property <string> torrent-seed-time-input: "0";
+    in-out property <string> torrent-max-peers-input: "200";
+    in-out property <string> torrent-listen-port-input: "6881";
+    out property <bool> any-input-focused:
+        (root.show-storage && root.download-dir-focused)
+        || (root.show-passwords && root.new-password-focused)
+        || (root.show-browser && root.has-cookies-file-input && root.cookies-file-focused)
+        || (root.show-torrent && (root.torrent-upload-focused || (root.show-advanced-torrent && (root.torrent-seed-time-focused || root.torrent-max-peers-focused || root.torrent-listen-port-focused))));
+
+    property <bool> download-dir-focused: false;
+    property <bool> new-password-focused: false;
+    property <bool> cookies-file-focused: false;
+    property <bool> torrent-upload-focused: false;
+    property <bool> torrent-seed-time-focused: false;
+    property <bool> torrent-max-peers-focused: false;
+    property <bool> torrent-listen-port-focused: false;
+    property <bool> has-cookies-file-input: root.settings.cookies-browser == "file";
+
+    public function reset-input-focus() {
+        root.download-dir-focused = false;
+        root.new-password-focused = false;
+        root.cookies-file-focused = false;
+        root.torrent-upload-focused = false;
+        root.torrent-seed-time-focused = false;
+        root.torrent-max-peers-focused = false;
+        root.torrent-listen-port-focused = false;
+    }
+
+    changed show-storage => {
+        if (!root.show-storage) { root.download-dir-focused = false; }
+    }
+    changed show-passwords => {
+        if (!root.show-passwords) { root.new-password-focused = false; }
+    }
+    changed show-browser => {
+        if (!root.show-browser) { root.cookies-file-focused = false; }
+    }
+    changed has-cookies-file-input => {
+        if (!root.has-cookies-file-input) { root.cookies-file-focused = false; }
+    }
+    changed show-torrent => {
+        if (!root.show-torrent) {
+            root.torrent-upload-focused = false;
+            root.torrent-seed-time-focused = false;
+            root.torrent-max-peers-focused = false;
+            root.torrent-listen-port-focused = false;
+        }
+    }
+    changed show-advanced-torrent => {
+        if (!root.show-advanced-torrent) {
+            root.torrent-seed-time-focused = false;
+            root.torrent-max-peers-focused = false;
+            root.torrent-listen-port-focused = false;
+        }
+    }
+
+    property <bool> torrent-upload-invalid:
+        root.torrent-upload-input != ""
+        && (!root.torrent-upload-input.is-float()
+            || root.torrent-upload-input.to-float() < 0.0
+            || root.torrent-upload-input.to-float() != round(root.torrent-upload-input.to-float()));
+    property <bool> torrent-seed-time-invalid:
+        root.torrent-seed-time-input != ""
+        && (!root.torrent-seed-time-input.is-float()
+            || root.torrent-seed-time-input.to-float() < 0.0
+            || root.torrent-seed-time-input.to-float() != round(root.torrent-seed-time-input.to-float()));
+    property <bool> torrent-max-peers-invalid:
+        !root.torrent-max-peers-input.is-float()
+        || root.torrent-max-peers-input.to-float() < 10.0
+        || root.torrent-max-peers-input.to-float() > 500.0
+        || root.torrent-max-peers-input.to-float() != round(root.torrent-max-peers-input.to-float());
+    property <bool> torrent-listen-port-invalid:
+        !root.torrent-listen-port-input.is-float()
+        || root.torrent-listen-port-input.to-float() < 1024.0
+        || root.torrent-listen-port-input.to-float() > 65535.0
+        || root.torrent-listen-port-input.to-float() != round(root.torrent-listen-port-input.to-float());
+
+    callback browse-download-dir;
+    callback set-download-dir(string);
+    callback set-auto-extract(bool);
+    callback set-delete-archive-after-extract(bool);
+    callback add-archive-password(string);
+    callback remove-archive-password(string);
+    callback clear-archive-passwords;
+    callback set-auto-open-capture(bool);
+    callback set-capture-browser(string);
+    callback clear-capture-session;
+    callback set-cookies-browser(string);
+    callback set-cookies-file(string);
+    callback browse-cookies-file;
+    callback test-cookies;
+    callback set-torrent-engine(string);
+    callback set-torrent-upload-limit-text(string);
+    callback set-torrent-seed-ratio(string);
+    callback set-torrent-seed-time-text(string);
+    callback set-torrent-max-peers-text(string);
+    callback set-torrent-listen-port-text(string);
+    callback set-torrent-dht(bool);
+    callback set-torrent-encryption(bool);
+    callback set-torrent-sequential(bool);
+    callback open-updater-modal;
+    callback open-engines-modal;
+    callback restore-key-focus;
+
+    spacing: 12px;
+    alignment: start;
+
+    // ── 2. Storage & Extraction ───────────────────────────────────────────
+    if show-storage: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-storage-title;
+                icon-tone: Theme.accent-indigo;
+                icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
+            }
+
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: Tr.settings-storage-dir-label; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 7px;
+                    GlassTextInput {
+                        horizontal-stretch: 1;
+                        monospace: true;
+                        text <=> root.settings.download-dir;
+                        clearable: false;
+                        accepted(v) => { root.set-download-dir(v); }
+                        edited(v) => { root.set-download-dir(v); }
+                        focus-changed(f) => { root.download-dir-focused = f; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        GlassButton {
+                            text: Tr.common-browse;
+                            clicked => { root.browse-download-dir(); }
+                        }
+                    }
+                }
+            }
+
+            SettingToggleRow {
+                title: Tr.menu-dl-auto-extract;
+                subtitle: Tr.settings-storage-extract-sub;
+                checked: root.settings.auto-extract;
+                toggled(v) => { root.set-auto-extract(v); }
+            }
+
+            SettingToggleRow {
+                title: Tr.settings-extract-delete-after;
+                subtitle: Tr.settings-extract-delete-after-sub;
+                checked: root.settings.delete-archive-after-extract;
+                toggled(v) => { root.set-delete-archive-after-extract(v); }
+            }
+        }
+    }
+
+    // ── 4. Archive Passwords ──────────────────────────────────────────────
+    if show-passwords: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 11px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                SettingCardHeader {
+                    horizontal-stretch: 1;
+                    title: Tr.settings-pw-title;
+                    icon-tone: Theme.accent-amber;
+                    icon-commands: "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4";
+                    badge-text: root.archive-passwords.length + "";
+                    badge-tone: "amber";
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlassButton {
+                        text: root.reveal-passwords ? Tr.common-hide : Tr.common-show;
+                        tooltip: Tr.settings-pw-mask-title;
+                        compact: true;
+                        clicked => { root.reveal-passwords = !root.reveal-passwords; }
+                    }
+                }
+            }
+
+            Text {
+                text: Tr.settings-pw-sub;
+                font-size: 11.5px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: 7px;
+                GlassTextInput {
+                    horizontal-stretch: 1;
+                    compact: true;
+                    is-password: !root.reveal-passwords;
+                    text <=> root.new-password-input;
+                    placeholder: Tr.settings-pw-placeholder;
+                    focus-changed(f) => { root.new-password-focused = f; }
+                    accepted(v) => {
+                        if (v != "") {
+                            root.add-archive-password(v);
+                            root.new-password-input = "";
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlowButton {
+                        text: Tr.common-add;
+                        compact: true;
+                        clicked => {
+                            if (root.new-password-input != "") {
+                                root.add-archive-password(root.new-password-input);
+                                root.new-password-input = "";
+                            }
+                        }
+                    }
+                }
+                if root.archive-passwords.length > 0: VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DangerButton {
+                        text: root.clear-passwords-armed ? Tr.settings-pw-clear-confirm : Tr.grabber-clear;
+                        armed: root.clear-passwords-armed;
+                        compact: true;
+                        clicked => { root.clear-archive-passwords(); }
+                    }
+                }
+            }
+
+            if root.archive-passwords.length > 0: FlexboxLayout {
+                spacing-horizontal: 6px;
+                spacing-vertical: 6px;
+                alignment: start;
+
+                for pw in root.archive-passwords: GlassChip {
+                    text: root.reveal-passwords ? pw : "••••••••";
+                    tone: "amber";
+                    monospace: true;
+                    dismissible: true;
+                    dismissed => { root.remove-archive-password(pw); }
+                }
+            }
+
+            if root.archive-passwords.length == 0: Text {
+                text: Tr.settings-pw-empty;
+                font-size: 11.5px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // ── 6. Browser Capture & Cookies ──────────────────────────────────────
+    if show-browser: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-browser-title;
+                icon-tone: Theme.accent-indigo;
+                icon-commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M2 12h20 M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z";
+            }
+
+            SettingToggleRow {
+                title: Tr.settings-browser-auto-open;
+                subtitle: Tr.settings-browser-auto-open-sub;
+                checked: root.settings.auto-open-capture;
+                toggled(v) => { root.set-auto-open-capture(v); }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-browser-verify; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                    Text { text: root.capture-browser-status; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DropdownCycleButton {
+                        width: 184px;
+                        popup-min-width: 250px;
+                        window-height: root.window-height;
+                        align-right: true;
+                        tooltip: Tr.settings-browser-verify;
+                        a11y-label: Tr.settings-browser-verify;
+                        current-value: root.settings.capture-browser;
+                        display-label:
+                            root.settings.capture-browser == "chrome"   ? "Google Chrome" :
+                            root.settings.capture-browser == "chromium" ? "Chromium" :
+                            root.settings.capture-browser == "brave"    ? "Brave" :
+                            root.settings.capture-browser == "vivaldi"  ? "Vivaldi" :
+                            root.settings.capture-browser == "edge"     ? "Microsoft Edge" :
+                            root.settings.capture-browser == "opera"    ? "Opera" :
+                                                                          Tr.settings-browser-auto-best;
+                        options: ["auto", "chrome", "chromium", "brave", "vivaldi", "edge", "opera"];
+                        option-labels: [
+                            Tr.settings-browser-auto-best,
+                            "Google Chrome", "Chromium", "Brave",
+                            "Vivaldi", "Microsoft Edge", "Opera"
+                        ];
+                        selected(v) => { root.set-capture-browser(v); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-browser-session-title; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                    Text { text: Tr.settings-browser-session-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlassButton {
+                        text: Tr.settings-browser-clear-session;
+                        compact: true;
+                        clicked => { root.clear-capture-session(); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-browser-cookies-title; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                    Text { text: Tr.settings-browser-cookies-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DropdownCycleButton {
+                        width: 184px;
+                        popup-min-width: 196px;
+                        window-height: root.window-height;
+                        align-right: true;
+                        tooltip: Tr.settings-browser-cookies-title;
+                        a11y-label: Tr.settings-browser-cookies-title;
+                        current-value: root.settings.cookies-browser;
+                        display-label:
+                            root.settings.cookies-browser == "file"      ? Tr.settings-browser-cookies-file-opt :
+                            root.settings.cookies-browser == "firefox"   ? "Firefox" :
+                            root.settings.cookies-browser == "librewolf" ? "LibreWolf" :
+                            root.settings.cookies-browser == "waterfox"  ? "Waterfox" :
+                            root.settings.cookies-browser == "chrome"    ? "Chrome" :
+                            root.settings.cookies-browser == "chromium"  ? "Chromium" :
+                            root.settings.cookies-browser == "brave"     ? "Brave" :
+                            root.settings.cookies-browser == "edge"      ? "Edge" :
+                            root.settings.cookies-browser == "vivaldi"   ? "Vivaldi" :
+                            root.settings.cookies-browser == "opera"     ? "Opera" :
+                                                                           Tr.settings-browser-cookies-none;
+                        options: ["none", "file", "firefox", "librewolf", "waterfox", "chrome", "chromium", "brave", "edge", "vivaldi", "opera"];
+                        option-labels: [
+                            Tr.settings-browser-cookies-none,
+                            Tr.settings-browser-cookies-file-opt,
+                            "Firefox", "LibreWolf", "Waterfox",
+                            "Google Chrome", "Chromium", "Brave",
+                            "Microsoft Edge", "Vivaldi", "Opera"
+                        ];
+                        selected(v) => { root.set-cookies-browser(v); }
+                    }
+                }
+            }
+
+            if root.settings.cookies-browser == "file": VerticalLayout {
+                spacing: 5px;
+                Text { text: Tr.settings-browser-cookies-file; font-size: 11.5px; font-weight: 600; color: Theme.text-secondary; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 7px;
+                    GlassTextInput {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        monospace: true;
+                        text <=> root.settings.cookies-file;
+                        placeholder: Tr.settings-browser-no-file;
+                        clearable: false;
+                        accepted(v) => { root.set-cookies-file(v); }
+                        edited(v) => { root.set-cookies-file(v); }
+                        focus-changed(f) => { root.cookies-file-focused = f; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        GlassButton {
+                            compact: true;
+                            text: Tr.common-browse;
+                            clicked => { root.browse-cookies-file(); }
+                        }
+                    }
+                }
+            }
+
+            if root.settings.cookies-browser != "none" && root.settings.cookies-browser != "": HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlassButton {
+                        compact: true;
+                        text: root.cookies-testing ? Tr.settings-browser-reading-cookies : Tr.settings-browser-test-cookies;
+                        enabled: !root.cookies-testing;
+                        clicked => { root.test-cookies(); }
+                    }
+                }
+                if root.cookies-status-text != "": Text {
+                    text: root.cookies-status-text;
+                    font-size: 11.5px;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // ── 8. BitTorrent Engine ──────────────────────────────────────────────
+    if show-torrent: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-torrent-title;
+                icon-tone: Theme.accent-emerald;
+                icon-commands: "M12 2L2 7l10 5 10-5-10-5z M2 17l10 5 10-5 M2 12l10 5 10-5";
+                badge-text: root.torrent-status-badge;
+                badge-tone: root.torrent-status-badge-tone;
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-torrent-backend; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                    Text { text: root.torrent-status-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DropdownCycleButton {
+                        width: 184px;
+                        popup-min-width: 250px;
+                        window-height: root.window-height;
+                        align-right: true;
+                        tooltip: Tr.settings-torrent-backend;
+                        a11y-label: Tr.settings-torrent-backend;
+                        current-value: root.settings.torrent-engine;
+                        display-label:
+                            root.settings.torrent-engine == "native" || root.settings.torrent-engine == "librqbit" ? Tr.engine-torrent-native :
+                            root.settings.torrent-engine == "qbittorrent"  ? "qBittorrent" :
+                            root.settings.torrent-engine == "transmission" ? "Transmission" :
+                            root.settings.torrent-engine == "rtorrent"     ? "rTorrent" :
+                            root.settings.torrent-engine == "aria2c" || root.settings.torrent-engine == "aria2" ? "aria2c" :
+                                                                             Tr.settings-browser-auto-best;
+                        options: ["auto", "native", "qbittorrent", "transmission", "rtorrent", "aria2c"];
+                        option-labels: [
+                            Tr.settings-browser-auto-best,
+                            Tr.engine-torrent-native,
+                            "qBittorrent",
+                            "Transmission",
+                            "rTorrent",
+                            "aria2c"
+                        ];
+                        selected(v) => { root.set-torrent-engine(v); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-torrent-upload-limit; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                    Text { text: Tr.settings-torrent-upload-limit-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlassTextInput {
+                        width: 112px;
+                        compact: true;
+                        monospace: true;
+                        clearable: false;
+                        invalid: root.torrent-upload-invalid;
+                        text <=> root.torrent-upload-input;
+                        accepted(v) => { root.set-torrent-upload-limit-text(v); }
+                        edited(v) => { root.set-torrent-upload-limit-text(v); }
+                        focus-changed(f) => { root.torrent-upload-focused = f; }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-torrent-seed-ratio; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                    Text { text: Tr.settings-torrent-seed-ratio-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DropdownCycleButton {
+                        width: 184px;
+                        popup-min-width: 232px;
+                        window-height: root.window-height;
+                        align-right: true;
+                        tooltip: Tr.settings-torrent-seed-ratio;
+                        a11y-label: Tr.settings-torrent-seed-ratio;
+                        current-value: root.settings.torrent-seed-ratio;
+                        display-label:
+                            root.settings.torrent-seed-ratio == "0.0"       ? Tr.settings-torrent-seed-stop-imm :
+                            root.settings.torrent-seed-ratio == "0.5"       ? "0.5" :
+                            root.settings.torrent-seed-ratio == "1.0"       ? "1.0" :
+                            root.settings.torrent-seed-ratio == "2.0"       ? "2.0" :
+                            root.settings.torrent-seed-ratio == "unlimited" ? Tr.common-unlimited :
+                            root.settings.torrent-seed-ratio;
+                        options: ["0.0", "0.5", "1.0", "2.0", "unlimited"];
+                        option-labels: [Tr.settings-torrent-seed-stop-imm, "0.5", "1.0", "2.0", Tr.common-unlimited];
+                        selected(v) => { root.set-torrent-seed-ratio(v); }
+                    }
+                }
+            }
+
+            // Expandable Advanced Swarm Accordion (specular polish + keyboard FocusScope)
+            Rectangle {
+                border-radius: 10px;
+                background: Theme.high-contrast ? Theme.pill-bg : Theme.btn-glass-grad;
+                border-width: adv-tor-fs.has-focus ? 1.5px : 1px;
+                border-color: adv-tor-fs.has-focus
+                    ? Theme.accent-cyan
+                    : (adv-tor-ta.has-hover ? Theme.border-strong : Theme.border-card);
+                inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                inner-shadow-color: Theme.specular-top;
+
+                animate border-color { duration: 120ms; easing: ease-out; }
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        height: 26px;
+                        border-radius: 7px;
+                        background: adv-tor-ta.has-hover ? Theme.pill-hover : transparent;
+                        animate background { duration: 100ms; easing: ease-out; }
+                        accessible-role: button;
+                        accessible-label: Tr.settings-torrent-advanced;
+                        accessible-expandable: true;
+                        accessible-expanded: root.show-advanced-torrent;
+                        accessible-action-default => {
+                            root.show-advanced-torrent = !root.show-advanced-torrent;
+                            if (!root.show-advanced-torrent) { root.restore-key-focus(); }
+                        }
+
+                        adv-tor-fs := FocusScope {
+                            enabled: !UiFocusState.overlay-active;
+                            key-pressed(ev) => {
+                                if (ev.text == Key.Return || ev.text == " ") {
+                                    root.show-advanced-torrent = !root.show-advanced-torrent;
+                                    if (!root.show-advanced-torrent) { root.restore-key-focus(); }
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 4px;
+                            padding-right: 4px;
+                            spacing: 8px;
+                            Text {
+                                text: Tr.settings-torrent-advanced;
+                                font-size: 12px;
+                                font-weight: 650;
+                                color: (adv-tor-ta.has-hover || root.show-advanced-torrent) ? Theme.text-primary : Theme.text-secondary;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                VectorIcon {
+                                    width: 14px;
+                                    height: 14px;
+                                    icon-color: (adv-tor-ta.has-hover || root.show-advanced-torrent) ? Theme.accent-cyan : Theme.text-muted;
+                                    commands: root.show-advanced-torrent ? "M18 15l-6-6-6 6" : "M6 9l6 6 6-6";
+                                }
+                            }
+                        }
+
+                        adv-tor-ta := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.show-advanced-torrent = !root.show-advanced-torrent;
+                                if (!root.show-advanced-torrent) {
+                                    root.restore-key-focus();
+                                }
+                            }
+                        }
+                    }
+
+                    if root.show-advanced-torrent: VerticalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        padding-bottom: 2px;
+                        spacing: 9px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: Tr.settings-torrent-seed-time; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                            GlassTextInput {
+                                width: 96px; compact: true; monospace: true; clearable: false;
+                                invalid: root.torrent-seed-time-invalid;
+                                text <=> root.torrent-seed-time-input;
+                                edited(v) => { root.set-torrent-seed-time-text(v); }
+                                focus-changed(f) => { root.torrent-seed-time-focused = f; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: Tr.settings-torrent-max-peers; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                            GlassTextInput {
+                                width: 96px; compact: true; monospace: true; clearable: false;
+                                invalid: root.torrent-max-peers-invalid;
+                                text <=> root.torrent-max-peers-input;
+                                edited(v) => { root.set-torrent-max-peers-text(v); }
+                                focus-changed(f) => { root.torrent-max-peers-focused = f; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: Tr.settings-torrent-port; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                            GlassTextInput {
+                                width: 96px; compact: true; monospace: true; clearable: false;
+                                invalid: root.torrent-listen-port-invalid;
+                                text <=> root.torrent-listen-port-input;
+                                edited(v) => { root.set-torrent-listen-port-text(v); }
+                                focus-changed(f) => { root.torrent-listen-port-focused = f; }
+                            }
+                        }
+
+                        SettingToggleRow {
+                            title: Tr.settings-torrent-dht;
+                            checked: root.settings.torrent-enable-dht;
+                            toggled(v) => { root.set-torrent-dht(v); }
+                        }
+                        SettingToggleRow {
+                            title: Tr.settings-torrent-enc;
+                            checked: root.settings.torrent-require-encryption;
+                            toggled(v) => { root.set-torrent-encryption(v); }
+                        }
+                        SettingToggleRow {
+                            title: Tr.settings-torrent-seq;
+                            checked: root.settings.torrent-sequential;
+                            toggled(v) => { root.set-torrent-sequential(v); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 10. App & Engine Updates ──────────────────────────────────────────
+    if show-updater: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-updater-title;
+                icon-tone: Theme.accent-cyan;
+                icon-commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12";
+                badge-text: "v" + root.app-version;
+                badge-tone: "cyan";
+            }
+
+            Text {
+                text: root.updater-summary-text;
+                font-size: 12px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+
+            FlexboxLayout {
+                spacing-horizontal: 8px;
+                spacing-vertical: 8px;
+                alignment: start;
+                GlowButton {
+                    text: Tr.settings-updater-check;
+                    clicked => { root.open-updater-modal(); }
+                }
+                GlassButton {
+                    text: Tr.settings-updater-inspect;
+                    clicked => { root.open-engines-modal(); }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,583 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+import { Theme } from "../theme.slint";
+import { Tr } from "../i18n.slint";
+import { DownloadRow } from "../types.slint";
+import {
+    GlassButton, DangerButton, IconButton, GlassChip,
+    ProgressTrack, ChunkStrip, CategoryIcon, VectorIcon, UiFocusState, TooltipState
+} from "../widgets.slint";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// BORDERLESS KINETIC DOWNLOAD ROW (with Gliding Selection Plate & Liquid Bar)
+// ═══════════════════════════════════════════════════════════════════════════
+export component DownloadRowItem inherits Rectangle {
+    in property <DownloadRow> item;
+    in property <length> pane-width: 1000px;
+    in property <bool> show-divider: true;
+
+    callback select-item(string, bool, bool);
+    callback pause-item(string);
+    callback resume-item(string);
+    callback retry-item(string);
+    callback stop-seeding(string);
+    callback cancel-item(string, bool);
+    callback move-to-top(string);
+    callback move-up(string);
+    callback move-down(string);
+    callback open-file(string);
+    callback open-extracted(string);
+    callback open-folder(string);
+    callback verify-in-app(string);
+    callback open-quotas;
+    callback open-archive-password(string);
+    callback context-menu(string, length, length);
+    callback card-error-focus-changed(string, bool);
+
+    property <bool> pressed-ctrl: false;
+    property <bool> pressed-shift: false;
+    property <bool> is-active-sel: item.is-selected || item.is-multi-selected;
+    property <bool> has-live-edge:
+        item.status == "downloading" || item.status == "seeding" || item.status == "extracting" || item.status == "failed";
+    // Spring-driven neon edge grasp: 0.0 = straight vertical bar, 1.0 = wraps corners & grasps box edges
+    property <float> grasp: root.is-active-sel ? 1.0 : 0.0;
+    animate grasp { duration: 320ms; easing: cubic-bezier(0.34, 1.38, 0.64, 1.0); }
+    property <string> row-status: item.status;
+    changed row-status => {
+        TooltipState.hide();
+    }
+    property <bool> show-segments: item.chunks.length > 1 && (item.status == "downloading" || item.status == "paused");
+    changed show-segments => {
+        if (!self.show-segments) {
+            TooltipState.hide();
+        }
+    }
+    property <color> row-accent:
+        item.is-multi-selected       ? Theme.accent-indigo :
+        item.status == "downloading" ? Theme.accent-cyan :
+        item.status == "seeding"     ? Theme.accent-emerald :
+        item.status == "extracting"  ? Theme.accent-purple :
+        item.status == "failed"      ? Theme.accent-rose :
+        item.status == "paused"      ? Theme.accent-amber :
+                                       Theme.accent-indigo;
+
+    accessible-role: list-item;
+    accessible-label: item.filename + " — " + item.status-label;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.is-active-sel;
+
+    border-radius: 12px;
+    background: root.is-active-sel
+        ? Theme.card-selected
+        : (card-ta.has-hover ? Theme.card-hover : transparent);
+    border-width: item.is-kb-focused ? 1.5px : (root.is-active-sel ? 1px : 0px);
+    border-color: item.is-kb-focused
+        ? Theme.accent-cyan
+        : (root.is-active-sel ? Theme.aurora-edge : transparent);
+
+    animate background { duration: 140ms; easing: ease-out; }
+
+    // Unselected straight 3px vertical neon bar — slides outward & merges into grasping bracket on select
+    if root.has-live-edge && root.grasp < 0.65: Rectangle {
+        property <float> t-bar: clamp(1.0 - root.grasp * 1.85, 0.0, 1.0);
+        x: 2px * t-bar;
+        y: 9px * t-bar + 2px * (1.0 - t-bar);
+        width: 3px;
+        height: max(0px, parent.height - 18px * t-bar - 4px * (1.0 - t-bar));
+        border-radius: 2px;
+        opacity: t-bar;
+        background: root.row-accent;
+        drop-shadow-blur: 6px * Theme.halo-strength;
+        drop-shadow-color: root.row-accent;
+    }
+
+    // Active Selection Corner-Grasping Neon Caliper (sweeps around both 12px rounded corners & clamps top/bottom edges)
+    if root.grasp > 0.01: Rectangle {
+        property <length> mask-w: 3px + 48px * max(0.0, root.grasp);
+        x: -8px;
+        y: -8px;
+        width: mask-w + 8px;
+        height: parent.height + 16px;
+        clip: true;
+        opacity: clamp(root.grasp * 2.4, 0.0, 1.0);
+
+        Rectangle {
+            x: 8px;
+            y: 8px;
+            width: parent.mask-w + 28px;
+            height: parent.height - 16px;
+            border-radius: 12px;
+            background: transparent;
+            border-width: Theme.dark-mode ? 2.5px : 2px;
+            border-color: @linear-gradient(90deg,
+                root.row-accent 0%,
+                root.row-accent 38%,
+                root.row-accent.with-alpha(0.0) 72%,
+                transparent 100%);
+            drop-shadow-blur: 8px * Theme.halo-strength;
+            drop-shadow-color: root.row-accent.with-alpha(0.85);
+        }
+    }
+
+    // Subtle hairline separator beneath non-selected rows
+    if root.show-divider && !root.is-active-sel && !card-ta.has-hover: Rectangle {
+        x: 14px;
+        y: parent.height - 1px;
+        width: max(0px, parent.width - 28px);
+        height: 1px;
+        background: Theme.divider;
+    }
+
+    card-ta := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.context-menu(item.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.pressed-ctrl = ev.modifiers.control || ev.modifiers.meta;
+                root.pressed-shift = ev.modifiers.shift;
+            }
+        }
+        clicked => { root.select-item(item.id, root.pressed-ctrl, root.pressed-shift); }
+        double-clicked => {
+            if (item.status == "completed") {
+                root.open-file(item.id);
+            }
+        }
+    }
+
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        padding-top: Theme.compact-density ? 7px : 10px;
+        padding-bottom: Theme.compact-density ? 8px : 11px;
+        spacing: Theme.compact-density ? 5px : 7px;
+
+        HorizontalLayout {
+            spacing: 11px;
+            alignment: stretch;
+
+            // Left Category Emblem
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                CategoryIcon {
+                    category: item.category;
+                    box-size: Theme.compact-density ? 32px : 38px;
+                }
+            }
+
+            // Center Telemetry Stack
+            VerticalLayout {
+                min-width: 0px;
+                horizontal-stretch: 1;
+                spacing: Theme.compact-density ? 2px : 3px;
+                alignment: center;
+
+                // Filename + State Chips
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    Text {
+                        text: item.filename;
+                        font-size: Theme.compact-density ? 12.5px : 13.5px;
+                        font-weight: 650;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        min-width: 48px;
+                        overflow: elide;
+                    }
+
+                    if item.is-live: GlassChip {
+                        text: Tr.dl-badge-live;
+                        tone: "rose";
+                        dot: true;
+                        pulse: item.status == "downloading";
+                    }
+
+                    if item.password-protected: GlassChip {
+                        text: Tr.dl-card-password-chip;
+                        icon-commands: "M19 11H5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2z M7 11V7a5 5 0 0 1 10 0v4";
+                        tone: "amber";
+                        clickable: true;
+                        clicked => { root.open-archive-password(item.id); }
+                    }
+
+                    if item.status != "downloading": GlassChip {
+                        text: item.status-label;
+                        tone: Theme.status-tone(item.status);
+                        dot: true;
+                        pulse: item.status == "extracting" || item.status == "seeding";
+                    }
+
+                    if item.quota-countdown-text != "": GlassChip {
+                        text: item.quota-countdown-text;
+                        tone: "amber";
+                        clickable: true;
+                        monospace: true;
+                        clicked => { root.open-quotas(); }
+                    }
+                }
+
+                // Telemetry Metadata Line (Tabular JetBrains Mono)
+                property <bool> has-secondary-meta: !Theme.compact-density && (item.torrent-meta != "" || (root.pane-width < 640px && (item.status == "downloading" || item.status == "seeding")));
+                property <bool> pkg-on-secondary: has-secondary-meta && item.torrent-meta == "";
+
+                Rectangle {
+                    min-width: 0px;
+                    height: meta-row.preferred-height;
+                    clip: true;
+
+                    meta-row := HorizontalLayout {
+                        width: parent.width;
+                        spacing: 5px;
+                        alignment: start;
+
+                        if !pkg-on-secondary && item.package-name != "": Text {
+                            text: item.package-name;
+                            font-size: 11px;
+                            font-weight: 500;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            max-width: 165px;
+                            overflow: elide;
+                        }
+
+                        if !pkg-on-secondary && item.package-name != "" && item.size-summary != "": Text {
+                            text: "·";
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+
+                        if item.size-summary != "": Text {
+                            text: item.size-summary;
+                            font-size: 11px;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+
+                        if item.eta-text != "" && item.status == "downloading": Text {
+                            text: "· " + item.eta-text;
+                            font-size: 11px;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+
+                        if item.route-label != "": HorizontalLayout {
+                            min-width: 0px;
+                            spacing: 4px;
+                            alignment: start;
+                            Text {
+                                text: "·";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                VectorIcon {
+                                    width: 11px;
+                                    height: 11px;
+                                    icon-stroke: 2.0px;
+                                    icon-color: Theme.accent-indigo;
+                                    commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
+                                }
+                            }
+                            Text {
+                                text: item.route-label;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Theme.accent-indigo;
+                                vertical-alignment: center;
+                                min-width: 0px;
+                                max-width: 185px;
+                                overflow: elide;
+                            }
+                        }
+
+                        if !has-secondary-meta && item.engine-label != "": Text {
+                            text: "· " + item.engine-label;
+                            font-size: 10.5px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+
+                        if !has-secondary-meta && item.bitrate-text != "": Text {
+                            text: "· " + item.bitrate-text;
+                            font-size: 10.5px;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                if has-secondary-meta && ((pkg-on-secondary && item.package-name != "") || item.torrent-meta != "" || item.engine-label != ""): Rectangle {
+                    min-width: 0px;
+                    height: sec-meta-row.preferred-height;
+                    clip: true;
+
+                    sec-meta-row := HorizontalLayout {
+                        width: parent.width;
+                        spacing: 5px;
+                        alignment: start;
+
+                        if pkg-on-secondary && item.package-name != "": Text {
+                            text: item.package-name;
+                            font-size: 10.5px;
+                            font-weight: 500;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+
+                        if item.torrent-meta != "": Text {
+                            text: item.torrent-meta;
+                            font-size: 10.5px;
+                            font-weight: 600;
+                            font-family: Theme.font-mono;
+                            color: item.status == "seeding" ? Theme.accent-emerald : Theme.text-secondary;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+
+                        if item.engine-label != "": Text {
+                            text: ((pkg-on-secondary && item.package-name != "") || item.torrent-meta != "" ? "· " : "") + item.engine-label;
+                            font-size: 10.5px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // Illustrated Inline Error Recovery Banner (subtle rose-tinted glass pill with crisp sheen)
+                if item.error != "": Rectangle {
+                    border-radius: 9px;
+                    background: Theme.high-contrast
+                        ? Theme.input-bg
+                        : @linear-gradient(180deg,
+                            Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.16 : 0.10) 0%,
+                            Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.08 : 0.05) 100%);
+                    border-width: 1px;
+                    border-color: Theme.high-contrast
+                        ? Theme.accent-rose
+                        : Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.34 : 0.28);
+                    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                    inner-shadow-color: Theme.dark-mode ? rgba(255, 255, 255, 0.12) : rgba(255, 255, 255, 0.72);
+
+                    HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 9px;
+                        padding-top: 5px;
+                        padding-bottom: 5px;
+                        spacing: 7px;
+
+                        VerticalLayout {
+                            alignment: center;
+                            VectorIcon {
+                                width: 13px;
+                                height: 13px;
+                                icon-color: Theme.accent-rose;
+                                commands: "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z M12 9v4 M12 17h.01";
+                            }
+                        }
+
+                        TextInput {
+                            horizontal-stretch: 1;
+                            enabled: !UiFocusState.overlay-active;
+                            text: item.error;
+                            read-only: true;
+                            font-size: 11px;
+                            color: Theme.accent-rose;
+                            wrap: word-wrap;
+                            single-line: false;
+                            selection-background-color: Theme.accent-rose.with-alpha(0.30);
+                            selection-foreground-color: Theme.text-primary;
+                            changed has-focus => { root.card-error-focus-changed(item.id, self.has-focus); }
+                        }
+                    }
+                }
+            }
+
+            // Right Tabular Readout + Contextual Controls
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+
+                HorizontalLayout {
+                    horizontal-stretch: 0;
+                    spacing: 5px;
+                    alignment: center;
+
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        spacing: 1px;
+
+                        Text {
+                            text: item.percent-text;
+                            font-family: Theme.font-mono;
+                            font-size: 15.5px;
+                            font-weight: 700;
+                            letter-spacing: -0.4px;
+                            color: item.status == "completed" || item.status == "seeding"
+                                ? Theme.accent-emerald
+                                : (item.status == "failed" ? Theme.accent-rose
+                                    : (item.status == "extracting" ? Theme.accent-purple
+                                        : (item.status == "downloading" ? Theme.text-primary : Theme.text-secondary)));
+                            horizontal-alignment: right;
+                        }
+
+                        if item.speed-text != "" && (item.status == "downloading" || item.status == "seeding"): Text {
+                            text: item.speed-text;
+                            font-size: 10.5px;
+                            font-weight: 700;
+                            font-family: Theme.font-mono;
+                            color: item.status == "seeding" ? Theme.accent-emerald : Theme.accent-cyan;
+                            horizontal-alignment: right;
+                        }
+                    }
+
+                    Rectangle { width: 4px; horizontal-stretch: 0; }
+
+                    if item.can-verify: GlassButton {
+                        text: Tr.dl-card-verify-in-app;
+                        tone: "amber";
+                        compact: true;
+                        clicked => { root.verify-in-app(item.id); }
+                    }
+
+                    if item.status == "queued": IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.dl-move-up;
+                        icon-commands: "M18 15l-6-6-6 6";
+                        clicked => { root.move-up(item.id); }
+                    }
+
+                    if item.status == "queued": IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.dl-move-down;
+                        icon-commands: "M6 9l6 6 6-6";
+                        clicked => { root.move-down(item.id); }
+                    }
+
+                    if item.status == "queued": IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.ctx-move-top;
+                        icon-commands: "M12 19V5 M5 12l7-7 7 7";
+                        clicked => { root.move-to-top(item.id); }
+                    }
+
+                    if item.status == "downloading": IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.inspector-pause;
+                        icon-commands: "M6 4h4v16H6z M14 4h4v16h-4z";
+                        clicked => { root.pause-item(item.id); }
+                    }
+
+                    if item.status == "seeding": GlassButton {
+                        text: Tr.dl-card-stop-seeding;
+                        compact: true;
+                        clicked => { root.stop-seeding(item.id); }
+                    }
+
+                    if item.status == "paused": IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.inspector-resume;
+                        icon-commands: "M5 3l14 9-14 9V3z";
+                        active: true;
+                        clicked => { root.resume-item(item.id); }
+                    }
+
+                    if item.status == "failed": IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.inspector-retry;
+                        icon-commands: "M1 4v6h6 M23 20v-6h-6 M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15";
+                        active: true;
+                        clicked => { root.retry-item(item.id); }
+                    }
+
+                    if item.status == "completed": IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.inspector-open-file;
+                        icon-commands: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6 M15 3h6v6 M10 14L21 3";
+                        clicked => { root.open-file(item.id); }
+                    }
+
+                    if item.has-extracted-dir: GlassButton {
+                        text: Tr.dl-card-extracted;
+                        tone: "cyan";
+                        compact: true;
+                        clicked => { root.open-extracted(item.id); }
+                    }
+
+                    IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.inspector-show-folder;
+                        icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
+                        clicked => { root.open-folder(item.id); }
+                    }
+
+                    if item.confirm-cancel: DangerButton {
+                        text: Tr.dl-card-cancel-confirm;
+                        armed: true;
+                        compact: true;
+                        clicked => { root.cancel-item(item.id, false); }
+                    }
+                    if !item.confirm-cancel: IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.ctx-remove-list;
+                        danger: true;
+                        split-shift-click: true;
+                        icon-commands: "M18 6L6 18 M6 6l12 12";
+                        clicked => { root.cancel-item(item.id, false); }
+                        shift-clicked => { root.cancel-item(item.id, true); }
+                    }
+                }
+            }
+        }
+
+        // Kinetic Liquid Progress / Multi-Chunk Segmented Bar
+        if root.show-segments: ChunkStrip {
+            chunks: item.chunks;
+            strip-height: Theme.compact-density ? 4px : 6px;
+            live: item.status == "downloading";
+        }
+
+        if !root.show-segments: ProgressTrack {
+            progress: item.progress;
+            indeterminate: item.status == "extracting" || (item.status == "downloading" && item.progress <= 0.001 && item.is-live);
+            active-glow: item.status == "downloading" || item.status == "extracting";
+            tone:
+                item.status == "completed" || item.status == "seeding" ? "emerald" :
+                item.status == "failed"     ? "rose" :
+                item.status == "extracting" ? "purple" :
+                item.status == "paused"     ? "amber" :
+                                              "cyan";
+            track-height: Theme.compact-density ? 4px : 6px;
+        }
+    }
+}
+

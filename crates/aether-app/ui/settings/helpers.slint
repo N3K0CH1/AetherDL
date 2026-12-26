@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+import { Theme } from "../theme.slint";
+import { GlassSwitch, GlassChip, VectorIcon, UiFocusState } from "../widgets.slint";
+
+export component SettingCardHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> icon-commands;
+    in property <color> icon-tone: Theme.accent-cyan;
+    in property <string> badge-text: "";
+    in property <string> badge-tone: "neutral";
+
+    spacing: 9px;
+    alignment: stretch;
+
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 8px;
+            background: icon-tone.with-alpha(Theme.dark-mode ? 0.16 : 0.11);
+            border-width: 1px;
+            border-color: icon-tone.with-alpha(0.36);
+
+            VectorIcon {
+                width: 15px;
+                height: 15px;
+                icon-color: icon-tone;
+                commands: root.icon-commands;
+            }
+        }
+    }
+
+    Text {
+        text: root.title;
+        font-size: 14px;
+        font-weight: 700;
+        color: Theme.text-primary;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        overflow: elide;
+    }
+
+    if badge-text != "": VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        GlassChip {
+            text: root.badge-text;
+            tone: root.badge-tone;
+        }
+    }
+}
+
+export component SettingToggleRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> subtitle: "";
+    in property <bool> checked: false;
+    callback toggled(bool);
+
+    spacing: 10px;
+    alignment: stretch;
+
+    VerticalLayout {
+        min-width: 0px;
+        horizontal-stretch: 1;
+        spacing: 2px;
+        alignment: center;
+
+        Text {
+            text: root.title;
+            font-size: 12.5px;
+            font-weight: 600;
+            color: Theme.text-primary;
+            wrap: word-wrap;
+        }
+        if subtitle != "": Text {
+            text: root.subtitle;
+            font-size: 11px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        GlassSwitch {
+            checked: root.checked;
+            a11y-label: root.title;
+            toggled(v) => { root.toggled(v); }
+        }
+    }
+}
+
+export component ThemeSwatchCard inherits Rectangle {
+    in property <string> label;
+    in property <bool> is-dark-swatch: true;
+    in property <bool> selected: false;
+    callback clicked;
+
+    property <color> dot-a: Theme.accent-variant == "aurora" ? (is-dark-swatch ? #34d399 : #059669)
+        : Theme.accent-variant == "ember"  ? (is-dark-swatch ? #fb7185 : #e11d48)
+        : Theme.accent-variant == "mint"   ? (is-dark-swatch ? #2dd4bf : #0d9488)
+        : Theme.accent-variant == "mono"   ? (is-dark-swatch ? #e2e8f0 : #334155)
+        : (is-dark-swatch ? #22d3ee : #0891b2);
+    property <color> dot-b: Theme.accent-variant == "aurora" ? (is-dark-swatch ? #22d3ee : #0891b2)
+        : Theme.accent-variant == "ember"  ? (is-dark-swatch ? #e879f9 : #a21caf)
+        : Theme.accent-variant == "mint"   ? (is-dark-swatch ? #38bdf8 : #0284c7)
+        : Theme.accent-variant == "mono"   ? (is-dark-swatch ? #94a3b8 : #475569)
+        : (is-dark-swatch ? #6366f1 : #4f46e5);
+    property <color> dot-c: Theme.accent-variant == "aurora" ? (is-dark-swatch ? #6366f1 : #4f46e5)
+        : Theme.accent-variant == "ember"  ? (is-dark-swatch ? #f97316 : #c2410c)
+        : Theme.accent-variant == "mint"   ? (is-dark-swatch ? #34d399 : #059669)
+        : Theme.accent-variant == "mono"   ? (is-dark-swatch ? #cbd5e1 : #64748b)
+        : (is-dark-swatch ? #e879f9 : #c026d3);
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    height: 82px;
+    horizontal-stretch: 1;
+    border-radius: 12px;
+    transform-scale: sw-ta.pressed ? 0.97 : (sw-ta.has-hover ? 1.015 : 1.0);
+    background: is-dark-swatch
+        ? (Theme.high-contrast
+            ? @linear-gradient(135deg, #040507 0%, #0b0d12 100%)
+            : @linear-gradient(135deg, #08090d 0%, #101420 65%, #171d2e 100%))
+        : (Theme.high-contrast
+            ? @linear-gradient(135deg, #ffffff 0%, #f1f5f9 100%)
+            : @linear-gradient(135deg, #f6f4ee 0%, #ffffff 62%, #ebe5d8 100%));
+    border-width: (selected || sw-fs.has-focus) ? 2px : 1px;
+    border-color: sw-fs.has-focus
+        ? (selected ? Theme.focus-ring-on-fill : Theme.accent-cyan)
+        : (selected ? Theme.accent-cyan : (sw-ta.has-hover ? Theme.border-strong : Theme.border-card));
+    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: is-dark-swatch ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.85);
+    drop-shadow-blur: Theme.high-contrast ? 0px
+        : (selected ? (12px * max(Theme.dark-mode ? 0.4 : 0.7, Theme.glow-strength)) : (sw-ta.has-hover ? 8px : 0px));
+    drop-shadow-color: selected ? Theme.glow-cyan : Theme.shadow-soft;
+
+    animate border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+    animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+    if sw-fs.has-focus && selected: Rectangle {
+        x: 2px;
+        y: 2px;
+        width: max(0px, parent.width - 4px);
+        height: max(0px, parent.height - 4px);
+        border-radius: max(0px, parent.border-radius - 2px);
+        border-width: 1px;
+        border-color: Theme.focus-ring-inner;
+        background: transparent;
+    }
+
+    sw-fs := FocusScope {
+        enabled: !UiFocusState.overlay-active;
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+        alignment: space-between;
+
+        // Miniature frosted UI chrome preview (sidebar dot + glass progress bars)
+        VerticalLayout {
+            spacing: 4px;
+
+            HorizontalLayout {
+                spacing: 5px;
+                alignment: start;
+                Rectangle { width: 22px; height: 5px; border-radius: 3px; background: root.dot-a; }
+                Rectangle { width: 14px; height: 5px; border-radius: 3px; background: root.dot-b; }
+                Rectangle { width: 10px; height: 5px; border-radius: 3px; background: root.dot-c; }
+            }
+
+            // Mini glass workspace preview bars
+            HorizontalLayout {
+                spacing: 5px;
+                Rectangle {
+                    width: 12px;
+                    height: 16px;
+                    border-radius: 4px;
+                    background: is-dark-swatch ? rgba(255, 255, 255, 0.08) : rgba(20, 22, 34, 0.08);
+                    border-width: 1px;
+                    border-color: is-dark-swatch ? rgba(255, 255, 255, 0.12) : rgba(20, 22, 34, 0.10);
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 16px;
+                    border-radius: 4px;
+                    background: is-dark-swatch ? rgba(255, 255, 255, 0.06) : rgba(255, 255, 255, 0.78);
+                    border-width: 1px;
+                    border-color: is-dark-swatch ? rgba(255, 255, 255, 0.10) : rgba(20, 22, 34, 0.09);
+                    Rectangle {
+                        x: 4px;
+                        y: 6px;
+                        width: max(8px, (parent.width - 8px) * 0.68);
+                        height: 4px;
+                        border-radius: 2px;
+                        background: @linear-gradient(90deg, root.dot-a 0%, root.dot-b 55%, root.dot-c 100%);
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 6px;
+            Text {
+                text: root.label;
+                font-size: 12px;
+                font-weight: 700;
+                color: is-dark-swatch ? #f4f8ff : #0c1527;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                horizontal-stretch: 0;
+                if selected && Theme.high-contrast: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 18px;
+                        border-radius: 9px;
+                        background: is-dark-swatch ? #ffffff : #000000;
+                        HorizontalLayout {
+                            padding-left: 5px;
+                            padding-right: 5px;
+                            Text {
+                                text: "AAA";
+                                font-size: 9px;
+                                font-weight: 800;
+                                font-family: Theme.font-mono;
+                                color: is-dark-swatch ? #000000 : #ffffff;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                if selected: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 9px;
+                        background: Theme.cta-start;
+                        VectorIcon {
+                            width: 11px;
+                            height: 11px;
+                            icon-color: #ffffff;
+                            icon-stroke: 2.5px;
+                            commands: "M20 6L9 17l-5-5";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    sw-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SpectrumOptionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <color> stop-a;
+    in property <color> stop-b;
+    in property <color> stop-c;
+    callback clicked;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    horizontal-stretch: 0;
+    min-width: sp-row.preferred-width;
+    height: 29px;
+    border-radius: 9px;
+    transform-scale: sp-ta.pressed ? 0.96 : (sp-ta.has-hover ? 1.02 : 1.0);
+    background: active
+        ? (sp-ta.pressed ? Theme.cta-pressed-grad : (sp-ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient))
+        : (sp-ta.pressed ? Theme.btn-glass-pressed-grad : (sp-ta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad));
+    border-width: sp-fs.has-focus ? (active ? 2px : 1.5px) : 1px;
+    border-color: sp-fs.has-focus
+        ? (active ? Theme.focus-ring-on-fill : Theme.accent-cyan)
+        : (active
+            ? (sp-ta.has-hover ? rgba(255, 255, 255, 0.44) : Theme.accent-cyan.with-alpha(0.58))
+            : (sp-ta.has-hover ? Theme.border-strong : Theme.border-card));
+    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent : (active ? rgba(255, 255, 255, 0.32) : Theme.specular-top);
+    drop-shadow-blur: Theme.high-contrast ? 0px
+        : (active ? (Theme.dark-mode ? (10px * Theme.glow-strength) : 8px) : (Theme.dark-mode ? 0px : (sp-ta.has-hover ? 8px : 4px)));
+    drop-shadow-offset-y: Theme.high-contrast ? 0px : (sp-ta.pressed ? 1px : 2px);
+    drop-shadow-color: active ? Theme.glow-cyan : rgba(20, 22, 34, 0.08);
+
+    animate background, border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+    animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+    if active && !Theme.high-contrast: Rectangle {
+        width: 100%;
+        height: 38%;
+        y: 0px;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.0) 100%);
+    }
+
+    if sp-fs.has-focus && active: Rectangle {
+        x: 2px;
+        y: 2px;
+        width: max(0px, parent.width - 4px);
+        height: max(0px, parent.height - 4px);
+        border-radius: max(0px, parent.border-radius - 2px);
+        border-width: 1px;
+        border-color: Theme.focus-ring-inner;
+        background: transparent;
+    }
+
+    sp-fs := FocusScope {
+        enabled: !UiFocusState.overlay-active;
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    sp-row := HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        spacing: 5px;
+        alignment: center;
+
+        // Live miniature tri-color Spectrum orb swatch dot
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                width: 11px;
+                height: 11px;
+                border-radius: 6px;
+                background: @linear-gradient(135deg, root.stop-a 0%, root.stop-b 52%, root.stop-c 100%);
+                border-width: 1px;
+                border-color: active ? rgba(255, 255, 255, 0.72) : rgba(255, 255, 255, 0.28);
+                drop-shadow-blur: (!Theme.high-contrast && Theme.dark-mode) ? (5px * Theme.glow-strength) : 0px;
+                drop-shadow-color: root.stop-a.with-alpha(0.65);
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 11.5px;
+            font-weight: active ? 650 : 550;
+            color: active ? #ffffff : Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    sp-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}

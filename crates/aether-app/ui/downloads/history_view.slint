@@ -1,0 +1,759 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+import { Theme } from "../theme.slint";
+import { Tr } from "../i18n.slint";
+import { DownloadRow } from "../types.slint";
+import {
+    GlassSurface, GlassButton, GlowButton, DangerButton, IconButton,
+    GlassTextInput, GlassChip, CategoryIcon,
+    DropdownCycleButton, GlassScrollView
+} from "../widgets.slint";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// DUAL-MODE UNIVERSE VIEW (GPU Constellation Star Map + Records + History)
+// ═══════════════════════════════════════════════════════════════════════════
+export component HistoryView inherits VerticalLayout {
+    in property <[DownloadRow]> items: [];
+    in property <int> total-history-count: 0;
+    in property <string> active-category: "all";
+    in property <string> active-category-label: "";
+    in-out property <string> search-query: "";
+    in property <string> sort-mode: "newest";
+    in property <bool> clear-history-armed: false;
+    in property <int> multi-selected-count: 0;
+    in property <string> multi-selected-label: "";
+    in property <length> pane-width: 1000px;
+    in property <length> window-height: 820px;
+    in property <image> starmap-image;
+    in property <string> record-fastest-text: "0 B/s";
+    in property <string> record-biggest-text: "0 B";
+    in property <string> record-total-text: "0 B";
+    in property <string> record-files-text: "";
+    in property <int> cat-all-count: 0;
+    in property <int> cat-video-count: 0;
+    in property <int> cat-audio-count: 0;
+    in property <int> cat-archive-count: 0;
+    in property <int> cat-software-count: 0;
+    in property <int> cat-document-count: 0;
+    in property <int> cat-image-count: 0;
+    in property <int> cat-other-count: 0;
+    in-out property <bool> show-starmap: true;
+    out property <bool> search-has-focus: hist-search.has-focus;
+    out property <length> sky-width: sky-img.width;
+    out property <length> sky-height: sky-img.height;
+    out property <float> sky-aspect: clamp(sky-img.width / max(1px, sky-img.height), 1.5, 10.0);
+    out property <bool> starmap-visible: root.show-starmap || sky-wrap.sky-t > 0.005;
+
+    callback select-category(string);
+    callback clear-category-filter;
+    callback search-changed(string);
+    callback set-sort-mode(string);
+    callback open-download-dir;
+    callback clear-history;
+    callback reset-filters;
+    callback batch-remove-selected;
+    callback clear-multi-selection;
+
+    callback select-item(string, bool, bool);
+    callback open-file(string);
+    callback open-folder(string);
+    callback open-extracted(string);
+    callback redownload-item(string);
+    callback remove-item(string);
+    callback hover-star(string);
+    callback open-context-menu(string, length, length);
+
+    public function focus-search() {
+        hist-search.focus-input();
+    }
+
+    property <bool> narrow-toolbar: root.pane-width < (
+        (root.active-category != "all" ? 1120px : 1025px)
+        + (root.clear-history-armed ? 60px : 0px)
+    );
+
+    spacing: 10px;
+
+    // ── Header Toolbar (with Category Spotlight + clean narrow wrap row) ──
+    VerticalLayout {
+        vertical-stretch: 0;
+        spacing: 7px;
+
+        HorizontalLayout {
+            spacing: 7px;
+            alignment: stretch;
+
+            Text {
+                text: Tr.universe-heading;
+                font-family: Theme.font-display;
+                font-size: 20px;
+                font-weight: 700;
+                letter-spacing: -0.5px;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                GlassChip {
+                    text: root.record-files-text;
+                    tone: "indigo";
+                    monospace: true;
+                }
+            }
+
+            if root.active-category != "all": VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                GlassChip {
+                    text: Theme.category-shape(root.active-category) + " " + (root.active-category-label != "" ? root.active-category-label : root.active-category);
+                    tone: "cyan";
+                    dismissible: true;
+                    dismissed => { root.clear-category-filter(); }
+                }
+            }
+
+            hist-search := GlassTextInput {
+                horizontal-stretch: 1;
+                min-width: 120px;
+                compact: true;
+                text <=> root.search-query;
+                placeholder: Tr.universe-search-placeholder;
+                leading-icon-commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+                edited(q) => { root.search-changed(q); }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                GlassButton {
+                    text: root.show-starmap ? Tr.universe-hide-sky : Tr.universe-show-sky;
+                    tone: root.show-starmap ? "cyan" : "neutral";
+                    compact: true;
+                    clicked => { root.show-starmap = !root.show-starmap; }
+                }
+            }
+
+            if !root.narrow-toolbar: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                DropdownCycleButton {
+                    compact: true;
+                    width: 132px;
+                    window-height: root.window-height;
+                    align-right: true;
+                    tooltip: Tr.sidebar-categories;
+                    a11y-label: Tr.sidebar-categories;
+                    current-value: root.active-category;
+                    display-label:
+                        root.active-category == "video"    ? ("● " + Tr.cat-video) :
+                        root.active-category == "audio"    ? ("▲ " + Tr.cat-audio) :
+                        root.active-category == "archive"  ? ("■ " + Tr.cat-archive) :
+                        root.active-category == "software" ? ("◆ " + Tr.cat-software) :
+                        root.active-category == "document" ? ("⬟ " + Tr.cat-document) :
+                        root.active-category == "image"    ? ("✚ " + Tr.cat-image) :
+                        root.active-category == "other"    ? ("○ " + Tr.cat-other) :
+                                                             Tr.cat-all;
+                    options: ["all", "video", "audio", "archive", "software", "document", "image", "other"];
+                    option-labels: [
+                        Tr.cat-all + " (" + root.cat-all-count + ")",
+                        "● " + Tr.cat-video + " (" + root.cat-video-count + ")",
+                        "▲ " + Tr.cat-audio + " (" + root.cat-audio-count + ")",
+                        "■ " + Tr.cat-archive + " (" + root.cat-archive-count + ")",
+                        "◆ " + Tr.cat-software + " (" + root.cat-software-count + ")",
+                        "⬟ " + Tr.cat-document + " (" + root.cat-document-count + ")",
+                        "✚ " + Tr.cat-image + " (" + root.cat-image-count + ")",
+                        "○ " + Tr.cat-other + " (" + root.cat-other-count + ")"
+                    ];
+                    selected(v) => { root.select-category(v); }
+                }
+            }
+
+            if !root.narrow-toolbar: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                DropdownCycleButton {
+                    compact: true;
+                    width: 132px;
+                    window-height: root.window-height;
+                    align-right: true;
+                    tooltip: Tr.dl-sort-title;
+                    current-value: root.sort-mode;
+                    display-label:
+                        root.sort-mode == "name" ? Tr.dl-sort-name :
+                        root.sort-mode == "size" ? Tr.dl-sort-size :
+                                                   Tr.dl-sort-newest;
+                    options: ["newest", "name", "size"];
+                    option-labels: [Tr.dl-sort-newest, Tr.dl-sort-name, Tr.dl-sort-size];
+                    selected(v) => { root.set-sort-mode(v); }
+                }
+            }
+
+            if !root.narrow-toolbar: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                GlassButton {
+                    text: Tr.history-open-folder;
+                    compact: true;
+                    clicked => { root.open-download-dir(); }
+                }
+            }
+
+            if !root.narrow-toolbar && root.total-history-count > 0: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                DangerButton {
+                    text: root.clear-history-armed ? Tr.history-confirm-clear : Tr.history-clear;
+                    armed: root.clear-history-armed;
+                    compact: true;
+                    clicked => { root.clear-history(); }
+                }
+            }
+        }
+
+        // Clean wrapping second row when narrow (< 840px)
+        if root.narrow-toolbar: FlexboxLayout {
+            spacing-horizontal: 6px;
+            spacing-vertical: 6px;
+            alignment: start;
+
+            DropdownCycleButton {
+                compact: true;
+                width: 136px;
+                window-height: root.window-height;
+                tooltip: Tr.sidebar-categories;
+                a11y-label: Tr.sidebar-categories;
+                current-value: root.active-category;
+                display-label:
+                    root.active-category == "video"    ? ("● " + Tr.cat-video) :
+                    root.active-category == "audio"    ? ("▲ " + Tr.cat-audio) :
+                    root.active-category == "archive"  ? ("■ " + Tr.cat-archive) :
+                    root.active-category == "software" ? ("◆ " + Tr.cat-software) :
+                    root.active-category == "document" ? ("⬟ " + Tr.cat-document) :
+                    root.active-category == "image"    ? ("✚ " + Tr.cat-image) :
+                    root.active-category == "other"    ? ("○ " + Tr.cat-other) :
+                                                         Tr.cat-all;
+                options: ["all", "video", "audio", "archive", "software", "document", "image", "other"];
+                option-labels: [
+                    Tr.cat-all + " (" + root.cat-all-count + ")",
+                    "● " + Tr.cat-video + " (" + root.cat-video-count + ")",
+                    "▲ " + Tr.cat-audio + " (" + root.cat-audio-count + ")",
+                    "■ " + Tr.cat-archive + " (" + root.cat-archive-count + ")",
+                    "◆ " + Tr.cat-software + " (" + root.cat-software-count + ")",
+                    "⬟ " + Tr.cat-document + " (" + root.cat-document-count + ")",
+                    "✚ " + Tr.cat-image + " (" + root.cat-image-count + ")",
+                    "○ " + Tr.cat-other + " (" + root.cat-other-count + ")"
+                ];
+                selected(v) => { root.select-category(v); }
+            }
+
+            DropdownCycleButton {
+                compact: true;
+                width: 132px;
+                window-height: root.window-height;
+                tooltip: Tr.dl-sort-title;
+                current-value: root.sort-mode;
+                display-label:
+                    root.sort-mode == "name" ? Tr.dl-sort-name :
+                    root.sort-mode == "size" ? Tr.dl-sort-size :
+                                               Tr.dl-sort-newest;
+                options: ["newest", "name", "size"];
+                option-labels: [Tr.dl-sort-newest, Tr.dl-sort-name, Tr.dl-sort-size];
+                selected(v) => { root.set-sort-mode(v); }
+            }
+
+            GlassButton {
+                text: Tr.history-open-folder;
+                compact: true;
+                clicked => { root.open-download-dir(); }
+            }
+
+            if root.total-history-count > 0: DangerButton {
+                text: root.clear-history-armed ? Tr.history-confirm-clear : Tr.history-clear;
+                armed: root.clear-history-armed;
+                compact: true;
+                clicked => { root.clear-history(); }
+            }
+        }
+    }
+
+    // ── Floating Multi-Selection Batch Bar (matches DownloadsView) ────────
+    if root.multi-selected-count > 0: GlassSurface {
+        height: 40px;
+        corner-radius: 12px;
+        surface-bg: Theme.high-contrast ? Theme.card-selected : Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.22 : 0.10);
+        surface-border: Theme.high-contrast ? Theme.border-strong : Theme.accent-indigo.with-alpha(0.48);
+        blur-amount: Theme.blur-overlay;
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 8px;
+            spacing: 8px;
+            alignment: stretch;
+
+            Text {
+                text: root.multi-selected-label != "" ? root.multi-selected-label : (root.multi-selected-count + " selected");
+                font-size: 12px;
+                font-weight: 700;
+                font-family: Theme.font-mono;
+                color: Theme.dark-mode ? Theme.accent-cyan : Theme.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 6px;
+                    DangerButton {
+                        text: Tr.dl-batch-remove;
+                        compact: true;
+                        clicked => { root.batch-remove-selected(); }
+                    }
+                    IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.common-cancel;
+                        icon-commands: "M18 6L6 18 M6 6l12 12";
+                        clicked => { root.clear-multi-selection(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Top Collapsible GPU Constellation Star Map + Personal Records Wall ─
+    sky-wrap := Rectangle {
+        property <length> sky-h: root.window-height < 660px ? 164px : 238px;
+        property <float> raw-sky: root.show-starmap ? 1.0 : 0.0;
+        animate raw-sky { duration: 260ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        out property <float> sky-t: Theme.motion-enabled ? self.raw-sky : (root.show-starmap ? 1.0 : 0.0);
+
+        vertical-stretch: 0;
+        visible: root.show-starmap || self.sky-t > 0.005;
+        height: self.sky-h * self.sky-t;
+        opacity: self.sky-t;
+        clip: true;
+
+        sky-box := GlassSurface {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.sky-h;
+            corner-radius: Theme.radius-lg;
+            clip-content: false;
+            surface-bg: Theme.chrome-bg;
+            surface-border: Theme.border-chrome;
+            blur-amount: 0px;
+
+            // Inset 1px inside the GlassSurface border; rounded corners are SDF-masked
+            // natively in STARMAP_FS so FemtoVG never caches & freezes the live GL FBO.
+            sky-img := Image {
+                x: 1px;
+                y: 1px;
+                width: max(0px, parent.width - 2px);
+                height: max(0px, parent.height - 2px);
+                source: root.starmap-image;
+                image-fit: fill;
+                accessible-role: none;
+            }
+
+            // Top-left Constellation caption
+            Rectangle {
+                x: 14px;
+                y: 12px;
+                width: cap-row.preferred-width;
+                height: 26px;
+                border-radius: 13px;
+                background: Theme.floating-pill-bg;
+                border-width: 1px;
+                border-color: Theme.border-card;
+                backdrop-blur: Theme.high-contrast ? 0px : 14px;
+
+                cap-row := HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    spacing: 6px;
+                    alignment: center;
+                    Text {
+                        text: "✦ " + Tr.universe-heading;
+                        font-size: 9.5px;
+                        font-weight: 800;
+                        letter-spacing: 1.2px;
+                        color: Theme.accent-cyan;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "· " + Tr.universe-legend;
+                        font-size: 10px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Bottom Frosted Personal Records Trophy Strip
+            HorizontalLayout {
+                x: 14px;
+                y: parent.height - 66px;
+                width: parent.width - 28px;
+                height: 54px;
+                spacing: 10px;
+
+                // Trophy 1: Fastest Speed (Champagne Gold Gradient + Specular Sheen!)
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 12px;
+                    background: Theme.floating-pill-bg;
+                    border-width: 1px;
+                    border-color: Theme.high-contrast ? Theme.border-strong : Theme.accent-gold.with-alpha(0.55);
+                    backdrop-blur: Theme.high-contrast ? 0px : 14px;
+                    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                    inner-shadow-color: Theme.accent-gold-hi.with-alpha(Theme.dark-mode ? 0.36 : 0.65);
+                    clip: true;
+
+                    if !Theme.high-contrast: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: @linear-gradient(180deg, Theme.accent-gold.with-alpha(Theme.dark-mode ? 0.14 : 0.10) 0%, transparent 65%);
+                    }
+
+                    if !Theme.high-contrast: Rectangle {
+                        x: 8px;
+                        y: 0px;
+                        width: max(0px, parent.width - 16px);
+                        height: 1px;
+                        background: @linear-gradient(90deg, transparent 0%, Theme.accent-gold-hi.with-alpha(0.75) 50%, transparent 100%);
+                    }
+
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        alignment: center;
+                        spacing: 1px;
+                        Text {
+                            text: "⚡ " + Tr.universe-record-fastest;
+                            font-size: 9px;
+                            font-weight: 800;
+                            letter-spacing: 1.1px;
+                            color: Theme.accent-gold;
+                        }
+                        Text {
+                            text: root.record-fastest-text;
+                            font-family: Theme.font-display;
+                            font-size: 18px;
+                            font-weight: 700;
+                            color: Theme.high-contrast ? Theme.accent-gold : Theme.gold-record-grad;
+                        }
+                    }
+                }
+
+                // Trophy 2: Biggest File (with crisp 1px top specular catch)
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 12px;
+                    background: Theme.floating-pill-bg;
+                    border-width: 1px;
+                    border-color: Theme.border-card;
+                    backdrop-blur: Theme.high-contrast ? 0px : 14px;
+                    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                    inner-shadow-color: Theme.specular-top;
+                    clip: true;
+
+                    if !Theme.high-contrast: Rectangle {
+                        x: 8px;
+                        y: 0px;
+                        width: max(0px, parent.width - 16px);
+                        height: 1px;
+                        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                    }
+
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        alignment: center;
+                        spacing: 1px;
+                        Text {
+                            text: "◆ " + Tr.universe-record-biggest;
+                            font-size: 9px;
+                            font-weight: 800;
+                            letter-spacing: 1.1px;
+                            color: Theme.accent-cyan;
+                        }
+                        Text {
+                            text: root.record-biggest-text;
+                            font-family: Theme.font-display;
+                            font-size: 18px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                        }
+                    }
+                }
+
+                // Trophy 3: Lifetime Volume (with crisp 1px top specular catch)
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 12px;
+                    background: Theme.floating-pill-bg;
+                    border-width: 1px;
+                    border-color: Theme.border-card;
+                    backdrop-blur: Theme.high-contrast ? 0px : 14px;
+                    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                    inner-shadow-color: Theme.specular-top;
+                    clip: true;
+
+                    if !Theme.high-contrast: Rectangle {
+                        x: 8px;
+                        y: 0px;
+                        width: max(0px, parent.width - 16px);
+                        height: 1px;
+                        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                    }
+
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        alignment: center;
+                        spacing: 1px;
+                        Text {
+                            text: "✦ " + Tr.universe-record-lifetime;
+                            font-size: 9px;
+                            font-weight: 800;
+                            letter-spacing: 1.1px;
+                            color: Theme.accent-indigo;
+                        }
+                        Text {
+                            text: root.record-total-text;
+                            font-family: Theme.font-display;
+                            font-size: 18px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Synced Borderless Chronological History Sheet ─────────────────────
+    if items.length > 0: GlassSurface {
+        vertical-stretch: 1;
+        corner-radius: Theme.radius-lg;
+        surface-bg: Theme.sheet-bg;
+        surface-border: Theme.border-card;
+        blur-amount: 0px;
+
+        GlassScrollView {
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            height: parent.height - 8px;
+            content-height: hist-col.preferred-height + 10px;
+
+            hist-col := VerticalLayout {
+                width: parent.width - 14px;
+                spacing: 2px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                padding-left: 8px;
+                padding-right: 4px;
+
+                for item[idx] in root.items: Rectangle {
+                    property <bool> pressed-ctrl: false;
+                    property <bool> pressed-shift: false;
+                    property <bool> is-sel: item.is-selected || item.is-multi-selected;
+                    property <color> row-accent: Theme.category-color(item.category);
+                    property <float> grasp: is-sel ? 1.0 : 0.0;
+                    animate grasp { duration: 300ms; easing: cubic-bezier(0.34, 1.38, 0.64, 1.0); }
+
+                    border-radius: 11px;
+                    accessible-role: list-item;
+                    accessible-label: item.filename;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: is-sel;
+                    background: is-sel ? Theme.card-selected : (hta.has-hover ? Theme.card-hover : transparent);
+                    border-width: item.is-kb-focused ? 1.5px : (is-sel ? 1px : 0px);
+                    border-color: item.is-kb-focused ? Theme.accent-cyan : (is-sel ? Theme.aurora-edge : transparent);
+
+                    if grasp > 0.01: Rectangle {
+                        property <length> mask-w: 3px + 44px * max(0.0, grasp);
+                        x: -8px;
+                        y: -8px;
+                        width: mask-w + 8px;
+                        height: parent.height + 16px;
+                        clip: true;
+                        opacity: clamp(grasp * 2.4, 0.0, 1.0);
+
+                        Rectangle {
+                            x: 8px;
+                            y: 8px;
+                            width: parent.mask-w + 26px;
+                            height: parent.height - 16px;
+                            border-radius: 11px;
+                            background: transparent;
+                            border-width: Theme.dark-mode ? 2.5px : 2px;
+                            border-color: @linear-gradient(90deg,
+                                row-accent 0%,
+                                row-accent 38%,
+                                row-accent.with-alpha(0.0) 72%,
+                                transparent 100%);
+                            drop-shadow-blur: 8px * Theme.halo-strength;
+                            drop-shadow-color: row-accent.with-alpha(0.85);
+                        }
+                    }
+
+                    if idx + 1 < root.items.length && !is-sel && !hta.has-hover: Rectangle {
+                        x: 14px;
+                        y: parent.height - 1px;
+                        width: max(0px, parent.width - 28px);
+                        height: 1px;
+                        background: Theme.divider;
+                    }
+
+                    hta := TouchArea {
+                        mouse-cursor: pointer;
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                root.hover-star(item.id);
+                            } else {
+                                root.hover-star("");
+                            }
+                        }
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                root.open-context-menu(item.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                            } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                pressed-ctrl = ev.modifiers.control || ev.modifiers.meta;
+                                pressed-shift = ev.modifiers.shift;
+                            }
+                        }
+                        clicked => { root.select-item(item.id, pressed-ctrl, pressed-shift); }
+                        double-clicked => { root.open-file(item.id); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        padding-top: 9px;
+                        padding-bottom: 9px;
+                        spacing: 11px;
+
+                        VerticalLayout {
+                            alignment: center;
+                            CategoryIcon {
+                                category: item.category;
+                                box-size: 34px;
+                            }
+                        }
+
+                        VerticalLayout {
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            alignment: center;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                Text {
+                                    text: item.filename;
+                                    font-size: 13px;
+                                    font-weight: 650;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                if item.sha256 != "": GlassChip {
+                                    text: "SHA-256 ✓";
+                                    tooltip: Tr.inspector-sha-match;
+                                    tone: "emerald";
+                                    monospace: true;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                if item.size-summary != "": Text {
+                                    text: item.size-summary;
+                                    font-size: 11px;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.text-secondary;
+                                }
+                                if item.engine-label != "": Text {
+                                    text: "· " + item.engine-label;
+                                    font-size: 11px;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
+                                if item.completed-at-text != "": Text {
+                                    text: "· " + item.completed-at-text;
+                                    font-size: 11px;
+                                    color: Theme.text-muted;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 4px;
+                                GlassButton { text: Tr.dl-card-open; compact: true; clicked => { root.open-file(item.id); } }
+                                if item.has-extracted-dir: GlassButton { text: Tr.dl-card-extracted; tone: "cyan"; compact: true; clicked => { root.open-extracted(item.id); } }
+                                IconButton { btn-size: 27px; tooltip: Tr.inspector-show-folder; icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"; clicked => { root.open-folder(item.id); } }
+                                IconButton { btn-size: 27px; tooltip: Tr.inspector-redownload; icon-commands: "M1 4v6h6 M23 20v-6h-6 M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15"; clicked => { root.redownload-item(item.id); } }
+                                IconButton { btn-size: 27px; tooltip: Tr.ctx-remove-list; danger: true; icon-commands: "M18 6L6 18 M6 6l12 12"; clicked => { root.remove-item(item.id); } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if items.length == 0: Rectangle {
+        vertical-stretch: 1;
+        he-card := GlassSurface {
+            property <bool> compact-empty: root.window-height < 660px;
+            width: min(440px, parent.width - 24px);
+            height: he-col.preferred-height + 2px;
+            x: (parent.width - self.width) / 2;
+            y: max(4px, (parent.height - self.height) * 0.35);
+            surface-bg: Theme.card-bg;
+            he-col := VerticalLayout {
+                padding: he-card.compact-empty ? 12px : 20px;
+                spacing: he-card.compact-empty ? 6px : 10px;
+                alignment: center;
+                Text {
+                    text: root.total-history-count == 0 ? Tr.history-empty-title : Tr.history-empty-filtered-title;
+                    font-family: Theme.font-display;
+                    font-size: he-card.compact-empty ? 14.5px : 16px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.total-history-count == 0 ? Tr.history-empty-desc : Tr.history-empty-filtered-desc;
+                    font-size: he-card.compact-empty ? 11.5px : 12.5px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                if root.total-history-count > 0: HorizontalLayout {
+                    alignment: center;
+                    GlowButton {
+                        text: Tr.history-clear-filter;
+                        compact: he-card.compact-empty;
+                        clicked => { root.reset-filters(); }
+                    }
+                }
+            }
+        }
+    }
+}

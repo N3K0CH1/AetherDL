@@ -20,6 +20,109 @@ use crate::security::{extract_compound_ext, sanitize_filename};
 pub const DISK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 const WIN_LOCK_RETRIES_MS: &[u64] = &[20, 40, 80, 150, 250];
 
+/// Marker error wrapped inside an [`io::Error`] when [`open_regular_file_nofollow`] or
+/// multi-volume inspection rejects a symlink or non-regular file (FIFO, device, socket, dir).
+#[derive(Debug)]
+pub struct UnsafeFileError(pub String);
+
+impl std::fmt::Display for UnsafeFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsafeFileError {}
+
+/// Return `true` when `err` (or any source in its error chain) carries an [`UnsafeFileError`].
+pub fn is_unsafe_file_io_err(err: &io::Error) -> bool {
+    let Some(inner) = err.get_ref() else {
+        return false;
+    };
+    if inner.downcast_ref::<UnsafeFileError>().is_some() {
+        return true;
+    }
+    let mut src = inner.source();
+    while let Some(s) = src {
+        if s.downcast_ref::<UnsafeFileError>().is_some() {
+            return true;
+        }
+        src = s.source();
+    }
+    false
+}
+
+/// Open a regular (non-symlink) file read-only with `O_NOFOLLOW | O_NONBLOCK` on Unix
+/// (preventing symlink TOCTOU and FIFO open hangs, clearing `O_NONBLOCK` once verified regular)
+/// and pre/post `symlink_metadata` + regular-file verification on Windows/non-Unix targets.
+pub fn open_regular_file_nofollow(path: &Path) -> io::Result<File> {
+    let long_path = win_long_fs_path(path);
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&long_path)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        UnsafeFileError("Refusing to follow symlinked file".into()),
+                    )
+                } else {
+                    e
+                }
+            })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                UnsafeFileError("Path is not a regular file".into()),
+            ));
+        }
+        // Clear `O_NONBLOCK` now that the descriptor is verified to be a regular file.
+        let fd = file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let sm = fs::symlink_metadata(&long_path)?;
+        if sm.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                UnsafeFileError("Refusing to follow symlinked file".into()),
+            ));
+        }
+        if !sm.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                UnsafeFileError("Path is not a regular file".into()),
+            ));
+        }
+        let file = File::open(&long_path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                UnsafeFileError("Path is not a regular file".into()),
+            ));
+        }
+        let post_sm = fs::symlink_metadata(&long_path)?;
+        if post_sm.file_type().is_symlink() || !post_sm.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                UnsafeFileError("Path changed to symlink or non-regular file during open".into()),
+            ));
+        }
+        Ok(file)
+    }
+}
+
 /// Lexically normalize `.` and `..` components without hitting the filesystem
 /// (required before prepending Windows `\\?\` extended-length prefixes, which bypass Win32 normalization).
 pub fn lexical_normalize_path(path: &Path) -> PathBuf {
@@ -722,9 +825,9 @@ pub fn part_path(target: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Compute lowercase hex SHA-256 of a file using streaming 1 MiB reads.
+/// Compute lowercase hex SHA-256 of a regular (non-symlink) file using streaming 1 MiB reads.
 pub fn compute_file_sha256(path: &Path) -> io::Result<String> {
-    let mut file = File::open(win_long_fs_path(path))?;
+    let mut file = open_regular_file_nofollow(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
@@ -1068,5 +1171,30 @@ mod tests {
         }
         safe_rmtree(&root).unwrap();
         assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nofollow_and_sha256_reject_symlinks_and_fifos_nonblocking() {
+        use std::ffi::CString;
+
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("real.bin");
+        fs::write(&real, b"hello").unwrap();
+
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err_link = open_regular_file_nofollow(&link).unwrap_err();
+        assert!(is_unsafe_file_io_err(&err_link));
+        let err_sha = compute_file_sha256(&link).unwrap_err();
+        assert!(is_unsafe_file_io_err(&err_sha));
+
+        // Opening an unattached Unix FIFO must fail immediately without blocking!
+        let fifo = dir.path().join("named.fifo");
+        let c_fifo = CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo must succeed");
+        let err_fifo = open_regular_file_nofollow(&fifo).unwrap_err();
+        assert!(is_unsafe_file_io_err(&err_fifo));
     }
 }

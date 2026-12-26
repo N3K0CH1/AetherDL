@@ -6,7 +6,7 @@
 
 import { Theme } from "theme.slint";
 import { Tr } from "i18n.slint";
-import { GlassSurface, VectorIcon, IconButton, GlassButton, GlowButton, GlassChip, KeyCap, TooltipState, UiFocusState } from "widgets.slint";
+import { GlassSurface, VectorIcon, IconButton, GlassButton, GlowButton, GlassChip, TooltipState, UiFocusState } from "widgets.slint";
 
 export component Omnibar inherits GlassSurface {
     in-out property <string> text: "";
@@ -32,6 +32,10 @@ export component Omnibar inherits GlassSurface {
     property <float> beam-phase: (analyzing-count > 0 && Theme.motion-enabled) ? mod(animation-tick() / 1200ms, 1.0) : 0.5;
     property <bool> compact-actions: root.pane-width < 820px;
     property <bool> show-cmd-cap: root.pane-width >= 860px;
+    property <bool> text-empty: root.text == "";
+
+    changed text-empty => { TooltipState.hide(); }
+    changed clipboard-url-host => { TooltipState.hide(); }
 
     height: 46px;
     corner-radius: 14px;
@@ -132,10 +136,23 @@ export component Omnibar inherits GlassSurface {
                 width: 22px;
                 height: 22px;
                 border-radius: 11px;
-                background: clr-ta.has-hover ? Theme.pill-hover : transparent;
+                background: (clr-ta.has-hover || clr-fs.has-focus) ? Theme.pill-hover : transparent;
+                border-width: clr-fs.has-focus ? 1.5px : 0px;
+                border-color: Theme.accent-cyan;
                 accessible-role: button;
                 accessible-label: Tr.omnibar-clear-title;
                 accessible-action-default => { root.text = ""; }
+                clr-fs := FocusScope {
+                    enabled: !UiFocusState.overlay-active;
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Return || ev.text == " ") {
+                            TooltipState.hide();
+                            root.text = "";
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
                 Text {
                     text: "×";
                     font-size: 15px;
@@ -166,21 +183,36 @@ export component Omnibar inherits GlassSurface {
         if root.text == "" && root.show-cmd-cap: VerticalLayout {
             alignment: center;
             Rectangle {
+                accessible-role: button;
+                accessible-label: Tr.cmd-trigger-title;
+                accessible-action-default => { root.open-command-palette(); }
                 height: 24px;
                 width: kc-row.preferred-width;
                 border-radius: 7px;
                 transform-scale: kta.pressed ? 0.95 : 1.0;
                 background: kta.pressed
                     ? Theme.btn-glass-pressed-grad
-                    : (kta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad);
-                border-width: 1px;
-                border-color: kta.has-hover ? Theme.border-strong : Theme.border-card;
+                    : ((kta.has-hover || kfs.has-focus) ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad);
+                border-width: kfs.has-focus ? 1.5px : 1px;
+                border-color: kfs.has-focus ? Theme.accent-cyan : (kta.has-hover ? Theme.border-strong : Theme.border-card);
                 inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
                 inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
                 inner-shadow-color: Theme.specular-top;
 
                 animate border-color { duration: 110ms; }
                 animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+                kfs := FocusScope {
+                    enabled: !UiFocusState.overlay-active;
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Return || ev.text == " ") {
+                            TooltipState.hide();
+                            root.open-command-palette();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
 
                 kc-row := HorizontalLayout {
                     padding-left: 7px;

@@ -148,12 +148,10 @@ fn generate_design_tokens(out_dir: &Path) {
         ("cat-other-dark", "palette.categories.other_dark"),
         ("cat-other-light", "palette.categories.other_light"),
         ("obs-bg-base", "surfaces.obsidian.bg_base"),
-        ("obs-bg-elevated", "surfaces.obsidian.bg_elevated"),
         ("obs-chrome-bg", "surfaces.obsidian.chrome_bg"),
         ("obs-glass-bg", "surfaces.obsidian.glass_bg"),
         ("obs-card-bg", "surfaces.obsidian.card_bg"),
         ("obs-card-hover", "surfaces.obsidian.card_hover"),
-        ("obs-card-selected", "surfaces.obsidian.card_selected"),
         ("obs-inset-bg", "surfaces.obsidian.inset_bg"),
         ("obs-input-bg", "surfaces.obsidian.input_bg"),
         ("obs-pill-bg", "surfaces.obsidian.pill_bg"),
@@ -171,12 +169,10 @@ fn generate_design_tokens(out_dir: &Path) {
         ("obs-text-secondary", "surfaces.obsidian.text_secondary"),
         ("obs-text-muted", "surfaces.obsidian.text_muted"),
         ("por-bg-base", "surfaces.porcelain.bg_base"),
-        ("por-bg-elevated", "surfaces.porcelain.bg_elevated"),
         ("por-chrome-bg", "surfaces.porcelain.chrome_bg"),
         ("por-glass-bg", "surfaces.porcelain.glass_bg"),
         ("por-card-bg", "surfaces.porcelain.card_bg"),
         ("por-card-hover", "surfaces.porcelain.card_hover"),
-        ("por-card-selected", "surfaces.porcelain.card_selected"),
         ("por-inset-bg", "surfaces.porcelain.inset_bg"),
         ("por-input-bg", "surfaces.porcelain.input_bg"),
         ("por-pill-bg", "surfaces.porcelain.pill_bg"),
@@ -258,9 +254,287 @@ fn generate_design_tokens(out_dir: &Path) {
         .expect("Failed to write design_tokens.rs");
 }
 
+/// Minimal zero-dependency RFC 8259 parser for flat `{ "key": "value", ... }` locale JSON files.
+fn parse_flat_json_strings(src: &str) -> BTreeMap<String, String> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < len && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+
+    let parse_str = |idx: &mut usize| -> String {
+        assert!(
+            *idx < len && bytes[*idx] == b'"',
+            "expected '\"' in en.json at byte {}",
+            *idx
+        );
+        *idx += 1;
+        let mut out = String::new();
+        while *idx < len {
+            let b = bytes[*idx];
+            if b == b'"' {
+                *idx += 1;
+                return out;
+            }
+            if b == b'\\' {
+                *idx += 1;
+                assert!(*idx < len, "unterminated escape in en.json");
+                match bytes[*idx] {
+                    b'"' => {
+                        out.push('"');
+                        *idx += 1;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        *idx += 1;
+                    }
+                    b'/' => {
+                        out.push('/');
+                        *idx += 1;
+                    }
+                    b'b' => {
+                        out.push('\u{0008}');
+                        *idx += 1;
+                    }
+                    b'f' => {
+                        out.push('\u{000C}');
+                        *idx += 1;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        *idx += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        *idx += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        *idx += 1;
+                    }
+                    b'u' => {
+                        *idx += 1;
+                        assert!(
+                            *idx + 4 <= len,
+                            "truncated \\uXXXX escape in en.json at byte {}",
+                            *idx
+                        );
+                        let hex = std::str::from_utf8(&bytes[*idx..*idx + 4])
+                            .expect("invalid \\uXXXX in en.json");
+                        let code = u16::from_str_radix(hex, 16)
+                            .expect("invalid hex in \\uXXXX in en.json");
+                        *idx += 4;
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && *idx + 6 <= len
+                            && bytes[*idx] == b'\\'
+                            && bytes[*idx + 1] == b'u'
+                        {
+                            let low_hex = std::str::from_utf8(&bytes[*idx + 2..*idx + 6])
+                                .expect("invalid surrogate pair in en.json");
+                            let low = u16::from_str_radix(low_hex, 16)
+                                .expect("invalid low surrogate hex in en.json");
+                            assert!(
+                                (0xDC00..=0xDFFF).contains(&low),
+                                "invalid UTF-16 low surrogate \\u{low:04X} in en.json"
+                            );
+                            *idx += 6;
+                            let cp = 0x10000
+                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            out.push(char::from_u32(cp).expect("invalid unicode scalar"));
+                        } else {
+                            out.push(char::from_u32(code as u32).expect("invalid unicode scalar"));
+                        }
+                    }
+                    other => panic!("unsupported JSON escape \\{}", other as char),
+                }
+            } else {
+                let rest = std::str::from_utf8(&bytes[*idx..]).expect("en.json must be UTF-8");
+                let ch = rest.chars().next().expect("non-empty UTF-8 slice");
+                out.push(ch);
+                *idx += ch.len_utf8();
+            }
+        }
+        panic!("unterminated JSON string in en.json");
+    };
+
+    let mut map = BTreeMap::new();
+    skip_ws(&mut i);
+    assert!(i < len && bytes[i] == b'{', "en.json must be a JSON object");
+    i += 1;
+    loop {
+        skip_ws(&mut i);
+        if i < len && bytes[i] == b'}' {
+            break;
+        }
+        let k = parse_str(&mut i);
+        skip_ws(&mut i);
+        assert!(i < len && bytes[i] == b':', "expected ':' after key {k}");
+        i += 1;
+        skip_ws(&mut i);
+        let v = parse_str(&mut i);
+        map.insert(k, v);
+        skip_ws(&mut i);
+        if i < len && bytes[i] == b',' {
+            i += 1;
+        }
+    }
+    map
+}
+
+fn escape_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\u{000D}"),
+            '\t' => out.push_str("\\u{0009}"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:04X}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape_toml_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn strip_leading_badge_emoji(raw: &str) -> &str {
+    raw.trim_start_matches(['⚡', '🔒', '⚠', '📁', ' '])
+}
+
+/// Generate `$OUT_DIR/i18n_generated.slint` and `$OUT_DIR/i18n_sync_generated.rs` from
+/// `crates/aether-app/i18n_bindings.toml` + `crates/aether-i18n/locales/en.json`.
+fn generate_i18n_bindings(out_dir: &Path) {
+    println!("cargo:rerun-if-changed=i18n_bindings.toml");
+    println!("cargo:rerun-if-changed=../aether-i18n/locales/en.json");
+
+    let en_src = std::fs::read_to_string("../aether-i18n/locales/en.json")
+        .expect("Failed to read crates/aether-i18n/locales/en.json");
+    let en = parse_flat_json_strings(&en_src);
+
+    let cfg_src = std::fs::read_to_string("i18n_bindings.toml")
+        .expect("Failed to read crates/aether-app/i18n_bindings.toml");
+
+    let mut slint_out = String::with_capacity(32 * 1024);
+    slint_out.push_str("// AUTO-GENERATED from i18n_bindings.toml + locales/en.json by build.rs\n");
+    slint_out.push_str("export global Tr {\n");
+
+    let mut rs_out = String::with_capacity(48 * 1024);
+    rs_out.push_str("// AUTO-GENERATED from i18n_bindings.toml + locales/en.json by build.rs\n");
+    rs_out.push_str("fn apply_generated_translations(g: &crate::Tr<'_>, tr: aether_i18n::Translator) {\n");
+    rs_out.push_str("    let s = |key: &str, fallback: &str| -> slint::SharedString {\n");
+    rs_out.push_str("        slint::SharedString::from(tr.t_or(key, fallback))\n");
+    rs_out.push_str("    };\n");
+    rs_out.push_str("    let s_no_emoji = |key: &str, fallback: &str| -> slint::SharedString {\n");
+    rs_out.push_str("        let raw = tr.t_or(key, fallback);\n");
+    rs_out.push_str("        let cleaned = raw.trim_start_matches(['⚡', '🔒', '⚠', '📁', ' ']);\n");
+    rs_out.push_str("        slint::SharedString::from(if cleaned.is_empty() { fallback } else { cleaned })\n");
+    rs_out.push_str("    };\n");
+
+    let mut section = String::new();
+    for raw in cfg_src.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            panic!("Malformed line in i18n_bindings.toml: {line}");
+        };
+        let prop_kebab = k.trim();
+        let val = v
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("Expected quoted value for `{prop_kebab}` in i18n_bindings.toml"));
+        let prop_snake = prop_kebab.replace('-', "_");
+
+        match section.as_str() {
+            "bindings" => {
+                let default_en = en.get(val).unwrap_or_else(|| {
+                    panic!(
+                        "i18n_bindings.toml references missing key `{val}` for `Tr.{prop_kebab}` (not in locales/en.json)"
+                    )
+                });
+                let esc = escape_quoted(default_en);
+                let val_esc = escape_quoted(val);
+                slint_out.push_str(&format!(
+                    "    in-out property <string> {prop_kebab}: \"{esc}\";\n"
+                ));
+                rs_out.push_str(&format!(
+                    "    g.set_{prop_snake}(s(\"{val_esc}\", \"{esc}\"));\n"
+                ));
+            }
+            "strip_emoji" => {
+                let default_en = en.get(val).unwrap_or_else(|| {
+                    panic!(
+                        "i18n_bindings.toml [strip_emoji] references missing key `{val}` for `Tr.{prop_kebab}`"
+                    )
+                });
+                let cleaned = strip_leading_badge_emoji(default_en);
+                let esc = escape_quoted(cleaned);
+                let val_esc = escape_quoted(val);
+                slint_out.push_str(&format!(
+                    "    in-out property <string> {prop_kebab}: \"{esc}\";\n"
+                ));
+                rs_out.push_str(&format!(
+                    "    g.set_{prop_snake}(s_no_emoji(\"{val_esc}\", \"{esc}\"));\n"
+                ));
+            }
+            "custom" => {
+                let unescaped = unescape_toml_basic_string(val);
+                let esc = escape_quoted(&unescaped);
+                slint_out.push_str(&format!(
+                    "    in-out property <string> {prop_kebab}: \"{esc}\";\n"
+                ));
+            }
+            other => panic!("Unknown section `[{other}]` in i18n_bindings.toml"),
+        }
+    }
+
+    slint_out.push_str("}\n");
+    rs_out.push_str("}\n");
+
+    std::fs::write(out_dir.join("i18n_generated.slint"), slint_out)
+        .expect("Failed to write i18n_generated.slint");
+    std::fs::write(out_dir.join("i18n_sync_generated.rs"), rs_out)
+        .expect("Failed to write i18n_sync_generated.rs");
+}
+
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
     generate_design_tokens(&out_dir);
+    generate_i18n_bindings(&out_dir);
 
     let config = slint_build::CompilerConfiguration::new()
         .with_style("fluent".into())

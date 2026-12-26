@@ -243,6 +243,25 @@ pub struct RtorrentScgi {
     pub(super) private_state: AsyncMutex<RtState>,
     pub(super) gid_is_private: SyncMutex<HashMap<String, bool>>,
     pub(super) gid_save_dir: SyncMutex<HashMap<String, PathBuf>>,
+    inflight_slots: SyncMutex<HashMap<String, (bool, usize)>>,
+}
+
+struct RtSlotGuard<'a> {
+    rpc: &'a RtorrentScgi,
+    key: String,
+}
+
+impl Drop for RtSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self.rpc.inflight_slots.lock();
+        if let Some((_, count)) = inflight.get_mut(&self.key) {
+            if *count <= 1 {
+                inflight.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 impl Default for RtorrentScgi {
@@ -270,6 +289,7 @@ impl RtorrentScgi {
             private_state: AsyncMutex::new(RtState::empty()),
             gid_is_private: SyncMutex::new(HashMap::new()),
             gid_save_dir: SyncMutex::new(HashMap::new()),
+            inflight_slots: SyncMutex::new(HashMap::new()),
         }
     }
 
@@ -475,11 +495,13 @@ impl RtorrentScgi {
                         .try_clone()
                         .map_err(|e| format!("Failed cloning PTY slave fd for stdout: {e}"))?;
 
+                    use std::os::unix::process::CommandExt;
                     let mut cmd = Command::new(&rt_bin);
                     cmd.args(["-n", "-D", "-o", &format!("import=\"{escaped_rc}\"")])
                         .stdin(Stdio::from(dup_in))
                         .stdout(Stdio::from(dup_out))
-                        .stderr(Stdio::from(slave_fd));
+                        .stderr(Stdio::from(slave_fd))
+                        .process_group(0);
                     let child = cmd
                         .spawn()
                         .map_err(|e| format!("Failed to spawn rtorrent: {e}"))?;
@@ -536,6 +558,32 @@ impl RtorrentScgi {
         Err("Timed out waiting for rTorrent SCGI socket".into())
     }
 
+    fn reserve_slot(&self, hash_key: &str, is_priv: bool) -> Result<RtSlotGuard<'_>, String> {
+        let mut inflight = self.inflight_slots.lock();
+        if let Some(&(prev, _)) = inflight.get(hash_key)
+            && prev != is_priv
+        {
+            return Err(format!(
+                "Torrent {hash_key} is already being added to rTorrent under a different privacy mode; remove the existing download first."
+            ));
+        }
+        if let Some(&prev) = self.gid_is_private.lock().get(hash_key)
+            && prev != is_priv
+        {
+            return Err(format!(
+                "Torrent {hash_key} is already active in rTorrent under a different privacy mode; remove the existing download first."
+            ));
+        }
+        inflight
+            .entry(hash_key.to_string())
+            .and_modify(|(_, count)| *count += 1)
+            .or_insert((is_priv, 1));
+        Ok(RtSlotGuard {
+            rpc: self,
+            key: hash_key.to_string(),
+        })
+    }
+
     pub async fn add_torrent_bytes(
         &self,
         raw: &[u8],
@@ -549,6 +597,7 @@ impl RtorrentScgi {
         }
         let escaped_dir = prepare_rtorrent_save_dir(save_dir)?;
         let (payload, is_priv) = prepare_rpc_torrent_bytes(raw, cfg);
+        let _slot_guard = self.reserve_slot(&ih, is_priv)?;
         self.ensure_running_for(cfg, is_priv).await?;
         let dir_cmd = format!("d.directory.set=\"{escaped_dir}\"");
         let sock = self.slot_for(is_priv).lock().await.sock_path.clone();
@@ -585,6 +634,7 @@ impl RtorrentScgi {
         }
         let escaped_dir = prepare_rtorrent_save_dir(save_dir)?;
         let (target_url, is_priv) = prepare_rpc_magnet_url(clean_url, cfg);
+        let _slot_guard = self.reserve_slot(&ih, is_priv)?;
         self.ensure_running_for(cfg, is_priv).await?;
         let dir_cmd = format!("d.directory.set=\"{escaped_dir}\"");
         let sock = self.slot_for(is_priv).lock().await.sock_path.clone();
@@ -687,7 +737,26 @@ impl RtorrentScgi {
     pub async fn remove(&self, gid: &str, delete_files: bool) -> Result<(), String> {
         let h = gid.trim().to_ascii_uppercase();
         let is_priv = self.gid_is_private.lock().get(&h).copied().unwrap_or(false);
-        let sock = self.slot_for(is_priv).lock().await.sock_path.clone();
+        let sock = {
+            let mut st = self.slot_for(is_priv).lock().await;
+            let daemon_alive = if st.proc.is_some() {
+                child_is_alive(&mut st.proc)
+            } else {
+                !st.sock_path.as_os_str().is_empty()
+            };
+            if !daemon_alive {
+                stop_child_async(&mut st.proc).await;
+                st.reset_state_locked();
+                if let Some(dir) = st.tmp_dir.take() {
+                    remove_dir_async(dir).await;
+                }
+                drop(st);
+                self.gid_is_private.lock().remove(&h);
+                self.gid_save_dir.lock().remove(&h);
+                return Ok(());
+            }
+            st.sock_path.clone()
+        };
 
         // Query `d.base_path` + `d.directory` BEFORE erasing the torrent so we can safely
         // delete verified payload data when `delete_files == true`.
@@ -828,6 +897,7 @@ impl RtorrentScgi {
     pub async fn shutdown(&self) {
         self.gid_is_private.lock().clear();
         self.gid_save_dir.lock().clear();
+        self.inflight_slots.lock().clear();
         Self::shutdown_slot(&self.state).await;
         Self::shutdown_slot(&self.private_state).await;
     }

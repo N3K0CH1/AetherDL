@@ -1902,6 +1902,7 @@ fn build_ytdlp_command_with_proxy(
     }
 
     cmd.args([
+        "--ignore-config",
         "--dump-single-json",
         "--flat-playlist",
         "--playlist-end",
@@ -3002,6 +3003,12 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
                 .proxy_required_check
                 .as_ref()
                 .is_some_and(|cb| cb(&url))
+            || (eff_ctx
+                .settings
+                .proxy_mode
+                .trim()
+                .eq_ignore_ascii_case("always_proxy")
+                && !is_loopback_url(&url))
         {
             let mut err = make_error_item(
                 &url,
@@ -3173,6 +3180,12 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
                 .proxy_required_check
                 .as_ref()
                 .is_some_and(|cb| cb(&url))
+            || (eff_ctx
+                .settings
+                .proxy_mode
+                .trim()
+                .eq_ignore_ascii_case("always_proxy")
+                && !is_loopback_url(&url))
         {
             let mut err = make_error_item(
                 &url,

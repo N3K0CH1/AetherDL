@@ -6,7 +6,7 @@
 
 import { Theme } from "theme.slint";
 import { Tr } from "i18n.slint";
-import { GlassSurface, VectorIcon, TooltipState } from "widgets.slint";
+import { GlassSurface, VectorIcon, TooltipState, UiFocusState } from "widgets.slint";
 
 component RailItem inherits Rectangle {
     in property <string> label;
@@ -47,10 +47,12 @@ component RailItem inherits Rectangle {
         background: root.active
             ? Theme.cta-gradient
             : (ta.pressed ? Theme.pill-hover : (ta.has-hover ? Theme.pill-bg : transparent));
-        border-width: root.active ? 1px : (ta.has-hover ? 1px : 0px);
-        border-color: root.active
-            ? (Theme.high-contrast ? Theme.border-strong : rgba(255, 255, 255, 0.24))
-            : Theme.border-card;
+        border-width: rfs.has-focus ? (root.active ? 2px : 1.5px) : ((root.active || ta.has-hover) ? 1px : 0px);
+        border-color: rfs.has-focus
+            ? (root.active ? Theme.focus-ring-on-fill : Theme.accent-cyan)
+            : (root.active
+                ? (Theme.high-contrast ? Theme.border-strong : rgba(255, 255, 255, 0.24))
+                : Theme.border-card);
         inner-shadow-blur: (root.active && !Theme.high-contrast) ? 1px : 0px;
         inner-shadow-offset-y: (root.active && !Theme.high-contrast) ? 1px : 0px;
         inner-shadow-color: (root.active && !Theme.high-contrast) ? rgba(255, 255, 255, 0.32) : transparent;
@@ -60,6 +62,30 @@ component RailItem inherits Rectangle {
 
         animate background, border-color { duration: 150ms; easing: ease-out; }
         animate transform-scale { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+        if rfs.has-focus && root.active: Rectangle {
+            x: 2px;
+            y: 2px;
+            width: max(0px, parent.width - 4px);
+            height: max(0px, parent.height - 4px);
+            border-radius: max(0px, parent.border-radius - 2px);
+            border-width: 1px;
+            border-color: Theme.focus-ring-inner;
+            background: transparent;
+        }
+
+        rfs := FocusScope {
+            enabled: !UiFocusState.overlay-active;
+            key-pressed(ev) => {
+                if (ev.text == Key.Return || ev.text == " ") {
+                    TooltipState.hide();
+                    root.last-shown-tooltip = "";
+                    root.clicked();
+                    return accept;
+                }
+                return reject;
+            }
+        }
 
         // Soft duotone inner backing disc
         if !root.active && ta.has-hover && !Theme.high-contrast: Rectangle {
@@ -170,10 +196,12 @@ component RailUtility inherits Rectangle {
         : (ta.pressed
             ? Theme.btn-glass-pressed-grad
             : (ta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad));
-    border-width: 1px;
-    border-color: root.lit
-        ? (Theme.high-contrast ? root.lit-color : root.lit-color.with-alpha(0.45))
-        : (ta.has-hover ? Theme.border-strong : Theme.border-card);
+    border-width: ufs.has-focus ? 1.5px : 1px;
+    border-color: ufs.has-focus
+        ? Theme.accent-cyan
+        : (root.lit
+            ? (Theme.high-contrast ? root.lit-color : root.lit-color.with-alpha(0.45))
+            : (ta.has-hover ? Theme.border-strong : Theme.border-card));
     inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
     inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
     inner-shadow-color: Theme.high-contrast ? transparent : Theme.specular-top;
@@ -183,6 +211,19 @@ component RailUtility inherits Rectangle {
 
     animate background, border-color { duration: 120ms; easing: ease-out; }
     animate transform-scale { duration: 160ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+    ufs := FocusScope {
+        enabled: !UiFocusState.overlay-active;
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                TooltipState.hide();
+                root.last-shown-tooltip = "";
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     // Living radar ring when Clipboard Watch is armed & active work or hover is happening (0 Hz true idle)
     if root.radar-running: Rectangle {
@@ -241,7 +282,6 @@ export component Sidebar inherits GlassSurface {
 
     in property <int> downloads-count: 0;
     in property <int> grabber-count: 0;
-    in property <int> history-count: 0;
     in property <int> quota-cooldown-count: 0;
 
     in property <image> core-image;
@@ -399,12 +439,24 @@ export component Sidebar inherits GlassSurface {
                 background: root.focus-mode
                     ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.22 : 0.14)
                     : (focus-ta.has-hover ? Theme.pill-hover : Theme.pill-bg);
-                border-width: 1px;
-                border-color: root.focus-mode ? Theme.accent-cyan : Theme.border-card;
+                border-width: core-fs.has-focus ? 1.5px : 1px;
+                border-color: (core-fs.has-focus || root.focus-mode) ? Theme.accent-cyan : Theme.border-card;
                 drop-shadow-blur: root.focus-mode ? (12px * Theme.halo-strength) : 0px;
                 drop-shadow-color: Theme.accent-cyan;
 
                 animate transform-scale { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+                core-fs := FocusScope {
+                    enabled: !UiFocusState.overlay-active;
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Return || ev.text == " ") {
+                            TooltipState.hide();
+                            root.toggle-focus-mode();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
 
                 Image {
                     x: 2px;

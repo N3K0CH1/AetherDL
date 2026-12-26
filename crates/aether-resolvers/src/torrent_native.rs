@@ -26,7 +26,7 @@ use librqbit::{
     ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
     SessionPersistenceConfig, TorrentStatsState,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -206,6 +206,19 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
 
 /// Inspect `librqbit`'s persisted `session.json` (if present) without starting a session
 /// to check whether `key` (lowercase infohash hex or numeric torrent ID) is stored on disk.
+fn infohash_matches_key(ih: &str, key: &str) -> bool {
+    if ih.eq_ignore_ascii_case(key) {
+        return true;
+    }
+    let clean_key = key.trim();
+    if clean_key.len() >= 40 && clean_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let canon = crate::bencode::canonical_infohash_key(clean_key);
+        !canon.is_empty() && crate::bencode::canonical_infohash_key(ih) == canon
+    } else {
+        false
+    }
+}
+
 fn session_json_contains_gid(persist_dir: &Path, key: &str) -> bool {
     let db_path = persist_dir.join("session.json");
     let Ok(raw) = fs::read(&db_path) else {
@@ -222,7 +235,7 @@ fn session_json_contains_gid(persist_dir: &Path, key: &str) -> bool {
             || entry
                 .get("info_hash")
                 .and_then(|v| v.as_str())
-                .is_some_and(|ih| ih.eq_ignore_ascii_case(key))
+                .is_some_and(|ih| infohash_matches_key(ih, key))
     })
 }
 
@@ -246,7 +259,7 @@ fn prune_unhydrated_session_json_entry(persist_dir: &Path, key: &str) -> Result<
             || entry
                 .get("info_hash")
                 .and_then(|v| v.as_str())
-                .is_some_and(|ih| ih.eq_ignore_ascii_case(key));
+                .is_some_and(|ih| infohash_matches_key(ih, key));
         if matched {
             removed_keys.push(id_str.clone());
             if let Some(ih) = entry.get("info_hash").and_then(|v| v.as_str()) {
@@ -288,6 +301,25 @@ struct ManagedHandle {
     id: usize,
     handle: Arc<ManagedTorrent>,
     session: Arc<Session>,
+    is_private: bool,
+}
+
+struct NativeInfohashGuard<'a> {
+    mgr: &'a NativeTorrentManager,
+    key: String,
+}
+
+impl Drop for NativeInfohashGuard<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self.mgr.inflight_infohashes.lock();
+        if let Some((_, count)) = inflight.get_mut(&self.key) {
+            if *count <= 1 {
+                inflight.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 /// Lazily initialized pure-Rust BitTorrent manager backed by isolated public and private
@@ -296,6 +328,7 @@ pub struct NativeTorrentManager {
     public_session: AsyncMutex<Option<Arc<Session>>>,
     private_session: AsyncMutex<Option<Arc<Session>>>,
     handles: RwLock<HashMap<String, ManagedHandle>>,
+    inflight_infohashes: SyncMutex<HashMap<String, (bool, usize)>>,
     persistence_root: PathBuf,
 }
 
@@ -317,8 +350,45 @@ impl NativeTorrentManager {
             public_session: AsyncMutex::new(None),
             private_session: AsyncMutex::new(None),
             handles: RwLock::new(HashMap::new()),
+            inflight_infohashes: SyncMutex::new(HashMap::new()),
             persistence_root,
         }
+    }
+
+    /// Return true if `infohash_hex` is currently tracked in memory, in-flight, or persisted
+    /// on disk in either the public or private native `librqbit` session (even before lazy init).
+    pub fn has_active_or_persisted_infohash(&self, infohash_hex: &str) -> bool {
+        let key = infohash_hex.trim().to_ascii_lowercase();
+        let canon = crate::bencode::canonical_infohash_key(&key);
+        if canon.is_empty() {
+            return false;
+        }
+        {
+            let handles = self.handles.read();
+            if handles.contains_key(&key)
+                || handles.contains_key(&canon)
+                || handles
+                    .keys()
+                    .any(|k| crate::bencode::canonical_infohash_key(k) == canon)
+            {
+                return true;
+            }
+        }
+        {
+            let inflight = self.inflight_infohashes.lock();
+            if inflight.contains_key(&canon) {
+                return true;
+            }
+        }
+        for is_priv in [false, true] {
+            let persist_dir = session_persistence_dir_in(&self.persistence_root, is_priv);
+            if session_json_contains_gid(&persist_dir, &key)
+                || (canon != key && session_json_contains_gid(&persist_dir, &canon))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Return the embedded `librqbit` crate version.
@@ -464,6 +534,7 @@ impl NativeTorrentManager {
                     id,
                     handle,
                     session: Arc::clone(&sess),
+                    is_private: effective_private,
                 });
             }
         }
@@ -472,32 +543,58 @@ impl NativeTorrentManager {
         Ok(sess)
     }
 
-    /// Reject adding a torrent whose infohash already exists in the opposite session
-    /// (public vs private) so `self.handles` can never collide or orphan a live handle.
-    async fn ensure_no_cross_session_collision(
+    /// Atomically reserve `info_hash` for `target_is_private` and reject adding a torrent
+    /// whose infohash is already in-flight, active, or persisted in the opposite session
+    /// (public vs private) BEFORE lazily starting the target session.
+    async fn ensure_no_cross_session_collision_and_reserve(
         &self,
         info_hash: &str,
         target_is_private: bool,
-        target_session: &Arc<Session>,
-    ) -> Result<(), String> {
-        let key = info_hash.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            return Ok(());
+    ) -> Result<Option<NativeInfohashGuard<'_>>, String> {
+        let raw_key = info_hash.trim().to_ascii_lowercase();
+        let canon = crate::bencode::canonical_infohash_key(&raw_key);
+        if canon.is_empty() {
+            return Ok(None);
         }
         let target_label = if target_is_private { "private" } else { "public" };
         let opp_label = if target_is_private { "public" } else { "private" };
 
-        if let Some(existing_same) = self
-            .handles
-            .read()
-            .get(&key)
-            .map(|e| Arc::ptr_eq(&e.session, target_session))
-            && !existing_same
-        {
-            return Err(format!(
-                "Torrent {key} is already active in the {opp_label} session and cannot be added to the {target_label} session; remove it first."
-            ));
-        }
+        let guard = {
+            let mut inflight = self.inflight_infohashes.lock();
+            if let Some(&(prev_priv, _)) = inflight.get(&canon)
+                && prev_priv != target_is_private
+            {
+                return Err(format!(
+                    "Torrent {raw_key} is already being added to the {opp_label} session and cannot be added to the {target_label} session; remove it first."
+                ));
+            }
+            {
+                let handles = self.handles.read();
+                if let Some(entry) = handles
+                    .get(&raw_key)
+                    .or_else(|| handles.get(&canon))
+                    .or_else(|| {
+                        handles
+                            .iter()
+                            .find(|(k, _)| crate::bencode::canonical_infohash_key(k) == canon)
+                            .map(|(_, v)| v)
+                    })
+                    && entry.is_private != target_is_private
+                {
+                    return Err(format!(
+                        "Torrent {raw_key} is already active in the {opp_label} session and cannot be added to the {target_label} session; remove it first."
+                    ));
+                }
+            }
+            inflight
+                .entry(canon.clone())
+                .and_modify(|(_, count)| *count += 1)
+                .or_insert((target_is_private, 1));
+            NativeInfohashGuard {
+                mgr: self,
+                key: canon.clone(),
+            }
+        };
 
         let opp_slot = if target_is_private {
             &self.public_session
@@ -508,7 +605,8 @@ impl NativeTorrentManager {
         if let Some(ref opp_sess) = *opp_guard {
             let exists_in_opp = opp_sess.with_torrents(|torrents| {
                 for (_, h) in torrents {
-                    if h.info_hash().as_string().eq_ignore_ascii_case(&key) {
+                    let ih = h.info_hash().as_string();
+                    if crate::bencode::canonical_infohash_key(&ih) == canon {
                         return true;
                     }
                 }
@@ -516,26 +614,94 @@ impl NativeTorrentManager {
             });
             if exists_in_opp {
                 return Err(format!(
-                    "Torrent {key} is already active in the {opp_label} session and cannot be added to the {target_label} session; remove it first."
+                    "Torrent {raw_key} is already active in the {opp_label} session and cannot be added to the {target_label} session; remove it first."
                 ));
             }
         } else {
             let opp_persist_dir =
                 session_persistence_dir_in(&self.persistence_root, !target_is_private);
-            if session_json_contains_gid(&opp_persist_dir, &key) {
+            if session_json_contains_gid(&opp_persist_dir, &raw_key)
+                || (canon != raw_key && session_json_contains_gid(&opp_persist_dir, &canon))
+            {
                 return Err(format!(
-                    "Torrent {key} is already persisted in the {opp_label} session and cannot be added to the {target_label} session; remove it first."
+                    "Torrent {raw_key} is already persisted in the {opp_label} session and cannot be added to the {target_label} session; remove it first."
                 ));
             }
         }
-        Ok(())
+        Ok(Some(guard))
+    }
+
+    fn all_non_padding_indices_from_handle(handle: &ManagedTorrent) -> Option<Vec<usize>> {
+        handle
+            .with_metadata(|meta| {
+                let non_pad: Vec<usize> = meta
+                    .file_infos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, fi)| {
+                        !fi.attrs.padding
+                            && fi
+                                .relative_filename
+                                .components()
+                                .next()
+                                .is_none_or(|c| c.as_os_str() != ".pad")
+                    })
+                    .map(|(raw_idx, _)| raw_idx)
+                    .collect();
+                if non_pad.is_empty() {
+                    (0..meta.file_infos.len()).collect()
+                } else {
+                    non_pad
+                }
+            })
+            .ok()
+    }
+
+    fn translate_logical_indices_from_handle(
+        handle: &ManagedTorrent,
+        only_files: &[usize],
+    ) -> Option<Result<Vec<usize>, String>> {
+        handle
+            .with_metadata(|meta| {
+                let logical_to_raw: Vec<usize> = meta
+                    .file_infos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, fi)| {
+                        !fi.attrs.padding
+                            && fi
+                                .relative_filename
+                                .components()
+                                .next()
+                                .is_none_or(|c| c.as_os_str() != ".pad")
+                    })
+                    .map(|(raw_idx, _)| raw_idx)
+                    .collect();
+                if only_files.is_empty() {
+                    return Err("Selective file list cannot be empty".into());
+                }
+                let mut raw_sel = Vec::with_capacity(only_files.len());
+                for &idx in only_files {
+                    let raw_idx = *logical_to_raw.get(idx).ok_or_else(|| {
+                        format!(
+                            "Selected file index {idx} is out of range (torrent has {} selectable files)",
+                            logical_to_raw.len()
+                        )
+                    })?;
+                    raw_sel.push(raw_idx);
+                }
+                Ok(raw_sel)
+            })
+            .ok()
     }
 
     async fn register_response(
         &self,
         resp: AddTorrentResponse,
         session: Arc<Session>,
+        is_private: bool,
         only_files: Option<Vec<usize>>,
+        translate_logical: bool,
     ) -> Result<String, String> {
         let (id, handle, already_managed) = match resp {
             AddTorrentResponse::Added(id, h) => (id, h, false),
@@ -563,11 +729,39 @@ impl NativeTorrentManager {
                     handle.wait_until_initialized(),
                 )
                 .await;
-                let selected: HashSet<usize> = files.into_iter().collect();
+                let selected: HashSet<usize> = if translate_logical {
+                    match Self::translate_logical_indices_from_handle(&handle, &files) {
+                        Some(Ok(raw_sel)) => raw_sel.into_iter().collect(),
+                        Some(Err(e)) => return Err(e),
+                        None => files.into_iter().collect(),
+                    }
+                } else {
+                    files.into_iter().collect()
+                };
                 session
                     .update_only_files(&handle, &selected)
                     .await
                     .map_err(|e| format!("librqbit update_only_files on re-add failed: {e}"))?;
+            } else if handle.only_files().is_some() {
+                // Re-adding an already-managed torrent with `only_files = None` means "download
+                // all non-padding files" — clear any prior selective-file restriction without
+                // re-selecting BEP 47 padding entries.
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    handle.wait_until_initialized(),
+                )
+                .await;
+                if let Some(all_non_pad) = Self::all_non_padding_indices_from_handle(&handle)
+                    && !all_non_pad.is_empty()
+                {
+                    let all_raw: HashSet<usize> = all_non_pad.into_iter().collect();
+                    session
+                        .update_only_files(&handle, &all_raw)
+                        .await
+                        .map_err(|e| {
+                            format!("librqbit update_only_files (clear filter) on re-add failed: {e}")
+                        })?;
+                }
             }
             if matches!(
                 handle.stats().state,
@@ -592,6 +786,7 @@ impl NativeTorrentManager {
                 id,
                 handle,
                 session,
+                is_private,
             },
         );
         Ok(key)
@@ -628,9 +823,10 @@ impl NativeTorrentManager {
             .map(|logical| translate_logical_file_indices(&parsed, logical))
             .transpose()?;
         let is_priv = cfg.private_mode || is_raw_torrent_private(raw, &[]);
-        let sess = self.ensure_session_for_privacy(cfg, is_priv).await?;
-        self.ensure_no_cross_session_collision(&parsed.info_hash, is_priv, &sess)
+        let _inflight_guard = self
+            .ensure_no_cross_session_collision_and_reserve(&parsed.info_hash, is_priv)
             .await?;
+        let sess = self.ensure_session_for_privacy(cfg, is_priv).await?;
         let _ = fs::create_dir_all(save_dir);
         let payload = if is_priv {
             raw.to_vec()
@@ -642,7 +838,8 @@ impl NativeTorrentManager {
             .add_torrent(AddTorrent::from_bytes(payload), Some(opts))
             .await
             .map_err(|e| format!("librqbit add_torrent_bytes failed: {e}"))?;
-        self.register_response(resp, sess, raw_only_files).await
+        self.register_response(resp, sess, is_priv, raw_only_files, false)
+            .await
     }
 
     /// Add a `magnet:?` URI to `save_dir` (routing private magnets to the isolated no-DHT/no-LSD
@@ -669,13 +866,18 @@ impl NativeTorrentManager {
         if cfg.require_encryption {
             return Err(NATIVE_ENCRYPTION_UNSUPPORTED_ERR.to_string());
         }
+        if only_files.as_ref().is_some_and(Vec::is_empty) {
+            return Err("Selective file list cannot be empty".into());
+        }
         let clean_url = magnet_url.trim_matches(' ');
         let is_priv = cfg.private_mode || looks_like_private_magnet(&meta.trackers);
+        let _inflight_guard = if let Some(norm_hash) = normalize_infohash_hex(&meta.info_hash) {
+            self.ensure_no_cross_session_collision_and_reserve(&norm_hash, is_priv)
+                .await?
+        } else {
+            None
+        };
         let sess = self.ensure_session_for_privacy(cfg, is_priv).await?;
-        if let Some(norm_hash) = normalize_infohash_hex(&meta.info_hash) {
-            self.ensure_no_cross_session_collision(&norm_hash, is_priv, &sess)
-                .await?;
-        }
         let _ = fs::create_dir_all(save_dir);
         let target_url = if is_priv {
             clean_url.to_string()
@@ -687,7 +889,8 @@ impl NativeTorrentManager {
             .add_torrent(AddTorrent::from_url(target_url), Some(opts))
             .await
             .map_err(|e| format!("librqbit add_magnet failed: {e}"))?;
-        self.register_response(resp, sess, only_files).await
+        self.register_response(resp, sess, is_priv, only_files, true)
+            .await
     }
 
     /// Live-update the selected logical file indices (`only_files` into non-padding files) for
@@ -710,38 +913,7 @@ impl NativeTorrentManager {
             )
             .await;
         }
-        let translated_opt: Option<Result<Vec<usize>, String>> = h
-            .with_metadata(|meta| {
-                let logical_to_raw: Vec<usize> = meta
-                    .file_infos
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, fi)| {
-                        !fi.attrs.padding
-                            && fi
-                                .relative_filename
-                                .components()
-                                .next()
-                                .is_none_or(|c| c.as_os_str() != ".pad")
-                    })
-                    .map(|(raw_idx, _)| raw_idx)
-                    .collect();
-                if only_files.is_empty() {
-                    return Err("Selective file list cannot be empty".into());
-                }
-                let mut raw_sel = Vec::with_capacity(only_files.len());
-                for &idx in only_files {
-                    let raw_idx = *logical_to_raw.get(idx).ok_or_else(|| {
-                        format!(
-                            "Selected file index {idx} is out of range (torrent has {} selectable files)",
-                            logical_to_raw.len()
-                        )
-                    })?;
-                    raw_sel.push(raw_idx);
-                }
-                Ok(raw_sel)
-            })
-            .ok();
+        let translated_opt = Self::translate_logical_indices_from_handle(&h, only_files);
         let selected: HashSet<usize> = match translated_opt {
             Some(Ok(raw_sel)) => raw_sel.into_iter().collect(),
             Some(Err(e)) => return Err(e),
@@ -892,13 +1064,24 @@ impl NativeTorrentManager {
         if key.is_empty() {
             return Ok(());
         }
-        let removed_entry = self.handles.write().remove(&key);
-        if let Some(entry) = removed_entry {
-            entry
-                .session
-                .delete(TorrentIdOrHash::Id(entry.id), delete_files)
+        let existing = {
+            let handles = self.handles.read();
+            handles
+                .get(&key)
+                .map(|e| (key.clone(), e.id, Arc::clone(&e.session)))
+                .or_else(|| {
+                    handles
+                        .iter()
+                        .find(|(k, _)| infohash_matches_key(k, &key))
+                        .map(|(k, e)| (k.clone(), e.id, Arc::clone(&e.session)))
+                })
+        };
+        if let Some((matched_key, id, session)) = existing {
+            session
+                .delete(TorrentIdOrHash::Id(id), delete_files)
                 .await
                 .map_err(|e| format!("librqbit delete failed: {e}"))?;
+            self.handles.write().remove(&matched_key);
             return Ok(());
         }
 
@@ -914,7 +1097,7 @@ impl NativeTorrentManager {
             if let Some(ref sess) = *guard {
                 let matched_id = sess.with_torrents(|torrents| {
                     for (id, h) in torrents {
-                        if h.info_hash().as_string().eq_ignore_ascii_case(&key)
+                        if infohash_matches_key(&h.info_hash().as_string(), &key)
                             || id.to_string() == key
                         {
                             return Some(id);
@@ -954,7 +1137,7 @@ impl NativeTorrentManager {
                 .map_err(|e| format!("Failed opening offline persistence session for delete: {e}"))?;
             let matched = temp_sess.with_torrents(|torrents| {
                 for (id, h) in torrents {
-                    if h.info_hash().as_string().eq_ignore_ascii_case(&key)
+                    if infohash_matches_key(&h.info_hash().as_string(), &key)
                         || id.to_string() == key
                     {
                         return Some((id, Arc::clone(h)));
@@ -1022,6 +1205,7 @@ impl NativeTorrentManager {
     /// Gracefully stop both public and private embedded `librqbit` sessions.
     pub async fn shutdown(&self) {
         self.handles.write().clear();
+        self.inflight_infohashes.lock().clear();
         let pub_sess = self.public_session.lock().await.take();
         if let Some(s) = pub_sess {
             s.stop().await;
@@ -1499,6 +1683,82 @@ mod tests {
             "unexpected collision error: {err}"
         );
         assert_ne!(mgr.poll_stats(&gid).state, "removed");
+
+        mgr.remove(&gid, false).await.unwrap();
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn magnet_empty_only_files_fails_before_session_start_and_readd_clears_file_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist_root = dir.path().join("torrents");
+        let save_dir = dir.path().join("dl");
+        fs::create_dir_all(&save_dir).unwrap();
+        let cfg = NativeTorrentConfig {
+            default_save_dir: save_dir.clone(),
+            enable_dht: false,
+            listen_port: 0,
+            private_mode: true,
+            ..NativeTorrentConfig::default()
+        };
+        let mgr = NativeTorrentManager::with_persistence_root(persist_root.clone());
+
+        // 1. Empty selective file list on magnet MUST fail BEFORE lazily starting any session
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test";
+        let err = mgr
+            .add_magnet_with_files(magnet, &save_dir, &cfg, Some(Vec::new()))
+            .await
+            .expect_err("empty only_files on magnet must fail closed");
+        assert!(err.contains("cannot be empty"));
+        assert!(
+            mgr.private_session.lock().await.is_none(),
+            "failed empty only_files must not lazily start librqbit session"
+        );
+
+        // 2. Re-adding an already-managed multi-file torrent with `only_files = None` clears prior filter
+        let mut f0 = BTreeMap::new();
+        f0.insert(b"length".to_vec(), BencodeValue::Int(32));
+        f0.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"a.bin".to_vec())]),
+        );
+        let mut f1 = BTreeMap::new();
+        f1.insert(b"length".to_vec(), BencodeValue::Int(32));
+        f1.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"b.bin".to_vec())]),
+        );
+        let mut info = BTreeMap::new();
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(f0), BencodeValue::Dict(f1)]),
+        );
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"bundle".to_vec()));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xBB; 20]));
+        info.insert(b"private".to_vec(), BencodeValue::Int(1));
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let raw_multi = bencode(&BencodeValue::Dict(root));
+
+        let gid = mgr
+            .add_torrent_bytes_with_files(&raw_multi, &save_dir, &cfg, Some(vec![0]))
+            .await
+            .unwrap();
+        assert_eq!(mgr.only_files(&gid), Some(vec![0]));
+        assert!(mgr.has_active_or_persisted_infohash(&gid));
+
+        // Re-add with `only_files = None` (download ALL files)
+        let gid2 = mgr
+            .add_torrent_bytes_with_files(&raw_multi, &save_dir, &cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(gid2, gid);
+        let after = mgr.only_files(&gid).unwrap_or_default();
+        assert!(
+            after.is_empty() || (after.contains(&0) && after.contains(&1)),
+            "re-adding with only_files=None must enable all files, got {after:?}"
+        );
 
         mgr.remove(&gid, false).await.unwrap();
         mgr.shutdown().await;

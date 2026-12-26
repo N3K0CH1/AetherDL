@@ -336,38 +336,60 @@ pub(super) async fn run_single_stream_http(
             && !url_refreshed
             && !has_verdict
             && let Some(ref refresh_cb) = opts.on_refresh_url
-            && let Some((nu, nh)) = refresh_cb().await
         {
-            validate_refreshed_http_url(&opts.orig_url, &url, &nu)?;
-            if let Some(ref guard) = opts.redirect_hop_guard {
-                guard(&nu).map_err(NetError::ProxyRequired)?;
-            }
-            let prev_url = std::mem::replace(&mut url, nu);
-            if prev_url != url {
-                let mut st = state.lock();
-                st.etag.clear();
-                st.last_modified.clear();
-                st.final_url = url.clone();
-                if !same_normalized_origin(&prev_url, &url) {
-                    cookie_jar = ManagedCookieJar::new();
+            let refreshed = match wait_or_cancel(
+                refresh_cb(),
+                Some(Duration::from_secs(30)),
+                &opts.pause_token,
+                &opts.cancel_token,
+                opts.pause_notify.as_ref(),
+                opts.cancel_notify.as_ref(),
+                None,
+            )
+            .await
+            {
+                StopOrTimeout::Ready(val) => val,
+                StopOrTimeout::Stopped => {
+                    return Err(if opts.cancel_token.load(Ordering::Relaxed) {
+                        NetError::Cancelled
+                    } else {
+                        NetError::Paused
+                    });
                 }
+                StopOrTimeout::TimedOut => None,
+            };
+            if let Some((nu, nh)) = refreshed {
+                validate_refreshed_http_url(&opts.orig_url, &url, &nu)?;
+                if let Some(ref guard) = opts.redirect_hop_guard {
+                    guard(&nu).map_err(NetError::ProxyRequired)?;
+                }
+                let prev_url = std::mem::replace(&mut url, nu);
+                if prev_url != url {
+                    let mut st = state.lock();
+                    st.etag.clear();
+                    st.last_modified.clear();
+                    st.final_url = url.clone();
+                    if !same_normalized_origin(&prev_url, &url) {
+                        cookie_jar = ManagedCookieJar::new();
+                    }
+                }
+                if is_loopback_url(&prev_url) != is_loopback_url(&url) {
+                    let use_chrome_next = opts.prefer_chrome_tls
+                        || is_chrome_tls_host(&url)
+                        || is_chrome_tls_host(&opts.orig_url);
+                    client = make_pooled_client_for_url(
+                        &url,
+                        &opts.route,
+                        conn_timeout,
+                        use_chrome_next,
+                        4,
+                        extract_user_agent(&nh),
+                    )?;
+                }
+                extra_headers = nh;
+                url_refreshed = true;
+                continue;
             }
-            if is_loopback_url(&prev_url) != is_loopback_url(&url) {
-                let use_chrome_next = opts.prefer_chrome_tls
-                    || is_chrome_tls_host(&url)
-                    || is_chrome_tls_host(&opts.orig_url);
-                client = make_pooled_client_for_url(
-                    &url,
-                    &opts.route,
-                    conn_timeout,
-                    use_chrome_next,
-                    4,
-                    extract_user_agent(&nh),
-                )?;
-            }
-            extra_headers = nh;
-            url_refreshed = true;
-            continue;
         }
 
         if existing > 0

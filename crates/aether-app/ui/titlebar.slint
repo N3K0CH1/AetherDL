@@ -6,7 +6,7 @@
 import { Theme } from "theme.slint";
 import { Tr } from "i18n.slint";
 import { CapturePillState } from "types.slint";
-import { VectorIcon, KeyCap, TooltipState } from "widgets.slint";
+import { VectorIcon, KeyCap, TooltipState, UiFocusState } from "widgets.slint";
 
 component MenuRow inherits Rectangle {
     in property <string> label;
@@ -23,17 +23,29 @@ component MenuRow inherits Rectangle {
 
     height: 30px;
     border-radius: 7px;
+    border-width: mfs.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent-cyan;
     background: ta.pressed
         ? (danger
             ? (Theme.high-contrast ? Theme.card-selected : Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.24 : 0.16))
             : Theme.pill-hover.darker(0.10))
-        : (ta.has-hover
+        : ((ta.has-hover || mfs.has-focus)
             ? (danger
                 ? (Theme.high-contrast ? Theme.pill-hover : Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.16 : 0.10))
                 : Theme.pill-hover)
             : transparent);
 
     animate background { duration: 100ms; easing: ease-out; }
+
+    mfs := FocusScope {
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     HorizontalLayout {
         padding-left: 10px;
@@ -94,14 +106,20 @@ component MenuInlinePill inherits Rectangle {
     in property <bool> monospace: false;
     callback clicked;
 
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+
     height: 24px;
     border-radius: 6px;
     transform-scale: ta.pressed ? 0.95 : 1.0;
     background: active
         ? (ta.pressed ? Theme.cta-pressed-grad : (ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient))
         : (ta.pressed ? Theme.btn-glass-pressed-grad : (ta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad));
-    border-width: 1px;
-    border-color: active ? Theme.accent-cyan.with-alpha(0.55) : (ta.has-hover ? Theme.border-strong : Theme.border-card);
+    border-width: pfs.has-focus ? (active ? 2px : 1.5px) : 1px;
+    border-color: pfs.has-focus
+        ? (active ? Theme.focus-ring-on-fill : Theme.accent-cyan)
+        : (active ? Theme.accent-cyan.with-alpha(0.55) : (ta.has-hover ? Theme.border-strong : Theme.border-card));
     inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
     inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
     inner-shadow-color: Theme.high-contrast ? transparent : (active ? rgba(255, 255, 255, 0.30) : Theme.specular-top);
@@ -115,6 +133,27 @@ component MenuInlinePill inherits Rectangle {
         y: 0px;
         border-radius: parent.border-radius;
         background: @linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.0) 100%);
+    }
+
+    if pfs.has-focus && active: Rectangle {
+        x: 2px;
+        y: 2px;
+        width: max(0px, parent.width - 4px);
+        height: max(0px, parent.height - 4px);
+        border-radius: max(0px, parent.border-radius - 2px);
+        border-width: 1px;
+        border-color: Theme.focus-ring-inner;
+        background: transparent;
+    }
+
+    pfs := FocusScope {
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
     }
 
     HorizontalLayout {
@@ -152,7 +191,21 @@ component TitleMenuTrigger inherits Rectangle {
     horizontal-stretch: 0;
     height: 28px;
     border-radius: 7px;
-    background: is-open ? Theme.pill-hover : (ta.has-hover ? Theme.pill-bg : transparent);
+    background: is-open ? Theme.pill-hover : (ta.has-hover || tfs.has-focus ? Theme.pill-bg : transparent);
+    border-width: tfs.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent-cyan;
+
+    tfs := FocusScope {
+        enabled: !UiFocusState.overlay-active;
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " " || ev.text == Key.DownArrow) {
+                TooltipState.hide();
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     HorizontalLayout {
         padding-left: root.compact ? 4px : 9px;
@@ -183,7 +236,7 @@ export component TitleBar inherits Rectangle {
     in property <bool> has-active-downloads: false;
     in property <CapturePillState> capture-pill;
     in property <bool> hide-capture-pill: false;
-    in property <string> app-version: "3.0.3";
+    in property <string> app-version: "3.1.0";
     in property <string> route-shield-label: "Direct";
     in property <string> route-shield-tone: "neutral"; // neutral | emerald | indigo | amber
     in property <bool> focus-mode: false;
@@ -257,6 +310,31 @@ export component TitleBar inherits Rectangle {
         tools-pop.close();
         view-pop.close();
         help-pop.close();
+    }
+
+    property <bool> show-capture-pill: capture-pill.active && !root.hide-capture-pill;
+    property <bool> cap-show-btn-visible: self.show-capture-pill && !capture-pill.browser-visible;
+    property <bool> show-route-shield: !root.compact-layout
+        && !(capture-pill.active && !root.hide-capture-pill && root.width < 1480px)
+        && root.route-shield-label != "";
+
+    changed show-capture-pill => {
+        if (!self.show-capture-pill) {
+            TooltipState.hide-if(Tr.cap-pill-show-title);
+            TooltipState.hide-if(Tr.cap-pill-cancel-title);
+        }
+    }
+
+    changed cap-show-btn-visible => {
+        if (!self.cap-show-btn-visible) {
+            TooltipState.hide-if(Tr.cap-pill-show-title);
+        }
+    }
+
+    changed show-route-shield => {
+        if (!self.show-route-shield) {
+            TooltipState.hide();
+        }
     }
 
     accessible-role: window-title-bar;
@@ -790,9 +868,23 @@ export component TitleBar inherits Rectangle {
                         Rectangle {
                             height: 20px;
                             border-radius: 7px;
-                            background: cap-show-ta.has-hover ? Theme.pill-hover : Theme.pill-bg;
-                            border-width: 1px;
-                            border-color: Theme.border-card;
+                            background: (cap-show-ta.has-hover || cap-show-fs.has-focus) ? Theme.pill-hover : Theme.pill-bg;
+                            border-width: cap-show-fs.has-focus ? 1.5px : 1px;
+                            border-color: cap-show-fs.has-focus ? Theme.accent-cyan : Theme.border-card;
+                            accessible-role: button;
+                            accessible-label: Tr.cap-pill-show-title;
+                            accessible-action-default => { root.capture-show-browser(); }
+                            cap-show-fs := FocusScope {
+                                enabled: !UiFocusState.overlay-active;
+                                key-pressed(ev) => {
+                                    if (ev.text == Key.Return || ev.text == " ") {
+                                        TooltipState.hide();
+                                        root.capture-show-browser();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
                             HorizontalLayout {
                                 padding-left: 7px;
                                 padding-right: 7px;
@@ -825,15 +917,28 @@ export component TitleBar inherits Rectangle {
                             width: 20px;
                             height: 20px;
                             border-radius: 10px;
-                            background: cap-cancel-ta.has-hover ? Theme.accent-rose.with-alpha(0.24) : transparent;
+                            background: (cap-cancel-ta.has-hover || cap-cancel-fs.has-focus) ? Theme.accent-rose.with-alpha(0.24) : transparent;
+                            border-width: cap-cancel-fs.has-focus ? 1.5px : 0px;
+                            border-color: Theme.accent-rose;
                             accessible-role: button;
                             accessible-label: Tr.cap-pill-cancel-title;
                             accessible-action-default => { root.capture-cancel(); }
+                            cap-cancel-fs := FocusScope {
+                                enabled: !UiFocusState.overlay-active;
+                                key-pressed(ev) => {
+                                    if (ev.text == Key.Return || ev.text == " ") {
+                                        TooltipState.hide();
+                                        root.capture-cancel();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
                             Text {
                                 text: "×";
                                 font-size: 13px;
                                 font-weight: 700;
-                                color: cap-cancel-ta.has-hover ? Theme.accent-rose : Theme.text-muted;
+                                color: (cap-cancel-ta.has-hover || cap-cancel-fs.has-focus) ? Theme.accent-rose : Theme.text-muted;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
@@ -864,30 +969,47 @@ export component TitleBar inherits Rectangle {
         }
 
         // ── Live Route Shield Pill (Direct / Proxy / Tor / Mullvad) ───────
-        if !root.compact-layout && !(capture-pill.active && !root.hide-capture-pill && root.width < 1480px) && root.route-shield-label != "": VerticalLayout {
+        if root.show-route-shield: VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
 
             Rectangle {
                 property <string> route-tip: Tr.titlebar-route-tooltip-prefix + root.route-shield-label + Tr.titlebar-route-tooltip-suffix;
+                accessible-role: button;
+                accessible-label: route-tip;
+                accessible-action-default => { root.open-route-settings(); }
                 horizontal-stretch: 0;
                 height: 28px;
                 border-radius: Theme.radius-pill;
                 transform-scale: route-ta.pressed ? 0.95 : 1.0;
-                background: route-ta.has-hover
+                background: (route-ta.has-hover || route-fs.has-focus)
                     ? Theme.pill-hover
                     : (Theme.dark-mode
                         ? (root.route-shield-tone == "neutral" ? Theme.floating-pill-bg : Theme.chip-bg(root.route-shield-tone))
                         : Theme.floating-pill-bg);
-                border-width: 1px;
-                border-color: root.route-shield-tone == "neutral"
-                    ? Theme.border-card
-                    : Theme.chip-border(root.route-shield-tone);
+                border-width: route-fs.has-focus ? 1.5px : 1px;
+                border-color: route-fs.has-focus
+                    ? Theme.accent-cyan
+                    : (root.route-shield-tone == "neutral"
+                        ? Theme.border-card
+                        : Theme.chip-border(root.route-shield-tone));
                 drop-shadow-blur: (Theme.dark-mode || Theme.high-contrast) ? 0px : 10px;
                 drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 2px;
                 drop-shadow-color: rgba(20, 22, 34, 0.08);
 
                 animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+                route-fs := FocusScope {
+                    enabled: !UiFocusState.overlay-active;
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Return || ev.text == " ") {
+                            TooltipState.hide();
+                            root.open-route-settings();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
 
                 HorizontalLayout {
                     padding-left: 9px;
@@ -952,18 +1074,23 @@ export component TitleBar inherits Rectangle {
             horizontal-stretch: 0;
 
             Rectangle {
+                accessible-role: button;
+                accessible-label: Tr.top-speed-pill-title;
+                accessible-action-default => { root.jump-active-downloads(); }
                 horizontal-stretch: 0;
                 height: 28px;
                 border-radius: Theme.radius-pill;
-                background: spd-ta.has-hover
+                background: (spd-ta.has-hover || spd-fs.has-focus)
                     ? Theme.pill-hover
                     : (Theme.dark-mode
                         ? (has-active-downloads ? Theme.live-pill-grad : Theme.floating-pill-bg)
                         : Theme.floating-pill-bg);
-                border-width: 1px;
-                border-color: Theme.dark-mode
-                    ? (has-active-downloads ? Theme.accent-cyan.with-alpha(0.45) : Theme.border-card)
-                    : (has-active-downloads ? Theme.accent-cyan.with-alpha(0.28) : Theme.border-card);
+                border-width: spd-fs.has-focus ? 1.5px : 1px;
+                border-color: spd-fs.has-focus
+                    ? Theme.accent-cyan
+                    : (Theme.dark-mode
+                        ? (has-active-downloads ? Theme.accent-cyan.with-alpha(0.45) : Theme.border-card)
+                        : (has-active-downloads ? Theme.accent-cyan.with-alpha(0.28) : Theme.border-card));
                 // Dark: soft cyan glow while live · Light: crisp porcelain elevation (zero in AAA)
                 drop-shadow-blur: Theme.high-contrast ? 0px
                     : (Theme.dark-mode
@@ -973,6 +1100,18 @@ export component TitleBar inherits Rectangle {
                 drop-shadow-color: Theme.dark-mode ? Theme.glow-cyan : rgba(16, 24, 40, 0.08);
                 transform-scale: spd-ta.pressed ? 0.96 : 1.0;
                 animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+                spd-fs := FocusScope {
+                    enabled: !UiFocusState.overlay-active;
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Return || ev.text == " ") {
+                            TooltipState.hide();
+                            root.jump-active-downloads();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
 
                 HorizontalLayout {
                     padding-left: 8px;
@@ -1065,9 +1204,9 @@ export component TitleBar inherits Rectangle {
                 transform-scale: theme-ta.pressed ? 0.91 : (theme-ta.has-hover ? 1.04 : 1.0);
                 background: theme-ta.pressed
                     ? Theme.pill-hover.darker(0.10)
-                    : (theme-ta.has-hover ? Theme.pill-hover : Theme.floating-pill-bg);
-                border-width: 1px;
-                border-color: theme-ta.has-hover ? Theme.border-strong : Theme.border-card;
+                    : ((theme-ta.has-hover || theme-fs.has-focus) ? Theme.pill-hover : Theme.floating-pill-bg);
+                border-width: theme-fs.has-focus ? 1.5px : 1px;
+                border-color: theme-fs.has-focus ? Theme.accent-cyan : (theme-ta.has-hover ? Theme.border-strong : Theme.border-card);
                 drop-shadow-blur: (Theme.dark-mode || Theme.high-contrast) ? 0px : 10px;
                 drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 2px;
                 drop-shadow-color: rgba(16, 24, 40, 0.08);
@@ -1075,6 +1214,18 @@ export component TitleBar inherits Rectangle {
                 accessible-role: button;
                 accessible-label: Tr.top-theme-toggle-title;
                 accessible-action-default => { root.toggle-theme(); }
+
+                theme-fs := FocusScope {
+                    enabled: !UiFocusState.overlay-active;
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Return || ev.text == " ") {
+                            TooltipState.hide();
+                            root.toggle-theme();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
 
                 VectorIcon {
                     width: 14px;
@@ -1131,11 +1282,24 @@ export component TitleBar inherits Rectangle {
                             height: 24px;
                             border-radius: 12px;
                             transform-scale: min-ta.pressed ? 0.90 : 1.0;
-                            background: min-ta.pressed ? Theme.pill-hover.darker(0.10) : (min-ta.has-hover ? Theme.pill-hover : transparent);
+                            background: min-ta.pressed ? Theme.pill-hover.darker(0.10) : ((min-ta.has-hover || min-fs.has-focus) ? Theme.pill-hover : transparent);
+                            border-width: min-fs.has-focus ? 1.5px : 0px;
+                            border-color: Theme.accent-cyan;
                             animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                             accessible-role: button;
                             accessible-label: Tr.win-minimize;
                             accessible-action-default => { root.minimize-window(); }
+                            min-fs := FocusScope {
+                                enabled: !UiFocusState.overlay-active;
+                                key-pressed(ev) => {
+                                    if (ev.text == Key.Return || ev.text == " ") {
+                                        TooltipState.hide();
+                                        root.minimize-window();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
                             VectorIcon {
                                 width: 11px;
                                 height: 11px;
@@ -1165,11 +1329,24 @@ export component TitleBar inherits Rectangle {
                             height: 24px;
                             border-radius: 12px;
                             transform-scale: max-ta.pressed ? 0.90 : 1.0;
-                            background: max-ta.pressed ? Theme.pill-hover.darker(0.10) : (max-ta.has-hover ? Theme.pill-hover : transparent);
+                            background: max-ta.pressed ? Theme.pill-hover.darker(0.10) : ((max-ta.has-hover || max-fs.has-focus) ? Theme.pill-hover : transparent);
+                            border-width: max-fs.has-focus ? 1.5px : 0px;
+                            border-color: Theme.accent-cyan;
                             animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                             accessible-role: button;
                             accessible-label: Theme.is-maximized ? Tr.win-restore : Tr.win-maximize;
                             accessible-action-default => { root.toggle-maximize(); }
+                            max-fs := FocusScope {
+                                enabled: !UiFocusState.overlay-active;
+                                key-pressed(ev) => {
+                                    if (ev.text == Key.Return || ev.text == " ") {
+                                        TooltipState.hide();
+                                        root.toggle-maximize();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
                             VectorIcon {
                                 width: 11px;
                                 height: 11px;
@@ -1215,17 +1392,30 @@ export component TitleBar inherits Rectangle {
                             border-radius: 12px;
                             transform-scale: cls-ta.pressed ? 0.90 : 1.0;
                             background: Theme.high-contrast
-                                ? (cls-ta.pressed ? #7f1d1d : (cls-ta.has-hover ? #991b1b : transparent))
-                                : (cls-ta.pressed ? #be123c : (cls-ta.has-hover ? #e11d48 : transparent));
+                                ? (cls-ta.pressed ? #7f1d1d : ((cls-ta.has-hover || cls-fs.has-focus) ? #991b1b : transparent))
+                                : (cls-ta.pressed ? #be123c : ((cls-ta.has-hover || cls-fs.has-focus) ? #e11d48 : transparent));
+                            border-width: cls-fs.has-focus ? 1.5px : 0px;
+                            border-color: Theme.focus-ring-on-fill;
                             animate background { duration: 100ms; easing: ease-out; }
                             animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                             accessible-role: button;
                             accessible-label: Tr.win-close;
                             accessible-action-default => { root.close-window(); }
+                            cls-fs := FocusScope {
+                                enabled: !UiFocusState.overlay-active;
+                                key-pressed(ev) => {
+                                    if (ev.text == Key.Return || ev.text == " ") {
+                                        TooltipState.hide();
+                                        root.close-window();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
                             VectorIcon {
                                 width: 11px;
                                 height: 11px;
-                                icon-color: (cls-ta.has-hover || cls-ta.pressed) ? #ffffff : Theme.text-secondary;
+                                icon-color: (cls-ta.has-hover || cls-ta.pressed || cls-fs.has-focus) ? #ffffff : Theme.text-secondary;
                                 commands: "M18 6L6 18 M6 6l12 12";
                             }
                             cls-ta := TouchArea {

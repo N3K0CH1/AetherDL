@@ -1,0 +1,698 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Optical glass, glow, danger, and icon action buttons.
+
+import { Theme } from "../theme.slint";
+import { TooltipState, UiFocusState } from "focus_tooltip.slint";
+import { VectorIcon } from "icons.slint";
+
+// ── Standard Optical Glass Button (Top-Lit Gradient + Specular Rim + Lift) ─
+export component GlassButton inherits Rectangle {
+    in property <string> text;
+    in property <string> badge: "";
+    in property <string> icon-commands: "";
+    in property <string> tooltip: "";
+    in property <string> a11y-label: "";
+    in property <bool> active: false;
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    in property <bool> in-overlay: false;
+    in property <string> tone: "neutral"; // neutral | cyan | amber | emerald | rose
+    callback clicked;
+
+    property <string> last-shown-tooltip: "";
+    property <color> tone-base: Theme.chip-bg(tone);
+
+    changed tooltip => {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, ta.absolute-position.x + ta.width / 2, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    changed enabled => {
+        if (!root.enabled && root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : (root.tooltip != "" ? root.tooltip : root.text);
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) { root.clicked(); }
+    }
+
+    horizontal-stretch: 0;
+    height: compact ? 27px : 32px;
+    border-radius: 9px;
+    transform-scale: !root.enabled ? 1.0 : (ta.pressed ? 0.965 : (ta.has-hover ? 1.015 : 1.0));
+    opacity: enabled ? (ta.pressed ? 0.95 : 1.0) : 0.48;
+    background: active
+        ? (ta.pressed
+            ? Theme.cta-pressed-grad
+            : (ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient))
+        : (tone != "neutral"
+            ? (Theme.high-contrast
+                ? (ta.pressed ? Theme.pill-hover : (ta.has-hover ? Theme.pill-hover : Theme.pill-bg))
+                : (ta.pressed
+                    ? @linear-gradient(180deg,
+                        Theme.dark-mode ? root.tone-base.darker(0.14) : root.tone-base.darker(0.04) 0%,
+                        Theme.dark-mode ? root.tone-base.darker(0.05) : root.tone-base.darker(0.02) 100%)
+                    : (ta.has-hover
+                        ? @linear-gradient(180deg,
+                            Theme.dark-mode ? root.tone-base.brighter(0.28) : root.tone-base.brighter(0.04) 0%,
+                            Theme.dark-mode ? root.tone-base.brighter(0.08) : root.tone-base.darker(0.03) 100%)
+                        : @linear-gradient(180deg,
+                            Theme.dark-mode ? root.tone-base.brighter(0.16) : root.tone-base.brighter(0.06) 0%,
+                            Theme.dark-mode ? root.tone-base.darker(0.08) : root.tone-base.darker(0.02) 100%))))
+            : (ta.pressed
+                ? Theme.btn-glass-pressed-grad
+                : (ta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad)));
+    border-width: fs.has-focus ? (active ? 2px : 1.5px) : 1px;
+    border-color: fs.has-focus
+        ? (active ? Theme.focus-ring-on-fill : Theme.accent-cyan)
+        : (active
+            ? (Theme.high-contrast ? Theme.border-strong : (ta.has-hover ? rgba(255, 255, 255, 0.42) : Theme.accent-cyan.with-alpha(0.55)))
+            : (tone != "neutral"
+                ? (ta.has-hover ? (Theme.high-contrast ? Theme.chip-fg(tone) : Theme.chip-fg(tone).with-alpha(0.58)) : Theme.chip-border(tone))
+                : (ta.has-hover ? Theme.border-strong : Theme.border-card)));
+    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent
+        : (active ? rgba(255, 255, 255, 0.32) : Theme.specular-top);
+    drop-shadow-blur: Theme.high-contrast ? 0px
+        : (active
+            ? (Theme.dark-mode ? ((ta.has-hover ? 14px : 10px) * Theme.glow-strength) : (ta.pressed ? 3px : (ta.has-hover ? 12px : 8px)))
+            : (Theme.dark-mode
+                ? ((tone != "neutral" && ta.has-hover) ? (11px * Theme.glow-strength) : 0px)
+                : (ta.pressed ? 2px : (ta.has-hover ? 10px : 6px))));
+    drop-shadow-offset-y: Theme.high-contrast ? 0px : (ta.pressed ? 1px : 2px);
+    drop-shadow-color: Theme.high-contrast ? transparent
+        : (active
+            ? Theme.glow-cyan
+            : (Theme.dark-mode
+                ? (tone != "neutral" ? Theme.chip-fg(tone).with-alpha(0.32) : transparent)
+                : rgba(20, 22, 34, 0.085)));
+
+    animate background, border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+    animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+    // Glossy top highlight on the active (gradient) state
+    if active && !Theme.high-contrast: Rectangle {
+        width: 100%;
+        height: 38%;
+        y: 0px;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.0) 100%);
+    }
+
+    if fs.has-focus && active: Rectangle {
+        x: 2px;
+        y: 2px;
+        width: max(0px, parent.width - 4px);
+        height: max(0px, parent.height - 4px);
+        border-radius: max(0px, parent.border-radius - 2px);
+        border-width: 1px;
+        border-color: Theme.focus-ring-inner;
+        background: transparent;
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                TooltipState.hide();
+                root.last-shown-tooltip = "";
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: compact ? 8px : 12px;
+        padding-right: compact ? 8px : 12px;
+        spacing: 5px;
+        alignment: center;
+
+        if icon-commands != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            VectorIcon {
+                width: compact ? 12px : 13px;
+                height: compact ? 12px : 13px;
+                icon-color: active ? Theme.text-on-accent : (tone != "neutral" ? Theme.chip-fg(tone) : Theme.text-primary);
+                commands: root.icon-commands;
+            }
+        }
+
+        Text {
+            text: root.text;
+            font-size: compact ? 11.5px : 12.5px;
+            font-weight: active ? 650 : 550;
+            color: active ? Theme.text-on-accent : (tone != "neutral" ? Theme.chip-fg(tone) : Theme.text-primary);
+            vertical-alignment: center;
+            min-width: 0px;
+            overflow: elide;
+        }
+
+        if badge != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                height: 17px;
+                min-width: 18px;
+                border-radius: 9px;
+                background: active ? rgba(0, 0, 0, 0.28) : Theme.pill-bg;
+                HorizontalLayout {
+                    padding-left: 5px;
+                    padding-right: 5px;
+                    alignment: center;
+                    Text {
+                        text: root.badge;
+                        font-size: 10.5px;
+                        font-weight: 700;
+                        color: active ? #ffffff : Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
+        clicked => {
+            TooltipState.hide();
+            root.last-shown-tooltip = "";
+            root.clicked();
+        }
+    }
+}
+
+// ── Glowing Primary CTA Button (Cyan -> Indigo) ───────────────────────────
+export component GlowButton inherits Rectangle {
+    in property <string> text;
+    in property <string> icon-commands: "";
+    in property <string> tooltip: "";
+    in property <string> a11y-label: "";
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    in property <bool> in-overlay: false;
+    in property <bool> warning-mode: false;
+    callback clicked;
+
+    property <string> last-shown-tooltip: "";
+    property <color> fg-color: (root.warning-mode && !Theme.high-contrast) ? #090b10 : #ffffff;
+
+    changed tooltip => {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, ta.absolute-position.x + ta.width / 2, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    changed enabled => {
+        if (!root.enabled && root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : (root.tooltip != "" ? root.tooltip : root.text);
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) { root.clicked(); }
+    }
+
+    horizontal-stretch: 0;
+    // Same height as GlassButton so primary + secondary actions share one baseline in any row
+    height: compact ? 27px : 32px;
+    border-radius: 9px;
+    transform-scale: !root.enabled ? 1.0 : (ta.pressed ? 0.955 : (ta.has-hover ? 1.015 : 1.0));
+    opacity: enabled ? (ta.pressed ? 0.94 : 1.0) : 0.48;
+    background: warning-mode
+        ? (Theme.high-contrast
+            ? (ta.pressed ? #631717 : (ta.has-hover ? #7f1d1d : #991b1b))
+            : (ta.pressed
+                ? @linear-gradient(122deg, #f59e0b 0%, #d97706 54%, #d97706 100%)
+                : (ta.has-hover
+                    ? @linear-gradient(122deg, #fde047 0%, #fbbf24 54%, #f59e0b 100%)
+                    : @linear-gradient(122deg, #fbbf24 0%, #f59e0b 54%, #f59e0b 100%))))
+        : (ta.pressed
+            ? Theme.cta-pressed-grad
+            : (ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient));
+    border-width: fs.has-focus ? 2px : 1px;
+    border-color: fs.has-focus
+        ? Theme.focus-ring-on-fill
+        : (Theme.high-contrast
+            ? Theme.border-strong
+            : (warning-mode
+                ? (ta.has-hover ? rgba(254, 243, 199, 0.85) : Theme.accent-amber.with-alpha(0.75))
+                : (ta.has-hover
+                    ? (Theme.dark-mode ? rgba(255, 255, 255, 0.44) : rgba(255, 255, 255, 0.65))
+                    : rgba(255, 255, 255, 0.26))));
+    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent : rgba(255, 255, 255, 0.34);
+    drop-shadow-blur: Theme.high-contrast ? 0px
+        : (Theme.dark-mode
+            ? ((ta.pressed ? 6px : (ta.has-hover ? 18px : 12px)) * Theme.glow-strength)
+            : (ta.pressed ? 4px : (ta.has-hover ? 16px : 10px)));
+    drop-shadow-offset-y: Theme.high-contrast ? 0px : (ta.pressed ? 1px : (ta.has-hover ? 3px : 2px));
+    drop-shadow-color: Theme.high-contrast ? transparent
+        : (warning-mode
+            ? Theme.accent-amber.with-alpha(Theme.dark-mode ? 0.42 : 0.28)
+            : (Theme.dark-mode ? Theme.glow-cyan : rgba(20, 22, 34, 0.16)));
+
+    animate border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+    animate transform-scale { duration: 160ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+    // Glossy glass highlight across the upper rim of the CTA
+    if !Theme.high-contrast: Rectangle {
+        width: 100%;
+        height: 38%;
+        y: 0px;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.0) 100%);
+    }
+
+    if fs.has-focus: Rectangle {
+        x: 2px;
+        y: 2px;
+        width: max(0px, parent.width - 4px);
+        height: max(0px, parent.height - 4px);
+        border-radius: max(0px, parent.border-radius - 2px);
+        border-width: 1px;
+        border-color: Theme.focus-ring-inner;
+        background: transparent;
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                TooltipState.hide();
+                root.last-shown-tooltip = "";
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: compact ? 10px : 14px;
+        padding-right: compact ? 10px : 14px;
+        spacing: 6px;
+        alignment: center;
+
+        if icon-commands != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            VectorIcon {
+                width: compact ? 12px : 14px;
+                height: compact ? 12px : 14px;
+                icon-color: root.fg-color;
+                commands: root.icon-commands;
+            }
+        }
+
+        Text {
+            text: root.text;
+            font-size: compact ? 11.5px : 12.5px;
+            font-weight: 650;
+            color: root.fg-color;
+            vertical-alignment: center;
+            min-width: 0px;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
+        clicked => {
+            TooltipState.hide();
+            root.last-shown-tooltip = "";
+            root.clicked();
+        }
+    }
+}
+
+// ── Danger / Destructive Confirm Button ───────────────────────────────────
+export component DangerButton inherits Rectangle {
+    in property <string> text;
+    in property <string> icon-commands: "";
+    in property <string> tooltip: "";
+    in property <string> a11y-label: "";
+    in property <bool> armed: false;
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    in property <bool> in-overlay: false;
+    callback clicked;
+
+    property <string> last-shown-tooltip: "";
+    property <color> rose-base: Theme.chip-bg("rose");
+    property <float> armed-pulse: (root.armed && Theme.motion-enabled)
+        ? (0.5 + 0.5 * sin(mod(animation-tick() / 1150ms, 1.0) * 360deg))
+        : 1.0;
+
+    changed tooltip => {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, ta.absolute-position.x + ta.width / 2, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    changed enabled => {
+        if (!root.enabled && root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : (root.tooltip != "" ? root.tooltip : root.text);
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) { root.clicked(); }
+    }
+
+    horizontal-stretch: 0;
+    height: compact ? 27px : 32px;
+    border-radius: 9px;
+    transform-scale: !root.enabled ? 1.0 : (ta.pressed ? 0.96 : (ta.has-hover ? 1.015 : 1.0));
+    opacity: enabled ? (ta.pressed ? 0.92 : 1.0) : 0.48;
+    background: armed
+        ? (Theme.high-contrast
+            ? (ta.pressed ? #631717 : (ta.has-hover ? #7f1d1d : #991b1b))
+            : (ta.pressed
+                ? @linear-gradient(135deg, #be123c 0%, #9f1239 100%)
+                : (ta.has-hover
+                    ? @linear-gradient(135deg, #e11d48 0%, #be123c 48%, #9f1239 100%)
+                    : @linear-gradient(135deg, #dc2626 0%, #be123c 52%, #9f1239 100%))))
+        : (Theme.high-contrast
+            ? (ta.pressed ? Theme.pill-bg : (ta.has-hover ? Theme.card-hover : Theme.input-bg))
+            : (ta.pressed
+                ? @linear-gradient(180deg,
+                    Theme.dark-mode ? root.rose-base.darker(0.14) : root.rose-base.darker(0.04) 0%,
+                    Theme.dark-mode ? root.rose-base.darker(0.05) : root.rose-base.darker(0.02) 100%)
+                : (ta.has-hover
+                    ? @linear-gradient(180deg,
+                        Theme.dark-mode ? root.rose-base.brighter(0.28) : root.rose-base.brighter(0.04) 0%,
+                        Theme.dark-mode ? root.rose-base.brighter(0.08) : root.rose-base.darker(0.03) 100%)
+                    : @linear-gradient(180deg,
+                        Theme.dark-mode ? root.rose-base.brighter(0.16) : root.rose-base.brighter(0.06) 0%,
+                        Theme.dark-mode ? root.rose-base.darker(0.08) : root.rose-base.darker(0.02) 100%))));
+    border-width: fs.has-focus ? (armed ? 2px : 1.5px) : 1px;
+    border-color: fs.has-focus
+        ? (armed ? Theme.focus-ring-on-fill : Theme.accent-rose)
+        : (Theme.high-contrast
+            ? (armed ? Theme.border-strong : Theme.accent-rose)
+            : (armed
+                ? (ta.has-hover ? rgba(255, 255, 255, 0.55) : #fb7185)
+                : Theme.accent-rose.with-alpha(ta.has-hover ? 0.62 : 0.42)));
+    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent
+        : (armed ? rgba(255, 255, 255, 0.34) : Theme.specular-top);
+    drop-shadow-blur: Theme.high-contrast ? 0px
+        : (armed
+            ? ((10px + 8px * root.armed-pulse) * max(Theme.dark-mode ? 0.4 : 0.65, Theme.glow-strength))
+            : (Theme.dark-mode
+                ? (ta.has-hover ? (10px * Theme.glow-strength) : 0px)
+                : (ta.pressed ? 2px : (ta.has-hover ? 9px : 5px))));
+    drop-shadow-offset-y: Theme.high-contrast ? 0px : (ta.pressed ? 1px : 2px);
+    drop-shadow-color: Theme.high-contrast ? transparent
+        : (armed
+            ? Theme.accent-rose.with-alpha(Theme.dark-mode ? (0.36 + 0.24 * root.armed-pulse) : 0.34)
+            : (Theme.dark-mode ? Theme.accent-rose.with-alpha(0.32) : rgba(20, 22, 34, 0.08)));
+
+    animate background, border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+    animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+    // Glossy top sheen on armed destructive state
+    if armed && !Theme.high-contrast: Rectangle {
+        width: 100%;
+        height: 55%;
+        y: 0px;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.0) 100%);
+    }
+
+    if fs.has-focus && armed: Rectangle {
+        x: 2px;
+        y: 2px;
+        width: max(0px, parent.width - 4px);
+        height: max(0px, parent.height - 4px);
+        border-radius: max(0px, parent.border-radius - 2px);
+        border-width: 1px;
+        border-color: Theme.focus-ring-inner;
+        background: transparent;
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                TooltipState.hide();
+                root.last-shown-tooltip = "";
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: compact ? 8px : 12px;
+        padding-right: compact ? 8px : 12px;
+        spacing: 5px;
+        alignment: center;
+
+        if icon-commands != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            VectorIcon {
+                width: compact ? 12px : 13px;
+                height: compact ? 12px : 13px;
+                icon-color: armed ? #ffffff : Theme.accent-rose;
+                commands: root.icon-commands;
+            }
+        }
+
+        Text {
+            text: root.text;
+            font-size: compact ? 11.5px : 12px;
+            font-weight: 650;
+            color: armed ? #ffffff : Theme.accent-rose;
+            vertical-alignment: center;
+            min-width: 0px;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
+        clicked => {
+            TooltipState.hide();
+            root.last-shown-tooltip = "";
+            root.clicked();
+        }
+    }
+}
+
+// ── Compact Rounded Square Icon Button ────────────────────────────────────
+export component IconButton inherits Rectangle {
+    in property <string> glyph: "";
+    in property <string> icon-commands: "";
+    in property <string> tooltip: "";
+    in property <string> a11y-label: "";
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <bool> in-overlay: false;
+    in property <bool> split-shift-click: false;
+    in property <length> btn-size: 29px;
+    callback clicked;
+    callback shift-clicked;
+
+    property <bool> pressed-with-shift: false;
+    property <string> last-shown-tooltip: "";
+
+    changed tooltip => {
+        if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
+            root.last-shown-tooltip = root.tooltip;
+            TooltipState.show(root.tooltip, ta.absolute-position.x + ta.width / 2, ta.absolute-position.y, ta.height);
+        } else if (root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    changed enabled => {
+        if (!root.enabled && root.last-shown-tooltip != "") {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : root.tooltip;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) { root.clicked(); }
+    }
+
+    horizontal-stretch: 0;
+    width: btn-size;
+    height: btn-size;
+    border-radius: 8px;
+    transform-scale: !root.enabled ? 1.0 : (ta.pressed ? 0.90 : (ta.has-hover ? 1.05 : 1.0));
+    opacity: enabled ? 1.0 : 0.45;
+    background: Theme.high-contrast
+        ? (ta.pressed ? Theme.pill-hover : (ta.has-hover || active ? Theme.pill-bg : transparent))
+        : (danger && (ta.has-hover || ta.pressed)
+            ? @linear-gradient(180deg,
+                Theme.accent-rose.with-alpha(Theme.dark-mode
+                    ? (ta.pressed ? 0.34 : 0.24)
+                    : (ta.pressed ? 0.22 : 0.14)) 0%,
+                Theme.accent-rose.with-alpha(Theme.dark-mode
+                    ? (ta.pressed ? 0.26 : 0.15)
+                    : (ta.pressed ? 0.16 : 0.08)) 100%)
+            : (active
+                ? @linear-gradient(180deg,
+                    Theme.accent-cyan.with-alpha(Theme.dark-mode
+                        ? (ta.pressed ? 0.30 : (ta.has-hover ? 0.26 : 0.20))
+                        : (ta.pressed ? 0.22 : (ta.has-hover ? 0.18 : 0.13))) 0%,
+                    Theme.accent-cyan.with-alpha(Theme.dark-mode
+                        ? (ta.pressed ? 0.20 : 0.12)
+                        : (ta.pressed ? 0.14 : 0.07)) 100%)
+                : (ta.pressed
+                    ? Theme.btn-glass-pressed-grad
+                    : (ta.has-hover ? Theme.btn-glass-hover-grad : transparent))));
+    border-width: fs.has-focus ? 1.5px : ((active || ta.has-hover) ? 1px : 0px);
+    border-color: fs.has-focus
+        ? Theme.accent-cyan
+        : (Theme.high-contrast
+            ? (danger && ta.has-hover ? Theme.accent-rose : (active ? Theme.accent-cyan : Theme.border-strong))
+            : (danger && ta.has-hover
+                ? Theme.accent-rose.with-alpha(0.52)
+                : (active ? Theme.accent-cyan.with-alpha(0.48) : Theme.border-card)));
+    inner-shadow-blur: (!Theme.high-contrast && (active || ta.has-hover)) ? 1px : 0px;
+    inner-shadow-offset-y: (!Theme.high-contrast && (active || ta.has-hover)) ? 1px : 0px;
+    inner-shadow-color: (!Theme.high-contrast && (active || ta.has-hover)) ? Theme.specular-top : transparent;
+    drop-shadow-blur: (!Theme.high-contrast && active)
+        ? (Theme.dark-mode ? (9px * Theme.glow-strength) : 6px)
+        : 0px;
+    drop-shadow-offset-y: (!Theme.high-contrast && active) ? 1.5px : 0px;
+    drop-shadow-color: active ? Theme.glow-cyan : transparent;
+
+    animate background, border-color, drop-shadow-blur { duration: 110ms; easing: ease-out; }
+    animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+    fs := FocusScope {
+        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                TooltipState.hide();
+                root.last-shown-tooltip = "";
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if icon-commands != "": VectorIcon {
+        width: btn-size * 0.50;
+        height: btn-size * 0.50;
+        commands: root.icon-commands;
+        icon-color: danger && ta.has-hover
+            ? Theme.accent-rose
+            : (active ? Theme.accent-cyan : (ta.has-hover ? Theme.text-primary : Theme.text-secondary));
+    }
+
+    if icon-commands == "": Text {
+        text: root.glyph;
+        font-size: 13px;
+        font-weight: 600;
+        color: danger && ta.has-hover
+            ? Theme.accent-rose
+            : (active ? Theme.accent-cyan : Theme.text-secondary);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.pressed-with-shift = ev.modifiers.shift;
+            }
+        }
+        clicked => {
+            TooltipState.hide();
+            root.last-shown-tooltip = "";
+            if (root.split-shift-click && root.pressed-with-shift) {
+                root.shift-clicked();
+            } else {
+                root.clicked();
+            }
+        }
+    }
+}

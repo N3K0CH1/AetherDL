@@ -7,10 +7,10 @@
 
 use std::sync::{Arc, OnceLock};
 
-use aether_capture::validate_capture_target_url;
 use aether_core::RELEASES_URL;
-use aether_engine::{AetherEngine, UpdateProgressCallback};
-use aether_resolvers::analyzer::expand_url_pattern;
+use aether_engine::{
+    expand_url_pattern, validate_capture_target_url, AetherEngine, UpdateProgressCallback,
+};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use super::{resolve_pw_modal_state, ConfirmKey, CtxTarget, UiController};
@@ -18,7 +18,7 @@ use crate::models_bridge::{
     build_command_palette_items, build_shortcuts_rows, engine_status_to_row, format_bytes,
     preview_batch_pattern, update_item_to_row, BATCH_PATTERN_MAX_ITEMS,
 };
-use crate::AppWindow;
+use crate::{AppWindow, GrabberStore, OverlayStore, SettingsStore};
 
 impl UiController {
     pub(super) fn present_archive_password_modal(
@@ -59,37 +59,39 @@ impl UiController {
             )
         };
         window.invoke_close_titlebar_menus();
-        window.set_context_menu_open(false);
-        window.set_telemetry_popover(SharedString::from("none"));
-        window.set_pw_modal_download_id(SharedString::from(download_id));
-        window.set_pw_modal_filename(SharedString::from(display_filename));
-        window.set_pw_modal_desc(SharedString::from(desc));
-        window.set_pw_modal_is_completed(effective_completed);
-        window.set_pw_modal_can_pause(can_pause);
-        window.set_pw_modal_input(SharedString::default());
-        window.set_active_modal(SharedString::from("archive-password"));
+        let os = window.global::<OverlayStore>();
+        os.set_context_menu_open(false);
+        os.set_telemetry_popover(SharedString::from("none"));
+        os.set_pw_modal_download_id(SharedString::from(download_id));
+        os.set_pw_modal_filename(SharedString::from(display_filename));
+        os.set_pw_modal_desc(SharedString::from(desc));
+        os.set_pw_modal_is_completed(effective_completed);
+        os.set_pw_modal_can_pause(can_pause);
+        os.set_pw_modal_input(SharedString::default());
+        os.set_active_modal(SharedString::from("archive-password"));
     }
 
     pub(super) fn open_modal_by_name(self: &Arc<Self>, window: &AppWindow, modal: &str) {
         window.invoke_close_titlebar_menus();
-        window.set_context_menu_open(false);
-        window.set_telemetry_popover(SharedString::from("none"));
+        let os = window.global::<OverlayStore>();
+        os.set_context_menu_open(false);
+        os.set_telemetry_popover(SharedString::from("none"));
         let tr = self.translator();
         match modal {
             "shortcuts" => {
-                window.set_shortcuts_list(ModelRc::new(VecModel::from(build_shortcuts_rows(tr))));
-                window.set_active_modal(SharedString::from("shortcuts"));
+                os.set_shortcuts_list(ModelRc::new(VecModel::from(build_shortcuts_rows(tr))));
+                os.set_active_modal(SharedString::from("shortcuts"));
                 window.invoke_restore_key_focus();
             }
             "batch" => {
-                let pat = window.get_batch_pattern().to_string();
+                let pat = os.get_batch_pattern().to_string();
                 let (prev, total, hint) = preview_batch_pattern(&pat, tr);
                 let prev_ss: Vec<SharedString> = prev.into_iter().map(SharedString::from).collect();
-                window.set_batch_preview(ModelRc::new(VecModel::from(prev_ss)));
-                window.set_batch_total_count(total as i32);
-                window.set_batch_hint(SharedString::from(hint));
+                os.set_batch_preview(ModelRc::new(VecModel::from(prev_ss)));
+                os.set_batch_total_count(total as i32);
+                os.set_batch_hint(SharedString::from(hint));
                 // Do NOT call restore_key_focus here: AutoFocusTextInput focuses primary input!
-                window.set_active_modal(SharedString::from("batch"));
+                os.set_active_modal(SharedString::from("batch"));
             }
             "capture" => {
                 let default_label = tr.t_or("modal.capture.default_browser", "Verification Browser");
@@ -98,11 +100,11 @@ impl UiController {
                     "Open any filehost, Cloudflare Turnstile page, or member download link using {browser}. Complete any human check and click Download — AetherDL intercepts the transfer automatically:",
                     &[("browser", &default_label)],
                 );
-                window.set_capture_modal_browser_label(SharedString::from(&default_label));
-                window.set_capture_modal_desc(SharedString::from(desc));
-                window.set_capture_modal_hint(SharedString::default());
+                os.set_capture_modal_browser_label(SharedString::from(&default_label));
+                os.set_capture_modal_desc(SharedString::from(desc));
+                os.set_capture_modal_hint(SharedString::default());
                 // Do NOT call restore_key_focus here: AutoFocusTextInput focuses URL input!
-                window.set_active_modal(SharedString::from("capture"));
+                os.set_active_modal(SharedString::from("capture"));
 
                 // Offload browser binary detection off the UI thread
                 let ctrl = Arc::clone(self);
@@ -132,15 +134,16 @@ impl UiController {
                         let weak = ctrl.window_weak.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = weak.upgrade() {
-                                w.set_capture_modal_browser_label(SharedString::from(label));
-                                w.set_capture_modal_desc(SharedString::from(desc2));
+                                let os = w.global::<OverlayStore>();
+                                os.set_capture_modal_browser_label(SharedString::from(label));
+                                os.set_capture_modal_desc(SharedString::from(desc2));
                             }
                         });
                     }
                 });
             }
             "engines" => {
-                window.set_active_modal(SharedString::from("engines"));
+                os.set_active_modal(SharedString::from("engines"));
                 window.invoke_restore_key_focus();
                 let ctrl = Arc::clone(self);
                 self.rt.spawn(async move {
@@ -152,37 +155,39 @@ impl UiController {
                     let weak = ctrl.window_weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak.upgrade() {
-                            w.set_engine_rows(ModelRc::new(VecModel::from(ui_rows)));
+                            w.global::<OverlayStore>()
+                                .set_engine_rows(ModelRc::new(VecModel::from(ui_rows)));
                         }
                     });
                 });
             }
             "updater" => {
-                window.set_active_modal(SharedString::from("updater"));
+                os.set_active_modal(SharedString::from("updater"));
                 window.invoke_restore_key_focus();
-                if !window.get_updater_busy() {
+                if !os.get_updater_busy() {
                     self.trigger_update_check(window);
                 }
             }
             "about" => {
-                window.set_legal_doc_mode(SharedString::default());
-                window.set_active_modal(SharedString::from("about"));
+                os.set_legal_doc_mode(SharedString::default());
+                os.set_active_modal(SharedString::from("about"));
                 window.invoke_restore_key_focus();
             }
             other => {
-                window.set_active_modal(SharedString::from(other));
+                os.set_active_modal(SharedString::from(other));
                 window.invoke_restore_key_focus();
             }
         }
     }
 
     pub(super) fn trigger_update_check(self: &Arc<Self>, window: &AppWindow) {
-        if window.get_updater_busy() || window.get_updater_checking() {
+        let os = window.global::<OverlayStore>();
+        if os.get_updater_busy() || os.get_updater_checking() {
             return;
         }
         let tr = self.translator();
-        window.set_updater_checking(true);
-        window.set_updater_status_text(SharedString::from(
+        os.set_updater_checking(true);
+        os.set_updater_status_text(SharedString::from(
             tr.t_or("updater.checking_btn", "Checking…"),
         ));
         let ctrl = Arc::clone(self);
@@ -223,35 +228,40 @@ impl UiController {
             let weak = ctrl.window_weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = weak.upgrade() {
-                    w.set_updater_checking(false);
-                    if !w.get_updater_busy() {
-                        w.set_updater_status_text(SharedString::from(&status_txt));
+                    let os = w.global::<OverlayStore>();
+                    os.set_updater_checking(false);
+                    if !os.get_updater_busy() {
+                        os.set_updater_status_text(SharedString::from(&status_txt));
                     }
-                    w.set_updater_summary_text(SharedString::from(&status_txt));
-                    w.set_update_rows(ModelRc::new(VecModel::from(ui_rows)));
-                    w.set_engine_rows(ModelRc::new(VecModel::from(eng_rows)));
+                    w.global::<SettingsStore>()
+                        .set_updater_summary_text(SharedString::from(&status_txt));
+                    os.set_update_rows(ModelRc::new(VecModel::from(ui_rows)));
+                    os.set_engine_rows(ModelRc::new(VecModel::from(eng_rows)));
                 }
             });
         });
     }
 
     pub(super) fn wire_overlays_and_modals(self: &Arc<Self>, window: &AppWindow) {
+        let os = window.global::<OverlayStore>();
+
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_command_query_changed(move |q| {
+        os.on_command_query_changed(move |q| {
             if let Some(w) = weak.upgrade() {
                 let s = ctrl.engine.get_settings();
                 let tr = ctrl.translator();
                 let active_view = ctrl.state.lock().active_view.clone();
                 let cmds = build_command_palette_items(q.as_str(), &s, &active_view, tr);
-                w.set_command_items(ModelRc::new(VecModel::from(cmds)));
-                w.set_command_selected_index(0);
+                let os = w.global::<OverlayStore>();
+                os.set_command_items(ModelRc::new(VecModel::from(cmds)));
+                os.set_command_selected_index(0);
             }
         });
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_run_command(move |cmd_id| {
+        os.on_run_command(move |cmd_id| {
             if let Some(w) = weak.upgrade() {
                 ctrl.execute_command(&w, cmd_id.as_str());
             }
@@ -259,69 +269,75 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_batch_pattern_changed(move |pat| {
+        os.on_batch_pattern_changed(move |pat| {
             if let Some(w) = weak.upgrade() {
                 let tr = ctrl.translator();
                 let (prev, total, hint) = preview_batch_pattern(pat.as_str(), tr);
                 let prev_ss: Vec<SharedString> = prev.into_iter().map(SharedString::from).collect();
-                w.set_batch_preview(ModelRc::new(VecModel::from(prev_ss)));
-                w.set_batch_total_count(total as i32);
-                w.set_batch_hint(SharedString::from(hint));
+                let os = w.global::<OverlayStore>();
+                os.set_batch_preview(ModelRc::new(VecModel::from(prev_ss)));
+                os.set_batch_total_count(total as i32);
+                os.set_batch_hint(SharedString::from(hint));
             }
         });
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_batch_send_grabber(move |pat| {
+        os.on_batch_send_grabber(move |pat| {
             let expanded = expand_url_pattern(pat.trim(), BATCH_PATTERN_MAX_ITEMS);
             let joined = expanded.join("\n");
             let count = ctrl.engine.grab_links_from_text(&joined, Some(false));
             if count > 0
                 && let Some(w) = weak.upgrade()
             {
-                w.set_batch_pattern(SharedString::default());
+                w.global::<OverlayStore>()
+                    .set_batch_pattern(SharedString::default());
                 ctrl.switch_view(&w, "grabber");
             }
         });
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_batch_download_now(move |pat| {
+        os.on_batch_download_now(move |pat| {
             let expanded = expand_url_pattern(pat.trim(), BATCH_PATTERN_MAX_ITEMS);
             let joined = expanded.join("\n");
             let count = ctrl.engine.add_direct_urls(&joined, true);
             if count > 0
                 && let Some(w) = weak.upgrade()
             {
-                w.set_batch_pattern(SharedString::default());
+                w.global::<OverlayStore>()
+                    .set_batch_pattern(SharedString::default());
                 ctrl.switch_view(&w, "downloads");
             }
         });
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_capture_modal_submit(move |url| {
+        os.on_capture_modal_submit(move |url| {
             let trimmed = url.trim().to_string();
             let tr = ctrl.translator();
             if trimmed.is_empty() {
                 if let Some(w) = weak.upgrade() {
-                    w.set_capture_modal_hint(SharedString::from(tr.t_or(
-                        "modal.capture.empty_url",
-                        "Enter an http:// or https:// URL to open in Capture Browser.",
-                    )));
+                    w.global::<OverlayStore>()
+                        .set_capture_modal_hint(SharedString::from(tr.t_or(
+                            "modal.capture.empty_url",
+                            "Enter an http:// or https:// URL to open in Capture Browser.",
+                        )));
                 }
                 return;
             }
             if let Err(e) = validate_capture_target_url(&trimmed, &trimmed) {
                 if let Some(w) = weak.upgrade() {
-                    w.set_capture_modal_hint(SharedString::from(e.to_string()));
+                    w.global::<OverlayStore>()
+                        .set_capture_modal_hint(SharedString::from(e.to_string()));
                 }
                 return;
             }
             if let Some(w) = weak.upgrade() {
-                w.set_capture_modal_hint(SharedString::default());
-                w.set_capture_modal_url(SharedString::default());
-                w.set_active_modal(SharedString::from("none"));
+                let os = w.global::<OverlayStore>();
+                os.set_capture_modal_hint(SharedString::default());
+                os.set_capture_modal_url(SharedString::default());
+                os.set_active_modal(SharedString::from("none"));
                 w.invoke_restore_key_focus();
             }
             let eng = Arc::clone(&ctrl.engine);
@@ -332,7 +348,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_updater_check_again(move || {
+        os.on_updater_check_again(move || {
             if let Some(w) = weak.upgrade() {
                 ctrl.trigger_update_check(&w);
             }
@@ -344,15 +360,16 @@ impl UiController {
         // - other tools -> open GitHub Releases off UI thread
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_updater_install_item(move |name| {
+        os.on_updater_install_item(move |name| {
             let item_name = name.to_string();
             let low = item_name.to_ascii_lowercase();
             let tr = ctrl.translator();
 
             if low == "yt-dlp" {
                 if let Some(w) = weak.upgrade() {
-                    w.set_updater_busy(true);
-                    w.set_updater_status_text(SharedString::from(tr.fmt_or(
+                    let os = w.global::<OverlayStore>();
+                    os.set_updater_busy(true);
+                    os.set_updater_status_text(SharedString::from(tr.fmt_or(
                         "toast.updater_started",
                         "Updating {name}…",
                         &[("name", "yt-dlp")],
@@ -388,7 +405,7 @@ impl UiController {
                             );
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(w) = c2.window_weak.upgrade() {
-                                    w.set_updater_busy(false);
+                                    w.global::<OverlayStore>().set_updater_busy(false);
                                     c2.trigger_update_check(&w);
                                 }
                             });
@@ -404,8 +421,9 @@ impl UiController {
                             );
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(w) = c2.window_weak.upgrade() {
-                                    w.set_updater_busy(false);
-                                    w.set_updater_status_text(SharedString::from(err));
+                                    let os = w.global::<OverlayStore>();
+                                    os.set_updater_busy(false);
+                                    os.set_updater_status_text(SharedString::from(err));
                                 }
                             });
                         }
@@ -421,8 +439,9 @@ impl UiController {
                     return;
                 };
                 if let Some(w) = weak.upgrade() {
-                    w.set_updater_busy(true);
-                    w.set_updater_status_text(SharedString::from(tr.t_or(
+                    let os = w.global::<OverlayStore>();
+                    os.set_updater_busy(true);
+                    os.set_updater_status_text(SharedString::from(tr.t_or(
                         "updater.app_download_started",
                         "Downloading AetherDL update…",
                     )));
@@ -461,7 +480,8 @@ impl UiController {
                     let wp = weak_prog.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = wp.upgrade() {
-                            w.set_updater_status_text(SharedString::from(text));
+                            w.global::<OverlayStore>()
+                                .set_updater_status_text(SharedString::from(text));
                         }
                     });
                 });
@@ -490,7 +510,8 @@ impl UiController {
                             let vm2 = verified_msg.clone();
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(w) = wp.upgrade() {
-                                    w.set_updater_status_text(SharedString::from(vm2));
+                                    w.global::<OverlayStore>()
+                                        .set_updater_status_text(SharedString::from(vm2));
                                 }
                             });
 
@@ -516,8 +537,9 @@ impl UiController {
                                     let wp2 = c.window_weak.clone();
                                     let _ = slint::invoke_from_event_loop(move || {
                                         if let Some(w) = wp2.upgrade() {
-                                            w.set_updater_busy(false);
-                                            w.set_updater_status_text(SharedString::from(err));
+                                            let os = w.global::<OverlayStore>();
+                                            os.set_updater_busy(false);
+                                            os.set_updater_status_text(SharedString::from(err));
                                         }
                                     });
                                 }
@@ -535,8 +557,9 @@ impl UiController {
                             let wp2 = c.window_weak.clone();
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(w) = wp2.upgrade() {
-                                    w.set_updater_busy(false);
-                                    w.set_updater_status_text(SharedString::from(err));
+                                    let os = w.global::<OverlayStore>();
+                                    os.set_updater_busy(false);
+                                    os.set_updater_status_text(SharedString::from(err));
                                 }
                             });
                         }
@@ -549,12 +572,12 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_updater_open_releases(move || {
+        os.on_updater_open_releases(move || {
             ctrl.open_external_url_async(RELEASES_URL);
         });
 
         let ctrl = Arc::clone(self);
-        window.on_pw_modal_submit(move |id, pw, save_to_list| {
+        os.on_pw_modal_submit(move |id, pw, save_to_list| {
             let id_str = id.to_string();
             let pw_str = pw.to_string();
             let c = Arc::clone(&ctrl);
@@ -608,7 +631,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_pw_modal_pause(move |id| {
+        os.on_pw_modal_pause(move |id| {
             let id_str = id.to_string();
             ctrl.run_bg_db(move |eng| {
                 eng.pause_download(&id_str);
@@ -617,7 +640,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_about_open_legal(move |doc| {
+        os.on_about_open_legal(move |doc| {
             static LICENSE_CACHE: OnceLock<String> = OnceLock::new();
             static NOTICE_CACHE: OnceLock<String> = OnceLock::new();
 
@@ -640,14 +663,16 @@ impl UiController {
             };
             if let Some(cached) = cache.get() {
                 if let Some(w) = weak.upgrade() {
-                    w.set_legal_doc_title(SharedString::from(&title));
-                    w.set_legal_doc_text(SharedString::from(cached.as_str()));
+                    let os = w.global::<OverlayStore>();
+                    os.set_legal_doc_title(SharedString::from(&title));
+                    os.set_legal_doc_text(SharedString::from(cached.as_str()));
                 }
                 return;
             }
             if let Some(w) = weak.upgrade() {
-                w.set_legal_doc_title(SharedString::from(&title));
-                w.set_legal_doc_text(SharedString::from("Loading…"));
+                let os = w.global::<OverlayStore>();
+                os.set_legal_doc_title(SharedString::from(&title));
+                os.set_legal_doc_text(SharedString::from("Loading…"));
             }
             let eng = Arc::clone(&ctrl.engine);
             let w_weak = weak.clone();
@@ -663,11 +688,12 @@ impl UiController {
                     Err(e) => format!("Unable to load {doc_name}: {e}"),
                 };
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = w_weak.upgrade()
-                        && w.get_legal_doc_mode().as_str() == doc_mode
-                    {
-                        w.set_legal_doc_title(SharedString::from(&title));
-                        w.set_legal_doc_text(SharedString::from(&display));
+                    if let Some(w) = w_weak.upgrade() {
+                        let os = w.global::<OverlayStore>();
+                        if os.get_legal_doc_mode().as_str() == doc_mode {
+                            os.set_legal_doc_title(SharedString::from(&title));
+                            os.set_legal_doc_text(SharedString::from(&display));
+                        }
                     }
                 });
             });
@@ -675,7 +701,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_context_menu_action(move |action| {
+        os.on_context_menu_action(move |action| {
             let target = ctrl.state.lock().ctx_target.clone();
             if let (Some(tgt), Some(w)) = (target, weak.upgrade()) {
                 ctrl.handle_context_menu_action(&w, tgt, action.as_str());
@@ -684,7 +710,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_toast_clicked(move |id| {
+        os.on_toast_clicked(move |id| {
             let route_opt = {
                 let mut st = ctrl.state.lock();
                 let found = st
@@ -718,7 +744,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_toast_dismissed(move |id| {
+        os.on_toast_dismissed(move |id| {
             ctrl.state.lock().toasts.retain(|t| t.id != id.as_str());
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_toasts(&w);
@@ -727,6 +753,7 @@ impl UiController {
     }
 
     pub(super) fn execute_command(self: &Arc<Self>, window: &AppWindow, cmd_id: &str) {
+        let ss = window.global::<SettingsStore>();
         match cmd_id {
             "nav.downloads" => self.switch_view(window, "downloads"),
             "nav.grabber" => self.switch_view(window, "grabber"),
@@ -736,6 +763,12 @@ impl UiController {
 
             "tx.paste_grab" => self.perform_paste_and_grab(),
             "tx.add_links" => {
+                if window.get_focus_mode() {
+                    window.set_focus_mode(false);
+                    window.global::<crate::Theme>().set_focus_mode(false);
+                    self.motion.lock().set_focus_mode(false);
+                    self.wake_motion_timer();
+                }
                 if self.state.lock().active_view != "downloads"
                     && self.state.lock().active_view != "grabber"
                 {
@@ -761,31 +794,31 @@ impl UiController {
             "tx.open_dir" => window.invoke_open_download_dir(),
 
             "proxy.mode.auto_rotate" => {
-                window.invoke_set_proxy_mode(SharedString::from("auto_rotate"));
+                ss.invoke_set_proxy_mode(SharedString::from("auto_rotate"));
             }
             "proxy.mode.always_proxy" => {
-                window.invoke_set_proxy_mode(SharedString::from("always_proxy"));
+                ss.invoke_set_proxy_mode(SharedString::from("always_proxy"));
             }
             "proxy.mode.off" => {
-                window.invoke_set_proxy_mode(SharedString::from("off"));
+                ss.invoke_set_proxy_mode(SharedString::from("off"));
             }
             "proxy.configure" => {
-                window.set_settings_category(SharedString::from("network"));
+                ss.set_category(SharedString::from("network"));
                 self.state.lock().settings_cat = "network".into();
                 self.switch_view(window, "settings");
             }
-            "proxy.scan_local" => window.invoke_scan_local_proxies(),
-            "proxy.test_all" => window.invoke_test_all_proxies(),
+            "proxy.scan_local" => ss.invoke_scan_local_proxies(),
+            "proxy.test_all" => ss.invoke_test_all_proxies(),
             "cap.open" => self.open_modal_by_name(window, "capture"),
 
             "ui.toggle_theme" => window.invoke_toggle_theme(),
             "ui.toggle_clipboard" => {
                 let cur = self.engine.get_settings().clipboard_monitor;
-                window.invoke_set_clipboard_monitor(!cur);
+                ss.invoke_set_clipboard_monitor(!cur);
             }
             "ui.toggle_speed_graph" => {
                 let cur = self.engine.get_settings().show_speed_graph;
-                window.invoke_set_show_speed_graph(!cur);
+                ss.invoke_set_show_speed_graph(!cur);
             }
             "ui.engines" => self.open_modal_by_name(window, "engines"),
             "ui.updater" => self.open_modal_by_name(window, "updater"),
@@ -860,6 +893,7 @@ impl UiController {
                 _ => {}
             },
             CtxTarget::GrabberItem(id) => {
+                let gs = window.global::<GrabberStore>();
                 let sid = SharedString::from(&id);
                 match action {
                     "grab_toggle_select" => {
@@ -872,13 +906,13 @@ impl UiController {
                             .find(|g| g.id == id)
                             .map(|g| g.selected)
                             .unwrap_or(false);
-                        window.invoke_grabber_toggle_item_select(sid, !cur, false);
+                        gs.invoke_toggle_item_select(sid, !cur, false);
                     }
-                    "grab_start" => window.invoke_grabber_start_item(sid),
-                    "grab_set_folder" => window.invoke_grabber_set_item_folder(sid),
-                    "grab_retry" => window.invoke_grabber_retry_item(sid),
-                    "grab_verify" => window.invoke_grabber_verify_in_app(sid),
-                    "grab_open_browser" => window.invoke_grabber_open_in_browser(sid),
+                    "grab_start" => gs.invoke_start_item(sid),
+                    "grab_set_folder" => gs.invoke_set_item_folder(sid),
+                    "grab_retry" => gs.invoke_retry_item(sid),
+                    "grab_verify" => gs.invoke_verify_in_app(sid),
+                    "grab_open_browser" => gs.invoke_open_in_browser(sid),
                     "grab_copy_url" => {
                         let url_opt = self
                             .state
@@ -896,18 +930,19 @@ impl UiController {
                             );
                         }
                     }
-                    "grab_remove" => window.invoke_grabber_remove_item(sid),
+                    "grab_remove" => gs.invoke_remove_item(sid),
                     _ => {}
                 }
             }
             CtxTarget::GrabberPackage(pkg) => {
+                let gs = window.global::<GrabberStore>();
                 let spkg = SharedString::from(&pkg);
                 match action {
-                    "pkg_start" => window.invoke_grabber_start_package(spkg),
-                    "pkg_set_folder" => window.invoke_grabber_set_package_folder(spkg),
-                    "pkg_select_all" => window.invoke_grabber_toggle_package_select(spkg, true),
-                    "pkg_deselect_all" => window.invoke_grabber_toggle_package_select(spkg, false),
-                    "pkg_remove" => window.invoke_grabber_remove_package(spkg),
+                    "pkg_start" => gs.invoke_start_package(spkg),
+                    "pkg_set_folder" => gs.invoke_set_package_folder(spkg),
+                    "pkg_select_all" => gs.invoke_toggle_package_select(spkg, true),
+                    "pkg_deselect_all" => gs.invoke_toggle_package_select(spkg, false),
+                    "pkg_remove" => gs.invoke_remove_package(spkg),
                     _ => {}
                 }
             }

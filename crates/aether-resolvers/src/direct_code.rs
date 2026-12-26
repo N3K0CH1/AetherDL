@@ -16,6 +16,7 @@ use aether_core::security::{is_valid_remote_http_url, normalize_host_dots, sanit
 use aether_net::client::{detect_captcha_or_challenge, filename_from_url};
 use aether_net::mega::resolve_mega_url;
 use aether_net::{NetError, DEFAULT_USER_AGENT};
+use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use regex::Regex;
@@ -958,6 +959,338 @@ pub async fn resolve_bunkr_cyberdrop(
     Ok(Vec::new())
 }
 
+// ── Declarative Hoster Registry (`HosterSpec`) ─────────────────────────────────────────────
+
+type HosterResolverFn =
+    for<'a> fn(&'a str, &'a str, &'a ResolverContext) -> BoxFuture<'a, Result<Option<Vec<GrabbedItem>>, ResolverError>>;
+
+#[derive(Clone, Copy)]
+enum HosterMatcher {
+    /// Matches apex or any subdomain (`host_matches_domain`).
+    Suffixes(&'static [&'static str]),
+    /// Matches exact normalized hostnames only.
+    Exact(&'static [&'static str]),
+    /// Custom predicate on `(normalized_host, parsed_url)`.
+    Custom(fn(&str, &Url) -> bool),
+}
+
+impl HosterMatcher {
+    fn matches(self, host: &str, parsed: &Url) -> bool {
+        match self {
+            Self::Suffixes(domains) => domains.iter().any(|d| host_matches_domain(host, d)),
+            Self::Exact(hosts) => hosts.contains(&host),
+            Self::Custom(pred) => pred(host, parsed),
+        }
+    }
+}
+
+/// Declarative entry binding a file-hoster / cloud-share / code-forge / gallery family's
+/// host & path matcher to its async resolver function.
+struct HosterSpec {
+    id: &'static str,
+    matcher: HosterMatcher,
+    resolve: HosterResolverFn,
+}
+
+fn non_empty_items(items: Vec<GrabbedItem>) -> Option<Vec<GrabbedItem>> {
+    if items.is_empty() {
+        None
+    } else {
+        Some(items)
+    }
+}
+
+fn match_bunkr_or_cyberdrop(host: &str, _parsed: &Url) -> bool {
+    is_bunkr_or_cyberdrop(host)
+}
+
+fn match_dropbox_share(host: &str, parsed: &Url) -> bool {
+    host_matches_domain(host, "dropbox.com")
+        && (parsed.path().contains("/s/") || parsed.path().contains("/scl/fi/"))
+}
+
+fn match_huggingface_blob(host: &str, parsed: &Url) -> bool {
+    host_matches_domain(host, "huggingface.co") && parsed.path().contains("/blob/")
+}
+
+fn match_box_mailru_viking(host: &str, _parsed: &Url) -> bool {
+    matches!(
+        host,
+        "anondrop.net" | "www.anondrop.net" | "box.com" | "cloud.mail.ru"
+    ) || host_matches_domain(host, "box.com")
+        || is_viking_mirror(host)
+}
+
+fn match_nextcloud(_host: &str, parsed: &Url) -> bool {
+    looks_like_nextcloud_url(parsed)
+}
+
+fn dispatch_ephemeral<'a>(
+    url: &'a str,
+    host: &'a str,
+    ctx: &'a ResolverContext,
+) -> BoxFuture<'a, Result<Option<Vec<GrabbedItem>>, ResolverError>> {
+    Box::pin(async move {
+        match resolve_generic_direct(url, host, url, &HashMap::new(), ctx).await {
+            Ok(Some(it)) => Ok(Some(vec![it])),
+            Err(e @ ResolverError::ProxyRequired(_)) => Err(e),
+            Err(ResolverError::BlockedInternal(_)) => Ok(Some(vec![blocked_item(url, host)])),
+            _ => Ok(None),
+        }
+    })
+}
+
+fn dispatch_bunkr_cyberdrop<'a>(
+    url: &'a str,
+    host: &'a str,
+    ctx: &'a ResolverContext,
+) -> BoxFuture<'a, Result<Option<Vec<GrabbedItem>>, ResolverError>> {
+    Box::pin(async move {
+        let label = if host.contains("bunkr") {
+            "Bunkr"
+        } else {
+            "CyberDrop"
+        };
+        Ok(non_empty_items(
+            resolve_bunkr_cyberdrop(url, label, ctx).await?,
+        ))
+    })
+}
+
+/// Ordered registry of all 29 dedicated hoster/cloud/forge/gallery families dispatched by
+/// [`resolve_file_host`] after MEGA native and Debrid-only checks.
+const HOSTER_REGISTRY: &[HosterSpec] = &[
+    HosterSpec {
+        id: "mediafire",
+        matcher: HosterMatcher::Suffixes(&["mediafire.com"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_mediafire(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "gdrive",
+        matcher: HosterMatcher::Exact(&[
+            "drive.google.com",
+            "docs.google.com",
+            "drive.usercontent.google.com",
+        ]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_gdrive(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "gofile",
+        matcher: HosterMatcher::Suffixes(&["gofile.io"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_gofile(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "pixeldrain",
+        matcher: HosterMatcher::Exact(&["pixeldrain.com", "www.pixeldrain.com"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_pixeldrain(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "archive_org",
+        matcher: HosterMatcher::Suffixes(&["archive.org"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_archive_org(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "krakenfiles",
+        matcher: HosterMatcher::Suffixes(&["krakenfiles.com"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_krakenfiles(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "workupload",
+        matcher: HosterMatcher::Suffixes(&["workupload.com"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_workupload(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "fuckingfast",
+        matcher: HosterMatcher::Suffixes(&["fuckingfast.co"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_fuckingfast(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "1fichier",
+        matcher: HosterMatcher::Suffixes(&["1fichier.com"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_1fichier(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "filebin",
+        matcher: HosterMatcher::Suffixes(&["filebin.net"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_filebin(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "ephemeral_direct",
+        matcher: HosterMatcher::Exact(DIRECT_EPHEMERAL_HOSTS),
+        resolve: dispatch_ephemeral,
+    },
+    HosterSpec {
+        id: "github",
+        matcher: HosterMatcher::Exact(&["github.com", "www.github.com"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_github(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "gitlab",
+        matcher: HosterMatcher::Suffixes(&["gitlab.com"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move {
+                Ok(non_empty_items(
+                    resolve_gitlab_codeberg(url, "GitLab", ctx).await?,
+                ))
+            })
+        },
+    },
+    HosterSpec {
+        id: "codeberg",
+        matcher: HosterMatcher::Exact(&["codeberg.org", "www.codeberg.org"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move {
+                Ok(non_empty_items(
+                    resolve_gitlab_codeberg(url, "Codeberg", ctx).await?,
+                ))
+            })
+        },
+    },
+    HosterSpec {
+        id: "sourceforge",
+        matcher: HosterMatcher::Suffixes(&["sourceforge.net"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_sourceforge(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "buzzheavier",
+        matcher: HosterMatcher::Suffixes(&["buzzheavier.com", "bzzhr.co"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_buzzheavier(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "bunkr_cyberdrop",
+        matcher: HosterMatcher::Custom(match_bunkr_or_cyberdrop),
+        resolve: dispatch_bunkr_cyberdrop,
+    },
+    HosterSpec {
+        id: "dropbox",
+        matcher: HosterMatcher::Custom(match_dropbox_share),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_dropbox(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "huggingface",
+        matcher: HosterMatcher::Custom(match_huggingface_blob),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_huggingface(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "onedrive",
+        matcher: HosterMatcher::Exact(&["onedrive.live.com", "1drv.ms"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_onedrive(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "yandex_disk",
+        matcher: HosterMatcher::Exact(&["disk.yandex.com", "disk.yandex.ru", "yadi.sk"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_yandex_disk(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "pcloud",
+        matcher: HosterMatcher::Suffixes(&["pcloud.link", "pcloud.com"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_pcloud(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "swisstransfer",
+        matcher: HosterMatcher::Exact(&["swisstransfer.com", "www.swisstransfer.com"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_swisstransfer(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "modrinth",
+        matcher: HosterMatcher::Exact(&["modrinth.com", "www.modrinth.com", "cdn.modrinth.com"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_modrinth(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "qiwigg",
+        matcher: HosterMatcher::Suffixes(&["qiwi.gg", "spyderrock.com", "qiwi.lol"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_qiwigg(url, ctx).await?)) })
+        },
+    },
+    HosterSpec {
+        id: "sendcm",
+        matcher: HosterMatcher::Exact(&["send.cm", "www.send.cm", "send.now", "www.send.now"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move {
+                Ok(non_empty_items(
+                    resolve_sendcm_or_datanodes(url, "Send.cm", ctx).await?,
+                ))
+            })
+        },
+    },
+    HosterSpec {
+        id: "datanodes",
+        matcher: HosterMatcher::Exact(&["datanodes.to", "www.datanodes.to"]),
+        resolve: |url, _, ctx| {
+            Box::pin(async move {
+                Ok(non_empty_items(
+                    resolve_sendcm_or_datanodes(url, "DataNodes", ctx).await?,
+                ))
+            })
+        },
+    },
+    HosterSpec {
+        id: "box_mailru_viking",
+        matcher: HosterMatcher::Custom(match_box_mailru_viking),
+        resolve: |url, host, ctx| {
+            Box::pin(async move {
+                Ok(non_empty_items(
+                    resolve_box_or_mailru_or_viking(url, host, ctx).await?,
+                ))
+            })
+        },
+    },
+    HosterSpec {
+        id: "nextcloud",
+        matcher: HosterMatcher::Custom(match_nextcloud),
+        resolve: |url, _, ctx| {
+            Box::pin(async move { Ok(non_empty_items(resolve_nextcloud(url, ctx).await?)) })
+        },
+    },
+];
+
+fn lookup_hoster_spec(host: &str, parsed: &Url) -> Option<&'static HosterSpec> {
+    HOSTER_REGISTRY
+        .iter()
+        .find(|spec| spec.matcher.matches(host, parsed))
+}
+
 // ── Unified `resolve_file_host` Dispatcher ─────────────────────────────────────────────────
 
 /// Unified file-hoster / cloud-share / code-forge / gallery / Debrid dispatcher.
@@ -1129,114 +1462,13 @@ async fn resolve_file_host_inner(
     }
 
     // 3. Dedicated filehosters, cloud shares, code forges, archives, galleries, and ephemeral hosts
-    let dispatch_res: Result<Option<Vec<GrabbedItem>>, ResolverError> = async {
-        let non_empty = |v: Vec<GrabbedItem>| if v.is_empty() { None } else { Some(v) };
-
-        if host_matches_domain(&host, "mediafire.com") {
-            Ok(Some(resolve_mediafire(url, ctx).await?))
-        } else if matches!(
-            host.as_str(),
-            "drive.google.com" | "docs.google.com" | "drive.usercontent.google.com"
-        ) {
-            Ok(non_empty(resolve_gdrive(url, ctx).await?))
-        } else if host_matches_domain(&host, "gofile.io") {
-            Ok(non_empty(resolve_gofile(url, ctx).await?))
-        } else if matches!(host.as_str(), "pixeldrain.com" | "www.pixeldrain.com") {
-            Ok(non_empty(resolve_pixeldrain(url, ctx).await?))
-        } else if host_matches_domain(&host, "archive.org") {
-            Ok(non_empty(resolve_archive_org(url, ctx).await?))
-        } else if host_matches_domain(&host, "krakenfiles.com") {
-            Ok(non_empty(resolve_krakenfiles(url, ctx).await?))
-        } else if host_matches_domain(&host, "workupload.com") {
-            Ok(non_empty(resolve_workupload(url, ctx).await?))
-        } else if host_matches_domain(&host, "fuckingfast.co") {
-            Ok(non_empty(resolve_fuckingfast(url, ctx).await?))
-        } else if host_matches_domain(&host, "1fichier.com") {
-            Ok(non_empty(resolve_1fichier(url, ctx).await?))
-        } else if host_matches_domain(&host, "filebin.net") {
-            Ok(non_empty(resolve_filebin(url, ctx).await?))
-        } else if DIRECT_EPHEMERAL_HOSTS.contains(&host.as_str()) {
-            match resolve_generic_direct(url, &host, url, &HashMap::new(), ctx).await {
-                Ok(Some(it)) => Ok(Some(vec![it])),
-                Err(e @ ResolverError::ProxyRequired(_)) => Err(e),
-                Err(ResolverError::BlockedInternal(_)) => Ok(Some(vec![blocked_item(url, &host)])),
-                _ => Ok(None),
-            }
-        } else if matches!(host.as_str(), "github.com" | "www.github.com") {
-            Ok(non_empty(resolve_github(url, ctx).await?))
-        } else if host_matches_domain(&host, "gitlab.com") {
-            Ok(non_empty(resolve_gitlab_codeberg(url, "GitLab", ctx).await?))
-        } else if host == "codeberg.org" {
-            Ok(non_empty(resolve_gitlab_codeberg(url, "Codeberg", ctx).await?))
-        } else if host_matches_domain(&host, "sourceforge.net") {
-            Ok(non_empty(resolve_sourceforge(url, ctx).await?))
-        } else if host_matches_domain(&host, "buzzheavier.com")
-            || host_matches_domain(&host, "bzzhr.co")
-        {
-            Ok(non_empty(resolve_buzzheavier(url, ctx).await?))
-        } else if is_bunkr_or_cyberdrop(&host) {
-            let label = if host.contains("bunkr") {
-                "Bunkr"
-            } else {
-                "CyberDrop"
-            };
-            Ok(non_empty(resolve_bunkr_cyberdrop(url, label, ctx).await?))
-        } else if host_matches_domain(&host, "dropbox.com")
-            && (parsed.path().contains("/s/") || parsed.path().contains("/scl/fi/"))
-        {
-            Ok(non_empty(resolve_dropbox(url, ctx).await?))
-        } else if host_matches_domain(&host, "huggingface.co") && parsed.path().contains("/blob/") {
-            Ok(non_empty(resolve_huggingface(url, ctx).await?))
-        } else if matches!(host.as_str(), "onedrive.live.com" | "1drv.ms") {
-            Ok(non_empty(resolve_onedrive(url, ctx).await?))
-        } else if matches!(
-            host.as_str(),
-            "disk.yandex.com" | "disk.yandex.ru" | "yadi.sk"
-        ) {
-            Ok(non_empty(resolve_yandex_disk(url, ctx).await?))
-        } else if host_matches_domain(&host, "pcloud.link")
-            || host_matches_domain(&host, "pcloud.com")
-        {
-            Ok(non_empty(resolve_pcloud(url, ctx).await?))
-        } else if matches!(host.as_str(), "swisstransfer.com" | "www.swisstransfer.com") {
-            Ok(non_empty(resolve_swisstransfer(url, ctx).await?))
-        } else if matches!(
-            host.as_str(),
-            "modrinth.com" | "www.modrinth.com" | "cdn.modrinth.com"
-        ) {
-            Ok(non_empty(resolve_modrinth(url, ctx).await?))
-        } else if host_matches_domain(&host, "qiwi.gg")
-            || host_matches_domain(&host, "spyderrock.com")
-            || host_matches_domain(&host, "qiwi.lol")
-        {
-            Ok(non_empty(resolve_qiwigg(url, ctx).await?))
-        } else if matches!(
-            host.as_str(),
-            "send.cm" | "www.send.cm" | "send.now" | "www.send.now"
-        ) {
-            Ok(non_empty(
-                resolve_sendcm_or_datanodes(url, "Send.cm", ctx).await?,
-            ))
-        } else if matches!(host.as_str(), "datanodes.to" | "www.datanodes.to") {
-            Ok(non_empty(
-                resolve_sendcm_or_datanodes(url, "DataNodes", ctx).await?,
-            ))
-        } else if matches!(
-            host.as_str(),
-            "anondrop.net" | "www.anondrop.net" | "box.com" | "cloud.mail.ru"
-        ) || host_matches_domain(&host, "box.com")
-            || is_viking_mirror(&host)
-        {
-            Ok(non_empty(
-                resolve_box_or_mailru_or_viking(url, &host, ctx).await?,
-            ))
-        } else if looks_like_nextcloud_url(&parsed) {
-            Ok(non_empty(resolve_nextcloud(url, ctx).await?))
+    let dispatch_res: Result<Option<Vec<GrabbedItem>>, ResolverError> =
+        if let Some(spec) = lookup_hoster_spec(&host, &parsed) {
+            tracing::debug!(hoster = spec.id, "Dispatching filehoster resolver");
+            (spec.resolve)(url, &host, ctx).await
         } else {
             Ok(None)
-        }
-    }
-    .await;
+        };
 
     let res = match dispatch_res {
         Ok(v) => v,
@@ -1276,6 +1508,69 @@ async fn resolve_file_host_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hoster_registry_has_unique_ids_and_matches_all_supported_families() {
+        let mut seen = HashSet::new();
+        for spec in HOSTER_REGISTRY {
+            assert!(
+                seen.insert(spec.id),
+                "duplicate hoster spec id in HOSTER_REGISTRY: {}",
+                spec.id
+            );
+        }
+        assert_eq!(HOSTER_REGISTRY.len(), 29);
+
+        let samples: &[(&str, &str)] = &[
+            ("https://www.mediafire.com/file/abc/test.zip/file", "mediafire"),
+            ("https://drive.google.com/file/d/123/view", "gdrive"),
+            ("https://gofile.io/d/abc123", "gofile"),
+            ("https://pixeldrain.com/u/xyz", "pixeldrain"),
+            ("https://archive.org/details/sample", "archive_org"),
+            ("https://krakenfiles.com/view/abc/file.html", "krakenfiles"),
+            ("https://workupload.com/file/abc", "workupload"),
+            ("https://fuckingfast.co/abc", "fuckingfast"),
+            ("https://1fichier.com/?abc", "1fichier"),
+            ("https://filebin.net/bin1/a.zip", "filebin"),
+            ("https://files.catbox.moe/abc.zip", "ephemeral_direct"),
+            ("https://github.com/owner/repo/releases/latest", "github"),
+            ("https://gitlab.com/org/repo/-/blob/main/a.bin", "gitlab"),
+            ("https://codeberg.org/org/repo/src/branch/main/a.bin", "codeberg"),
+            ("https://sourceforge.net/projects/foo/files/a.zip/download", "sourceforge"),
+            ("https://buzzheavier.com/abc", "buzzheavier"),
+            ("https://bunkr.si/f/abc", "bunkr_cyberdrop"),
+            ("https://www.dropbox.com/s/abc123/file.zip?dl=0", "dropbox"),
+            ("https://huggingface.co/org/model/blob/main/weights.bin", "huggingface"),
+            ("https://onedrive.live.com/?cid=1&id=2", "onedrive"),
+            ("https://disk.yandex.ru/d/abc", "yandex_disk"),
+            ("https://u.pcloud.link/publink/show?code=abc", "pcloud"),
+            ("https://www.swisstransfer.com/d/abc", "swisstransfer"),
+            ("https://modrinth.com/mod/sodium", "modrinth"),
+            ("https://qiwi.gg/file/abc", "qiwigg"),
+            ("https://send.cm/abcdef123", "sendcm"),
+            ("https://datanodes.to/abcdef123", "datanodes"),
+            ("https://vikingfile.com/f/abc", "box_mailru_viking"),
+            ("https://cloud.example.org/s/ABCDEFGH1234", "nextcloud"),
+        ];
+        assert_eq!(samples.len(), HOSTER_REGISTRY.len());
+        for (raw_url, expected_id) in samples {
+            let parsed = Url::parse(raw_url).unwrap();
+            let host = normalize_host_dots(parsed.host_str().unwrap());
+            let spec = lookup_hoster_spec(&host, &parsed)
+                .unwrap_or_else(|| panic!("expected {raw_url} to match {expected_id}"));
+            assert_eq!(spec.id, *expected_id, "wrong spec for {raw_url}");
+            assert!(
+                crate::is_file_host(raw_url),
+                "is_file_host({raw_url}) must stay in sync with HOSTER_REGISTRY"
+            );
+        }
+
+        // Dropbox / HuggingFace non-share paths must NOT dispatch to filehoster resolver
+        let db_home = Url::parse("https://www.dropbox.com/home").unwrap();
+        assert!(lookup_hoster_spec("www.dropbox.com", &db_home).is_none());
+        let hf_root = Url::parse("https://huggingface.co/org/model").unwrap();
+        assert!(lookup_hoster_spec("huggingface.co", &hf_root).is_none());
+    }
 
     #[test]
     fn archive_org_filebin_and_modrinth_parsers() {

@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Global overlay focus isolation state and hover tooltip primitives.
+
+import { Theme } from "../theme.slint";
+
+// ── Global Overlay Focus Isolation State ──────────────────────────────────
+export global UiFocusState {
+    in-out property <bool> overlay-active: false;
+}
+
+// ── Global Hover Tooltip Controller ───────────────────────────────────────
+export global TooltipState {
+    in-out property <bool> visible: false;
+    in-out property <string> text: "";
+    in-out property <length> anchor-x: 0px;
+    in-out property <length> anchor-y: 0px;
+    in-out property <length> anchor-height: 28px;
+    in-out property <bool> align-right: false;
+
+    public function show(txt: string, ax: length, ay: length, ah: length) {
+        if (txt != "") {
+            text = txt;
+            anchor-x = ax;
+            anchor-y = ay;
+            anchor-height = ah;
+            align-right = false;
+            visible = true;
+        }
+    }
+
+    public function show-right(txt: string, ax: length, ay: length, ah: length) {
+        if (txt != "") {
+            text = txt;
+            anchor-x = ax;
+            anchor-y = ay;
+            anchor-height = ah;
+            align-right = true;
+            visible = true;
+        }
+    }
+
+    public function hide() {
+        visible = false;
+    }
+
+    public function hide-if(owner: string) {
+        if (text == owner) {
+            visible = false;
+        }
+    }
+}
+
+// ── Floating Window-Level Liquid Glass Tooltip Overlay ────────────────────
+export component GlassTooltipOverlay inherits Rectangle {
+    // Non-interactive overlay: zero TouchArea so hover/clicks pass right through
+    background: transparent;
+
+    property <bool> tip-active: TooltipState.visible && TooltipState.text != "";
+    property <float> raw-t: root.tip-active ? 1.0 : 0.0;
+    animate raw-t { duration: 110ms; easing: ease-out; }
+    property <float> anim-t: Theme.motion-enabled ? self.raw-t : (root.tip-active ? 1.0 : 0.0);
+
+    Rectangle {
+        property <length> box-w: min(320px, tip-txt.preferred-width + 20px);
+        property <length> box-h: tip-txt.preferred-height + 12px;
+        property <bool> flip-below: TooltipState.anchor-y < box-h + 14px;
+
+        visible: root.anim-t > 0.01 && TooltipState.text != "";
+        opacity: root.anim-t;
+        x: TooltipState.align-right
+            ? clamp(TooltipState.anchor-x, 10px, max(10px, parent.width - box-w - 10px))
+            : clamp(TooltipState.anchor-x - box-w / 2, 10px, max(10px, parent.width - box-w - 10px));
+        y: TooltipState.align-right
+            ? clamp(TooltipState.anchor-y + (TooltipState.anchor-height - box-h) / 2, 8px, max(8px, parent.height - box-h - 8px))
+            : (flip-below
+                ? min(parent.height - box-h - 8px, TooltipState.anchor-y + TooltipState.anchor-height + 6px)
+                : max(8px, TooltipState.anchor-y - box-h - 6px));
+        width: box-w;
+        height: box-h;
+        border-radius: 8px;
+        background: Theme.dropdown-bg;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        backdrop-blur: Theme.blur-chrome;
+        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+        inner-shadow-color: Theme.specular-top;
+        drop-shadow-blur: Theme.high-contrast ? 0px : 16px;
+        drop-shadow-offset-y: Theme.high-contrast ? 0px : 4px;
+        drop-shadow-color: Theme.shadow-deep;
+
+        if !Theme.high-contrast: Rectangle {
+            x: 6px;
+            y: 0px;
+            width: max(0px, parent.width - 12px);
+            height: 1px;
+            background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+        }
+
+        tip-txt := Text {
+            x: 10px;
+            y: 6px;
+            width: parent.width - 20px;
+            text: TooltipState.text;
+            font-size: 11.5px;
+            font-weight: 520;
+            color: Theme.text-primary;
+            wrap: word-wrap;
+        }
+    }
+}

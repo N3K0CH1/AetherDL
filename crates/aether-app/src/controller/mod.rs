@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aether_capture::CaptureActivity;
+use aether_engine::CaptureActivity;
 use aether_core::models::{
     new_short_id, AppSettings, DownloadItem, DownloadStatus, EngineStatusRow, ProxySummary,
     ProxyUiStatus,
@@ -54,7 +54,8 @@ use crate::software_canvas::{render_core_software, render_starmap_software};
 use crate::sparkline::render_sparkline_styled;
 use crate::taskbar::{update_dock_progress, TaskbarState};
 use crate::{
-    AppTray, AppWindow, ChunkBarData, DownloadRow, GrabbedRow, QuotaRow, Theme, ToastRow, Tr,
+    AppTray, AppWindow, ChunkBarData, DownloadRow, GrabberStore, GrabbedRow, OverlayStore,
+    QuotaRow, QuotasStore, SettingsStore, Theme, ToastRow, Tr,
 };
 
 pub(super) const CONFIRM_DISARM_SECS: u64 = 4;
@@ -63,11 +64,17 @@ pub(super) const MAX_EPHEMERAL_TOASTS: usize = 4;
 pub(super) const MAX_ACTIVE_TOASTS: usize = 6;
 
 pub(super) type DbJob = Box<dyn FnOnce(&Arc<AetherEngine>) + Send>;
+type MotionTimerSlot = (Rc<slint::Timer>, Rc<RefCell<Instant>>);
 
 thread_local! {
     /// Holds the live `AppTray` instance on the main UI thread so tray menu i18n updates,
     /// dynamic throughput tooltips, and clean hide-on-quit work without cross-thread `Rc` issues.
     pub(super) static ACTIVE_TRAY: RefCell<Option<AppTray>> = const { RefCell::new(None) };
+
+    /// Holds the UI-thread kinetic animation timer + `last_tick` timestamp so the 16ms timer can
+    /// fully stop at true `0 Hz` when idle/minimized/hidden and restart instantaneously on wake.
+    pub(super) static ACTIVE_MOTION_TIMER: RefCell<Option<MotionTimerSlot>> =
+        const { RefCell::new(None) };
 
     /// Persistent `VecModel<GrabbedRow>` bound once to `AppWindow.grabbed-items` and mutated
     /// in place on `GrabberUpdated` so active inline edits and format popups are preserved.
@@ -376,6 +383,21 @@ impl UiState {
     }
 }
 
+/// RAII guard keeping the UI-thread kinetic animation timer alive until `AppWindow` exits,
+/// clearing the thread-local timer registry on drop.
+pub struct MotionTimerGuard {
+    _timer: Rc<slint::Timer>,
+}
+
+impl Drop for MotionTimerGuard {
+    fn drop(&mut self) {
+        self._timer.stop();
+        ACTIVE_MOTION_TIMER.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
 /// Local UI-thread cache of bound OpenGL FBO texture descriptors and `gl_epoch` tracked by
 /// `start_motion_timer`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -489,7 +511,9 @@ impl UiController {
         ui_state.has_tray = tray.is_some();
 
         let grabber_model = Rc::new(VecModel::<GrabbedRow>::default());
-        window.set_grabbed_items(ModelRc::from(grabber_model.clone()));
+        window
+            .global::<GrabberStore>()
+            .set_items(ModelRc::from(grabber_model.clone()));
         GRABBER_MODEL.with(|cell| {
             *cell.borrow_mut() = Some(grabber_model);
         });
@@ -513,7 +537,9 @@ impl UiController {
         });
 
         let quotas_model = Rc::new(VecModel::<QuotaRow>::default());
-        window.set_quotas(ModelRc::from(quotas_model.clone()));
+        window
+            .global::<QuotasStore>()
+            .set_quotas(ModelRc::from(quotas_model.clone()));
         QUOTAS_MODEL.with(|cell| {
             *cell.borrow_mut() = Some(quotas_model);
         });
@@ -555,12 +581,15 @@ impl UiController {
         // textures immediately before Frame 0 paints.
         {
             let weak_td = window.as_weak();
-            let shared_td = Arc::clone(&ctrl.gpu_shared);
+            let shared_td = Arc::downgrade(&ctrl.gpu_shared);
             let weak_su = window.as_weak();
-            let shared_su = Arc::clone(&ctrl.gpu_shared);
+            let shared_su = Arc::downgrade(&ctrl.gpu_shared);
+            let ctrl_su = Arc::downgrade(&ctrl);
             ctrl.gpu_shared.lock().set_lifecycle_hooks(
                 move || {
-                    shared_td.lock().bound_starmap_tex_id = 0;
+                    if let Some(s) = shared_td.upgrade() {
+                        s.lock().bound_starmap_tex_id = 0;
+                    }
                     if let Some(w) = weak_td.upgrade() {
                         w.set_core_image(slint::Image::default());
                         w.set_sparkline_image(slint::Image::default());
@@ -577,8 +606,14 @@ impl UiController {
                         }
                         if let Some(si) = borrowed_gl_image(star_tex) {
                             w.set_starmap_image(si);
-                            shared_su.lock().bound_starmap_tex_id = star_tex.0;
+                            if let Some(s) = shared_su.upgrade() {
+                                s.lock().bound_starmap_tex_id = star_tex.0;
+                            }
                         }
+                    }
+                    if let Some(c) = ctrl_su.upgrade() {
+                        c.motion.lock().wake();
+                        c.wake_motion_timer();
                     }
                 },
             );
@@ -607,17 +642,32 @@ impl UiController {
         ctrl.wire_settings(window);
         ctrl.wire_overlays_and_modals(window);
 
-        // Wire v3 Focus Mode & star hover callbacks
+        // Wire v3 Focus Mode, motion wake & star hover callbacks
         {
-            let m = Arc::clone(&ctrl.motion);
+            let c = Arc::clone(&ctrl);
             let w_weak = window.as_weak();
             window.on_toggle_focus_mode(move || {
                 if let Some(w) = w_weak.upgrade() {
                     let fm = w.get_focus_mode();
                     w.global::<Theme>().set_focus_mode(fm);
-                    m.lock().set_focus_mode(fm);
+                    c.motion.lock().set_focus_mode(fm);
+                    c.wake_motion_timer();
                     w.window().request_redraw();
                 }
+            });
+        }
+        {
+            let c = Arc::clone(&ctrl);
+            window.on_cancel_drag_overlay(move || {
+                c.motion.lock().set_dragging(false);
+                c.wake_motion_timer();
+            });
+        }
+        {
+            let c = Arc::clone(&ctrl);
+            window.on_motion_wake_requested(move || {
+                c.motion.lock().wake();
+                c.wake_motion_timer();
             });
         }
         {
@@ -650,10 +700,65 @@ impl UiController {
         ctrl
     }
 
-    /// Start the 60Hz active / 0Hz idle kinetic animation timer driving `MotionEngine` and
+    /// Pure helper deciding whether the 16ms kinetic timer can safely stop at true `0 Hz`.
+    pub(super) fn should_stop_motion_timer(
+        frozen: bool,
+        rebound: bool,
+        needs_frame: bool,
+        record_banner_pending: bool,
+        awaiting_gpu_tex: bool,
+    ) -> bool {
+        frozen && !rebound && !needs_frame && !record_banner_pending && !awaiting_gpu_tex
+    }
+
+    /// Wake the UI-thread 60Hz kinetic animation timer if it is currently parked at `0 Hz`.
+    /// Safe to call from either the Slint UI thread or background Tokio tasks.
+    pub fn wake_motion_timer(&self) {
+        if !self.window_visible.load(Ordering::Acquire)
+            || self.window_minimized.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let woke_on_ui_thread = ACTIVE_MOTION_TIMER.with(|cell| {
+            let slot = cell.borrow();
+            if let Some((timer, last_tick)) = slot.as_ref() {
+                if !timer.running() {
+                    *last_tick.borrow_mut() = Instant::now();
+                    timer.restart();
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if !woke_on_ui_thread {
+            let _ = slint::invoke_from_event_loop(|| {
+                ACTIVE_MOTION_TIMER.with(|cell| {
+                    if let Some((timer, last_tick)) = cell.borrow().as_ref()
+                        && !timer.running()
+                    {
+                        *last_tick.borrow_mut() = Instant::now();
+                        timer.restart();
+                    }
+                });
+            });
+        }
+    }
+
+    /// Immediately park the UI-thread motion timer at `0 Hz` (e.g. on `hide_to_tray()`).
+    pub(super) fn stop_motion_timer_on_ui_thread() {
+        ACTIVE_MOTION_TIMER.with(|cell| {
+            if let Some((timer, last_tick)) = cell.borrow().as_ref() {
+                *last_tick.borrow_mut() = Instant::now();
+                timer.stop();
+            }
+        });
+    }
+
+    /// Start the 60Hz active / true-0Hz idle kinetic animation timer driving `MotionEngine` and
     /// binding zero-copy GPU FBO textures (or `tiny-skia` software fallbacks) to `AppWindow`.
-    pub fn start_motion_timer(self: &Arc<Self>, window: &AppWindow) -> slint::Timer {
-        let timer = slint::Timer::default();
+    pub fn start_motion_timer(self: &Arc<Self>, window: &AppWindow) -> MotionTimerGuard {
+        let timer = Rc::new(slint::Timer::default());
         let weak = window.as_weak();
         let ctrl = Arc::clone(self);
         let last_tick = Rc::new(RefCell::new(Instant::now()));
@@ -669,24 +774,32 @@ impl UiController {
             window.set_starmap_image(render_starmap_software(&scene_init, 1280, 256));
         }
 
+        ACTIVE_MOTION_TIMER.with(|cell| {
+            *cell.borrow_mut() = Some((Rc::clone(&timer), Rc::clone(&last_tick)));
+        });
+
+        let timer_cb = Rc::clone(&timer);
+        let last_tick_cb = Rc::clone(&last_tick);
         timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(16),
             move || {
                 let now = Instant::now();
-                // Pause 60Hz animation ticks while hidden in tray or minimized, keeping `last_tick`
-                // fresh so `dt` never spikes when the window is restored.
+                // Park the timer completely at 0 Hz while hidden in tray or minimized, keeping
+                // `last_tick` fresh so `dt` never spikes when the window is restored.
                 if !ctrl.window_visible.load(Ordering::Acquire)
                     || ctrl.window_minimized.load(Ordering::Acquire)
                 {
-                    *last_tick.borrow_mut() = now;
+                    *last_tick_cb.borrow_mut() = now;
+                    timer_cb.stop();
                     return;
                 }
                 let Some(w) = weak.upgrade() else {
+                    timer_cb.stop();
                     return;
                 };
                 let dt = {
-                    let mut lt = last_tick.borrow_mut();
+                    let mut lt = last_tick_cb.borrow_mut();
                     let d = now.saturating_duration_since(*lt).as_secs_f32();
                     *lt = now;
                     d
@@ -702,13 +815,23 @@ impl UiController {
                     "vivid" => (2u32, 1.0f32),
                     _ => (3u32, 1.35f32),
                 };
+                let (gpu_active_hint, max_tex_hint) = {
+                    let g = ctrl.gpu_shared.lock();
+                    (g.active_gpu, g.max_texture_size.max(1024))
+                };
                 let view_is_history = w.get_active_view() == "history";
                 let starmap_open = view_is_history && w.get_starmap_visible();
                 // Live exact logical aspect ratio & 1:1 physical pixel dimensions of the Universe Star Map sky box
                 let starmap_aspect = w.get_starmap_aspect().clamp(1.5, 10.0);
                 let scale = w.window().scale_factor().max(0.5);
-                let sm_phys_w = (w.get_starmap_logical_w() * scale).round().clamp(320.0, 3840.0) as u32;
-                let sm_phys_h = (w.get_starmap_logical_h() * scale).round().clamp(120.0, 1024.0) as u32;
+                let sm_phys_w = (w.get_starmap_logical_w() * scale)
+                    .round()
+                    .clamp(320.0, 3840.min(max_tex_hint) as f32)
+                    as u32;
+                let sm_phys_h = (w.get_starmap_logical_h() * scale)
+                    .round()
+                    .clamp(120.0, 1024.min(max_tex_hint) as f32)
+                    as u32;
                 let vis_key = (
                     dark,
                     hc,
@@ -741,18 +864,22 @@ impl UiController {
                     w.set_speed_record_active(false);
                 }
 
-                let (scene_snap, frozen, scene_dirty) = {
+                let (scene_snap, frozen, scene_dirty, settled_this_tick) = {
                     let orb_center = [w.get_orb_center_x(), w.get_orb_center_y()];
-                    let err_toast_cnt = ctrl
-                        .state
-                        .lock()
-                        .toasts
-                        .iter()
-                        .filter(|t| t.kind == "error")
-                        .count() as i32;
+                    let (grab_err_cnt, err_toast_cnt) = {
+                        let st = ctrl.state.lock();
+                        let g_err = st
+                            .last_grabber
+                            .items
+                            .iter()
+                            .filter(|g| g.status == "error")
+                            .count() as i32;
+                        let t_err = st.toasts.iter().filter(|t| t.kind == "error").count() as i32;
+                        (g_err, t_err)
+                    };
                     let failure_total = w
                         .get_failed_count()
-                        .saturating_add(w.get_grabber_error_count())
+                        .saturating_add(grab_err_cnt)
                         .saturating_add(err_toast_cnt);
                     let failure_increased = {
                         let mut prev_fail = last_failure_count.borrow_mut();
@@ -762,6 +889,14 @@ impl UiController {
                     };
                     let has_failure = failure_total > 0;
                     let mut m = ctrl.motion.lock();
+                    m.set_orb_center(orb_center);
+                    m.scene.high_contrast = hc;
+                    m.scene.accent_index = accent_idx;
+                    m.scene.effects_tier = if hc { 0 } else { tier };
+                    m.scene.glow_scale = if hc { 0.0 } else { glow_scale };
+                    // Software Star Map is static between scene/resize/theme updates, so only keep
+                    // the 60 Hz sky-drift animation active when the live GPU shader is running.
+                    m.set_starmap_view(starmap_open && gpu_active_hint, starmap_aspect);
                     if hc {
                         m.snap_dark_mode(dark);
                         m.snap_error_alert(has_failure);
@@ -772,20 +907,16 @@ impl UiController {
                             m.pulse_error_agitation();
                         }
                     }
-                    m.set_orb_center(orb_center);
-                    m.scene.high_contrast = hc;
-                    m.scene.accent_index = accent_idx;
-                    m.scene.effects_tier = if hc { 0 } else { tier };
-                    m.scene.glow_scale = if hc { 0.0 } else { glow_scale };
-                    m.set_starmap_view(starmap_open, starmap_aspect);
                     if vis_changed {
                         m.wake();
                     }
+                    let was_frozen = m.is_idle_frozen();
                     m.tick(dt);
+                    let now_frozen = m.is_idle_frozen();
                     let dirty = m.take_scene_dirty();
-                    (m.scene.clone(), m.is_idle_frozen(), dirty)
+                    (m.scene.clone(), now_frozen, dirty, !was_frozen && now_frozen)
                 };
-                let needs_frame = vis_changed || scene_dirty;
+                let needs_frame = vis_changed || scene_dirty || settled_this_tick;
 
                 let next_err_ui = if hc { 0.0 } else { scene_snap.error_blend };
                 let cur_err_ui = theme.get_error_blend();
@@ -796,7 +927,7 @@ impl UiController {
                     theme.set_error_blend(next_err_ui);
                 }
 
-                let (gpu_active, gl_epoch, core_tex, wave_tex, star_tex) = {
+                let (gpu_active, gl_epoch, core_tex, wave_tex, star_tex, starmap_failed_size) = {
                     let mut g = ctrl.gpu_shared.lock();
                     g.scene = scene_snap.clone();
                     g.render_starmap = starmap_open;
@@ -807,6 +938,7 @@ impl UiController {
                         g.core_tex,
                         g.waveform_tex,
                         g.starmap_tex,
+                        g.starmap_failed_size,
                     )
                 };
 
@@ -817,8 +949,11 @@ impl UiController {
 
                 let gl_epoch_changed = gpu_cache.borrow_mut().advance_epoch(gl_epoch, gpu_active);
 
+                let star_tex_ready = star_tex
+                    .is_some_and(|(_, sw, sh)| (sw, sh) == (sm_phys_w, sm_phys_h))
+                    || starmap_failed_size == Some((sm_phys_w, sm_phys_h));
+                let mut rebound = false;
                 if gpu_active {
-                    let mut rebound = false;
                     let (need_core, need_wave, need_star) = {
                         let c = gpu_cache.borrow();
                         (
@@ -845,7 +980,13 @@ impl UiController {
                         }
                         rebound = true;
                     }
-                    if rebound || !frozen || needs_frame {
+                    if rebound
+                        || !frozen
+                        || needs_frame
+                        || core_tex.is_none()
+                        || wave_tex.is_none()
+                        || (starmap_open && !star_tex_ready)
+                    {
                         w.window().request_redraw();
                     }
                 } else {
@@ -870,6 +1011,7 @@ impl UiController {
                             hc,
                         ));
                         w.window().request_redraw();
+                        rebound = true;
                     } else if !frozen || needs_frame {
                         // Software fallback updates at ~20fps when active (or immediately on theme/accent/scene change)
                         let mut cnt = sw_counter.borrow_mut();
@@ -882,9 +1024,31 @@ impl UiController {
                         }
                     }
                 }
+
+                let record_banner_pending = ctrl.record_flare_until.lock().is_some();
+                let cache_matches = {
+                    let c = gpu_cache.borrow();
+                    c.core == core_tex
+                        && c.waveform == wave_tex
+                        && (!starmap_open || c.starmap == star_tex)
+                };
+                let awaiting_gpu_tex = gpu_active
+                    && (core_tex.is_none()
+                        || wave_tex.is_none()
+                        || (starmap_open && !star_tex_ready)
+                        || !cache_matches);
+                if Self::should_stop_motion_timer(
+                    frozen,
+                    rebound,
+                    needs_frame,
+                    record_banner_pending,
+                    awaiting_gpu_tex,
+                ) {
+                    timer_cb.stop();
+                }
             },
         );
-        timer
+        MotionTimerGuard { _timer: timer }
     }
 
     /// Peek the OS clipboard once (e.g. on window focus) and populate the smart Omnibar
@@ -894,7 +1058,7 @@ impl UiController {
         self.rt.spawn(async move {
             let host = match ctrl.clipboard.get_text().await {
                 Ok(text) => {
-                    let urls = aether_resolvers::extract_urls(&text);
+                    let urls = aether_engine::extract_urls(&text);
                     urls.first().and_then(|u| extract_display_host(u)).unwrap_or_default()
                 }
                 Err(_) => String::new(),
@@ -1161,9 +1325,16 @@ impl UiController {
                 });
             }
             EngineEvent::GrabberUpdated(grab) => {
-                {
+                let wake_for_err = {
                     let mut st = self.state.lock();
+                    let prev_err = st.last_grabber.items.iter().filter(|g| g.status == "error").count();
+                    let next_err = grab.items.iter().filter(|g| g.status == "error").count();
                     st.last_grabber = grab;
+                    next_err != prev_err || next_err > 0
+                };
+                if wake_for_err {
+                    self.motion.lock().wake();
+                    self.wake_motion_timer();
                 }
                 if !self.window_visible.load(Ordering::Acquire) {
                     return;
@@ -1270,11 +1441,18 @@ impl UiController {
                 // Automatically present the Archive Password modal when no other modal or Command Palette is open
                 let c = Arc::clone(self);
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = c.window_weak.upgrade()
-                        && w.get_active_modal().as_str() == "none"
-                        && !w.get_command_palette_open()
-                    {
-                        c.present_archive_password_modal(&w, &download_id, &filename, is_completed);
+                    if let Some(w) = c.window_weak.upgrade() {
+                        let os = w.global::<OverlayStore>();
+                        if os.get_active_modal().as_str() == "none"
+                            && !os.get_command_palette_open()
+                        {
+                            c.present_archive_password_modal(
+                                &w,
+                                &download_id,
+                                &filename,
+                                is_completed,
+                            );
+                        }
                     }
                 });
             }
@@ -1294,6 +1472,7 @@ impl UiController {
         theme.set_glow_intensity(SharedString::from(&settings.glow_intensity));
         theme.set_compact_density(settings.card_density == "compact");
         self.motion.lock().wake();
+        self.wake_motion_timer();
     }
 
     pub(super) fn sync_settings_to_window(
@@ -1302,26 +1481,27 @@ impl UiController {
         settings: &AppSettings,
         sync_numeric_inputs: bool,
     ) {
-        window.set_settings(settings_to_slint(settings));
+        let ss = window.global::<SettingsStore>();
+        ss.set_settings(settings_to_slint(settings));
         let pw_vec: Vec<SharedString> = settings
             .archive_passwords
             .iter()
             .map(SharedString::from)
             .collect();
-        window.set_archive_passwords(ModelRc::new(VecModel::from(pw_vec)));
+        ss.set_archive_passwords(ModelRc::new(VecModel::from(pw_vec)));
 
         if sync_numeric_inputs {
-            window.set_speed_limit_input(SharedString::from(settings.speed_limit_kbps.to_string()));
-            window.set_torrent_upload_input(SharedString::from(
+            ss.set_speed_limit_input(SharedString::from(settings.speed_limit_kbps.to_string()));
+            ss.set_torrent_upload_input(SharedString::from(
                 settings.torrent_upload_limit_kbps.to_string(),
             ));
-            window.set_torrent_seed_time_input(SharedString::from(
+            ss.set_torrent_seed_time_input(SharedString::from(
                 settings.torrent_seed_time_mins.to_string(),
             ));
-            window.set_torrent_max_peers_input(SharedString::from(
+            ss.set_torrent_max_peers_input(SharedString::from(
                 settings.torrent_max_peers.to_string(),
             ));
-            window.set_torrent_listen_port_input(SharedString::from(
+            ss.set_torrent_listen_port_input(SharedString::from(
                 settings.torrent_listen_port.to_string(),
             ));
         }
@@ -1335,7 +1515,7 @@ impl UiController {
         let summary = format!(
             "AetherDL v{APP_VERSION} • {mode_lbl} • Rust Core + yt-dlp / FFmpeg"
         );
-        window.set_updater_summary_text(SharedString::from(summary));
+        ss.set_updater_summary_text(SharedString::from(summary));
     }
 
     pub(super) fn sync_armed_flags(&self, window: &AppWindow) {
@@ -1349,6 +1529,7 @@ impl UiController {
             insp_armed,
             completed_cnt,
             grab_cnt,
+            proxy_cnt,
         ) = {
             let st = self.state.lock();
             let comp = st
@@ -1358,6 +1539,7 @@ impl UiController {
                 .filter(|d| d.status == DownloadStatus::Completed)
                 .count();
             let grab = st.last_grabber.items.len();
+            let proxies = st.last_proxies.len();
             let insp = st
                 .inspected_id
                 .as_deref()
@@ -1372,6 +1554,7 @@ impl UiController {
                 insp,
                 comp,
                 grab,
+                proxies,
             )
         };
 
@@ -1388,12 +1571,18 @@ impl UiController {
             "Confirm Clear ({count})?",
             &[("count", &grab_cnt.to_string())],
         )));
+        g.set_proxy_confirm_clear(SharedString::from(tr.fmt_or(
+            "proxy.btn_clear_confirm",
+            "Clear All ({count})?",
+            &[("count", &proxy_cnt.to_string())],
+        )));
 
         window.set_clear_done_armed(clear_done);
         window.set_clear_history_armed(clear_hist);
-        window.set_grabber_clear_armed(clear_grab);
-        window.set_clear_passwords_armed(clear_pw);
-        window.set_clear_proxies_armed(clear_px);
+        window.global::<GrabberStore>().set_clear_armed(clear_grab);
+        let ss = window.global::<SettingsStore>();
+        ss.set_clear_passwords_armed(clear_pw);
+        ss.set_clear_proxies_armed(clear_px);
         window.set_inspector_delete_armed(insp_armed);
     }
 
@@ -1407,7 +1596,9 @@ impl UiController {
         self.refresh_capture_pill(window);
         self.refresh_toasts(window);
         let tr = self.translator();
-        window.set_shortcuts_list(ModelRc::new(VecModel::from(build_shortcuts_rows(tr))));
+        window
+            .global::<OverlayStore>()
+            .set_shortcuts_list(ModelRc::new(VecModel::from(build_shortcuts_rows(tr))));
     }
 
     /// Offload `detect_capture_browsers()` off the Slint UI thread so settings / startup
@@ -1415,8 +1606,9 @@ impl UiController {
     pub(super) fn refresh_capture_browser_status(self: &Arc<Self>, window: &AppWindow) {
         let tr = self.translator();
         let generation = self.capture_status_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        if window.get_capture_browser_status().is_empty() {
-            window.set_capture_browser_status(SharedString::from(tr.t_or(
+        let ss = window.global::<SettingsStore>();
+        if ss.get_capture_browser_status().is_empty() {
+            ss.set_capture_browser_status(SharedString::from(tr.t_or(
                 "settings.browser.selecting_sub",
                 "Auto-selecting best available verification browser…",
             )));
@@ -1463,7 +1655,8 @@ impl UiController {
                     return;
                 }
                 if let Some(w) = weak.upgrade() {
-                    w.set_capture_browser_status(SharedString::from(status));
+                    w.global::<SettingsStore>()
+                        .set_capture_browser_status(SharedString::from(status));
                 }
             });
         });
@@ -1476,15 +1669,16 @@ impl UiController {
         let tr = self.translator();
 
         let generation = self.torrent_status_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        window.set_torrent_status_badge(SharedString::from(
+        let ss = window.global::<SettingsStore>();
+        ss.set_torrent_status_badge(SharedString::from(
             tr.t_or("settings.torrent.checking", "Checking…"),
         ));
-        window.set_torrent_status_badge_tone(SharedString::from("neutral"));
+        ss.set_torrent_status_badge_tone(SharedString::from("neutral"));
 
         let generation_counter = Arc::clone(&self.torrent_status_gen);
         let weak = self.window_weak.clone();
         self.rt.spawn(async move {
-            let engines = tokio::task::spawn_blocking(aether_resolvers::detect_torrent_engines)
+            let engines = tokio::task::spawn_blocking(aether_engine::detect_torrent_engines)
                 .await
                 .unwrap_or_default();
             if generation_counter.load(Ordering::SeqCst) != generation {
@@ -1497,9 +1691,10 @@ impl UiController {
                     return;
                 }
                 if let Some(w) = weak.upgrade() {
-                    w.set_torrent_status_badge(SharedString::from(badge));
-                    w.set_torrent_status_sub(SharedString::from(sub));
-                    w.set_torrent_status_badge_tone(SharedString::from(if available {
+                    let ss = w.global::<SettingsStore>();
+                    ss.set_torrent_status_badge(SharedString::from(badge));
+                    ss.set_torrent_status_sub(SharedString::from(sub));
+                    ss.set_torrent_status_badge_tone(SharedString::from(if available {
                         "emerald"
                     } else {
                         "amber"
@@ -1525,6 +1720,7 @@ impl UiController {
             m.wake();
         }
         window.set_capture_pill(pill);
+        self.wake_motion_timer();
         window.window().request_redraw();
     }
 
@@ -1543,7 +1739,10 @@ impl UiController {
                 action_hint: SharedString::from(&t.action_hint),
             })
             .collect();
-        window.set_toasts(ModelRc::new(VecModel::from(rows)));
+        window
+            .global::<OverlayStore>()
+            .set_toasts(ModelRc::new(VecModel::from(rows)));
+        self.wake_motion_timer();
     }
 
     pub(super) fn refresh_proxies_view(&self, window: &AppWindow) {
@@ -1562,7 +1761,8 @@ impl UiController {
             .iter()
             .map(|p| proxy_ui_to_row(p, &testing_ids, tr))
             .collect();
-        window.set_proxies(ModelRc::new(VecModel::from(rows)));
+        let ss = window.global::<SettingsStore>();
+        ss.set_proxies(ModelRc::new(VecModel::from(rows)));
 
         let (badge, tone) = if settings.proxy_mode == "off" || summary.total_proxies == 0 {
             (tr.t_or("proxy.badge.direct_only", "Direct Only"), "neutral")
@@ -1591,8 +1791,8 @@ impl UiController {
                 "amber",
             )
         };
-        window.set_proxy_pool_badge(SharedString::from(badge));
-        window.set_proxy_pool_badge_tone(SharedString::from(tone));
+        ss.set_proxy_pool_badge(SharedString::from(badge));
+        ss.set_proxy_pool_badge_tone(SharedString::from(tone));
     }
 
     pub(super) fn refresh_quotas_view(&self, window: &AppWindow) {
@@ -1625,21 +1825,22 @@ impl UiController {
             )
         };
         let proj = quota_snapshot_to_rows(&snap, &proxy_summary, &filter, &search, tr);
+        let qs = window.global::<QuotasStore>();
         QUOTAS_MODEL.with(|cell| {
             if let Some(ref model) = *cell.borrow() {
                 sync_quota_rows_in_place(model, proj.rows);
             } else {
                 let model = Rc::new(VecModel::from(proj.rows));
-                window.set_quotas(ModelRc::from(model.clone()));
+                qs.set_quotas(ModelRc::from(model.clone()));
                 *cell.borrow_mut() = Some(model);
             }
         });
-        window.set_quotas_filter_mode(SharedString::from(&filter));
-        window.set_quotas_cooling_count(proj.cooling_count);
-        window.set_quotas_with_usage_count(proj.with_usage_count);
-        window.set_quotas_kpi_cooldowns(proj.kpi_cooldowns);
-        window.set_quotas_kpi_usage(proj.kpi_usage);
-        window.set_quotas_kpi_proxies(proj.kpi_proxies);
+        qs.set_filter_mode(SharedString::from(&filter));
+        qs.set_cooling_count(proj.cooling_count);
+        qs.set_with_usage_count(proj.with_usage_count);
+        qs.set_kpi_cooldowns(proj.kpi_cooldowns);
+        qs.set_kpi_usage(proj.kpi_usage);
+        qs.set_kpi_proxies(proj.kpi_proxies);
         window.set_quota_cooldown_count(proj.cooling_count);
     }
 
@@ -1703,6 +1904,7 @@ impl UiController {
             m.wake();
         }
         self.gpu_shared.lock().scene.stars = stars;
+        self.wake_motion_timer();
         window.window().request_redraw();
     }
 
@@ -1997,6 +2199,7 @@ impl UiController {
                 m.trigger_supernova([0.55, 0.44], rail_universe, sup_rgb);
             }
         }
+        self.wake_motion_timer();
 
         if new_record {
             *self.record_flare_until.lock() = Some(Instant::now() + Duration::from_secs(8));
@@ -2197,6 +2400,12 @@ impl UiController {
     }
 
     pub(super) fn switch_view(self: &Arc<Self>, window: &AppWindow, view: &str) {
+        if window.get_focus_mode() {
+            window.set_focus_mode(false);
+            window.global::<Theme>().set_focus_mode(false);
+            self.motion.lock().set_focus_mode(false);
+            self.wake_motion_timer();
+        }
         {
             let mut st = self.state.lock();
             if st.active_view != view {
@@ -2208,8 +2417,9 @@ impl UiController {
         }
         window.set_active_view(SharedString::from(view));
         window.invoke_close_titlebar_menus();
-        window.set_context_menu_open(false);
-        window.set_telemetry_popover(SharedString::from("none"));
+        let os = window.global::<OverlayStore>();
+        os.set_context_menu_open(false);
+        os.set_telemetry_popover(SharedString::from("none"));
         if view == "downloads" || view == "history" {
             self.refresh_downloads_and_history(window);
         } else if view == "grabber" {
@@ -2261,19 +2471,21 @@ impl UiController {
                     (st.active_view.clone(), st.settings_search.clone())
                 };
                 let m = compute_settings_search_matches(&settings_q, tr);
-                w.set_settings_match_appearance(m.appearance);
-                w.set_settings_match_storage(m.storage);
-                w.set_settings_match_speed(m.speed);
-                w.set_settings_match_passwords(m.passwords);
-                w.set_settings_match_proxies(m.proxies);
-                w.set_settings_match_browser(m.browser);
-                w.set_settings_match_media(m.media);
-                w.set_settings_match_torrent(m.torrent);
-                w.set_settings_match_debrid(m.debrid);
-                w.set_settings_match_updater(m.updater);
-                let q = w.get_command_query();
+                let ss = w.global::<SettingsStore>();
+                ss.set_match_appearance(m.appearance);
+                ss.set_match_storage(m.storage);
+                ss.set_match_speed(m.speed);
+                ss.set_match_passwords(m.passwords);
+                ss.set_match_proxies(m.proxies);
+                ss.set_match_browser(m.browser);
+                ss.set_match_media(m.media);
+                ss.set_match_torrent(m.torrent);
+                ss.set_match_debrid(m.debrid);
+                ss.set_match_updater(m.updater);
+                let os = w.global::<OverlayStore>();
+                let q = os.get_command_query();
                 let cmds = build_command_palette_items(q.as_str(), &new_s, &active_view, tr);
-                w.set_command_items(ModelRc::new(VecModel::from(cmds)));
+                os.set_command_items(ModelRc::new(VecModel::from(cmds)));
             },
         );
     }
@@ -2281,6 +2493,8 @@ impl UiController {
     pub(super) fn apply_theme_change(self: &Arc<Self>, window: &AppWindow, theme_name: &str) {
         let next = theme_name.to_string();
         window.global::<Theme>().set_dark_mode(next != "light");
+        self.motion.lock().wake();
+        self.wake_motion_timer();
         self.update_settings_async(
             move |s| s.theme = next,
             |ctrl, w, new_s| {
@@ -2331,15 +2545,16 @@ impl UiController {
         window.on_open_command_palette(move || {
             if let Some(w) = weak.upgrade() {
                 w.invoke_close_titlebar_menus();
-                w.set_context_menu_open(false);
-                w.set_telemetry_popover(SharedString::from("none"));
+                let os = w.global::<OverlayStore>();
+                os.set_context_menu_open(false);
+                os.set_telemetry_popover(SharedString::from("none"));
                 let s = ctrl.engine.get_settings();
                 let tr = ctrl.translator();
                 let active_view = ctrl.state.lock().active_view.clone();
-                w.set_command_query(SharedString::default());
-                w.set_command_selected_index(0);
+                os.set_command_query(SharedString::default());
+                os.set_command_selected_index(0);
                 let cmds = build_command_palette_items("", &s, &active_view, tr);
-                w.set_command_items(ModelRc::new(VecModel::from(cmds)));
+                os.set_command_items(ModelRc::new(VecModel::from(cmds)));
             }
         });
 
@@ -2386,6 +2601,7 @@ impl UiController {
                         [0.36, 0.42],
                         crate::motion::tokens::PRISM_CYAN_DARK,
                     );
+                    ctrl.wake_motion_timer();
                     w.set_omnibar_text(SharedString::default());
                     ctrl.switch_view(&w, "grabber");
                 }
@@ -2417,6 +2633,7 @@ impl UiController {
                         [0.36, 0.46],
                         crate::motion::tokens::PRISM_CYAN_DARK,
                     );
+                    ctrl.wake_motion_timer();
                     w.set_omnibar_text(SharedString::default());
                     ctrl.switch_view(&w, "downloads");
                 }
@@ -2551,6 +2768,8 @@ impl UiController {
             }
             ctrl.engine.grabber_clear();
             if let Some(w) = weak.upgrade() {
+                w.global::<GrabberStore>()
+                    .set_batch_quality(SharedString::default());
                 ctrl.sync_armed_flags(&w);
                 w.invoke_restore_key_focus();
             }
@@ -2617,7 +2836,8 @@ impl UiController {
                             ctrl.refresh_downloads_and_history(&w);
                         }
                         "grabber" => {
-                            w.set_grabber_search_query(SharedString::default());
+                            w.global::<GrabberStore>()
+                                .set_search_query(SharedString::default());
                             ctrl.refresh_grabber_view(&w);
                         }
                         "history" => {
@@ -2626,21 +2846,23 @@ impl UiController {
                             ctrl.refresh_universe_stars(&w);
                         }
                         "quotas" => {
-                            w.set_quotas_search_query(SharedString::default());
+                            w.global::<QuotasStore>()
+                                .set_search_query(SharedString::default());
                             ctrl.refresh_quotas_view(&w);
                         }
                         "settings" => {
-                            w.set_settings_search_query(SharedString::default());
-                            w.set_settings_match_appearance(true);
-                            w.set_settings_match_storage(true);
-                            w.set_settings_match_speed(true);
-                            w.set_settings_match_passwords(true);
-                            w.set_settings_match_proxies(true);
-                            w.set_settings_match_browser(true);
-                            w.set_settings_match_media(true);
-                            w.set_settings_match_torrent(true);
-                            w.set_settings_match_debrid(true);
-                            w.set_settings_match_updater(true);
+                            let ss = w.global::<SettingsStore>();
+                            ss.set_search_query(SharedString::default());
+                            ss.set_match_appearance(true);
+                            ss.set_match_storage(true);
+                            ss.set_match_speed(true);
+                            ss.set_match_passwords(true);
+                            ss.set_match_proxies(true);
+                            ss.set_match_browser(true);
+                            ss.set_match_media(true);
+                            ss.set_match_torrent(true);
+                            ss.set_match_debrid(true);
+                            ss.set_match_updater(true);
                         }
                         _ => {}
                     }
@@ -2680,11 +2902,12 @@ impl UiController {
                 let menu = build_context_menu_for_stage(tr);
                 ctrl.state.lock().ctx_target = Some(CtxTarget::Stage);
                 w.invoke_close_titlebar_menus();
-                w.set_telemetry_popover(SharedString::from("none"));
-                w.set_context_menu_items(ModelRc::new(VecModel::from(menu)));
-                w.set_context_menu_x(x);
-                w.set_context_menu_y(y);
-                w.set_context_menu_open(true);
+                let os = w.global::<OverlayStore>();
+                os.set_telemetry_popover(SharedString::from("none"));
+                os.set_context_menu_items(ModelRc::new(VecModel::from(menu)));
+                os.set_context_menu_x(x);
+                os.set_context_menu_y(y);
+                os.set_context_menu_open(true);
                 w.invoke_restore_key_focus();
             }
         });
@@ -2715,9 +2938,11 @@ impl UiController {
     }
 
     fn wire_quotas(self: &Arc<Self>, window: &AppWindow) {
+        let qs = window.global::<QuotasStore>();
+
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_set_quotas_filter(move |mode| {
+        qs.on_set_filter(move |mode| {
             ctrl.state.lock().quota_filter = mode.to_string();
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_quotas_view(&w);
@@ -2726,7 +2951,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_quotas_search_changed(move |q| {
+        qs.on_search_changed(move |q| {
             ctrl.state.lock().quota_search = q.to_string();
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_quotas_view(&w);
@@ -2735,7 +2960,7 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
-        window.on_refresh_quotas(move || {
+        qs.on_refresh(move || {
             let snap = ctrl.engine.snapshot();
             ctrl.state.lock().last_snapshot = snap;
             if let Some(w) = weak.upgrade() {
@@ -2745,7 +2970,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_reset_host_quota_counter(move |host| {
+        qs.on_reset_host_counter(move |host| {
             let h = host.to_string();
             ctrl.run_bg_db(move |eng| {
                 eng.reset_host_quota(&h);
@@ -2753,7 +2978,7 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
-        window.on_clear_host_quota_cooldown(move |host| {
+        qs.on_clear_host_cooldown(move |host| {
             let h = host.to_string();
             ctrl.run_bg_db(move |eng| {
                 eng.clear_host_cooldown(&h, None);
@@ -2798,6 +3023,7 @@ impl UiController {
                                 crate::motion::tokens::PRISM_CYAN_DARK,
                             );
                         }
+                        c.wake_motion_timer();
                         w.set_clipboard_url_host(SharedString::default());
                         c.switch_view(&w, "grabber");
                     }
@@ -2855,6 +3081,7 @@ impl UiController {
                                 crate::motion::tokens::PRISM_CYAN_DARK,
                             );
                         }
+                        c.wake_motion_timer();
                         w.set_clipboard_url_host(SharedString::default());
                         c.switch_view(&w, "downloads");
                     }

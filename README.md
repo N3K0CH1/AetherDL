@@ -1,10 +1,13 @@
 <div align="center">
 
-<img src="assets/icons/256.png" alt="AetherDL Logo" width="120" height="120" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/banner-light.webp" />
+  <img src="docs/banner-dark.webp" alt="AetherDL — Optical Kinetic Glass universal download manager for Linux & Windows" width="100%" />
+</picture>
 
-# AetherDL
+<br />
 
-**The Optical Kinetic Glass universal download manager for Linux & Windows 10/11.**  
 Powered by a **3-Layer OpenGL GPU Pipeline**, **Rust 1.101 + Slint 1.19**, 32-chunk pooled HTTP/1.1 & adaptive HTTP/2 streaming with End-Game Tail Bisection, 4K media, BitTorrent, native parallel MEGA, and 30+ file hosters with automatic proxy & quota rotation.
 
 <br />

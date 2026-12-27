@@ -70,6 +70,13 @@ mod core_tests {
             // Dead high PID -> live = false
             symlink("localhost-99999999", &lock).unwrap();
             assert!(!is_chromium_profile_live(&prof));
+            fs::remove_file(&lock).unwrap();
+            // Flatpak PID-namespace PID 2 (collides with host kthreadd / EPERM) & PID 1 -> live = false
+            symlink("N3K0-BAZZITE-2", &lock).unwrap();
+            assert!(!is_chromium_profile_live(&prof));
+            fs::remove_file(&lock).unwrap();
+            symlink("localhost-1", &lock).unwrap();
+            assert!(!is_chromium_profile_live(&prof));
         }
 
         // Staging path containment rejects traversal and symlinks

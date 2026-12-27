@@ -254,7 +254,62 @@ pub async fn wait_devtools_active_port(
     Ok(last_path)
 }
 
+/// Maximum HTTP response size accepted from Chromium's local `/json/version` endpoint (256 KiB).
+const MAX_CDP_JSON_VERSION_BYTES: usize = 256 * 1024;
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body slice, returning `Ok(Some(decoded))`
+/// once the terminating `0\r\n...\r\n` chunk is complete, `Ok(None)` if more bytes are needed,
+/// or `Err(...)` if the chunk framing is malformed or exceeds `MAX_CDP_JSON_VERSION_BYTES`.
+fn try_decode_chunked_body(raw: &[u8]) -> Result<Option<Vec<u8>>, CaptureError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf]).map_err(|_| {
+            CaptureError::CdpProtocol("invalid UTF-8 in chunked /json/version length".into())
+        })?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
+            CaptureError::CdpProtocol(format!(
+                "invalid chunk size in /json/version response: {hex_part:?}"
+            ))
+        })?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            // Wait for empty trailer terminator (`\r\n`) or non-empty trailers ending in `\r\n\r\n`.
+            if raw[pos..].starts_with(b"\r\n")
+                || raw[pos..].windows(4).any(|w| w == b"\r\n\r\n")
+            {
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+        if out.len().saturating_add(chunk_len) > MAX_CDP_JSON_VERSION_BYTES {
+            return Err(CaptureError::CdpProtocol(
+                "/json/version chunked body exceeds 256 KiB cap".into(),
+            ));
+        }
+        if raw.len() < pos.saturating_add(chunk_len).saturating_add(2) {
+            return Ok(None);
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if &raw[pos..pos + 2] != b"\r\n" {
+            return Err(CaptureError::CdpProtocol(
+                "malformed chunk terminator in /json/version response".into(),
+            ));
+        }
+        pos += 2;
+    }
+}
+
 /// Fetch `http://127.0.0.1:<port>/json/version` directly over loopback TCP (immune to HTTP_PROXY).
+///
+/// Uses `HTTP/1.1` (Chrome 159+ rejects `HTTP/1.0` with an immediate 0-byte close) and reads
+/// strictly according to `Content-Length` or `Transfer-Encoding: chunked` without waiting for
+/// TCP EOF (Chrome's `net::HttpServer` ignores `Connection: close` and keeps the socket open).
 pub async fn fetch_cdp_json_version(
     port: u16,
     timeout: Duration,
@@ -264,33 +319,129 @@ pub async fn fetch_cdp_json_version(
             .await
             .map_err(CaptureError::Io)?;
         let _ = stream.set_nodelay(true);
-        // Use HTTP/1.0 so Chromium never responds with chunked Transfer-Encoding.
         let req = format!(
-            "GET /json/version HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
         );
         stream
             .write_all(req.as_bytes())
             .await
             .map_err(CaptureError::Io)?;
+
         let mut buf = Vec::with_capacity(4096);
-        let mut limited = stream.take(256 * 1024);
-        limited
-            .read_to_end(&mut buf)
-            .await
-            .map_err(CaptureError::Io)?;
-        let header_end = buf
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| CaptureError::CdpProtocol("incomplete HTTP response from /json/version".into()))?;
+        let mut tmp = [0u8; 4096];
+
+        // 1. Read incrementally until `\r\n\r\n` terminates the HTTP response headers.
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if buf.len() >= MAX_CDP_JSON_VERSION_BYTES {
+                return Err(CaptureError::CdpProtocol(
+                    "/json/version headers exceed 256 KiB cap".into(),
+                ));
+            }
+            let max_read = (MAX_CDP_JSON_VERSION_BYTES - buf.len()).min(tmp.len());
+            let n = stream
+                .read(&mut tmp[..max_read])
+                .await
+                .map_err(CaptureError::Io)?;
+            if n == 0 {
+                return Err(CaptureError::CdpProtocol(
+                    "incomplete HTTP response from /json/version".into(),
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+
         let head = String::from_utf8_lossy(&buf[..header_end]);
-        let status_line = head.lines().next().unwrap_or("");
+        let mut lines = head.lines();
+        let status_line = lines.next().unwrap_or("");
         if !status_line.contains(" 200 ") {
             return Err(CaptureError::CdpProtocol(format!(
                 "unexpected /json/version status: {status_line}"
             )));
         }
-        let body = &buf[header_end + 4..];
-        let parsed: CdpVersionInfo = serde_json::from_slice(body).map_err(|e| {
+
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                let name = name.trim();
+                let val = val.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    if let Ok(len) = val.parse::<usize>() {
+                        content_length = Some(len);
+                    }
+                } else if name.eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+            }
+        }
+
+        let body_start = header_end + 4;
+        let body_owned: Vec<u8> = if is_chunked {
+            loop {
+                if let Some(decoded) = try_decode_chunked_body(&buf[body_start..])? {
+                    break decoded;
+                }
+                if buf.len() >= MAX_CDP_JSON_VERSION_BYTES {
+                    return Err(CaptureError::CdpProtocol(
+                        "/json/version chunked response exceeds 256 KiB cap".into(),
+                    ));
+                }
+                let max_read = (MAX_CDP_JSON_VERSION_BYTES - buf.len()).min(tmp.len());
+                let n = stream
+                    .read(&mut tmp[..max_read])
+                    .await
+                    .map_err(CaptureError::Io)?;
+                if n == 0 {
+                    return Err(CaptureError::CdpProtocol(
+                        "truncated chunked HTTP response from /json/version".into(),
+                    ));
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        } else if let Some(cl) = content_length {
+            if cl > MAX_CDP_JSON_VERSION_BYTES {
+                return Err(CaptureError::CdpProtocol(
+                    "/json/version Content-Length exceeds 256 KiB cap".into(),
+                ));
+            }
+            let target_len = body_start.saturating_add(cl);
+            while buf.len() < target_len {
+                let remaining = target_len - buf.len();
+                let to_read = remaining.min(tmp.len());
+                let n = stream
+                    .read(&mut tmp[..to_read])
+                    .await
+                    .map_err(CaptureError::Io)?;
+                if n == 0 {
+                    return Err(CaptureError::CdpProtocol(
+                        "truncated /json/version body before Content-Length".into(),
+                    ));
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            buf[body_start..target_len].to_vec()
+        } else {
+            // Fallback when neither Content-Length nor chunked encoding is sent: read until EOF.
+            while buf.len() < MAX_CDP_JSON_VERSION_BYTES {
+                let max_read = (MAX_CDP_JSON_VERSION_BYTES - buf.len()).min(tmp.len());
+                let n = stream
+                    .read(&mut tmp[..max_read])
+                    .await
+                    .map_err(CaptureError::Io)?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            buf[body_start..].to_vec()
+        };
+
+        let parsed: CdpVersionInfo = serde_json::from_slice(&body_owned).map_err(|e| {
             CaptureError::CdpProtocol(format!("invalid /json/version JSON: {e}"))
         })?;
         Ok(parsed)
@@ -1735,23 +1886,67 @@ mod extra_cdp_tests {
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut req_buf = [0u8; 512];
-            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
-            let body = format!(
-                r#"{{"Browser":"Chrome/131.0","User-Agent":"HeadlessChrome/131.0","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/abc"}}"#
+            let n = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf)
+                .await
+                .unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(
+                req.starts_with("GET /json/version HTTP/1.1\r\n"),
+                "Chrome 159+ rejects HTTP/1.0; must send HTTP/1.1, got: {req:?}"
             );
+            let body = format!(
+                r#"{{"Browser":"Chrome/159.0","User-Agent":"HeadlessChrome/159.0","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/abc"}}"#
+            );
+            // Mirror Chrome 159's exact framing: no space after `Content-Length:` AND keep the
+            // TCP socket open (ignoring `Connection: close`) so any EOF-blocking reader hangs.
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Length:{}\r\nContent-Type:application/json; charset=UTF-8\r\n\r\n{}",
                 body.len(),
                 body
             );
             let _ = sock.write_all(resp.as_bytes()).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
         });
 
+        let started = Instant::now();
         let info = fetch_cdp_json_version(port, Duration::from_secs(2))
             .await
             .unwrap();
-        assert_eq!(info.browser, "Chrome/131.0");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "must return immediately after Content-Length bytes without blocking for TCP EOF"
+        );
+        assert_eq!(info.browser, "Chrome/159.0");
         assert!(info.web_socket_debugger_url.ends_with("/devtools/browser/abc"));
+    }
+
+    #[tokio::test]
+    async fn fetch_cdp_json_version_decodes_chunked_keep_alive_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+            let part1 = r#"{"Browser":"Chrome/159.0","webSocketDebuggerUrl":"#;
+            let part2 = format!(r#""ws://127.0.0.1:{port}/devtools/browser/chk"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                part1.len(),
+                part1,
+                part2.len(),
+                part2
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let started = Instant::now();
+        let info = fetch_cdp_json_version(port, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(info.web_socket_debugger_url.ends_with("/devtools/browser/chk"));
     }
 
     #[tokio::test]

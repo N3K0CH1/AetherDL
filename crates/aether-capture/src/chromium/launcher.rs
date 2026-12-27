@@ -17,15 +17,12 @@ use tokio::sync::{mpsc, Notify};
 use url::Url;
 
 use aether_core::fs_io::{safe_replace, safe_rmtree, safe_unlink, win_long_fs_path};
-use aether_core::platform::{
-    attach_child_to_kill_on_close_job, bind_exclusive_loopback, kill_process_tree,
-};
+use aether_core::platform::{attach_child_to_kill_on_close_job, kill_process_tree};
 use aether_core::proxy::LocalSocksHttpRelay;
 use aether_core::security::is_loopback_url;
 
 use crate::cdp::{
-    fetch_cdp_json_version, read_devtools_active_port, wait_devtools_active_port, CdpClient,
-    DEFAULT_ISOLATED_WORLD_NAME,
+    fetch_cdp_json_version, read_devtools_active_port, CdpClient, DEFAULT_ISOLATED_WORLD_NAME,
 };
 use crate::cookies::StoredCookie;
 use crate::js_assets;
@@ -132,7 +129,10 @@ pub fn is_chromium_profile_live(profile_dir: &Path) -> bool {
         let Ok(pid) = pid_str.parse::<i32>() else {
             return false;
         };
-        if pid <= 0 {
+        // PIDs <= 2 are system/kernel threads on the host (init/kthreadd) and also collide
+        // with Flatpak's isolated PID namespace (`SingletonLock -> <host>-2`), never a live
+        // host Chromium instance holding our 0o700 user profile lock.
+        if pid <= 2 {
             return false;
         }
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
@@ -142,9 +142,16 @@ pub fn is_chromium_profile_live(profile_dir: &Path) -> bool {
             {
                 return false;
             }
+            if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline"))
+                && cmdline.is_empty()
+            {
+                return false;
+            }
             return true;
         }
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        // `EPERM` means a process owned by another UID (e.g. root/kernel thread), which cannot
+        // hold a Chromium profile lock inside our own `0o700` user directory.
+        false
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -291,11 +298,6 @@ pub fn unlink_safe_staging_file(part_path: &Path, allowed_roots: &[&Path]) {
             let _ = safe_unlink(&safe);
         }
     }
-}
-
-fn free_local_port() -> Result<u16, CaptureError> {
-    let listener = bind_exclusive_loopback()?;
-    Ok(listener.local_addr()?.port())
 }
 
 fn should_use_headless_for_hidden(spec: &CaptureBrowserSpec) -> bool {
@@ -740,16 +742,13 @@ impl CaptureSessionManager {
             }
         }
 
-        let cdp_port = match free_local_port() {
-            Ok(port) => port,
-            Err(err) => {
-                self.emit_idle_if_still_active_session(cur_seq, my_cancel_gen);
-                return Err(err);
-            }
-        };
+        // Pass `--remote-debugging-port=0` so Chromium atomically allocates a collision-free
+        // loopback port and writes `DevToolsActivePort` (`<port>\n<ws_path>`) into our private
+        // `0o700` profile directory (Chrome 159+ only writes `DevToolsActivePort` for port 0,
+        // including inside Flatpak).
         let mut ephemeral_dir: Option<PathBuf> = None;
         let launch_profile = if profile_is_live {
-            let ep = root.join(format!("profile-session-{cdp_port}"));
+            let ep = root.join(format!("profile-session-{}-{cur_seq}", std::process::id()));
             if let Err(err) = create_private_dir_all(&ep) {
                 self.emit_idle_if_still_active_session(cur_seq, my_cancel_gen);
                 return Err(err.into());
@@ -764,7 +763,7 @@ impl CaptureSessionManager {
 
         let chrome_args = match build_chromium_launch_args(
             &launch_profile,
-            cdp_port,
+            0,
             &proxy_server_arg,
             target_is_loopback,
             eff_hidden,
@@ -819,12 +818,14 @@ impl CaptureSessionManager {
             inner.active_upstream_proxy_sig = desired_upstream_sig.clone();
         }
 
-        // Wait up to 10s for /json/version + DevToolsActivePort verification, fast-failing if the
-        // spawned browser process exits prematurely.
+        // Wait up to 10s for Chromium to publish `DevToolsActivePort` and answer `/json/version`,
+        // fast-failing immediately if the spawned browser process exits prematurely.
         let connect_result: Result<(CdpClient, String), CaptureError> = async {
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut ver_info = None;
+            let mut actual_port: u16 = 0;
             let mut dt_expected_path = String::new();
+            let mut port_seen_ticks: u32 = 0;
             while Instant::now() < deadline {
                 {
                     let inner = self.shared.inner.lock();
@@ -836,14 +837,16 @@ impl CaptureSessionManager {
                     }
                 }
                 if let Some((dt_port, dt_path)) = read_devtools_active_port(&launch_profile) {
-                    if dt_port != cdp_port {
-                        return Err(CaptureError::CdpProtocol(format!(
-                            "CDP port collision detected ({dt_port} != {cdp_port})"
-                        )));
+                    actual_port = dt_port;
+                    if !dt_path.is_empty() {
+                        dt_expected_path = dt_path;
                     }
-                    dt_expected_path = dt_path;
+                    port_seen_ticks = port_seen_ticks.saturating_add(1);
                 }
-                if let Ok(v) = fetch_cdp_json_version(cdp_port, Duration::from_millis(500)).await
+                if actual_port > 0
+                    && (!dt_expected_path.is_empty() || port_seen_ticks >= 3)
+                    && let Ok(v) =
+                        fetch_cdp_json_version(actual_port, Duration::from_millis(500)).await
                     && !v.web_socket_debugger_url.is_empty()
                 {
                     ver_info = Some(v);
@@ -852,9 +855,17 @@ impl CaptureSessionManager {
                 if let Some(ref mut child) = child_handle
                     && let Some(status) = child.try_wait_exited()
                 {
-                    // Re-check /json/version once in case a launcher exited cleanly after spawning.
-                    if let Ok(v) =
-                        fetch_cdp_json_version(cdp_port, Duration::from_millis(150)).await
+                    // Re-check DevToolsActivePort + /json/version once in case a launcher exited
+                    // cleanly after spawning the real browser process.
+                    if let Some((dt_port, dt_path)) = read_devtools_active_port(&launch_profile) {
+                        actual_port = dt_port;
+                        if !dt_path.is_empty() {
+                            dt_expected_path = dt_path;
+                        }
+                    }
+                    if actual_port > 0
+                        && let Ok(v) =
+                            fetch_cdp_json_version(actual_port, Duration::from_millis(250)).await
                         && !v.web_socket_debugger_url.is_empty()
                     {
                         ver_info = Some(v);
@@ -867,29 +878,19 @@ impl CaptureSessionManager {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let ver = ver_info.ok_or_else(|| {
-                CaptureError::CdpTimeout("Chromium DevTools /json/version".into())
+                if actual_port == 0 {
+                    CaptureError::CdpTimeout(
+                        "Chromium DevToolsActivePort (capture browser did not open CDP port)"
+                            .into(),
+                    )
+                } else {
+                    CaptureError::CdpTimeout("Chromium DevTools /json/version".into())
+                }
             })?;
 
-            let is_real_local = browser_spec.kind != CaptureBrowserKind::Flatpak
-                && !program.contains("/snap/")
-                && !root.to_string_lossy().contains("/snap/")
-                && !root.to_string_lossy().ends_with("AetherDL-capture");
-            if dt_expected_path.is_empty() {
-                dt_expected_path = wait_devtools_active_port(
-                    &launch_profile,
-                    cdp_port,
-                    is_real_local,
-                    if is_real_local {
-                        Duration::from_secs(1)
-                    } else {
-                        Duration::ZERO
-                    },
-                )
-                .await?;
-            }
             let cdp = CdpClient::connect_with_path(
                 &ver.web_socket_debugger_url,
-                Some(cdp_port),
+                Some(actual_port),
                 &dt_expected_path,
                 Duration::from_secs(5),
             )

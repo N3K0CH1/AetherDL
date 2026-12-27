@@ -2,6 +2,19 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.2.1] — 2026-12-27
+
+### Chrome 159+ Capture Browser Fix, Atomic `--remote-debugging-port=0`, Flatpak PID-Namespace Lock Fix & Download Now Auto-Capture
+
+- **Fixed `CDP command timed out: Chromium DevTools /json/version` on Chrome 159+ across all browser-verified filehosters (`aether-capture/src/cdp.rs`):**
+  - Switched `fetch_cdp_json_version()` from `HTTP/1.0` + `read_to_end()` to `HTTP/1.1` with incremental `Content-Length` and `Transfer-Encoding: chunked` framing so Chrome 159+'s `net::HttpServer` (which immediately drops `HTTP/1.0` with 0 bytes and keeps `HTTP/1.1` sockets open past `Connection: close`) responds cleanly in `< 1 ms`.
+- **Switched Capture Browser Launch to Atomic `--remote-debugging-port=0` + `DevToolsActivePort` Discovery (`aether-capture/src/chromium/launcher.rs`):**
+  - Chrome 159+ only writes `DevToolsActivePort` (`<port>\n/devtools/browser/<uuid>`) when launched with `--remote-debugging-port=0` (including inside Flatpak). Discovering the OS-assigned ephemeral loopback port and WS path from `DevToolsActivePort` restores native Linux/Windows Chrome 159+ support, eliminates the `free_local_port()` TOCTOU port-collision race, and strengthens WS path pinning on Flatpak too.
+- **Fixed Flatpak `SingletonLock` PID-2 False Positives (`aether-capture/src/chromium/launcher.rs`):**
+  - Rejected `pid <= 2`, empty `/proc/<pid>/cmdline` kernel threads, and cross-UID `EPERM` in `is_chromium_profile_live()` so Flatpak's isolated PID-namespace `SingletonLock -> <host>-2` no longer collides with host `kthreadd` (PID 2).
+- **Auto-Launch Guided Capture on Explicit "Download Now" (`aether-engine/src/grabber.rs`):**
+  - Clicking **Download Now** (`auto_start_override == Some(true)`) on a verification-gated hoster (e.g., `fileq.net`, `usersdrive.com`, `rapidgator.net`, Cloudflare Turnstile pages) now immediately starts Guided Browser Capture (capped at 1 session per batch) even when passive `auto_open_capture` is disabled for LinkGrabber/Clipboard Watch.
+
 ## [3.2.0] — 2026-12-27
 
 ### 2-Pass Full-Codebase Deep QC, Maximum-Throughput Engine, GPU/Visual Craft & Accessibility Polish (762 Rust Tests + 301 JS Security Assertions)

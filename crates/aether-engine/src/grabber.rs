@@ -253,16 +253,30 @@ impl AetherEngine {
     /// grabbed item when `settings.auto_open_capture` is enabled.
     /// Rate-limited to at most once per paste batch and never when a capture session
     /// is already running or launching.
+    #[cfg(test)]
     pub(crate) fn maybe_trigger_auto_open_capture(
         self: &Arc<Self>,
         url: &str,
         grabbed_id: &str,
         batch_triggered: &AtomicBool,
     ) -> bool {
+        self.maybe_trigger_auto_open_capture_with_force(url, grabbed_id, batch_triggered, false)
+    }
+
+    /// Same as [`maybe_trigger_auto_open_capture`], but when `force_for_download_now` is `true`
+    /// (explicit "Download Now" action), starts Guided Browser Capture immediately even when
+    /// passive `settings.auto_open_capture` is `false` for LinkGrabber/Clipboard Watch.
+    pub(crate) fn maybe_trigger_auto_open_capture_with_force(
+        self: &Arc<Self>,
+        url: &str,
+        grabbed_id: &str,
+        batch_triggered: &AtomicBool,
+        force_for_download_now: bool,
+    ) -> bool {
         if self.shutting_down.load(Ordering::Acquire) {
             return false;
         }
-        if !self.settings.read().auto_open_capture {
+        if !force_for_download_now && !self.settings.read().auto_open_capture {
             return false;
         }
         if self.capture.is_running() {
@@ -502,7 +516,12 @@ impl AetherEngine {
                         && !cancel_tok.load(Ordering::Acquire)
                         && eng.grab_generation.load(Ordering::Acquire) == my_gen
                     {
-                        eng.maybe_trigger_auto_open_capture(&cap_url, &cap_gid, &auto_cap_flag);
+                        eng.maybe_trigger_auto_open_capture_with_force(
+                            &cap_url,
+                            &cap_gid,
+                            &auto_cap_flag,
+                            auto_start_override == Some(true),
+                        );
                     }
                 }
             });
@@ -1092,7 +1111,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let engine = AetherEngine::open(&dir.path().join("aether.db")).unwrap();
 
-        // Disabled by default -> never triggers
+        // Disabled by default -> passive LinkGrabber never triggers
         let batch_flag = AtomicBool::new(false);
         assert!(!engine.maybe_trigger_auto_open_capture(
             "https://example.com/protected-1",
@@ -1101,7 +1120,37 @@ mod tests {
         ));
         assert!(!batch_flag.load(Ordering::Acquire));
 
-        // Enable auto_open_capture + set always_proxy with 0 proxies so open_capture_for_url
+        // Explicit "Download Now" (`force_for_download_now = true`) DOES trigger guided capture
+        // even when passive `auto_open_capture` is false, while still rate-limiting to once per batch!
+        engine
+            .update_settings(|s| {
+                s.auto_open_capture = false;
+                s.proxy_mode = "always_proxy".into();
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+        let dl_now_flag = AtomicBool::new(false);
+        assert!(engine.maybe_trigger_auto_open_capture_with_force(
+            "https://fileq.net/13x2ajgtsjhe",
+            "g_dl_now_1",
+            &dl_now_flag,
+            true
+        ));
+        assert!(!engine.maybe_trigger_auto_open_capture_with_force(
+            "https://fileq.net/second",
+            "g_dl_now_2",
+            &dl_now_flag,
+            true
+        ));
+        // Wait briefly for the fail-closed `always_proxy` capture task to clear `auto_capture_launching`
+        for _ in 0..40 {
+            if !engine.auto_capture_launching.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Enable auto_open_capture + keep always_proxy with 0 proxies so open_capture_for_url
         // fails closed instantaneously without ever launching an external browser process!
         engine
             .update_settings(|s| {

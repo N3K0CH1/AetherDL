@@ -141,6 +141,10 @@ export component DownloadsView inherits VerticalLayout {
     property <bool> auto-compact-hero: root.compact-hero || root.window-height < 700px;
     property <bool> has-queue-actions: root.failed-count > 0 || root.paused-count > 0 || root.queued-count > 0 || root.active-count > 0 || root.completed-count > 0;
 
+    changed narrow-toolbar => { TooltipState.hide(); }
+    changed downloads => { TooltipState.hide(); }
+    changed multi-selected-count => { TooltipState.hide(); }
+
     changed is-active-view => {
         if (!root.is-active-view) {
             sanctuary-click-timer.running = false;
@@ -824,7 +828,7 @@ export component DownloadsView inherits VerticalLayout {
                         height: 24px;
                         width: kbd-row.preferred-width;
                         border-radius: 8px;
-                        transform-scale: kbd-ta.pressed ? 0.95 : (kbd-ta.has-hover ? 1.03 : 1.0);
+                        transform-scale: Theme.motion-enabled ? (kbd-ta.pressed ? 0.95 : (kbd-ta.has-hover ? 1.03 : 1.0)) : 1.0;
                         background: kbd-ta.pressed
                             ? Theme.btn-glass-pressed-grad
                             : ((kbd-ta.has-hover || kbd-fs.has-focus) ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad);

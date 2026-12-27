@@ -238,6 +238,34 @@ fn decode_imported_link_bytes(raw: &[u8]) -> Option<String> {
     Some(decoded)
 }
 
+fn merge_staged_items(
+    staged: &mut Vec<GrabbedItem>,
+    to_stage: Vec<GrabbedItem>,
+    force_download_now: bool,
+) -> Option<(String, String)> {
+    let mut auto_capture_candidate: Option<(String, String)> = None;
+    for g in to_stage {
+        if let Some(ex) = staged.iter_mut().find(|ex| {
+            ex.url == g.url && ex.resolved_url == g.resolved_url && ex.filename == g.filename
+        }) {
+            if force_download_now && g.status == "error" && g.can_open_browser {
+                ex.status = g.status;
+                ex.error = g.error;
+                ex.can_open_browser = true;
+                if auto_capture_candidate.is_none() {
+                    auto_capture_candidate = Some((ex.url.clone(), ex.id.clone()));
+                }
+            }
+        } else {
+            if auto_capture_candidate.is_none() && g.status == "error" && g.can_open_browser {
+                auto_capture_candidate = Some((g.url.clone(), g.id.clone()));
+            }
+            staged.push(g);
+        }
+    }
+    auto_capture_candidate
+}
+
 fn speed_tier_rank(tier: &str) -> u8 {
     match tier {
         "debrid" => 0,
@@ -483,22 +511,11 @@ impl AetherEngine {
                         {
                             break;
                         }
-                        for g in to_stage {
-                            let dup = staged.iter().any(|ex| {
-                                ex.url == g.url
-                                    && ex.resolved_url == g.resolved_url
-                                    && ex.filename == g.filename
-                            });
-                            if !dup {
-                                if auto_capture_candidate.is_none()
-                                    && g.status == "error"
-                                    && g.can_open_browser
-                                {
-                                    auto_capture_candidate = Some((g.url.clone(), g.id.clone()));
-                                }
-                                staged.push(g);
-                            }
-                        }
+                        auto_capture_candidate = merge_staged_items(
+                            &mut staged,
+                            to_stage,
+                            auto_start_override == Some(true),
+                        );
                     }
 
                     // Re-check generation immediately BEFORE enqueuing items into the download queue
@@ -1176,6 +1193,49 @@ mod tests {
         );
 
         engine.shutdown().await;
+    }
+
+    #[test]
+    fn duplicate_staged_url_still_returns_capture_candidate_on_download_now() {
+        let mut existing = GrabbedItem::error(
+            "https://fileq.net/13x2ajgtsjhe".into(),
+            "old error".into(),
+            true,
+        );
+        existing.id = "g-existing".into();
+        existing.filename = "13x2ajgtsjhe".into();
+        let mut staged = vec![existing];
+
+        let mut incoming_passive = GrabbedItem::error(
+            "https://fileq.net/13x2ajgtsjhe".into(),
+            "fresh error".into(),
+            true,
+        );
+        incoming_passive.filename = "13x2ajgtsjhe".into();
+        // Passive LinkGrabber / Clipboard Watch duplicate suppresses re-triggering
+        assert!(
+            merge_staged_items(&mut staged, vec![incoming_passive], false).is_none(),
+            "passive duplicate must not re-trigger auto capture"
+        );
+        assert_eq!(staged.len(), 1);
+
+        // Explicit Download Now (`force_download_now = true`) MUST still trigger capture on existing card!
+        let mut incoming_dl_now = GrabbedItem::error(
+            "https://fileq.net/13x2ajgtsjhe".into(),
+            "verification required".into(),
+            true,
+        );
+        incoming_dl_now.filename = "13x2ajgtsjhe".into();
+        let cand = merge_staged_items(&mut staged, vec![incoming_dl_now], true);
+        assert_eq!(
+            cand,
+            Some((
+                "https://fileq.net/13x2ajgtsjhe".to_string(),
+                "g-existing".to_string()
+            ))
+        );
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].error, "verification required");
     }
 
     #[tokio::test]

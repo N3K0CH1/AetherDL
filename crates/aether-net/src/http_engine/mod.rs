@@ -99,7 +99,21 @@ pub struct ProgressUpdate {
     pub chunks: Vec<ChunkState>,
 }
 
+/// Runtime-discovered transfer metadata checkpoint (filename reservation / Content-Disposition
+/// rename, final redirect URL, size, range support, ETag, and Last-Modified) emitted before
+/// completion so pause/error resumes never lose progress or orphan `.aetherpart` files.
+#[derive(Debug, Clone, Default)]
+pub struct MetadataUpdate {
+    pub filename: Option<String>,
+    pub final_url: Option<String>,
+    pub total_bytes: Option<u64>,
+    pub supports_range: Option<bool>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
 pub type ProgressCallback = Arc<dyn Fn(ProgressUpdate) + Send + Sync>;
+pub type MetadataCallback = Arc<dyn Fn(MetadataUpdate) + Send + Sync>;
 pub type PreInterceptVerdict = Arc<dyn Fn(bool, &str) + Send + Sync>;
 pub type EncryptionDetectedCallback = Arc<dyn Fn(&str) + Send + Sync>;
 pub type RefreshUrlCallback =
@@ -403,6 +417,7 @@ pub struct HttpDownloadOptions {
     pub pause_notify: Option<Arc<Notify>>,
     pub cancel_notify: Option<Arc<Notify>>,
     pub on_progress: Option<ProgressCallback>,
+    pub on_metadata: Option<MetadataCallback>,
     pub on_preintercept: Option<PreInterceptVerdict>,
     pub on_encryption_detected: Option<EncryptionDetectedCallback>,
     pub on_refresh_url: Option<RefreshUrlCallback>,
@@ -438,6 +453,7 @@ impl HttpDownloadOptions {
             pause_notify: None,
             cancel_notify: None,
             on_progress: None,
+            on_metadata: None,
             on_preintercept: None,
             on_encryption_detected: None,
             on_refresh_url: None,
@@ -462,6 +478,23 @@ pub struct HttpDownloadOutcome {
     pub password_protected: bool,
     pub used_multi_chunk: bool,
     pub used_stream_first_split: bool,
+}
+
+pub(crate) fn emit_http_metadata_cb(cb: &Option<MetadataCallback>, st: &SharedTransferState) {
+    if let Some(cb) = cb {
+        cb(MetadataUpdate {
+            filename: (!st.filename.is_empty()).then(|| st.filename.clone()),
+            final_url: (!st.final_url.is_empty()).then(|| st.final_url.clone()),
+            total_bytes: (st.total_bytes > 0).then_some(st.total_bytes),
+            supports_range: Some(st.supports_range),
+            etag: Some(st.etag.clone()),
+            last_modified: Some(st.last_modified.clone()),
+        });
+    }
+}
+
+pub(crate) fn emit_http_metadata(opts: &HttpDownloadOptions, st: &SharedTransferState) {
+    emit_http_metadata_cb(&opts.on_metadata, st);
 }
 
 pub(crate) struct SharedTransferState {
@@ -1153,6 +1186,14 @@ pub async fn download_http(opts: HttpDownloadOptions) -> NetResult<HttpDownloadO
             let _ = safe_unlink_async(&candidate_part).await;
         }
         let (uniq, guard) = reserve_unique_target_filename(&opts.save_dir, &clean_filename);
+        if uniq != clean_filename
+            && let Some(ref cb) = opts.on_metadata
+        {
+            cb(MetadataUpdate {
+                filename: Some(uniq.clone()),
+                ..MetadataUpdate::default()
+            });
+        }
         let tp = opts.save_dir.join(&uniq);
         (uniq, part_path(&tp), Some(guard))
     };

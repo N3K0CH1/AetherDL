@@ -54,7 +54,7 @@ export component AppWindow inherits Window {
     in-out property <string> active-view: "downloads"; // downloads|grabber|history|quotas|settings
     in-out property <string> active-category: "all";
     in property <string> active-category-label: "";
-    in property <string> app-version: "3.2.1";
+    in property <string> app-version: "3.2.2";
 
     // ── Titlebar & Live Throughput State ──────────────────────────────────
     in property <string> speed-text: "0 B/s";
@@ -1389,7 +1389,7 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
-                                    transform-scale: slt-ta.pressed ? 0.95 : 1.0;
+                                    transform-scale: (Theme.motion-enabled && slt-ta.pressed) ? 0.95 : 1.0;
                                     background: slt-ta.pressed
                                         ? Theme.btn-glass-pressed-grad
                                         : ((OverlayStore.telemetry-popover == "slots" || slt-ta.has-hover || slt-fs.has-focus)
@@ -1476,7 +1476,7 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
-                                    transform-scale: lim-ta.pressed ? 0.95 : 1.0;
+                                    transform-scale: (Theme.motion-enabled && lim-ta.pressed) ? 0.95 : 1.0;
                                     background: lim-ta.pressed
                                         ? Theme.btn-glass-pressed-grad
                                         : ((OverlayStore.telemetry-popover == "speed" || lim-ta.has-hover || lim-fs.has-focus)
@@ -1563,7 +1563,7 @@ export component AppWindow inherits Window {
                                     height: 22px;
                                     border-radius: 6px;
                                     clip: true;
-                                    transform-scale: px-ta.pressed ? 0.95 : 1.0;
+                                    transform-scale: (Theme.motion-enabled && px-ta.pressed) ? 0.95 : 1.0;
                                     background: px-ta.pressed
                                         ? Theme.btn-glass-pressed-grad
                                         : ((px-ta.has-hover || px-fs.has-focus) ? Theme.btn-glass-hover-grad : transparent);
@@ -1631,7 +1631,7 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
-                                    transform-scale: deb-ta.pressed ? 0.95 : 1.0;
+                                    transform-scale: (Theme.motion-enabled && deb-ta.pressed) ? 0.95 : 1.0;
                                     background: deb-ta.pressed
                                         ? Theme.btn-glass-pressed-grad
                                         : ((deb-ta.has-hover || deb-fs.has-focus) ? Theme.btn-glass-hover-grad : transparent);
@@ -1708,7 +1708,7 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
-                                    transform-scale: cd-ta.pressed ? 0.95 : 1.0;
+                                    transform-scale: (Theme.motion-enabled && cd-ta.pressed) ? 0.95 : 1.0;
                                     background: cd-ta.pressed
                                         ? Theme.btn-glass-pressed-grad
                                         : ((cd-ta.has-hover || cd-fs.has-focus) ? (Theme.high-contrast ? Theme.pill-hover : Theme.accent-amber.with-alpha(0.18)) : transparent);
@@ -1761,7 +1761,7 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
-                                    transform-scale: ver-ta.pressed ? 0.95 : 1.0;
+                                    transform-scale: (Theme.motion-enabled && ver-ta.pressed) ? 0.95 : 1.0;
                                     background: ver-ta.pressed
                                         ? Theme.btn-glass-pressed-grad
                                         : ((ver-ta.has-hover || ver-fs.has-focus) ? Theme.btn-glass-hover-grad : transparent);

@@ -813,6 +813,7 @@ impl UiController {
 
             "ui.toggle_theme" => window.invoke_toggle_theme(),
             "ui.focus_mode" => {
+                window.set_focus_mode(!window.get_focus_mode());
                 window.invoke_toggle_focus_mode();
             }
             "ui.high_contrast" => {

@@ -139,7 +139,7 @@ export component Omnibar inherits GlassSurface {
                 width: 22px;
                 height: 22px;
                 border-radius: 11px;
-                transform-scale: clr-ta.pressed ? 0.90 : 1.0;
+                transform-scale: (Theme.motion-enabled && clr-ta.pressed) ? 0.90 : 1.0;
                 background: clr-ta.pressed
                     ? Theme.btn-glass-pressed-grad
                     : ((clr-ta.has-hover || clr-fs.has-focus) ? Theme.btn-glass-hover-grad : transparent);
@@ -202,7 +202,7 @@ export component Omnibar inherits GlassSurface {
                 height: 24px;
                 width: kc-row.preferred-width;
                 border-radius: 7px;
-                transform-scale: kta.pressed ? 0.95 : 1.0;
+                transform-scale: (Theme.motion-enabled && kta.pressed) ? 0.95 : 1.0;
                 background: kta.pressed
                     ? Theme.btn-glass-pressed-grad
                     : ((kta.has-hover || kfs.has-focus) ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad);

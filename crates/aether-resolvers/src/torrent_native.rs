@@ -304,6 +304,7 @@ struct ManagedHandle {
     session: Arc<Session>,
     is_private: bool,
     op_epoch: Arc<AtomicU64>,
+    op_lock: Arc<AsyncMutex<()>>,
 }
 
 struct NativeInfohashGuard<'a> {
@@ -509,7 +510,17 @@ impl NativeTorrentManager {
             if let Some(prev) = prev_dht
                 && prev != cfg.enable_dht
             {
-                let active_count = sess.with_torrents(|torrents| torrents.count());
+                let active_count = sess.with_torrents(|torrents| {
+                    torrents
+                        .filter(|(_, h)| {
+                            matches!(
+                                h.stats().state,
+                                TorrentStatsState::Live
+                                    | TorrentStatsState::Initializing { paused: false }
+                            )
+                        })
+                        .count()
+                });
                 if active_count == 0 {
                     if let Some(old_sess) = guard.take() {
                         self.handles.write().retain(|_, h| h.is_private);
@@ -562,6 +573,7 @@ impl NativeTorrentManager {
                     session: Arc::clone(&sess),
                     is_private: effective_private,
                     op_epoch: Arc::new(AtomicU64::new(0)),
+                    op_lock: Arc::new(AsyncMutex::new(())),
                 });
             }
         }
@@ -822,6 +834,7 @@ impl NativeTorrentManager {
                 session,
                 is_private,
                 op_epoch: Arc::new(AtomicU64::new(0)),
+                op_lock: Arc::new(AsyncMutex::new(())),
             },
         );
         Ok(key)
@@ -1042,31 +1055,37 @@ impl NativeTorrentManager {
                 Arc::clone(&e.handle),
                 Arc::clone(&e.session),
                 Arc::clone(&e.op_epoch),
+                Arc::clone(&e.op_lock),
             )
         });
-        let Some((h, sess, op_epoch)) = entry else {
+        let Some((h, sess, op_epoch, op_lock)) = entry else {
             return Ok(());
         };
         let my_epoch = op_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let was_initializing = matches!(h.stats().state, TorrentStatsState::Initializing { .. });
-        if let Err(e) = sess.pause(&h).await
-            && !e.to_string().to_ascii_lowercase().contains("already paused")
-        {
-            return Err(format!("librqbit pause failed: {e}"));
-        }
-        if op_epoch.load(Ordering::Acquire) != my_epoch {
-            return Ok(());
-        }
-        // Guard against upstream librqbit's `Initializing -> Live` race: when `pause()`
-        // arrives after `initial_check()` finishes (e.g. during `store_initial_check().await`
-        // or while `sess.pause(&h)` itself awaits `try_update_persistence_metadata()`),
-        // `initialize_and_start` transitions `Initializing -> Paused -> Live` without
-        // re-checking `g.paused`.
-        if matches!(h.stats().state, TorrentStatsState::Live) {
-            let _ = sess.pause(&h).await;
-        } else if was_initializing
-            || matches!(h.stats().state, TorrentStatsState::Initializing { .. })
-        {
+        let was_initializing = {
+            let _op = op_lock.lock().await;
+            if op_epoch.load(Ordering::Acquire) != my_epoch {
+                return Ok(());
+            }
+            let was_init = matches!(h.stats().state, TorrentStatsState::Initializing { .. });
+            if let Err(e) = sess.pause(&h).await
+                && !e.to_string().to_ascii_lowercase().contains("already paused")
+            {
+                return Err(format!("librqbit pause failed: {e}"));
+            }
+            // Guard against upstream librqbit's `Initializing -> Live` race occurring during
+            // `sess.pause(&h)`'s `try_update_persistence_metadata().await`.
+            if op_epoch.load(Ordering::Acquire) == my_epoch
+                && matches!(h.stats().state, TorrentStatsState::Live)
+            {
+                let _ = sess.pause(&h).await;
+                return Ok(());
+            }
+            was_init
+        };
+        // If still initializing (e.g. `store_initial_check().await` in flight), wait without
+        // holding `op_lock` across sleeps so a concurrent `resume()`/`remove()` is never blocked.
+        if was_initializing || matches!(h.stats().state, TorrentStatsState::Initializing { .. }) {
             for _ in 0..50 {
                 tokio::task::yield_now().await;
                 if op_epoch.load(Ordering::Acquire) != my_epoch {
@@ -1074,7 +1093,10 @@ impl NativeTorrentManager {
                 }
                 match h.stats().state {
                     TorrentStatsState::Live => {
-                        if op_epoch.load(Ordering::Acquire) == my_epoch {
+                        let _op = op_lock.lock().await;
+                        if op_epoch.load(Ordering::Acquire) == my_epoch
+                            && matches!(h.stats().state, TorrentStatsState::Live)
+                        {
                             let _ = sess.pause(&h).await;
                         }
                         break;
@@ -1085,6 +1107,7 @@ impl NativeTorrentManager {
                     }
                 }
             }
+            let _op = op_lock.lock().await;
             if op_epoch.load(Ordering::Acquire) == my_epoch
                 && matches!(h.stats().state, TorrentStatsState::Live)
             {
@@ -1102,11 +1125,13 @@ impl NativeTorrentManager {
                 Arc::clone(&e.handle),
                 Arc::clone(&e.session),
                 Arc::clone(&e.op_epoch),
+                Arc::clone(&e.op_lock),
             )
         });
-        let Some((h, sess, op_epoch)) = entry else {
+        let Some((h, sess, op_epoch, op_lock)) = entry else {
             return Ok(());
         };
+        let _op = op_lock.lock().await;
         op_epoch.fetch_add(1, Ordering::AcqRel);
         sess.unpause(&h)
             .await
@@ -1134,6 +1159,7 @@ impl NativeTorrentManager {
                         e.id,
                         Arc::clone(&e.session),
                         Arc::clone(&e.op_epoch),
+                        Arc::clone(&e.op_lock),
                     )
                 })
                 .or_else(|| {
@@ -1146,11 +1172,13 @@ impl NativeTorrentManager {
                                 e.id,
                                 Arc::clone(&e.session),
                                 Arc::clone(&e.op_epoch),
+                                Arc::clone(&e.op_lock),
                             )
                         })
                 })
         };
-        if let Some((matched_key, id, session, op_epoch)) = existing {
+        if let Some((matched_key, id, session, op_epoch, op_lock)) = existing {
+            let _op = op_lock.lock().await;
             op_epoch.fetch_add(1, Ordering::AcqRel);
             session
                 .delete(TorrentIdOrHash::Id(id), delete_files)
@@ -1275,6 +1303,45 @@ impl NativeTorrentManager {
             sess.ratelimits.set_download_bps(dl);
             sess.ratelimits.set_upload_bps(ul);
         }
+    }
+
+    /// Synchronize public-session DHT/LSD state live when Settings change or before resuming.
+    /// Stops an idle/paused public `librqbit` session so it re-initializes with the updated
+    /// DHT/LSD flag (preserving paused/completed torrents via fast-resume persistence);
+    /// fails closed if active public downloads are still transferring and DHT is being disabled.
+    pub async fn sync_dht(&self, enable_dht: bool) -> Result<(), String> {
+        let mut guard = self.public_session.lock().await;
+        if let Some(ref sess) = *guard {
+            let prev_dht = *self.public_session_dht_enabled.lock();
+            if let Some(prev) = prev_dht
+                && prev != enable_dht
+            {
+                let active_count = sess.with_torrents(|torrents| {
+                    torrents
+                        .filter(|(_, h)| {
+                            matches!(
+                                h.stats().state,
+                                TorrentStatsState::Live
+                                    | TorrentStatsState::Initializing { paused: false }
+                            )
+                        })
+                        .count()
+                });
+                if active_count == 0 {
+                    if let Some(old_sess) = guard.take() {
+                        self.handles.write().retain(|_, h| h.is_private);
+                        *self.public_session_dht_enabled.lock() = None;
+                        old_sess.stop().await;
+                    }
+                } else if prev && !enable_dht {
+                    return Err(
+                        "Cannot disable DHT/LSD while active public native torrents are running; pause or stop them first."
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Gracefully stop both public and private embedded `librqbit` sessions.

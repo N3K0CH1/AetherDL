@@ -50,8 +50,8 @@ use url::Url;
 
 use crate::archives::detect_archive_encryption;
 use crate::http_engine::{
-    wait_for_stop_signal, wait_or_cancel, EncryptionDetectedCallback, ProgressCallback,
-    ProgressUpdate, StopOrTimeout,
+    wait_for_stop_signal, wait_or_cancel, EncryptionDetectedCallback, MetadataCallback,
+    MetadataUpdate, ProgressCallback, ProgressUpdate, StopOrTimeout,
 };
 use crate::limiter::{SpeedMeter, TokenBucketLimiter};
 use crate::{CancelToken, NetError, NetResult, HTTP_SLICE_MAX};
@@ -159,6 +159,7 @@ pub struct FtpDownloadOptions {
     pub pause_notify: Option<Arc<Notify>>,
     pub cancel_notify: Option<Arc<Notify>>,
     pub on_progress: Option<ProgressCallback>,
+    pub on_metadata: Option<MetadataCallback>,
     pub on_encryption_detected: Option<EncryptionDetectedCallback>,
 }
 
@@ -844,6 +845,14 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
         (clean_filename, cand_target, cand_part, None)
     } else {
         let (uniq, guard) = reserve_unique_target_filename(&opts.save_dir, &clean_filename);
+        if uniq != clean_filename
+            && let Some(ref cb) = opts.on_metadata
+        {
+            cb(MetadataUpdate {
+                filename: Some(uniq.clone()),
+                ..MetadataUpdate::default()
+            });
+        }
         let tp = opts.save_dir.join(&uniq);
         (uniq, tp.clone(), part_path(&tp), Some(guard))
     };
@@ -1130,14 +1139,36 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
                 if should_stop() {
                     break;
                 }
-                let _ = writer.flush_all(&mut wbuf).await;
+                if let Ok(flushed) = writer.flush_all(&mut wbuf).await {
+                    written += flushed;
+                }
+                if let Some(ref cb) = opts.on_progress {
+                    cb(ProgressUpdate {
+                        downloaded_bytes: written,
+                        total_bytes: total_sz,
+                        speed_bps: 0.0,
+                        eta_seconds: 0,
+                        chunks: Vec::new(),
+                    });
+                }
                 return Err(NetError::Other(format!("FTP data read error: {e}")));
             }
             Some(Err(())) => {
                 if should_stop() {
                     break;
                 }
-                let _ = writer.flush_all(&mut wbuf).await;
+                if let Ok(flushed) = writer.flush_all(&mut wbuf).await {
+                    written += flushed;
+                }
+                if let Some(ref cb) = opts.on_progress {
+                    cb(ProgressUpdate {
+                        downloaded_bytes: written,
+                        total_bytes: total_sz,
+                        speed_bps: 0.0,
+                        eta_seconds: 0,
+                        chunks: Vec::new(),
+                    });
+                }
                 return Err(NetError::Stalled(
                     "FTP transfer timed out while waiting for data (25s stall)".into(),
                 ));
@@ -1221,6 +1252,16 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
         let _ = tokio::time::timeout(Duration::from_secs(5), data_stream.shutdown()).await;
     }
     drop(data_stream);
+
+    if let Some(ref cb) = opts.on_progress {
+        cb(ProgressUpdate {
+            downloaded_bytes: written,
+            total_bytes: total_sz,
+            speed_bps: 0.0,
+            eta_seconds: 0,
+            chunks: Vec::new(),
+        });
+    }
 
     if opts.cancel_token.load(Ordering::Relaxed) {
         if written == 0 {
@@ -2663,6 +2704,7 @@ mod tests {
             pause_notify: None,
             cancel_notify: None,
             on_progress: None,
+            on_metadata: None,
             on_encryption_detected: None,
         })
         .await
@@ -2973,6 +3015,7 @@ mod tests {
             pause_notify: None,
             cancel_notify: None,
             on_progress: None,
+            on_metadata: None,
             on_encryption_detected: None,
         })
         .await
@@ -3088,6 +3131,7 @@ mod tests {
             pause_notify: None,
             cancel_notify: None,
             on_progress: None,
+            on_metadata: None,
             on_encryption_detected: None,
         })
         .await
@@ -3191,6 +3235,7 @@ mod tests {
             pause_notify: None,
             cancel_notify: None,
             on_progress: None,
+            on_metadata: None,
             on_encryption_detected: None,
         })
         .await
@@ -3219,6 +3264,7 @@ mod tests {
             pause_notify: None,
             cancel_notify: None,
             on_progress: None,
+            on_metadata: None,
             on_encryption_detected: None,
         })
         .await
@@ -3337,6 +3383,7 @@ mod tests {
                 pause_notify: None,
                 cancel_notify: None,
                 on_progress: None,
+                on_metadata: None,
                 on_encryption_detected: None,
             })
             .await
@@ -3384,6 +3431,7 @@ mod tests {
                 pause_notify: None,
                 cancel_notify: None,
                 on_progress: None,
+                on_metadata: None,
                 on_encryption_detected: None,
             })
             .await
@@ -3499,6 +3547,7 @@ mod tests {
                 pause_notify: None,
                 cancel_notify: None,
                 on_progress: None,
+                on_metadata: None,
                 on_encryption_detected: None,
             })
             .await
@@ -3522,6 +3571,7 @@ mod tests {
             pause_notify: None,
             cancel_notify: None,
             on_progress: None,
+            on_metadata: None,
             on_encryption_detected: None,
         })
         .await
@@ -3542,6 +3592,7 @@ mod tests {
             pause_notify: None,
             cancel_notify: None,
             on_progress: None,
+            on_metadata: None,
             on_encryption_detected: None,
         })
         .await
@@ -3570,6 +3621,7 @@ mod tests {
                 pause_notify: None,
                 cancel_notify: None,
                 on_progress: None,
+                on_metadata: None,
                 on_encryption_detected: None,
             })
             .await
@@ -3611,6 +3663,7 @@ mod tests {
             pause_notify: None,
             cancel_notify: None,
             on_progress: None,
+            on_metadata: None,
             on_encryption_detected: None,
         })
         .await
@@ -3750,6 +3803,7 @@ mod tests {
                 pause_notify: None,
                 cancel_notify: None,
                 on_progress: None,
+                on_metadata: None,
                 on_encryption_detected: None,
             })
             .await
@@ -3785,6 +3839,7 @@ mod tests {
                 pause_notify: None,
                 cancel_notify: None,
                 on_progress: None,
+                on_metadata: None,
                 on_encryption_detected: None,
             })
             .await
@@ -3820,6 +3875,7 @@ mod tests {
                 pause_notify: None,
                 cancel_notify: None,
                 on_progress: None,
+                on_metadata: None,
                 on_encryption_detected: None,
             })
             .await
@@ -4127,6 +4183,7 @@ mod tests {
             pause_notify: None,
             cancel_notify: None,
             on_progress: None,
+            on_metadata: None,
             on_encryption_detected: Some(Arc::new(move |_| {
                 enc_flag.store(true, Ordering::SeqCst);
             })),

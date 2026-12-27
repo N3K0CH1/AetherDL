@@ -458,7 +458,7 @@ export component Sidebar inherits GlassSurface {
                 width: 44px;
                 height: 44px;
                 border-radius: 22px;
-                transform-scale: focus-ta.pressed ? 0.90 : (focus-ta.has-hover ? 1.08 : 1.0);
+                transform-scale: Theme.motion-enabled ? (focus-ta.pressed ? 0.90 : (focus-ta.has-hover ? 1.08 : 1.0)) : 1.0;
                 background: root.focus-mode
                     ? (Theme.high-contrast
                         ? Theme.card-selected

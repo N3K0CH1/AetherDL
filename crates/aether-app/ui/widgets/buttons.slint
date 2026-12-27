@@ -437,10 +437,10 @@ export component DangerButton inherits Rectangle {
             ? (Theme.high-contrast
                 ? (ta.pressed ? #631717 : (ta.has-hover ? #7f1d1d : #991b1b))
                 : (ta.pressed
-                    ? @linear-gradient(135deg, #be123c 0%, #9f1239 100%)
+                    ? @linear-gradient(135deg, #991b1b 0%, #881337 100%)
                     : (ta.has-hover
-                        ? @linear-gradient(135deg, #e11d48 0%, #be123c 48%, #9f1239 100%)
-                        : @linear-gradient(135deg, #dc2626 0%, #be123c 52%, #9f1239 100%))))
+                        ? @linear-gradient(135deg, #be123c 0%, #9f1239 48%, #881337 100%)
+                        : @linear-gradient(135deg, #b91c1c 0%, #9f1239 52%, #881337 100%))))
             : (Theme.high-contrast
                 ? (ta.pressed ? Theme.pill-bg : (ta.has-hover ? Theme.card-hover : Theme.input-bg))
                 : (ta.pressed
@@ -483,10 +483,10 @@ export component DangerButton inherits Rectangle {
 
         if root.armed && !Theme.high-contrast: Rectangle {
             width: 100%;
-            height: 55%;
+            height: 38%;
             y: 0px;
             border-radius: parent.border-radius;
-            background: @linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.0) 100%);
+            background: @linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.0) 100%);
         }
 
         if fs.has-focus && root.armed: Rectangle {

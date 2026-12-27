@@ -54,6 +54,7 @@ mod theme_contrast_tests {
             ("purple_light", "#6d28d9"),
             ("rose_light", "#be123c"),
             ("amber_light", "#92400e"),
+            ("gold_highlight_light", "#a14a07"),
         ];
         for (name, fg) in light_accents {
             for bg in light_surfaces {
@@ -63,6 +64,28 @@ mod theme_contrast_tests {
                     "WCAG AA failure for {name} ({fg}) on {bg}: {cr:.2}:1 < 4.5:1"
                 );
             }
+        }
+
+        // Armed DangerButton gradient tops (#b91c1c dark / #be123c light) composited under
+        // 12% white specular sheen must still pass WCAG AA (>= 4.5:1) against #ffffff label text.
+        let blend_white = |hex: &str, alpha: f64| -> String {
+            let h = hex.trim_start_matches('#');
+            let r = u8::from_str_radix(&h[0..2], 16).unwrap() as f64;
+            let g = u8::from_str_radix(&h[2..4], 16).unwrap() as f64;
+            let b = u8::from_str_radix(&h[4..6], 16).unwrap() as f64;
+            let mix = |c: f64| (c * (1.0 - alpha) + 255.0 * alpha).round() as u8;
+            format!("#{:02x}{:02x}{:02x}", mix(r), mix(g), mix(b))
+        };
+        for (name, base) in [
+            ("danger_armed_top_dark", "#b91c1c"),
+            ("danger_armed_top_light", "#be123c"),
+        ] {
+            let with_sheen = blend_white(base, 0.12);
+            let cr = contrast_ratio("#ffffff", &with_sheen);
+            assert!(
+                cr >= 4.5,
+                "WCAG AA failure for #ffffff on {name} + 12% sheen ({with_sheen}): {cr:.2}:1 < 4.5:1"
+            );
         }
 
         // Obsidian Dark badge foreground (#08090d) on all pastel accent fills

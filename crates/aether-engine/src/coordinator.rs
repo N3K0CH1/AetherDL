@@ -545,13 +545,6 @@ impl CoordinatorState {
         )
     }
 
-    pub(crate) fn clear_stop_seed_notify(&mut self, id: &str) {
-        if let Some(entry) = self.downloads.get_mut(id) {
-            entry.stop_seed_notify = None;
-            self.prune_if_empty(id);
-        }
-    }
-
     pub(crate) fn set_stop_seed(&mut self, id: &str, stop: bool) {
         if stop {
             let entry = self.downloads.entry(id.to_string()).or_default();
@@ -575,6 +568,18 @@ impl CoordinatorState {
             self.prune_if_empty(id);
         }
         was
+    }
+
+    pub(crate) fn clear_stop_seed_notify_if_ptr_eq(&mut self, id: &str, notify: &Arc<Notify>) {
+        if let Some(entry) = self.downloads.get_mut(id)
+            && entry
+                .stop_seed_notify
+                .as_ref()
+                .is_some_and(|n| Arc::ptr_eq(n, notify))
+        {
+            entry.stop_seed_notify = None;
+        }
+        self.prune_if_empty(id);
     }
 
     pub(crate) fn has_stop_seed(&self, id: &str) -> bool {

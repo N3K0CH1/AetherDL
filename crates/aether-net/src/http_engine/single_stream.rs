@@ -667,6 +667,7 @@ pub(super) async fn run_single_stream_http(
                 part_path = new_part;
             }
         }
+        super::emit_http_metadata(opts, &state.lock());
 
         if expected_total > 0 {
             ensure_disk_space(

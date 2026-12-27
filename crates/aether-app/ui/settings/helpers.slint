@@ -155,7 +155,7 @@ export component ThemeSwatchCard inherits Rectangle {
         width: 100%;
         height: 100%;
         border-radius: 12px;
-        transform-scale: sw-ta.pressed ? 0.97 : (sw-ta.has-hover ? 1.015 : 1.0);
+        transform-scale: Theme.motion-enabled ? (sw-ta.pressed ? 0.97 : (sw-ta.has-hover ? 1.015 : 1.0)) : 1.0;
         background: root.is-dark-swatch
             ? (Theme.high-contrast
                 ? @linear-gradient(135deg, #040507 0%, #0b0d12 100%)
@@ -334,7 +334,7 @@ export component SpectrumOptionButton inherits Rectangle {
         height: 100%;
         border-radius: 9px;
         opacity: root.enabled ? 1.0 : 0.45;
-        transform-scale: (root.enabled && sp-ta.pressed) ? 0.96 : ((root.enabled && sp-ta.has-hover) ? 1.02 : 1.0);
+        transform-scale: Theme.motion-enabled ? ((root.enabled && sp-ta.pressed) ? 0.96 : ((root.enabled && sp-ta.has-hover) ? 1.02 : 1.0)) : 1.0;
         background: root.active
             ? ((root.enabled && sp-ta.pressed) ? Theme.cta-pressed-grad : ((root.enabled && sp-ta.has-hover) ? Theme.cta-hover-grad : Theme.cta-gradient))
             : ((root.enabled && sp-ta.pressed) ? Theme.btn-glass-pressed-grad : ((root.enabled && sp-ta.has-hover) ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad));

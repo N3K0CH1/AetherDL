@@ -43,9 +43,9 @@ pub use client::{
 };
 pub use http_engine::{
     download_http, global_host_caps, wait_for_stop_signal, wait_or_cancel,
-    EncryptionDetectedCallback, HttpDownloadOptions, HttpDownloadOutcome, PreInterceptVerdict,
-    ProgressCallback, ProgressUpdate, RedirectHopGuardCallback, RefreshUrlCallback,
-    RuntimeHostCapTable, StopOrTimeout,
+    EncryptionDetectedCallback, HttpDownloadOptions, HttpDownloadOutcome, MetadataCallback,
+    MetadataUpdate, PreInterceptVerdict, ProgressCallback, ProgressUpdate,
+    RedirectHopGuardCallback, RefreshUrlCallback, RuntimeHostCapTable, StopOrTimeout,
 };
 pub use limiter::{SpeedMeter, TokenBucketLimiter};
 pub use mega::{

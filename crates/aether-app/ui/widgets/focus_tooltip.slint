@@ -89,11 +89,19 @@ export component GlassTooltipOverlay inherits Rectangle {
                 open-timer.running = false;
                 root.display-visible = true;
             } else {
-                open-timer.restart();
+                if (open-timer.running) {
+                    open-timer.restart();
+                } else {
+                    open-timer.running = true;
+                }
             }
         } else {
             if (root.display-visible) {
-                handoff-timer.restart();
+                if (handoff-timer.running) {
+                    handoff-timer.restart();
+                } else {
+                    handoff-timer.running = true;
+                }
             }
             open-timer.running = false;
             root.display-visible = false;
@@ -106,7 +114,11 @@ export component GlassTooltipOverlay inherits Rectangle {
                 open-timer.running = false;
                 root.display-visible = true;
             } else {
-                open-timer.restart();
+                if (open-timer.running) {
+                    open-timer.restart();
+                } else {
+                    open-timer.running = true;
+                }
             }
         }
     }

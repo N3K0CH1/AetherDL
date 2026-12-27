@@ -509,6 +509,45 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
         }
     }
 
+    // Anti-aliased rounded-rect alpha mask matching GPU `STARMAP_FS` (`Theme.radius-lg` = 20px,
+    // inset 1px inside the GlassSurface border) so software-fallback Star Map corners never bleed.
+    let corner_r = ((19.0_f32 / scene.starmap_logical_h.max(120.0)) * h as f32)
+        .clamp(4.0, (h as f32 * 0.45).min(w as f32 * 0.45));
+    let half_w = w as f32 * 0.5;
+    let half_h = h as f32 * 0.5;
+    let inner_x = (half_w - corner_r).max(0.0);
+    let inner_y = (half_h - corner_r).max(0.0);
+    let data = pm.data_mut();
+    let max_cy = corner_r.ceil() as u32;
+    let max_cx = corner_r.ceil() as u32;
+    for y in 0..h {
+        if y >= max_cy && y + max_cy < h {
+            continue;
+        }
+        let dy = ((y as f32 + 0.5 - half_h).abs() - inner_y).max(0.0);
+        for x in 0..w {
+            if x >= max_cx && x + max_cx < w {
+                continue;
+            }
+            let dx = ((x as f32 + 0.5 - half_w).abs() - inner_x).max(0.0);
+            let dist = (dx * dx + dy * dy).sqrt() - corner_r;
+            if dist >= 0.5 {
+                let idx = ((y * w + x) * 4) as usize;
+                data[idx] = 0;
+                data[idx + 1] = 0;
+                data[idx + 2] = 0;
+                data[idx + 3] = 0;
+            } else if dist > -0.5 {
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                let idx = ((y * w + x) * 4) as usize;
+                data[idx] = (data[idx] as f32 * cov).round() as u8;
+                data[idx + 1] = (data[idx + 1] as f32 * cov).round() as u8;
+                data[idx + 2] = (data[idx + 2] as f32 * cov).round() as u8;
+                data[idx + 3] = (data[idx + 3] as f32 * cov).round() as u8;
+            }
+        }
+    }
+
     pixmap_to_image(pm)
 }
 

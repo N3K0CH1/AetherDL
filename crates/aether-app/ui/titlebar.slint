@@ -15,7 +15,12 @@ component MenuRow inherits Rectangle {
     in property <bool> has-check-gutter: false;
     in property <bool> checked: false;
     in property <bool> danger: false;
+    out property <bool> row-focused: mfs.has-focus;
     callback clicked;
+
+    public function focus-row() {
+        mfs.focus();
+    }
 
     accessible-role: button;
     accessible-label: root.label;
@@ -116,6 +121,10 @@ component MenuInlinePill inherits Rectangle {
     in property <bool> enabled: true;
     out property <bool> pill-focused: pfs.has-focus;
     callback clicked;
+
+    public function focus-pill() {
+        pfs.focus();
+    }
 
     accessible-role: button;
     accessible-label: root.text;
@@ -279,7 +288,7 @@ export component TitleBar inherits Rectangle {
     in property <bool> has-active-downloads: false;
     in property <CapturePillState> capture-pill;
     in property <bool> hide-capture-pill: false;
-    in property <string> app-version: "3.2.1";
+    in property <string> app-version: "3.2.2";
     in property <string> route-shield-label: "Direct";
     in property <string> route-shield-tone: "neutral"; // neutral | emerald | indigo | amber
     in property <bool> focus-mode: false;
@@ -506,18 +515,38 @@ export component TitleBar inherits Rectangle {
                                 if (ev.text == Key.Escape) { file-pop.close(); file-btn.focus-trigger(); return accept; }
                                 if (ev.text == Key.RightArrow) { file-pop.close(); dl-pop.show(); return accept; }
                                 if (ev.text == Key.LeftArrow) { file-pop.close(); help-pop.show(); return accept; }
+                                if (ev.text == Key.Home) { file-r0.focus-row(); return accept; }
+                                if (ev.text == Key.End) { file-r5.focus-row(); return accept; }
+                                if (ev.text == Key.DownArrow) {
+                                    if (file-r0.row-focused) { file-r1.focus-row(); }
+                                    else if (file-r1.row-focused) { file-r2.focus-row(); }
+                                    else if (file-r2.row-focused) { file-r3.focus-row(); }
+                                    else if (file-r3.row-focused) { file-r4.focus-row(); }
+                                    else if (file-r4.row-focused) { file-r5.focus-row(); }
+                                    else { file-r0.focus-row(); }
+                                    return accept;
+                                }
+                                if (ev.text == Key.UpArrow) {
+                                    if (file-r1.row-focused) { file-r0.focus-row(); }
+                                    else if (file-r2.row-focused) { file-r1.focus-row(); }
+                                    else if (file-r3.row-focused) { file-r2.focus-row(); }
+                                    else if (file-r4.row-focused) { file-r3.focus-row(); }
+                                    else if (file-r5.row-focused) { file-r4.focus-row(); }
+                                    else { file-r5.focus-row(); }
+                                    return accept;
+                                }
                                 return reject;
                             }
                             file-col := VerticalLayout {
                                 padding: 6px;
                                 spacing: 2px;
-                                MenuRow { label: Tr.menu-file-add-links; shortcut: "Ctrl+N"; clicked => { file-pop.close(); root.menu-focus-omnibar(); } }
-                                MenuRow { label: Tr.menu-file-paste-grab; shortcut: "Ctrl+Shift+V"; clicked => { file-pop.close(); root.menu-paste-grab(); } }
-                                MenuRow { label: Tr.menu-file-import; shortcut: "Ctrl+I"; clicked => { file-pop.close(); root.menu-import-links(); } }
-                                MenuRow { label: Tr.menu-file-open-dir; shortcut: "Ctrl+O"; clicked => { file-pop.close(); root.menu-open-download-dir(); } }
+                                file-r0 := MenuRow { label: Tr.menu-file-add-links; shortcut: "Ctrl+N"; clicked => { file-pop.close(); root.menu-focus-omnibar(); } }
+                                file-r1 := MenuRow { label: Tr.menu-file-paste-grab; shortcut: "Ctrl+Shift+V"; clicked => { file-pop.close(); root.menu-paste-grab(); } }
+                                file-r2 := MenuRow { label: Tr.menu-file-import; shortcut: "Ctrl+I"; clicked => { file-pop.close(); root.menu-import-links(); } }
+                                file-r3 := MenuRow { label: Tr.menu-file-open-dir; shortcut: "Ctrl+O"; clicked => { file-pop.close(); root.menu-open-download-dir(); } }
                                 MenuSep {}
-                                MenuRow { label: Tr.menu-file-settings; shortcut: "Ctrl+,"; clicked => { file-pop.close(); root.menu-open-settings(); } }
-                                MenuRow { label: Tr.menu-file-quit; shortcut: "Ctrl+Q"; danger: true; clicked => { file-pop.close(); root.menu-quit(); } }
+                                file-r4 := MenuRow { label: Tr.menu-file-settings; shortcut: "Ctrl+,"; clicked => { file-pop.close(); root.menu-open-settings(); } }
+                                file-r5 := MenuRow { label: Tr.menu-file-quit; shortcut: "Ctrl+Q"; danger: true; clicked => { file-pop.close(); root.menu-quit(); } }
                             }
                         }
                     }
@@ -567,23 +596,60 @@ export component TitleBar inherits Rectangle {
 
                         dl-pop-fs := FocusScope {
                             width: 100%; height: 100%;
-                            property <bool> any-pill-focused:
-                                dl-sp0.pill-focused || dl-sp1.pill-focused || dl-sp2.pill-focused
-                                || dl-sp3.pill-focused || dl-sp4.pill-focused || dl-sp5.pill-focused;
                             capture-key-pressed(ev) => {
                                 if (ev.text == Key.Escape) { dl-pop.close(); dl-btn.focus-trigger(); return accept; }
-                                if (!self.any-pill-focused && ev.text == Key.RightArrow) { dl-pop.close(); grab-pop.show(); return accept; }
-                                if (!self.any-pill-focused && ev.text == Key.LeftArrow) { dl-pop.close(); file-pop.show(); return accept; }
+                                if (ev.text == Key.Home) { dl-r0.focus-row(); return accept; }
+                                if (ev.text == Key.End) { dl-sp5.focus-pill(); return accept; }
+                                if (ev.text == Key.RightArrow) {
+                                    if (dl-sp0.pill-focused) { dl-sp1.focus-pill(); return accept; }
+                                    if (dl-sp1.pill-focused) { dl-sp2.focus-pill(); return accept; }
+                                    if (dl-sp2.pill-focused) { dl-sp0.focus-pill(); return accept; }
+                                    if (dl-sp3.pill-focused) { dl-sp4.focus-pill(); return accept; }
+                                    if (dl-sp4.pill-focused) { dl-sp5.focus-pill(); return accept; }
+                                    if (dl-sp5.pill-focused) { dl-sp3.focus-pill(); return accept; }
+                                    dl-pop.close(); grab-pop.show(); return accept;
+                                }
+                                if (ev.text == Key.LeftArrow) {
+                                    if (dl-sp0.pill-focused) { dl-sp2.focus-pill(); return accept; }
+                                    if (dl-sp1.pill-focused) { dl-sp0.focus-pill(); return accept; }
+                                    if (dl-sp2.pill-focused) { dl-sp1.focus-pill(); return accept; }
+                                    if (dl-sp3.pill-focused) { dl-sp5.focus-pill(); return accept; }
+                                    if (dl-sp4.pill-focused) { dl-sp3.focus-pill(); return accept; }
+                                    if (dl-sp5.pill-focused) { dl-sp4.focus-pill(); return accept; }
+                                    dl-pop.close(); file-pop.show(); return accept;
+                                }
+                                if (ev.text == Key.DownArrow) {
+                                    if (dl-r0.row-focused) { dl-r1.focus-row(); }
+                                    else if (dl-r1.row-focused) { dl-r2.focus-row(); }
+                                    else if (dl-r2.row-focused) { dl-r3.focus-row(); }
+                                    else if (dl-r3.row-focused) { dl-sp0.focus-pill(); }
+                                    else if (dl-sp0.pill-focused) { dl-sp3.focus-pill(); }
+                                    else if (dl-sp1.pill-focused) { dl-sp4.focus-pill(); }
+                                    else if (dl-sp2.pill-focused) { dl-sp5.focus-pill(); }
+                                    else { dl-r0.focus-row(); }
+                                    return accept;
+                                }
+                                if (ev.text == Key.UpArrow) {
+                                    if (dl-r1.row-focused) { dl-r0.focus-row(); }
+                                    else if (dl-r2.row-focused) { dl-r1.focus-row(); }
+                                    else if (dl-r3.row-focused) { dl-r2.focus-row(); }
+                                    else if (dl-sp0.pill-focused || dl-sp1.pill-focused || dl-sp2.pill-focused) { dl-r3.focus-row(); }
+                                    else if (dl-sp3.pill-focused) { dl-sp0.focus-pill(); }
+                                    else if (dl-sp4.pill-focused) { dl-sp1.focus-pill(); }
+                                    else if (dl-sp5.pill-focused) { dl-sp2.focus-pill(); }
+                                    else { dl-sp3.focus-pill(); }
+                                    return accept;
+                                }
                                 return reject;
                             }
                             dl-col := VerticalLayout {
                                 padding: 6px;
                                 spacing: 2px;
-                                MenuRow { has-check-gutter: true; label: Tr.menu-dl-start-all; shortcut: "F5"; clicked => { dl-pop.close(); root.menu-start-all(); } }
-                                MenuRow { has-check-gutter: true; label: Tr.menu-dl-pause-all; shortcut: "F6"; clicked => { dl-pop.close(); root.menu-pause-all(); } }
-                                MenuRow { has-check-gutter: true; label: Tr.menu-dl-clear-completed; clicked => { dl-pop.close(); root.menu-clear-completed(); } }
+                                dl-r0 := MenuRow { has-check-gutter: true; label: Tr.menu-dl-start-all; shortcut: "F5"; clicked => { dl-pop.close(); root.menu-start-all(); } }
+                                dl-r1 := MenuRow { has-check-gutter: true; label: Tr.menu-dl-pause-all; shortcut: "F6"; clicked => { dl-pop.close(); root.menu-pause-all(); } }
+                                dl-r2 := MenuRow { has-check-gutter: true; label: Tr.menu-dl-clear-completed; clicked => { dl-pop.close(); root.menu-clear-completed(); } }
                                 MenuSep {}
-                                MenuRow { has-check-gutter: true; label: Tr.menu-dl-auto-extract; checkable: true; checked: root.auto-extract; clicked => { dl-pop.close(); root.menu-toggle-auto-extract(); } }
+                                dl-r3 := MenuRow { has-check-gutter: true; label: Tr.menu-dl-auto-extract; checkable: true; checked: root.auto-extract; clicked => { dl-pop.close(); root.menu-toggle-auto-extract(); } }
                                 MenuSep {}
                                 VerticalLayout {
                                     padding-left: 8px;
@@ -663,17 +729,35 @@ export component TitleBar inherits Rectangle {
                                 if (ev.text == Key.Escape) { grab-pop.close(); grab-btn.focus-trigger(); return accept; }
                                 if (ev.text == Key.RightArrow) { grab-pop.close(); tools-pop.show(); return accept; }
                                 if (ev.text == Key.LeftArrow) { grab-pop.close(); dl-pop.show(); return accept; }
+                                if (ev.text == Key.Home) { grab-r0.focus-row(); return accept; }
+                                if (ev.text == Key.End) { grab-r4.focus-row(); return accept; }
+                                if (ev.text == Key.DownArrow) {
+                                    if (grab-r0.row-focused) { grab-r1.focus-row(); }
+                                    else if (grab-r1.row-focused) { grab-r2.focus-row(); }
+                                    else if (grab-r2.row-focused) { grab-r3.focus-row(); }
+                                    else if (grab-r3.row-focused) { grab-r4.focus-row(); }
+                                    else { grab-r0.focus-row(); }
+                                    return accept;
+                                }
+                                if (ev.text == Key.UpArrow) {
+                                    if (grab-r1.row-focused) { grab-r0.focus-row(); }
+                                    else if (grab-r2.row-focused) { grab-r1.focus-row(); }
+                                    else if (grab-r3.row-focused) { grab-r2.focus-row(); }
+                                    else if (grab-r4.row-focused) { grab-r3.focus-row(); }
+                                    else { grab-r4.focus-row(); }
+                                    return accept;
+                                }
                                 return reject;
                             }
                             grab-col := VerticalLayout {
                                 padding: 6px;
                                 spacing: 2px;
-                                MenuRow { has-check-gutter: true; label: Tr.menu-grab-start-selected; shortcut: "Ctrl+↵"; clicked => { grab-pop.close(); root.menu-grabber-start-selected(); } }
-                                MenuRow { has-check-gutter: true; label: Tr.menu-grab-clear; clicked => { grab-pop.close(); root.menu-grabber-clear(); } }
+                                grab-r0 := MenuRow { has-check-gutter: true; label: Tr.menu-grab-start-selected; shortcut: "Ctrl+↵"; clicked => { grab-pop.close(); root.menu-grabber-start-selected(); } }
+                                grab-r1 := MenuRow { has-check-gutter: true; label: Tr.menu-grab-clear; clicked => { grab-pop.close(); root.menu-grabber-clear(); } }
                                 MenuSep {}
-                                MenuRow { has-check-gutter: true; label: Tr.menu-grab-clipboard; shortcut: "Ctrl+M"; checkable: true; checked: root.clipboard-monitor; clicked => { grab-pop.close(); root.menu-toggle-clipboard(); } }
-                                MenuRow { has-check-gutter: true; label: Tr.menu-grab-deep-scan; checkable: true; checked: root.deep-page-scan; clicked => { grab-pop.close(); root.menu-toggle-deep-scan(); } }
-                                MenuRow { has-check-gutter: true; label: Tr.menu-grab-auto-direct; checkable: true; checked: root.auto-start-direct; clicked => { grab-pop.close(); root.menu-toggle-auto-direct(); } }
+                                grab-r2 := MenuRow { has-check-gutter: true; label: Tr.menu-grab-clipboard; shortcut: "Ctrl+M"; checkable: true; checked: root.clipboard-monitor; clicked => { grab-pop.close(); root.menu-toggle-clipboard(); } }
+                                grab-r3 := MenuRow { has-check-gutter: true; label: Tr.menu-grab-deep-scan; checkable: true; checked: root.deep-page-scan; clicked => { grab-pop.close(); root.menu-toggle-deep-scan(); } }
+                                grab-r4 := MenuRow { has-check-gutter: true; label: Tr.menu-grab-auto-direct; checkable: true; checked: root.auto-start-direct; clicked => { grab-pop.close(); root.menu-toggle-auto-direct(); } }
                             }
                         }
                     }
@@ -727,18 +811,38 @@ export component TitleBar inherits Rectangle {
                                 if (ev.text == Key.Escape) { tools-pop.close(); tools-btn.focus-trigger(); return accept; }
                                 if (ev.text == Key.RightArrow) { tools-pop.close(); view-pop.show(); return accept; }
                                 if (ev.text == Key.LeftArrow) { tools-pop.close(); grab-pop.show(); return accept; }
+                                if (ev.text == Key.Home) { tools-r0.focus-row(); return accept; }
+                                if (ev.text == Key.End) { tools-r5.focus-row(); return accept; }
+                                if (ev.text == Key.DownArrow) {
+                                    if (tools-r0.row-focused) { tools-r1.focus-row(); }
+                                    else if (tools-r1.row-focused) { tools-r2.focus-row(); }
+                                    else if (tools-r2.row-focused) { tools-r3.focus-row(); }
+                                    else if (tools-r3.row-focused) { tools-r4.focus-row(); }
+                                    else if (tools-r4.row-focused) { tools-r5.focus-row(); }
+                                    else { tools-r0.focus-row(); }
+                                    return accept;
+                                }
+                                if (ev.text == Key.UpArrow) {
+                                    if (tools-r1.row-focused) { tools-r0.focus-row(); }
+                                    else if (tools-r2.row-focused) { tools-r1.focus-row(); }
+                                    else if (tools-r3.row-focused) { tools-r2.focus-row(); }
+                                    else if (tools-r4.row-focused) { tools-r3.focus-row(); }
+                                    else if (tools-r5.row-focused) { tools-r4.focus-row(); }
+                                    else { tools-r5.focus-row(); }
+                                    return accept;
+                                }
                                 return reject;
                             }
                             tools-col := VerticalLayout {
                                 padding: 6px;
                                 spacing: 2px;
-                                MenuRow { label: Tr.menu-tools-cmd-palette; shortcut: "Ctrl+K"; clicked => { tools-pop.close(); root.menu-open-command-palette(); } }
-                                MenuRow { label: Tr.menu-tools-batch-gen; shortcut: "Ctrl+B"; clicked => { tools-pop.close(); root.menu-open-batch-modal(); } }
-                                MenuRow { label: Tr.menu-tools-capture; clicked => { tools-pop.close(); root.menu-open-capture-modal(); } }
-                                MenuRow { label: Tr.menu-tools-quotas; shortcut: "Ctrl+4"; clicked => { tools-pop.close(); root.menu-open-quotas(); } }
+                                tools-r0 := MenuRow { label: Tr.menu-tools-cmd-palette; shortcut: "Ctrl+K"; clicked => { tools-pop.close(); root.menu-open-command-palette(); } }
+                                tools-r1 := MenuRow { label: Tr.menu-tools-batch-gen; shortcut: "Ctrl+B"; clicked => { tools-pop.close(); root.menu-open-batch-modal(); } }
+                                tools-r2 := MenuRow { label: Tr.menu-tools-capture; clicked => { tools-pop.close(); root.menu-open-capture-modal(); } }
+                                tools-r3 := MenuRow { label: Tr.menu-tools-quotas; shortcut: "Ctrl+4"; clicked => { tools-pop.close(); root.menu-open-quotas(); } }
                                 MenuSep {}
-                                MenuRow { label: Tr.menu-tools-engines; clicked => { tools-pop.close(); root.menu-open-engines-modal(); } }
-                                MenuRow { label: Tr.menu-tools-updater; clicked => { tools-pop.close(); root.menu-open-updater-modal(); } }
+                                tools-r4 := MenuRow { label: Tr.menu-tools-engines; clicked => { tools-pop.close(); root.menu-open-engines-modal(); } }
+                                tools-r5 := MenuRow { label: Tr.menu-tools-updater; clicked => { tools-pop.close(); root.menu-open-updater-modal(); } }
                             }
                         }
                     }
@@ -788,22 +892,63 @@ export component TitleBar inherits Rectangle {
 
                         view-pop-fs := FocusScope {
                             width: 100%; height: 100%;
-                            property <bool> any-pill-focused:
-                                vw-gl0.pill-focused || vw-gl1.pill-focused || vw-gl2.pill-focused || vw-gl3.pill-focused
-                                || vw-dn0.pill-focused || vw-dn1.pill-focused;
                             capture-key-pressed(ev) => {
                                 if (ev.text == Key.Escape) { view-pop.close(); view-btn.focus-trigger(); return accept; }
-                                if (!self.any-pill-focused && ev.text == Key.RightArrow) { view-pop.close(); help-pop.show(); return accept; }
-                                if (!self.any-pill-focused && ev.text == Key.LeftArrow) { view-pop.close(); tools-pop.show(); return accept; }
+                                if (ev.text == Key.Home) { vw-r0.focus-row(); return accept; }
+                                if (ev.text == Key.End) { vw-dn1.focus-pill(); return accept; }
+                                if (ev.text == Key.RightArrow) {
+                                    if (vw-gl0.pill-focused) { vw-gl1.focus-pill(); return accept; }
+                                    if (vw-gl1.pill-focused) { vw-gl2.focus-pill(); return accept; }
+                                    if (vw-gl2.pill-focused) { vw-gl3.focus-pill(); return accept; }
+                                    if (vw-gl3.pill-focused) { vw-gl0.focus-pill(); return accept; }
+                                    if (vw-dn0.pill-focused) { vw-dn1.focus-pill(); return accept; }
+                                    if (vw-dn1.pill-focused) { vw-dn0.focus-pill(); return accept; }
+                                    view-pop.close(); help-pop.show(); return accept;
+                                }
+                                if (ev.text == Key.LeftArrow) {
+                                    if (vw-gl0.pill-focused) { vw-gl3.focus-pill(); return accept; }
+                                    if (vw-gl1.pill-focused) { vw-gl0.focus-pill(); return accept; }
+                                    if (vw-gl2.pill-focused) { vw-gl1.focus-pill(); return accept; }
+                                    if (vw-gl3.pill-focused) { vw-gl2.focus-pill(); return accept; }
+                                    if (vw-dn0.pill-focused) { vw-dn1.focus-pill(); return accept; }
+                                    if (vw-dn1.pill-focused) { vw-dn0.focus-pill(); return accept; }
+                                    view-pop.close(); tools-pop.show(); return accept;
+                                }
+                                if (ev.text == Key.DownArrow) {
+                                    if (vw-r0.row-focused) { vw-r1.focus-row(); }
+                                    else if (vw-r1.row-focused) { vw-r2.focus-row(); }
+                                    else if (vw-r2.row-focused) { vw-r3.focus-row(); }
+                                    else if (vw-r3.row-focused) {
+                                        if (!Theme.high-contrast) { vw-gl0.focus-pill(); } else { vw-dn0.focus-pill(); }
+                                    }
+                                    else if (vw-gl0.pill-focused || vw-gl1.pill-focused) { vw-dn0.focus-pill(); }
+                                    else if (vw-gl2.pill-focused || vw-gl3.pill-focused) { vw-dn1.focus-pill(); }
+                                    else { vw-r0.focus-row(); }
+                                    return accept;
+                                }
+                                if (ev.text == Key.UpArrow) {
+                                    if (vw-r1.row-focused) { vw-r0.focus-row(); }
+                                    else if (vw-r2.row-focused) { vw-r1.focus-row(); }
+                                    else if (vw-r3.row-focused) { vw-r2.focus-row(); }
+                                    else if (vw-gl0.pill-focused || vw-gl1.pill-focused || vw-gl2.pill-focused || vw-gl3.pill-focused) { vw-r3.focus-row(); }
+                                    else if (vw-dn0.pill-focused) {
+                                        if (!Theme.high-contrast) { vw-gl0.focus-pill(); } else { vw-r3.focus-row(); }
+                                    }
+                                    else if (vw-dn1.pill-focused) {
+                                        if (!Theme.high-contrast) { vw-gl2.focus-pill(); } else { vw-r3.focus-row(); }
+                                    }
+                                    else { vw-dn0.focus-pill(); }
+                                    return accept;
+                                }
                                 return reject;
                             }
                             view-col := VerticalLayout {
                                 padding: 6px;
                                 spacing: 2px;
-                                MenuRow { has-check-gutter: true; label: Tr.menu-view-toggle-theme; shortcut: "Ctrl+T"; clicked => { view-pop.close(); root.toggle-theme(); } }
-                                MenuRow { has-check-gutter: true; label: Tr.menu-view-focus-mode; shortcut: "F"; checkable: true; checked: root.focus-mode; clicked => { view-pop.close(); root.toggle-focus-mode(); } }
-                                MenuRow { has-check-gutter: true; label: Tr.menu-view-high-contrast; checkable: true; checked: Theme.high-contrast; clicked => { view-pop.close(); root.menu-toggle-high-contrast(); } }
-                                MenuRow { has-check-gutter: true; label: Tr.menu-view-speed-graph; checkable: true; checked: root.show-speed-graph; clicked => { view-pop.close(); root.menu-toggle-speed-graph(); } }
+                                vw-r0 := MenuRow { has-check-gutter: true; label: Tr.menu-view-toggle-theme; shortcut: "Ctrl+T"; clicked => { view-pop.close(); root.toggle-theme(); } }
+                                vw-r1 := MenuRow { has-check-gutter: true; label: Tr.menu-view-focus-mode; shortcut: "F"; checkable: true; checked: root.focus-mode; clicked => { view-pop.close(); root.toggle-focus-mode(); } }
+                                vw-r2 := MenuRow { has-check-gutter: true; label: Tr.menu-view-high-contrast; checkable: true; checked: Theme.high-contrast; clicked => { view-pop.close(); root.menu-toggle-high-contrast(); } }
+                                vw-r3 := MenuRow { has-check-gutter: true; label: Tr.menu-view-speed-graph; checkable: true; checked: root.show-speed-graph; clicked => { view-pop.close(); root.menu-toggle-speed-graph(); } }
                                 MenuSep {}
                                 VerticalLayout {
                                     padding-left: 8px;
@@ -900,13 +1045,25 @@ export component TitleBar inherits Rectangle {
                                 if (ev.text == Key.Escape) { help-pop.close(); help-btn.focus-trigger(); return accept; }
                                 if (ev.text == Key.RightArrow) { help-pop.close(); file-pop.show(); return accept; }
                                 if (ev.text == Key.LeftArrow) { help-pop.close(); view-pop.show(); return accept; }
+                                if (ev.text == Key.Home) { help-r0.focus-row(); return accept; }
+                                if (ev.text == Key.End) { help-r1.focus-row(); return accept; }
+                                if (ev.text == Key.DownArrow) {
+                                    if (help-r0.row-focused) { help-r1.focus-row(); }
+                                    else { help-r0.focus-row(); }
+                                    return accept;
+                                }
+                                if (ev.text == Key.UpArrow) {
+                                    if (help-r1.row-focused) { help-r0.focus-row(); }
+                                    else { help-r1.focus-row(); }
+                                    return accept;
+                                }
                                 return reject;
                             }
                             help-col := VerticalLayout {
                                 padding: 6px;
                                 spacing: 2px;
-                                MenuRow { label: Tr.menu-help-shortcuts; shortcut: "?"; clicked => { help-pop.close(); root.menu-open-shortcuts-modal(); } }
-                                MenuRow { label: Tr.menu-help-about; clicked => { help-pop.close(); root.menu-open-about-modal(); } }
+                                help-r0 := MenuRow { label: Tr.menu-help-shortcuts; shortcut: "?"; clicked => { help-pop.close(); root.menu-open-shortcuts-modal(); } }
+                                help-r1 := MenuRow { label: Tr.menu-help-about; clicked => { help-pop.close(); root.menu-open-about-modal(); } }
                                 MenuSep {}
                                 HorizontalLayout {
                                     height: 24px;
@@ -1045,7 +1202,7 @@ export component TitleBar inherits Rectangle {
                         Rectangle {
                             height: 20px;
                             border-radius: 7px;
-                            transform-scale: cap-show-ta.pressed ? 0.94 : 1.0;
+                            transform-scale: (Theme.motion-enabled && cap-show-ta.pressed) ? 0.94 : 1.0;
                             background: cap-show-ta.pressed
                                 ? Theme.btn-glass-pressed-grad
                                 : ((cap-show-ta.has-hover || cap-show-fs.has-focus) ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad);
@@ -1102,7 +1259,7 @@ export component TitleBar inherits Rectangle {
                             width: 20px;
                             height: 20px;
                             border-radius: 10px;
-                            transform-scale: cap-cancel-ta.pressed ? 0.88 : 1.0;
+                            transform-scale: (Theme.motion-enabled && cap-cancel-ta.pressed) ? 0.88 : 1.0;
                             background: (cap-cancel-ta.has-hover || cap-cancel-fs.has-focus) ? Theme.accent-rose.with-alpha(0.24) : transparent;
                             border-width: cap-cancel-fs.has-focus ? 1.5px : (cap-cancel-ta.has-hover ? 1px : 0px);
                             border-color: Theme.accent-rose;
@@ -1169,7 +1326,7 @@ export component TitleBar inherits Rectangle {
                 horizontal-stretch: 0;
                 height: 28px;
                 border-radius: Theme.radius-pill;
-                transform-scale: route-ta.pressed ? 0.95 : 1.0;
+                transform-scale: (Theme.motion-enabled && route-ta.pressed) ? 0.95 : 1.0;
                 background: route-ta.pressed
                     ? Theme.btn-glass-pressed-grad
                     : ((route-ta.has-hover || route-fs.has-focus)
@@ -1407,7 +1564,7 @@ export component TitleBar inherits Rectangle {
                 width: 28px;
                 height: 28px;
                 border-radius: 14px;
-                transform-scale: theme-ta.pressed ? 0.91 : (theme-ta.has-hover ? 1.04 : 1.0);
+                transform-scale: Theme.motion-enabled ? (theme-ta.pressed ? 0.91 : (theme-ta.has-hover ? 1.04 : 1.0)) : 1.0;
                 background: theme-ta.pressed
                     ? Theme.btn-glass-pressed-grad
                     : ((theme-ta.has-hover || theme-fs.has-focus) ? Theme.btn-glass-hover-grad : (Theme.dark-mode ? Theme.floating-pill-bg : Theme.btn-glass-grad));
@@ -1494,7 +1651,7 @@ export component TitleBar inherits Rectangle {
                             width: 30px;
                             height: 24px;
                             border-radius: 12px;
-                            transform-scale: min-ta.pressed ? 0.90 : 1.0;
+                            transform-scale: (Theme.motion-enabled && min-ta.pressed) ? 0.90 : 1.0;
                             background: min-ta.pressed ? Theme.pill-hover.darker(0.10) : ((min-ta.has-hover || min-fs.has-focus) ? Theme.pill-hover : transparent);
                             border-width: min-fs.has-focus ? 1.5px : 0px;
                             border-color: Theme.accent-cyan;
@@ -1541,7 +1698,7 @@ export component TitleBar inherits Rectangle {
                             width: 30px;
                             height: 24px;
                             border-radius: 12px;
-                            transform-scale: max-ta.pressed ? 0.90 : 1.0;
+                            transform-scale: (Theme.motion-enabled && max-ta.pressed) ? 0.90 : 1.0;
                             background: max-ta.pressed ? Theme.pill-hover.darker(0.10) : ((max-ta.has-hover || max-fs.has-focus) ? Theme.pill-hover : transparent);
                             border-width: max-fs.has-focus ? 1.5px : 0px;
                             border-color: Theme.accent-cyan;
@@ -1603,7 +1760,7 @@ export component TitleBar inherits Rectangle {
                             width: 30px;
                             height: 24px;
                             border-radius: 12px;
-                            transform-scale: cls-ta.pressed ? 0.90 : 1.0;
+                            transform-scale: (Theme.motion-enabled && cls-ta.pressed) ? 0.90 : 1.0;
                             background: Theme.high-contrast
                                 ? (cls-ta.pressed ? #7f1d1d : ((cls-ta.has-hover || cls-fs.has-focus) ? #991b1b : transparent))
                                 : (cls-ta.pressed ? #be123c : ((cls-ta.has-hover || cls-fs.has-focus) ? #e11d48 : transparent));

@@ -163,7 +163,9 @@ pub async fn flush_linux_taskbar_clear() {
         let notified = ack.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let _ = tx.send((TaskbarState::Idle, 0.0, 0));
+        if tx.send((TaskbarState::Idle, 0.0, 0)).is_err() {
+            return;
+        }
         let _ = tokio::time::timeout(std::time::Duration::from_millis(300), notified).await;
     }
 }

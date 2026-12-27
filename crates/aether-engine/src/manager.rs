@@ -2842,12 +2842,13 @@ impl AetherEngine {
         if old_s.speed_limit_kbps != new_s.speed_limit_kbps {
             self.limiter.set_limit_kbps(new_s.speed_limit_kbps);
         }
-        // Propagate torrent speed caps, peer cap, and sequential mode asynchronously if changed
+        // Propagate torrent speed caps, peer cap, sequential mode, and DHT/PEX asynchronously if changed
         if !self.shutting_down.load(Ordering::Acquire)
             && (old_s.speed_limit_kbps != new_s.speed_limit_kbps
                 || old_s.torrent_upload_limit_kbps != new_s.torrent_upload_limit_kbps
                 || old_s.torrent_max_peers != new_s.torrent_max_peers
-                || old_s.torrent_sequential != new_s.torrent_sequential)
+                || old_s.torrent_sequential != new_s.torrent_sequential
+                || old_s.torrent_enable_dht != new_s.torrent_enable_dht)
         {
             if let Some(rt) = self.runtime_handle() {
                 let torrents = Arc::clone(&self.torrents);
@@ -2855,10 +2856,25 @@ impl AetherEngine {
                 let ul_k = new_s.torrent_upload_limit_kbps;
                 let max_peers = Some(new_s.torrent_max_peers);
                 let sequential = Some(new_s.torrent_sequential);
+                let dht_changed = old_s.torrent_enable_dht != new_s.torrent_enable_dht;
+                let enable_dht = new_s.torrent_enable_dht;
+                let eng_toast = Arc::clone(self);
                 rt.spawn(async move {
                     torrents
                         .update_limits(dl_k, ul_k, max_peers, sequential)
                         .await;
+                    if dht_changed
+                        && let Err(err) = torrents.sync_dht(enable_dht).await
+                    {
+                        warn!("Live torrent DHT/PEX sync failed: {err}");
+                        eng_toast.emit(EngineEvent::Toast {
+                            kind: "warning".into(),
+                            title: "BitTorrent DHT/PEX".into(),
+                            message: err,
+                            persistent: false,
+                            action_hint: String::new(),
+                        });
+                    }
                 });
             } else {
                 warn!(
@@ -3450,7 +3466,8 @@ impl AetherEngine {
             }
             use std::os::unix::process::CommandExt;
             let mut cmd = Command::new(&clean);
-            cmd.stdin(Stdio::null())
+            cmd.arg("--restart")
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .process_group(0);

@@ -740,6 +740,7 @@ pub(crate) trait TorrentBackend: Send + Sync {
         max_peers: Option<u32>,
         sequential: Option<bool>,
     ) -> BoxFuture<'a, ()>;
+    fn sync_dht<'a>(&'a self, enable_dht: bool) -> BoxFuture<'a, Result<(), String>>;
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()>;
     fn take_evicted_gids(&self) -> Vec<String> {
         Vec::new()
@@ -806,6 +807,10 @@ impl TorrentBackend for NativeTorrentManager {
             max_peers,
             sequential,
         ))
+    }
+
+    fn sync_dht<'a>(&'a self, enable_dht: bool) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(NativeTorrentManager::sync_dht(self, enable_dht))
     }
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
@@ -882,6 +887,10 @@ impl TorrentBackend for QBittorrentRpc {
             max_peers,
             sequential,
         ))
+    }
+
+    fn sync_dht<'a>(&'a self, enable_dht: bool) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(QBittorrentRpc::sync_dht(self, enable_dht))
     }
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
@@ -966,6 +975,10 @@ impl TorrentBackend for TransmissionRpc {
         ))
     }
 
+    fn sync_dht<'a>(&'a self, enable_dht: bool) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(TransmissionRpc::sync_dht(self, enable_dht))
+    }
+
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(TransmissionRpc::shutdown(self))
     }
@@ -1036,6 +1049,10 @@ impl TorrentBackend for Aria2Rpc {
             max_peers,
             sequential,
         ))
+    }
+
+    fn sync_dht<'a>(&'a self, enable_dht: bool) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(Aria2Rpc::sync_dht(self, enable_dht))
     }
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
@@ -1117,6 +1134,10 @@ impl TorrentBackend for RtorrentScgi {
             max_peers,
             sequential,
         ))
+    }
+
+    fn sync_dht<'a>(&'a self, enable_dht: bool) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(RtorrentScgi::sync_dht(self, enable_dht))
     }
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
@@ -1528,6 +1549,24 @@ impl TorrentSession {
             backend
                 .update_limits(dl_limit_kbps, ul_limit_kbps, max_peers, sequential)
                 .await;
+        }
+    }
+
+    /// Propagate `enable_dht` live across embedded `librqbit` and every active external RPC daemon.
+    pub async fn sync_dht(&self, enable_dht: bool) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
+        for backend in self.all_backends() {
+            let res = backend.sync_dht(enable_dht).await;
+            self.prune_evicted_gids();
+            if let Err(e) = res
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -4194,5 +4233,172 @@ mod tests {
                 .is_err(),
             "40-char Aria2c entry must block 64-char Native add"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sync_dht_propagates_live_to_rpc_backends_and_allows_completed_aria2_respawn() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UnixListener};
+
+        let spawn_dummy_child = || -> std::process::Child {
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn dummy sleep child")
+        };
+
+        // 1. qBittorrent live sync_dht(false) -> sends dht:false, pex:false, lsd:false
+        let qb_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let qb_port = qb_srv.local_addr().unwrap().port();
+        let qb_reqs = std::sync::Arc::new(SyncMutex::new(Vec::<String>::new()));
+        let qb_reqs_srv = qb_reqs.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = qb_srv.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                qb_reqs_srv
+                    .lock()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOk.")
+                    .await;
+            }
+        });
+        let qb = QBittorrentRpc::new();
+        {
+            let mut st = qb.state.lock().await;
+            st.proc = Some(spawn_dummy_child());
+            st.base_url = format!("http://127.0.0.1:{qb_port}");
+            st.client = Some(build_loopback_http_client(4).unwrap());
+            st.allow_dht = true;
+        }
+        qb.sync_dht(false).await.unwrap();
+        assert!(!qb.state.lock().await.allow_dht);
+        assert!(qb_reqs.lock().iter().any(|r| {
+            r.contains("/api/v2/app/setPreferences")
+                && (r.contains("%22dht%22%3Afalse") || r.contains("\"dht\":false"))
+                && (r.contains("%22pex%22%3Afalse") || r.contains("\"pex\":false"))
+        }));
+        qb.shutdown().await;
+
+        // 2. Transmission live sync_dht(false) -> sends session-set dht/pex/lpd false
+        let tr_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tr_port = tr_srv.local_addr().unwrap().port();
+        let tr_reqs = std::sync::Arc::new(SyncMutex::new(Vec::<String>::new()));
+        let tr_reqs_srv = tr_reqs.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = tr_srv.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                tr_reqs_srv
+                    .lock()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let body = r#"{"result":"success","arguments":{}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let tr = TransmissionRpc::new();
+        {
+            let mut st = tr.state.lock().await;
+            st.proc = Some(spawn_dummy_child());
+            st.rpc_url = format!("http://127.0.0.1:{tr_port}/transmission/rpc");
+            st.session_id = "sid-test".into();
+            st.client = Some(build_loopback_http_client(4).unwrap());
+            st.allow_dht = true;
+        }
+        tr.sync_dht(false).await.unwrap();
+        assert!(!tr.state.lock().await.allow_dht);
+        assert!(tr_reqs.lock().iter().any(|r| {
+            r.contains("\"session-set\"")
+                && r.contains("\"dht-enabled\":false")
+                && r.contains("\"pex-enabled\":false")
+                && r.contains("\"lpd-enabled\":false")
+        }));
+        tr.shutdown().await;
+
+        // 3. rTorrent live sync_dht(false) -> sends dht.mode.set=disable + protocol.pex.set=0
+        let rt_dir = tempfile::tempdir().unwrap();
+        let sock_path = rt_dir.path().join("rt.sock");
+        let rt_srv = UnixListener::bind(&sock_path).unwrap();
+        let rt_reqs = std::sync::Arc::new(SyncMutex::new(Vec::<String>::new()));
+        let rt_reqs_srv = rt_reqs.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = rt_srv.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                rt_reqs_srv
+                    .lock()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let xml = "Status: 200 OK\r\nContent-Type: text/xml\r\n\r\n<?xml version=\"1.0\"?><methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>";
+                let _ = sock.write_all(xml.as_bytes()).await;
+            }
+        });
+        let rt = RtorrentScgi::new();
+        {
+            let mut st = rt.state.lock().await;
+            st.proc = Some(spawn_dummy_child());
+            st.sock_path = sock_path;
+            st.allow_dht = true;
+        }
+        rt.sync_dht(false).await.unwrap();
+        assert!(!rt.state.lock().await.allow_dht);
+        let joined = rt_reqs.lock().join("\n");
+        assert!(joined.contains("dht.mode.set") && joined.contains("<string>off</string>"));
+        assert!(joined.contains("protocol.pex.set"));
+        rt.shutdown().await;
+
+        // 4. aria2c sync_dht(false): blocks when tellActive has an active torrent,
+        //    succeeds & tears down idle/completed-only public slot when tellActive + tellWaiting are empty.
+        let aria_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let aria_port = aria_srv.local_addr().unwrap().port();
+        let aria_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let aria_active_srv = aria_active.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = aria_srv.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("aria2.tellActive")
+                    && aria_active_srv.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    r#"{"id":"1","jsonrpc":"2.0","result":[{"gid":"deadbeef"}]}"#
+                } else {
+                    r#"{"id":"1","jsonrpc":"2.0","result":[]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let aria = Aria2Rpc::new();
+        {
+            let mut st = aria.state.lock().await;
+            st.proc = Some(spawn_dummy_child());
+            st.rpc_url = format!("http://127.0.0.1:{aria_port}/jsonrpc");
+            st.secret = "sec".into();
+            st.client = Some(build_loopback_http_client(4).unwrap());
+            st.allow_dht = true;
+        }
+        aria.gid_is_private.lock().insert("deadbeef".into(), false);
+
+        // Active torrent present -> fail closed!
+        let err = aria.sync_dht(false).await.unwrap_err();
+        assert!(err.contains("unfinished public aria2c torrents"));
+        assert!(aria.state.lock().await.proc.is_some());
+
+        // Completed/stopped only (tellActive & tellWaiting empty) -> tears down public slot cleanly!
+        aria_active.store(false, std::sync::atomic::Ordering::SeqCst);
+        aria.sync_dht(false).await.unwrap();
+        assert!(aria.state.lock().await.proc.is_none());
+        assert!(!aria.state.lock().await.allow_dht);
     }
 }

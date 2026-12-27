@@ -207,6 +207,7 @@ impl AetherEngine {
             pause_notify: Some(Arc::clone(pause_notify)),
             cancel_notify: Some(Arc::clone(cancel_notify)),
             on_progress: Some(on_progress),
+            on_metadata: Some(self.build_metadata_callback(download_id, run_id)),
             on_encryption_detected: Some(on_encryption_detected),
         })
         .await

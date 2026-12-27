@@ -5,7 +5,7 @@
 ; Inno Setup 6 installer script for AetherDL 3.0 (Native Rust + Slint, Windows 10 / 11 x64).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.2.1"
+  #define MyAppVersion "3.2.2"
 #endif
 
 #define MyAppName "AetherDL"
@@ -52,7 +52,6 @@ ChangesAssociations=yes
 CloseApplications=yes
 CloseApplicationsFilter=*.exe
 RestartApplications=no
-AppMutex={#MyAppMutex}
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -99,3 +98,38 @@ Type: files; Name: "{localappdata}\aether-dl\instance.json"
 Type: filesandordirs; Name: "{localappdata}\aether-dl\cache"
 Type: filesandordirs; Name: "{app}\_internal"
 Type: dirifempty; Name: "{app}"
+
+[Code]
+function InitializeSetup(): Boolean;
+var
+  Waited: Integer;
+begin
+  Result := True;
+  // During an in-app self-update, AetherDL launches setup.exe right before calling
+  // request_quit() (which drains active downloads, torrent state, and SQLite WAL before
+  // dropping its SingleInstanceGuard Win32 mutex). Wait up to 10s so graceful shutdown
+  // completes cleanly without flashing a false "AetherDL is currently running" error.
+  Waited := 0;
+  while CheckForMutexes('{#MyAppMutex}') and (Waited < 50) do
+  begin
+    Sleep(200);
+    Waited := Waited + 1;
+  end;
+  while CheckForMutexes('{#MyAppMutex}') do
+  begin
+    if WizardSilent then
+    begin
+      Result := False;
+      Exit;
+    end;
+    if MsgBox(
+      'AetherDL is currently running. Please close AetherDL and click Retry to continue installation, or Cancel to exit.',
+      mbError,
+      MB_RETRYCANCEL
+    ) = IDCANCEL then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;

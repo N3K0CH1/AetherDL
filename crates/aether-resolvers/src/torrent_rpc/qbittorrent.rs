@@ -329,6 +329,25 @@ impl QBittorrentRpc {
         Ok(())
     }
 
+    /// Propagate `enable_dht` live to the running public qBittorrent daemon (if any).
+    pub async fn sync_dht(&self, enable_dht: bool) -> Result<(), String> {
+        let mut st = self.state.lock().await;
+        let running = child_is_alive(&mut st.proc) || {
+            #[cfg(test)]
+            {
+                st.proc.is_none() && st.client.is_some() && !st.base_url.is_empty()
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        if running && st.allow_dht != enable_dht {
+            Self::sync_dht_locked(&mut st, enable_dht).await?;
+        }
+        Ok(())
+    }
+
     pub async fn ensure_running(&self, cfg: &NativeTorrentConfig) -> Result<(), String> {
         self.ensure_running_for(cfg, cfg.private_mode).await
     }

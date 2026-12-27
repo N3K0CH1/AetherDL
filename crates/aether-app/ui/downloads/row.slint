@@ -382,14 +382,15 @@ export component DownloadRowItem inherits Rectangle {
                     }
                 }
 
-                // Illustrated Inline Error Recovery Banner (subtle rose-tinted glass pill with crisp sheen)
+                // Illustrated Inline Error Recovery Banner (opaque rose-tinted surface guarantees >=4.5:1 AA even when row is selected)
                 if item.error != "": Rectangle {
+                    property <color> err-base: Theme.chip-bg("rose");
                     border-radius: 9px;
                     background: Theme.high-contrast
                         ? Theme.input-bg
                         : @linear-gradient(180deg,
-                            Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.16 : 0.10) 0%,
-                            Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.08 : 0.05) 100%);
+                            self.err-base 0%,
+                            Theme.dark-mode ? self.err-base.darker(0.08) : self.err-base.brighter(0.02) 100%);
                     border-width: 1px;
                     border-color: Theme.high-contrast
                         ? Theme.accent-rose

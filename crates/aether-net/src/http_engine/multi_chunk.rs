@@ -123,7 +123,7 @@ pub(super) async fn execute_multi_chunk_with_stepdown(
                     let part_removed = !win_long_fs_path(&mc_part).exists();
                     if_range_restarts += 1;
                     let exhausted = same_total_if_range_count >= 2 || if_range_restarts >= 2;
-                    {
+                    let reset_total = {
                         let mut st = state.lock();
                         st.chunks.clear();
                         st.downloaded_bytes = 0;
@@ -141,6 +141,17 @@ pub(super) async fn execute_multi_chunk_with_stepdown(
                         if exhausted {
                             st.supports_range = false;
                         }
+                        super::emit_http_metadata(opts, &st);
+                        st.total_bytes
+                    };
+                    if let Some(ref cb) = opts.on_progress {
+                        cb(ProgressUpdate {
+                            downloaded_bytes: 0,
+                            total_bytes: reset_total,
+                            speed_bps: 0.0,
+                            eta_seconds: 0,
+                            chunks: Vec::new(),
+                        });
                     }
                     if !exhausted && ds.new_total_bytes >= CHUNK_THRESHOLD_BYTES && part_removed {
                         mc_total = ds.new_total_bytes;
@@ -288,10 +299,20 @@ pub(super) async fn execute_multi_chunk_with_stepdown(
                             current: c_cur,
                         });
                     }
-                    {
+                    let rebuilt_cb = {
                         let mut st = state.lock();
-                        st.chunks = rebuilt;
+                        st.chunks = rebuilt.clone();
                         st.downloaded_bytes = keep_prefix;
+                        rebuilt
+                    };
+                    if let Some(ref cb) = opts.on_progress {
+                        cb(ProgressUpdate {
+                            downloaded_bytes: keep_prefix,
+                            total_bytes: mc_total,
+                            speed_bps: 0.0,
+                            eta_seconds: 0,
+                            chunks: rebuilt_cb,
+                        });
                     }
                     cur_chunks = next_chunks;
                     sleep_interruptible_notify(
@@ -331,7 +352,7 @@ pub(super) async fn execute_multi_chunk_with_stepdown(
                         NetError::Other(format!("Failed to unlink preallocated part: {e}"))
                     })?;
                 }
-                {
+                let cur_total = {
                     let mut st = state.lock();
                     st.chunks.clear();
                     st.downloaded_bytes = keep_prefix;
@@ -340,6 +361,17 @@ pub(super) async fn execute_multi_chunk_with_stepdown(
                         st.etag.clear();
                         st.last_modified.clear();
                     }
+                    super::emit_http_metadata(opts, &st);
+                    st.total_bytes
+                };
+                if let Some(ref cb) = opts.on_progress {
+                    cb(ProgressUpdate {
+                        downloaded_bytes: keep_prefix,
+                        total_bytes: cur_total,
+                        speed_bps: 0.0,
+                        eta_seconds: 0,
+                        chunks: Vec::new(),
+                    });
                 }
                 fallback_single = true;
                 break;
@@ -1648,8 +1680,17 @@ async fn run_multi_chunk_once(
     let (final_snap, final_done) = coord.snapshot_chunks_and_downloaded();
     {
         let mut st = state.lock();
-        st.chunks = final_snap;
+        st.chunks = final_snap.clone();
         st.downloaded_bytes = final_done;
+    }
+    if let Some(ref cb) = opts.on_progress {
+        cb(ProgressUpdate {
+            downloaded_bytes: final_done,
+            total_bytes,
+            speed_bps: 0.0,
+            eta_seconds: 0,
+            chunks: final_snap,
+        });
     }
 
     if !opts.cancel_token.load(Ordering::Relaxed)

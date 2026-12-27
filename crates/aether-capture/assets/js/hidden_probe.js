@@ -501,6 +501,9 @@
       if (inspectedUrlsOut) inspectedUrlsOut.push(formatUrlForInspect(uStr, baseUrl));
     }
 
+    const openObfuscatedRe = /(?:(?:^|[^\w$])open\s*\??\.\s*(?:call|apply|bind)\s*\(|\(\s*(?:[^()]*,\s*)?(?:(?:window|self|top|parent|globalThis)\s*\??\.\s*)?open\s*\)\s*\(|(?:^|[^\w$])(?:window|self|top|parent|globalThis)\s*\??\.\s*open\s*\??\.\s*(?:call|apply|bind)\s*\(|(?:^|[^\w$])(?!(?:window|self|top|parent|globalThis)\s*\[\s*['"`]open['"`]\s*\]\s*\()[\w$.?]+\s*\[\s*['"`]open['"`]\s*\]\s*(?:\??\.\s*(?:call|apply|bind)\s*)?\(|(?:^|[^\w$])(?:window|self|top|parent|globalThis)\s*\[\s*['"`]open['"`]\s*\]\s*\??\.\s*(?:call|apply|bind)\s*\()/i;
+    if (openObfuscatedRe.test(code)) return false;
+
     const openCallRe = /(?:^|[^\w$.])open\s*\(|(?:^|[^\w$])(?:window|self|top|parent|globalThis)\s*\??\.\s*open\s*\(|(?:window|self|top|parent|globalThis)\s*\[\s*['"`]open['"`]\s*\]\s*\(/gi;
     let om;
     while ((om = openCallRe.exec(code)) !== null) {

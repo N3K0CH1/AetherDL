@@ -821,7 +821,7 @@ impl CaptureSessionManager {
         // Wait up to 10s for Chromium to publish `DevToolsActivePort` and answer `/json/version`,
         // fast-failing immediately if the spawned browser process exits prematurely.
         let connect_result: Result<(CdpClient, String), CaptureError> = async {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut deadline = Instant::now() + Duration::from_secs(10);
             let mut ver_info = None;
             let mut actual_port: u16 = 0;
             let mut dt_expected_path = String::new();
@@ -853,7 +853,7 @@ impl CaptureSessionManager {
                     break;
                 }
                 if let Some(ref mut child) = child_handle
-                    && let Some(status) = child.try_wait_exited()
+                    && let Some((exited_zero, status)) = child.try_wait_exited()
                 {
                     // Re-check DevToolsActivePort + /json/version once in case a launcher exited
                     // cleanly after spawning the real browser process.
@@ -871,9 +871,17 @@ impl CaptureSessionManager {
                         ver_info = Some(v);
                         break;
                     }
-                    return Err(CaptureError::Other(format!(
-                        "Capture browser exited prematurely during startup ({status})"
-                    )));
+                    if exited_zero {
+                        // Clean exit 0 (e.g. Windows Opera `launcher.exe` wrapper detaching
+                        // `opera.exe`): stop checking child exit and keep polling for a bounded
+                        // 3s grace window so the spawned browser can write `DevToolsActivePort`.
+                        child_handle = None;
+                        deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+                    } else {
+                        return Err(CaptureError::Other(format!(
+                            "Capture browser exited prematurely during startup ({status})"
+                        )));
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -2124,15 +2132,16 @@ pub(crate) enum SpawnedChild {
 }
 
 impl SpawnedChild {
-    pub(super) fn try_wait_exited(&mut self) -> Option<String> {
+    /// Return `Some((exited_zero, status_desc))` if the child process has exited.
+    pub(super) fn try_wait_exited(&mut self) -> Option<(bool, String)> {
         match self {
             Self::Std(child) => match child.try_wait() {
-                Ok(Some(status)) => Some(status.to_string()),
+                Ok(Some(status)) => Some((status.success(), status.to_string())),
                 _ => None,
             },
             #[cfg(windows)]
             Self::WinHandle(handle) => match handle.try_wait() {
-                Ok(Some(code)) => Some(format!("exit code: {code}")),
+                Ok(Some(code)) => Some((code == 0, format!("exit code: {code}"))),
                 _ => None,
             },
         }

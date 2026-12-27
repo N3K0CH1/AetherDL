@@ -59,7 +59,7 @@ export component AetherCoreHorizon inherits GlassSurface {
 
     changed compact => {
         single-click-timer.running = false;
-        TooltipState.hide-if(Tr.horizon-core-tooltip);
+        TooltipState.hide();
     }
 
     single-click-timer := Timer {

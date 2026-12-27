@@ -32,7 +32,8 @@ use aether_net::adapters::{
 use aether_net::archives::{detect_archive_file_encryption, is_extractable_archive_name};
 use aether_net::http_engine::{
     download_http, wait_or_cancel, EncryptionDetectedCallback, HttpDownloadOptions,
-    PreInterceptVerdict, ProgressCallback, ProgressUpdate, RefreshUrlCallback,
+    MetadataCallback, MetadataUpdate, PreInterceptVerdict, ProgressCallback, ProgressUpdate,
+    RefreshUrlCallback,
 };
 use aether_net::mega::{stream_mega_file, MegaDownloadOptions};
 use aether_net::{CancelToken, NetError, NetResult, QUOTA_FLUSH_BYTES};
@@ -1130,11 +1131,85 @@ impl AetherEngine {
             if let Ok(canon_root) = fs::canonicalize(win_long_fs_path(&root)) {
                 safe_delete_contained_path(final_path, &canon_root, false);
             } else {
-                let _ = safe_unlink(final_path);
+                warn!(
+                    path = %final_path.display(),
+                    root = %root.display(),
+                    "Refusing unguarded unlink of promoted file because save_dir canonicalization failed"
+                );
             }
             return Err(NetError::Cancelled);
         }
         Ok(())
+    }
+
+    pub(super) fn build_metadata_callback(
+        self: &Arc<Self>,
+        download_id: &str,
+        run_id: u64,
+    ) -> MetadataCallback {
+        let eng = Arc::clone(self);
+        let did = download_id.to_string();
+        Arc::new(move |meta: MetadataUpdate| {
+            let mut changed = false;
+            let to_persist = {
+                let mut map = eng.downloads.write();
+                if !eng.is_io_owner(&did, run_id) {
+                    return;
+                }
+                if let Some(it) = map.get_mut(&did) {
+                    if let Some(fname) = meta.filename
+                        && !fname.is_empty()
+                        && it.filename != fname
+                    {
+                        it.filename = fname;
+                        changed = true;
+                    }
+                    if let Some(furl) = meta.final_url
+                        && !furl.is_empty()
+                        && it.resolved_url != furl
+                    {
+                        it.resolved_url = furl;
+                        changed = true;
+                    }
+                    if let Some(tb) = meta.total_bytes
+                        && tb > 0
+                        && it.total_bytes != tb
+                    {
+                        it.total_bytes = tb;
+                        changed = true;
+                    }
+                    if let Some(sr) = meta.supports_range
+                        && it.supports_range != sr
+                    {
+                        it.supports_range = sr;
+                        changed = true;
+                    }
+                    if let Some(et) = meta.etag
+                        && it.etag != et
+                    {
+                        it.etag = et;
+                        changed = true;
+                    }
+                    if let Some(lm) = meta.last_modified
+                        && it.last_modified != lm
+                    {
+                        it.last_modified = lm;
+                        changed = true;
+                    }
+                    if changed {
+                        Some(it.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(it) = to_persist {
+                eng.persist_download(&it, false);
+                eng.emit_downloads_updated(false);
+            }
+        })
     }
 
     pub(super) fn can_commit_promoted_metadata_locked(

@@ -25,7 +25,7 @@ orchid_light = "#a21caf"
 primary_dark = "#f5b942"
 highlight_dark = "#fff0b3"
 primary_light = "#92400e"
-highlight_light = "#b45309"
+highlight_light = "#a14a07"
 
 [palette.semantic]
 emerald_dark = "#34d399"

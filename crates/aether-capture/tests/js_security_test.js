@@ -5405,6 +5405,54 @@ test('Pass 2B: domain_gate_prelude pinned single-TLD filehosts reject cross-TLD 
   }
 });
 
+test('v3.2.2: openObfuscatedRe blocks indirect open.call/apply/bind, (0,open), and arbitrary-receiver bracket open in flow & hidden probes', () => {
+  const payloads = [
+    "open.call(window, 'https://evil.example/ad')",
+    "window.open.call(window, targetUrl)",
+    "open.apply(window, ['https://evil.example/ad'])",
+    "open.bind(window)('https://evil.example/ad')",
+    "(open)('https://evil.example/ad')",
+    "(0, open)('https://evil.example/ad')",
+    "window['open'].call(window, 'https://evil.example/ad')",
+    "this['open']('https://evil.example/ad')",
+    "frames['open']('https://evil.example/ad')",
+    "myObj['open'](targetUrl)",
+  ];
+
+  for (const payload of payloads) {
+    {
+      const { result, clicks } = runProbe(SCRIPTS.flow, ({ body, h }) => {
+        body.appendChild(h('button', { type: 'button', class: 'download-btn', onclick: payload }, 'Free Download'));
+      });
+      assert.strictEqual(clicks.length, 0, `flow_assistant_probe must block obfuscated open: ${payload} (res=${JSON.stringify(result)})`);
+      assert.notStrictEqual(result.state, 'clicked');
+    }
+    {
+      const { result, clicks } = runProbe(SCRIPTS.hidden, ({ body, h }) => {
+        body.appendChild(h('button', { id: 'download-btn', type: 'button', onclick: payload }, 'Download'));
+      });
+      assert.strictEqual(clicks.length, 0, `hidden_probe must block obfuscated open: ${payload} (res=${JSON.stringify(result)})`);
+      assert.strictEqual(result.state, 'no_button');
+    }
+  }
+
+  // Positive control: direct same-origin window['open']('https://example.com/dl/ok.zip') remains allowed
+  {
+    const { result, clicks } = runProbe(SCRIPTS.flow, ({ body, h }) => {
+      body.appendChild(h('button', { type: 'button', class: 'download-btn', onclick: "window['open']('https://example.com/dl/ok.zip')" }, 'Free Download'));
+    });
+    assert.strictEqual(result.state, 'clicked', `safe same-origin window['open'] must remain allowed (res=${JSON.stringify(result)})`);
+    assert.strictEqual(clicks.length, 1);
+  }
+  {
+    const { result, clicks } = runProbe(SCRIPTS.hidden, ({ body, h }) => {
+      body.appendChild(h('button', { id: 'download-btn', type: 'button', onclick: "window['open']('https://example.com/dl/ok.zip')" }, 'Download'));
+    });
+    assert.strictEqual(result.state, 'clicked', `safe same-origin window['open'] must remain allowed in hidden_probe (res=${JSON.stringify(result)})`);
+    assert.strictEqual(clicks.length, 1);
+  }
+});
+
 if (process.exitCode) {
   process.exit(process.exitCode);
 }

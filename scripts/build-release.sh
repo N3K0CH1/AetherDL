@@ -90,16 +90,18 @@ DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 CHECK_ONLY=0
 DO_UNINSTALL=0
 NO_RESTART=0
+FORCE_RESTART=0
 
 for arg in "$@"; do
   case "$arg" in
     --check) CHECK_ONLY=1 ;;
     --skip-pip) ;; # kept for backwards compatibility
     --uninstall) DO_UNINSTALL=1 ;;
+    --restart) FORCE_RESTART=1 ;;
     --no-restart) NO_RESTART=1 ;;
     *)
       echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--check] [--uninstall] [--no-restart]" >&2
+      echo "Usage: $0 [--check] [--uninstall] [--restart] [--no-restart]" >&2
       exit 1
       ;;
   esac
@@ -405,6 +407,8 @@ INSTALLED_VER="$("$APP_DIR/aether-dl" --version 2>/dev/null || echo "AetherDL")"
 RESTARTED_MSG=""
 if [[ "${#RUNNING_PIDS[@]}" -gt 0 ]]; then
   stop_running_installed_pids "${RUNNING_PIDS[@]}"
+fi
+if [[ ("${#RUNNING_PIDS[@]}" -gt 0 || "$FORCE_RESTART" -eq 1) ]]; then
   if [[ "$NO_RESTART" -eq 0 && ( -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ) ]]; then
     echo "==> Relaunching ${INSTALLED_VER}..."
     if command -v setsid >/dev/null 2>&1; then
@@ -412,10 +416,14 @@ if [[ "${#RUNNING_PIDS[@]}" -gt 0 ]]; then
     else
       (cd "$HOME" && nohup "$APP_DIR/aether-dl" </dev/null >/dev/null 2>&1 &)
     fi
-    RESTARTED_MSG="  Restarted running instance cleanly into ${INSTALLED_VER}."
-  elif [[ "$NO_RESTART" -eq 1 ]]; then
+    if [[ "${#RUNNING_PIDS[@]}" -gt 0 ]]; then
+      RESTARTED_MSG="  Restarted running instance cleanly into ${INSTALLED_VER}."
+    else
+      RESTARTED_MSG="  Launched ${INSTALLED_VER} cleanly after upgrade."
+    fi
+  elif [[ "$NO_RESTART" -eq 1 && "${#RUNNING_PIDS[@]}" -gt 0 ]]; then
     RESTARTED_MSG="  Stopped previous running instance (--no-restart set; relaunch manually)."
-  else
+  elif [[ "${#RUNNING_PIDS[@]}" -gt 0 ]]; then
     RESTARTED_MSG="  Stopped previous running instance (no GUI display session detected; relaunch from your desktop)."
   fi
 fi

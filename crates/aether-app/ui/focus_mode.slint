@@ -205,7 +205,7 @@ export component FocusModeOverlay inherits Rectangle {
                                         width: 28px;
                                         height: 24px;
                                         border-radius: 12px;
-                                        transform-scale: f-min-ta.pressed ? 0.90 : 1.0;
+                                        transform-scale: (Theme.motion-enabled && f-min-ta.pressed) ? 0.90 : 1.0;
                                         background: f-min-ta.pressed ? Theme.pill-hover.darker(0.10) : ((f-min-ta.has-hover || f-min-fs.has-focus) ? Theme.pill-hover : transparent);
                                         border-width: f-min-fs.has-focus ? 1.5px : 0px;
                                         border-color: Theme.accent-cyan;
@@ -250,7 +250,7 @@ export component FocusModeOverlay inherits Rectangle {
                                         width: 28px;
                                         height: 24px;
                                         border-radius: 12px;
-                                        transform-scale: f-max-ta.pressed ? 0.90 : 1.0;
+                                        transform-scale: (Theme.motion-enabled && f-max-ta.pressed) ? 0.90 : 1.0;
                                         background: f-max-ta.pressed ? Theme.pill-hover.darker(0.10) : ((f-max-ta.has-hover || f-max-fs.has-focus) ? Theme.pill-hover : transparent);
                                         border-width: f-max-fs.has-focus ? 1.5px : 0px;
                                         border-color: Theme.accent-cyan;
@@ -310,7 +310,7 @@ export component FocusModeOverlay inherits Rectangle {
                                         width: 28px;
                                         height: 24px;
                                         border-radius: 12px;
-                                        transform-scale: f-cls-ta.pressed ? 0.90 : 1.0;
+                                        transform-scale: (Theme.motion-enabled && f-cls-ta.pressed) ? 0.90 : 1.0;
                                         background: Theme.high-contrast
                                             ? (f-cls-ta.pressed ? #7f1d1d : ((f-cls-ta.has-hover || f-cls-fs.has-focus) ? #991b1b : transparent))
                                             : (f-cls-ta.pressed ? #be123c : ((f-cls-ta.has-hover || f-cls-fs.has-focus) ? #e11d48 : transparent));

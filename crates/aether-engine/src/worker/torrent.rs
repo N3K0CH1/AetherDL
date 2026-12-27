@@ -137,6 +137,10 @@ impl AetherEngine {
                         || pause_token.load(Ordering::Acquire)
                         || self.shutting_down.load(Ordering::Acquire);
                     if !already_stopping {
+                        self.torrents
+                            .sync_dht(settings.torrent_enable_dht)
+                            .await
+                            .map_err(NetError::Other)?;
                         let _ = self.torrents.resume(&gid).await;
                         self.torrents
                             .update_limits(
@@ -228,20 +232,22 @@ impl AetherEngine {
             engine: &'a AetherEngine,
             download_id: &'a str,
             run_id: u64,
+            notify: Arc<Notify>,
         }
         impl Drop for StopSeedNotifyGuard<'_> {
             fn drop(&mut self) {
-                if self.engine.is_current_worker(self.download_id, self.run_id) {
-                    let mut coord = self.engine.coord.lock();
+                let mut coord = self.engine.coord.lock();
+                if coord.is_current_worker(self.download_id, self.run_id) {
                     coord.set_stop_seed(self.download_id, false);
-                    coord.clear_stop_seed_notify(self.download_id);
                 }
+                coord.clear_stop_seed_notify_if_ptr_eq(self.download_id, &self.notify);
             }
         }
         let _stop_seed_guard = StopSeedNotifyGuard {
             engine: self,
             download_id,
             run_id,
+            notify: Arc::clone(&stop_seed_notify),
         };
         let mut was_seeding = false;
         let mut meta_started_at = Instant::now();
@@ -508,12 +514,6 @@ impl AetherEngine {
                     None,
                 ) => {}
             }
-        }
-
-        if self.is_current_worker(download_id, run_id) {
-            let mut coord = self.coord.lock();
-            coord.set_stop_seed(download_id, false);
-            coord.clear_stop_seed_notify(download_id);
         }
 
         if !completed_cleanly {

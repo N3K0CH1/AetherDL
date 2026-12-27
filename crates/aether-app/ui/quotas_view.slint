@@ -275,7 +275,7 @@ export component QuotasView inherits VerticalLayout {
                         ? tone-c.with-alpha(0.62)
                         : (kpi1-ta.has-hover ? tone-c.with-alpha(0.42) : Theme.border-card)));
             blur-amount: 0px;
-            transform-scale: kpi1-ta.pressed ? 0.975 : (kpi1-ta.has-hover ? 1.015 : 1.0);
+            transform-scale: Theme.motion-enabled ? (kpi1-ta.pressed ? 0.975 : (kpi1-ta.has-hover ? 1.015 : 1.0)) : 1.0;
             animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
             kpi1-fs := FocusScope {
@@ -383,7 +383,7 @@ export component QuotasView inherits VerticalLayout {
                         ? tone-c.with-alpha(0.62)
                         : (kpi2-ta.has-hover ? tone-c.with-alpha(0.42) : Theme.border-card)));
             blur-amount: 0px;
-            transform-scale: kpi2-ta.pressed ? 0.975 : (kpi2-ta.has-hover ? 1.015 : 1.0);
+            transform-scale: Theme.motion-enabled ? (kpi2-ta.pressed ? 0.975 : (kpi2-ta.has-hover ? 1.015 : 1.0)) : 1.0;
             animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
             kpi2-fs := FocusScope {
@@ -492,7 +492,7 @@ export component QuotasView inherits VerticalLayout {
                         ? tone-c.with-alpha(0.55)
                         : (is-active ? tone-c.with-alpha(0.36) : Theme.border-card)));
             blur-amount: 0px;
-            transform-scale: kpi3-ta.pressed ? 0.975 : (kpi3-ta.has-hover ? 1.015 : 1.0);
+            transform-scale: Theme.motion-enabled ? (kpi3-ta.pressed ? 0.975 : (kpi3-ta.has-hover ? 1.015 : 1.0)) : 1.0;
             animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
             kpi3-fs := FocusScope {

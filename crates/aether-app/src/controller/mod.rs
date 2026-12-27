@@ -1313,6 +1313,8 @@ impl UiController {
                                 let grab = ctrl.engine.grabber_snapshot();
                                 let (proxies, proxy_summary) = ctrl.engine.proxies_snapshot();
                                 let capture_activity = ctrl.engine.capture_status();
+                                let grab_errs = grab.items.iter().filter(|g| g.status == "error").count() as i32;
+                                ctrl.cached_grab_err_count.store(grab_errs, Ordering::Relaxed);
                                 {
                                     let mut st = ctrl.state.lock();
                                     st.last_snapshot = snap;

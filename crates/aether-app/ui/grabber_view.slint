@@ -64,7 +64,7 @@ component PackageHeaderCard inherits GlassSurface {
                 width: 24px;
                 height: 24px;
                 border-radius: 7px;
-                transform-scale: chev-ta.pressed ? 0.92 : 1.0;
+                transform-scale: (Theme.motion-enabled && chev-ta.pressed) ? 0.92 : 1.0;
                 background: chev-ta.pressed
                     ? Theme.btn-glass-pressed-grad
                     : ((chev-ta.has-hover || chev-fs.has-focus) ? Theme.btn-glass-hover-grad : transparent);
@@ -198,7 +198,10 @@ component StagedItemCard inherits GlassCard {
     property <string> synced-id: item.id;
     property <string> synced-filename: item.filename;
     property <string> edit-item-id: "";
+    property <string> pre-edit-filename: "";
     property <bool> edit-cancelled: false;
+
+    changed compact-media-row => { TooltipState.hide(); }
 
     accessible-role: list-item;
     accessible-label: item.filename;
@@ -354,13 +357,23 @@ component StagedItemCard inherits GlassCard {
                             key-pressed(ev) => {
                                 if (ev.text == Key.Escape) {
                                     root.edit-cancelled = true;
-                                    self.text = item.filename;
+                                    if (!is-error && root.edit-item-id == item.id && root.pre-edit-filename != "" && item.filename != root.pre-edit-filename) {
+                                        root.rename-item(item.id, root.pre-edit-filename);
+                                    }
+                                    self.text = root.pre-edit-filename != "" ? root.pre-edit-filename : item.filename;
                                     root.edit-item-id = "";
+                                    root.pre-edit-filename = "";
                                     root.grabber-item-focus-changed(item.id, false);
                                     root.restore-key-focus();
                                     return accept;
                                 }
                                 return reject;
+                            }
+
+                            edited => {
+                                if (!is-error && !root.edit-cancelled && (root.edit-item-id == "" || root.edit-item-id == item.id) && self.text != item.filename) {
+                                    root.rename-item(item.id, self.text);
+                                }
                             }
 
                             accepted => {
@@ -369,6 +382,7 @@ component StagedItemCard inherits GlassCard {
                                 }
                                 root.edit-cancelled = false;
                                 root.edit-item-id = "";
+                                root.pre-edit-filename = "";
                                 self.text = item.filename;
                                 root.restore-key-focus();
                             }
@@ -377,6 +391,7 @@ component StagedItemCard inherits GlassCard {
                                 if (self.has-focus) {
                                     root.edit-cancelled = false;
                                     root.edit-item-id = item.id;
+                                    root.pre-edit-filename = item.filename;
                                     root.grabber-item-focus-changed(item.id, true);
                                 } else {
                                     if (!root.edit-cancelled && !is-error && root.edit-item-id == item.id && self.text != item.filename) {
@@ -385,6 +400,7 @@ component StagedItemCard inherits GlassCard {
                                     root.edit-cancelled = false;
                                     root.grabber-item-focus-changed(root.edit-item-id != "" ? root.edit-item-id : item.id, false);
                                     root.edit-item-id = "";
+                                    root.pre-edit-filename = "";
                                     self.text = item.filename;
                                 }
                             }
@@ -743,6 +759,7 @@ export component GrabberView inherits VerticalLayout {
             : (root.pane-width < 940px));
 
     changed narrow-toolbar => { TooltipState.hide(); }
+    changed items => { TooltipState.hide(); }
     changed total-items-count => { TooltipState.hide(); }
     changed exceeds-disk-space => { TooltipState.hide(); }
 

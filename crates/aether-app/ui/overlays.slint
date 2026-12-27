@@ -182,7 +182,7 @@ export component CommandPaletteOverlay inherits Rectangle {
                         height: 24px;
                         width: esc-row.preferred-width;
                         border-radius: 7px;
-                        transform-scale: esc-ta.pressed ? 0.94 : 1.0;
+                        transform-scale: (Theme.motion-enabled && esc-ta.pressed) ? 0.94 : 1.0;
                         background: esc-ta.pressed
                             ? Theme.btn-glass-pressed-grad
                             : (esc-ta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad);
@@ -393,7 +393,7 @@ component AutoFocusTextInput inherits GlassTextInput {
 // ═══════════════════════════════════════════════════════════════════════════
 export component ModalOverlay inherits Rectangle {
     in property <string> active-modal: "none"; // shortcuts|batch|capture|updater|engines|archive-password|about
-    in property <string> app-version: "3.2.1";
+    in property <string> app-version: "3.2.2";
 
     // 1. Shortcuts
     in property <[ShortcutRow]> shortcuts: [];
@@ -1702,7 +1702,7 @@ export component ToastStackOverlay inherits Rectangle {
                         width: 22px;
                         height: 22px;
                         border-radius: 11px;
-                        transform-scale: dta.pressed ? 0.90 : 1.0;
+                        transform-scale: (Theme.motion-enabled && dta.pressed) ? 0.90 : 1.0;
                         background: dta.pressed
                             ? Theme.btn-glass-pressed-grad
                             : ((dta.has-hover || dfs.has-focus) ? Theme.btn-glass-hover-grad : transparent);

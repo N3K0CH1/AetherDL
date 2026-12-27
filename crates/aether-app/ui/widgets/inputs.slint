@@ -180,7 +180,7 @@ export component GlassCheckbox inherits Rectangle {
         width: 100%;
         height: 100%;
         border-radius: 5px;
-        transform-scale: !root.enabled ? 1.0 : (cb-ta.pressed ? 0.90 : (cb-ta.has-hover ? 1.05 : 1.0));
+        transform-scale: (!root.enabled || !Theme.motion-enabled) ? 1.0 : (cb-ta.pressed ? 0.90 : (cb-ta.has-hover ? 1.05 : 1.0));
         opacity: root.enabled ? 1.0 : 0.48;
         background: root.is-lit
             ? Theme.cta-gradient
@@ -347,7 +347,7 @@ export component GlassSlider inherits Rectangle {
         width: 16px;
         height: 16px;
         border-radius: 8px;
-        transform-scale: ta.pressed ? 1.18 : ((ta.has-hover || fs.has-focus) ? 1.10 : 1.0);
+        transform-scale: Theme.motion-enabled ? (ta.pressed ? 1.18 : ((ta.has-hover || fs.has-focus) ? 1.10 : 1.0)) : 1.0;
         background: Theme.high-contrast
             ? #ffffff
             : @linear-gradient(180deg, #ffffff 0%, #e5ecf6 100%);
@@ -500,7 +500,7 @@ export component GlassTextInput inherits Rectangle {
                 width: 20px;
                 height: 20px;
                 border-radius: 10px;
-                transform-scale: cta.pressed ? 0.90 : 1.0;
+                transform-scale: (Theme.motion-enabled && cta.pressed) ? 0.90 : 1.0;
                 background: cta.pressed
                     ? Theme.btn-glass-pressed-grad
                     : ((cta.has-hover || clr-fs.has-focus) ? Theme.btn-glass-hover-grad : transparent);

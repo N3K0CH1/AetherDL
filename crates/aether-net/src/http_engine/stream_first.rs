@@ -428,6 +428,7 @@ pub(super) async fn run_stream_first_http(
                 st.target_slot_guard = Some(guard);
                 part_path = new_part;
             }
+            super::emit_http_metadata(opts, &st);
         }
 
         if total_bytes > 0 {
@@ -1222,6 +1223,8 @@ pub(super) async fn run_stream_first_http(
             let stream_dom = stream_dom.clone();
             let redirect_hop_guard = opts.redirect_hop_guard.clone();
             let expect_file = opts.expect_file;
+            let on_metadata_probe = opts.on_metadata.clone();
+            let on_progress_probe = opts.on_progress.clone();
 
             let tail_size = (total_bytes / max_chunks as u64).max(128 * 1024);
             let last_start = total_bytes.saturating_sub(tail_size);
@@ -1470,7 +1473,18 @@ pub(super) async fn run_stream_first_http(
                     st.supports_range = true;
                     st.used_stream_first_split = true;
                     st.used_multi_chunk = true;
-                    st.chunks = snap;
+                    st.chunks = snap.clone();
+                    super::emit_http_metadata_cb(&on_metadata_probe, &st);
+                }
+                if let Some(ref cb) = on_progress_probe {
+                    let (_, cur_done) = coord.snapshot_chunks_and_downloaded();
+                    cb(ProgressUpdate {
+                        downloaded_bytes: cur_done,
+                        total_bytes,
+                        speed_bps: 0.0,
+                        eta_seconds: 0,
+                        chunks: snap,
+                    });
                 }
                 settled_guard.signal();
 
@@ -2005,13 +2019,24 @@ pub(super) async fn run_stream_first_http(
             let _ = file.set_len(final_done);
         }
 
-        {
+        let final_total = {
             let mut st = state.lock();
             st.downloaded_bytes = final_done;
             if total_bytes > 0 {
                 st.total_bytes = total_bytes;
             }
             st.chunks = final_chunks.clone();
+            st.total_bytes
+        };
+        let final_chunks_len = final_chunks.len();
+        if let Some(ref cb) = opts.on_progress {
+            cb(ProgressUpdate {
+                downloaded_bytes: final_done,
+                total_bytes: final_total,
+                speed_bps: 0.0,
+                eta_seconds: 0,
+                chunks: final_chunks,
+            });
         }
 
         let mut errs =
@@ -2058,7 +2083,7 @@ pub(super) async fn run_stream_first_http(
                     headers: stream_hdrs,
                     part_path,
                     total_bytes,
-                    chunks: max_chunks.min(final_chunks.len().max(2)),
+                    chunks: max_chunks.min(final_chunks_len.max(2)),
                 });
             }
             return Err(errs.remove(0));
@@ -2082,7 +2107,7 @@ pub(super) async fn run_stream_first_http(
                 headers: stream_hdrs,
                 part_path,
                 total_bytes,
-                chunks: max_chunks.min(final_chunks.len().max(2)),
+                chunks: max_chunks.min(final_chunks_len.max(2)),
             });
         }
 

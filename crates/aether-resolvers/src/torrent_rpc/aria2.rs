@@ -427,6 +427,101 @@ impl Aria2Rpc {
         self.ensure_running_for(cfg, cfg.private_mode).await
     }
 
+    /// Return true if the aria2c slot currently holds unfinished (active or waiting/paused)
+    /// torrents. Completed/stopped entries no longer block DHT respawning.
+    async fn slot_has_unfinished_torrents_locked(
+        &self,
+        st: &Aria2State,
+        effective_private: bool,
+    ) -> bool {
+        let tracked_any = self
+            .gid_is_private
+            .lock()
+            .values()
+            .any(|&v| v == effective_private);
+        if !tracked_any {
+            return false;
+        }
+        let active_res =
+            Self::call_locked(st, "aria2.tellActive", vec![json!(["gid"])]).await;
+        let waiting_res = Self::call_locked(
+            st,
+            "aria2.tellWaiting",
+            vec![json!(0), json!(100), json!(["gid"])],
+        )
+        .await;
+        match (active_res, waiting_res) {
+            (Ok(a), Ok(w)) => {
+                let a_non_empty = a.as_array().is_some_and(|arr| !arr.is_empty());
+                let w_non_empty = w.as_array().is_some_and(|arr| !arr.is_empty());
+                a_non_empty || w_non_empty
+            }
+            // Fail closed if RPC query failed while tracked GIDs exist on this slot.
+            _ => true,
+        }
+    }
+
+    /// Synchronize public aria2c DHT/PEX state live when Settings change or before resuming.
+    /// Stops an idle/completed public aria2c daemon so it respawns with the updated flag;
+    /// fails closed if unfinished public torrents still exist on the daemon.
+    pub async fn sync_dht(&self, enable_dht: bool) -> Result<(), String> {
+        let mut st = self.state.lock().await;
+        let running = child_is_alive(&mut st.proc) || {
+            #[cfg(test)]
+            {
+                st.proc.is_none() && st.client.is_some() && !st.rpc_url.is_empty()
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        if !running || st.allow_dht == enable_dht {
+            return Ok(());
+        }
+        let has_unfinished = self.slot_has_unfinished_torrents_locked(&st, false).await;
+        if !has_unfinished {
+            stop_child_async(&mut st.proc).await;
+            st.reset_state_locked();
+            if let Some(old_dir) = st.tmp_dir.take() {
+                remove_dir_async(old_dir).await;
+            }
+            let dead: HashSet<String> = {
+                let mut priv_map = self.gid_is_private.lock();
+                let dead: HashSet<String> = priv_map
+                    .iter()
+                    .filter(|(_, p)| !**p)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                priv_map.retain(|k, _| !dead.contains(k));
+                dead
+            };
+            self.gid_alias
+                .lock()
+                .retain(|k, v| !dead.contains(k) && !dead.contains(v));
+            self.evicted_gids
+                .lock()
+                .extend(dead.iter().map(|g| g.to_ascii_lowercase()));
+            {
+                let mut ih_map = self.infohash_slot.lock();
+                ih_map.retain(|_, entry| {
+                    if !entry.is_private && !entry.gids.is_empty() {
+                        entry.gids.clear();
+                    }
+                    entry.inflight > 0 || !entry.gids.is_empty()
+                });
+            }
+            Ok(())
+        } else if st.allow_dht && !enable_dht {
+            Err(
+                "Cannot disable DHT/PEX while unfinished public aria2c torrents exist; remove or complete them first."
+                    .into(),
+            )
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) async fn ensure_running_for(
         &self,
         cfg: &NativeTorrentConfig,
@@ -435,30 +530,32 @@ impl Aria2Rpc {
         let effective_private = is_private || cfg.private_mode;
         let want_dht = cfg.enable_dht && !effective_private;
         let mut st = self.slot_for(effective_private).lock().await;
-        let slot_has_active = self
-            .gid_is_private
-            .lock()
-            .values()
-            .any(|&v| v == effective_private);
+        let is_running = child_is_alive(&mut st.proc) || {
+            #[cfg(test)]
+            {
+                st.proc.is_none() && st.client.is_some() && !st.rpc_url.is_empty()
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        let slot_has_active = if is_running && !effective_private && st.allow_dht != want_dht {
+            self.slot_has_unfinished_torrents_locked(&st, effective_private)
+                .await
+        } else {
+            self.gid_is_private
+                .lock()
+                .values()
+                .any(|&v| v == effective_private)
+        };
         let need_dht_respawn = !effective_private && st.allow_dht != want_dht && !slot_has_active;
-        let dht_downgrade_blocked = !effective_private && st.allow_dht && !want_dht && slot_has_active;
-        if child_is_alive(&mut st.proc) && !need_dht_respawn {
+        let dht_downgrade_blocked =
+            !effective_private && st.allow_dht && !want_dht && slot_has_active;
+        if is_running && !need_dht_respawn {
             if dht_downgrade_blocked {
                 return Err(
-                    "Cannot disable DHT/PEX while active public aria2c torrents are running; pause or stop them first."
-                        .into(),
-                );
-            }
-            if cfg.require_encryption && !st.require_encryption {
-                Self::upgrade_encryption_locked(&mut st).await?;
-            }
-            return Ok(());
-        }
-        #[cfg(test)]
-        if st.proc.is_none() && st.client.is_some() && !st.rpc_url.is_empty() && !need_dht_respawn {
-            if dht_downgrade_blocked {
-                return Err(
-                    "Cannot disable DHT/PEX while active public aria2c torrents are running; pause or stop them first."
+                    "Cannot disable DHT/PEX while unfinished public aria2c torrents exist; remove or complete them first."
                         .into(),
                 );
             }

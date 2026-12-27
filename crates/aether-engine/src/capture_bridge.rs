@@ -694,8 +694,12 @@ impl AetherEngine {
                         host_key,
                         route_id,
                     } => {
+                        let mut attempt_meta = meta.clone();
+                        if attempt_meta.replace_download_id.is_none() {
+                            attempt_meta.replace_download_id = last_preintercept_dl_id.take();
+                        }
                         eng.handle_browser_stream_started(
-                            &meta,
+                            &attempt_meta,
                             guid,
                             url,
                             filename,
@@ -1338,6 +1342,30 @@ impl AetherEngine {
                 can_replace.then(|| rid.clone())
             });
 
+            if let Some(ref rid) = replace_target_id {
+                let other_owns_old_path = map.get(rid).is_some_and(|existing_ref| {
+                    let old_dir_key =
+                        normalized_save_dir_key_cached(&mut dir_cache, &existing_ref.save_dir);
+                    let old_name_key = normalized_filename_key(&existing_ref.filename);
+                    map.values().any(|other| {
+                        other.id != *rid
+                            && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
+                                == old_dir_key
+                            && normalized_filename_key(&other.filename) == old_name_key
+                    })
+                });
+                if !other_owns_old_path
+                    && let Some(existing_ref) = map.get(rid)
+                {
+                    let save_root = PathBuf::from(&existing_ref.save_dir);
+                    let old_target = save_root.join(sanitize_filename(&existing_ref.filename));
+                    let old_part = part_path(&old_target);
+                    if let Ok(canon_root) = fs::canonicalize(win_long_fs_path(&save_root)) {
+                        safe_delete_contained_path(&old_part, &canon_root, false);
+                    }
+                }
+            }
+
             let occupied: HashSet<String> = map
                 .values()
                 .filter(|other| {
@@ -1350,17 +1378,6 @@ impl AetherEngine {
             let unique_name = unique_filename_avoiding_set(&meta.save_dir, &safe_name, &occupied);
 
             let dl_id = if let Some(rid) = replace_target_id {
-                let other_owns_old_path = map.get(&rid).is_some_and(|existing_ref| {
-                    let old_dir_key =
-                        normalized_save_dir_key_cached(&mut dir_cache, &existing_ref.save_dir);
-                    let old_name_key = normalized_filename_key(&existing_ref.filename);
-                    map.values().any(|other| {
-                        other.id != rid
-                            && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
-                                == old_dir_key
-                            && normalized_filename_key(&other.filename) == old_name_key
-                    })
-                });
                 let old_item = map.get_mut(&rid).expect("replace_target_id checked above");
                 if !old_item.torrent_gid.is_empty() {
                     stale_torrent_gid = std::mem::take(&mut old_item.torrent_gid);
@@ -1368,14 +1385,6 @@ impl AetherEngine {
                         .lock()
                         .torrent_gid_engines
                         .remove(&stale_torrent_gid);
-                }
-                if !other_owns_old_path {
-                    let save_root = PathBuf::from(&old_item.save_dir);
-                    let old_target = save_root.join(sanitize_filename(&old_item.filename));
-                    let old_part = part_path(&old_target);
-                    if let Ok(canon_root) = fs::canonicalize(win_long_fs_path(&save_root)) {
-                        safe_delete_contained_path(&old_part, &canon_root, false);
-                    }
                 }
                 old_resolved_url = std::mem::replace(&mut old_item.resolved_url, url);
                 old_item.filename = unique_name.clone();

@@ -2,6 +2,43 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.2.2] — 2026-12-27
+
+### Full-Codebase Reliability, Resume Checkpoints, Live BitTorrent Privacy, Capture & Slint UI/UX Audit (25 Fixes · 765 Rust Tests + 302 JS Security Assertions)
+
+#### Transfer Durability, Runtime Metadata Checkpoints & Self-Updater (`aether-net`, `aether-engine`, `scripts/*`)
+- **Final Progress & Chunk Checkpoints on Pause / Split / Step-Down / Error (`http_engine/{multi_chunk,stream_first}.rs`, `adapters.rs`):**
+  - Emitted final `on_progress` snapshots after workers join and flush disk buffers across multi-chunk HTTP, stream-first HTTP, and FTP/FTPS (plus immediate checkpoints on `If-Range` reset, adaptive step-down rebuild, and dynamic split activation) so pausing or recovering mid-transfer never loses already-written tail bytes.
+- **Immediate Runtime-Discovered Metadata Persistence (`http_engine/mod.rs`, `mega.rs`, `adapters.rs`, `worker/{mod,http,mega,adapters}.rs`):**
+  - Added typed `MetadataUpdate` / `MetadataCallback` checkpoints emitted immediately upon filename reservation (`reserve_unique_target_filename`), dynamic `Content-Disposition` rename, `final_url` redirect, and `ETag` / `Last-Modified` / `supports_range` discovery, persisting directly to SQLite so interrupted downloads resume cleanly against the exact `.aetherpart` file without re-downloading or orphaning partials.
+- **Seamless In-App Self-Update Restarts on Linux & Windows (`scripts/build-release.sh`, `scripts/installer.iss`, `manager.rs`):**
+  - Added explicit `--restart` support to the Linux installer and passed it from `launch_verified_updater` so the updated GUI always relaunches even when the old process finishes exiting before extraction begins.
+  - Replaced static Inno Setup `AppMutex` instant failure on Windows with a graceful 10-second `InitializeSetup()` wait loop polling `CheckForMutexes()` before prompting or exiting silently.
+
+#### Capture Security, Opera Launcher & Live BitTorrent Privacy (`aether-capture`, `aether-resolvers`, `aether-engine`)
+- **Live BitTorrent DHT/PEX Propagation Across All 5 Engines (`torrent_native.rs`, `torrent_rpc/*`, `manager.rs`, `worker/torrent.rs`):**
+  - Added `sync_dht(enable_dht)` across embedded `librqbit`, qBittorrent, Transmission, rTorrent, and aria2c, wired into both live Settings updates (surfacing a warning toast if active public torrents block fail-closed disabling) and pre-resume enforcement; paused/completed public torrents in `librqbit` and completed-only `aria2c` entries (verified via `tellActive`/`tellWaiting`) no longer block disabling DHT/PEX.
+  - Added per-handle `op_lock` serialization in `NativeTorrentManager` across `pause`, `resume`, and `remove` to eliminate concurrent `op_epoch` interleaving races.
+- **Capture Probe Obfuscation Parity & Windows Opera Launcher Support (`assets/js/{flow_assistant_probe,hidden_probe}.js`, `chromium/launcher.rs`):**
+  - Added `openObfuscatedRe` to both `flow_assistant_probe.js` and `hidden_probe.js` blocking `open.call`/`.apply`/`.bind`, `(open)(...)`, `(0, open)(...)`, `window['open'].call(...)`, and arbitrary-receiver `['open']` while preserving direct same-origin `window['open'](...)` (**302/302 JS security behavioral tests passing**).
+  - Handled Opera Windows `launcher.exe` stub exit-0 handoff with a bounded 3-second `DevToolsActivePort` grace window instead of immediate fast-fail while keeping instant fast-fail on non-zero exits.
+
+#### Engine Lifecycle, Capture Bridge & Software Canvas (`aether-engine`, `aether-app/src/*`)
+- **Download Now Duplicate-URL Auto-Capture & Pre-Intercept Fallback Parity (`grabber.rs`, `capture_bridge.rs`):**
+  - Preserved explicit **Download Now** guided-capture auto-launch even when Clipboard Watch had already staged the verification-gated URL in LinkGrabber.
+  - Wired `BrowserStreamStarted` to inherit pending `last_preintercept_dl_id` (preventing duplicate stranded `Failed` cards on pre-intercept fallback) and unlinked replaced download `.aetherpart` files before unique-name disambiguation so re-verified browser streams keep their clean original filename.
+- **Engine, Focus Mode, Taskbar & Canvas Fixes (`controller/{mod,overlays}.rs`, `worker/{mod,torrent}.rs`, `coordinator.rs`, `software_canvas.rs`, `taskbar.rs`):**
+  - Fixed Command Palette `"ui.focus_mode"` to toggle `focus_mode` state cleanly, recomputed `cached_grab_err_count` on `RecvError::Lagged` resync, hardened `StopSeedNotifyGuard` pointer-equality teardown, removed the unguarded `safe_unlink(final_path)` fallback in `commit_or_unlink_promoted_file`, avoided a 300ms shutdown hang in `flush_linux_taskbar_clear()` when D-Bus is absent, and matched the `19px` anti-aliased rounded-corner mask in `render_starmap_software` to the GPU shader.
+
+#### Slint UI/UX, Hover Tooltips, Menu Keyboard Nav & Accessibility (`tokens.toml`, `aether-app/ui/*`)
+- **Restored Hover Tooltips (`ui/widgets/focus_tooltip.slint`):**
+  - Fixed a Slint 1.19 `Timer.restart()` no-op when `running == false` on both `open-timer` and `handoff-timer`, immediately restoring all hover tooltips across the application, plus added stale-tooltip guards on responsive layout & list transitions across `DownloadsView`, `AetherCoreHorizon`, and `GrabberView`.
+- **Full Keyboard Menu Navigation & Live Inline Rename Commit (`ui/titlebar.slint`, `ui/grabber_view.slint`):**
+  - Added full `UpArrow`/`DownArrow`/`Home`/`End` navigation across all 6 titlebar dropdown popups and `LeftArrow`/`RightArrow` cycling across inline Speed Limit, Glow, and Density pill rows (skipping Glow automatically in High Contrast).
+  - Switched LinkGrabber inline filename editing to live commit on `edited =>` with `Escape` rollback so clicking Start or pressing `Ctrl+Enter` never discards unsaved filename edits.
+- **WCAG AA Contrast & Complete Reduced-Motion Gating (`tokens.toml`, `ui/widgets/{buttons,progress}.slint`, `ui/downloads/row.slint`, `ui/*.slint`):**
+  - Darkened `gold_highlight_light` (`#a14a07`) and armed `DangerButton` top gradients (`#b91c1c` / `#be123c` with `38%` / `12%` top sheen) for verified `>= 4.5:1` WCAG AA contrast, switched `DownloadRowItem` error banners to opaque `Theme.chip-bg("rose")`, and gated every remaining `transform-scale` and progress-fill animation across all 12 Slint modules on `Theme.motion-enabled`.
+
 ## [3.2.1] — 2026-12-27
 
 ### Chrome 159+ Capture Browser Fix, Atomic `--remote-debugging-port=0`, Flatpak PID-Namespace Lock Fix & Download Now Auto-Capture

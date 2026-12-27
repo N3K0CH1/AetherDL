@@ -45,11 +45,15 @@ export component ProgressTrack inherits Rectangle {
     // Only clip for the indeterminate sweep so the live fill can emit a soft tone-matched underglow
     clip: indeterminate;
 
+    property <float> raw-clamped: root.clamped;
+    animate raw-clamped { duration: 180ms; easing: ease-out; }
+    property <float> vis-clamped: Theme.motion-enabled ? self.raw-clamped : root.clamped;
+
     // Determinate fill
     if !indeterminate: Rectangle {
         x: 0px;
         y: 0px;
-        width: parent.width * root.clamped;
+        width: parent.width * root.vis-clamped;
         height: parent.height;
         border-radius: parent.border-radius;
         clip: true;
@@ -67,8 +71,6 @@ export component ProgressTrack inherits Rectangle {
         drop-shadow-blur: (root.active-glow && !Theme.high-contrast) ? (8px * Theme.halo-strength) : 0px;
         drop-shadow-color: root.tone-glow;
 
-        animate width { duration: 180ms; easing: ease-out; }
-
         if root.shimmer-on: Rectangle {
             x: (parent.width + 70px) * root.shimmer-phase - 70px;
             y: 0px;
@@ -82,8 +84,8 @@ export component ProgressTrack inherits Rectangle {
     }
 
     // Trailing bright tone-matched glow dot when actively progressing
-    if !indeterminate && active-glow && !Theme.high-contrast && clamped > 0.01 && clamped < 0.995: Rectangle {
-        x: max(0px, parent.width * root.clamped - track-height);
+    if !indeterminate && active-glow && !Theme.high-contrast && vis-clamped > 0.01 && vis-clamped < 0.995: Rectangle {
+        x: max(0px, parent.width * root.vis-clamped - track-height);
         y: 0px;
         width: track-height;
         height: track-height;
@@ -226,7 +228,7 @@ export component SegmentButton inherits Rectangle {
         width: 100%;
         height: 100%;
         border-radius: 8px;
-        transform-scale: ta.pressed ? 0.965 : 1.0;
+        transform-scale: (Theme.motion-enabled && ta.pressed) ? 0.965 : 1.0;
         background: root.active
             ? (ta.pressed ? Theme.cta-pressed-grad : (ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient))
             : (ta.pressed

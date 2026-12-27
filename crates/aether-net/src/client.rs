@@ -449,6 +449,21 @@ impl Drop for DnsFlightCleanup {
     }
 }
 
+/// Fast-path check for whether any ambient HTTP/HTTPS/ALL proxy environment variable is non-empty.
+#[inline]
+fn has_any_env_proxy_var() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+}
+
 /// Collect normalized lowercase hostnames of any active ambient environment proxy variables
 /// (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, lowercase variants) so `trust_env_proxy = true`
 /// can resolve hostname-based corporate/LAN proxies while still blocking SSRF on target hosts.
@@ -1103,15 +1118,28 @@ fn build_http_client_with_cert_store(
         let emu = build_browser_emulation(profile, platform, cfg.force_http1);
         builder = builder.emulation(emu);
     } else if !cfg.force_http1 {
-        builder = builder.http2_options(
-            wreq::http2::Http2Options::builder()
-                .adaptive_window(true)
-                .build(),
-        );
+        // Note: `Http2Options::builder().adaptive_window(true)` resets initial window sizes
+        // down to 64 KiB (RFC 7540 SPEC_WINDOW_SIZE). Set large BDP-friendly windows first
+        // and enable adaptive scaling directly on the built struct.
+        let mut h2_opts = wreq::http2::Http2Options::builder()
+            .initial_window_size(6 * 1024 * 1024)
+            .initial_connection_window_size(16 * 1024 * 1024)
+            .max_frame_size(64 * 1024)
+            .build();
+        h2_opts.adaptive_window = true;
+        builder = builder.http2_options(h2_opts);
     }
 
     if cfg.force_http1 {
         builder = builder.http1_only().http1_options(
+            wreq::http1::Http1Options::builder()
+                .read_buf_exact_size(Some(256 * 1024))
+                .build(),
+        );
+    } else if cfg.identity_encoding {
+        // Streaming HTTP/1.1 connections (single-stream, MEGA, probes) also benefit from
+        // 256 KiB read buffers instead of hyper's 8 KiB ramp-up default.
+        builder = builder.http1_options(
             wreq::http1::Http1Options::builder()
                 .read_buf_exact_size(Some(256 * 1024))
                 .build(),
@@ -1140,10 +1168,8 @@ fn build_http_client_with_cert_store(
         builder = builder.tcp_user_timeout(Some(Duration::from_secs(20)));
     }
 
-    #[cfg(windows)]
-    {
-        builder = builder.tcp_recv_buffer_size(Some(2 * 1024 * 1024));
-    }
+    // Leave Windows TCP receive buffer unset so Windows 10/11 Receive Window Auto-Tuning
+    // scales dynamically up to 16 MiB on high-BDP links (setting SO_RCVBUF disables it).
 
     if let Some(rt) = cfg.read_timeout {
         builder = builder.read_timeout(rt);
@@ -2888,9 +2914,9 @@ pub async fn send_with_redirects_guarded(
             verify_literal_ip_not_internal(&parsed_cur)?;
         }
         // Prevent SSRF bypass when an ambient env proxy hostname is targeted directly (or via redirect):
-        // `EnvProxySsrfSafeResolver` exempts the proxy hostname only for connecting TO the proxy,
-        // never for fetching HTTP resources hosted ON an internal proxy hostname.
+        // fast-path skip when no ambient proxy env vars are set to avoid per-request allocations.
         if proxy_url.is_none()
+            && has_any_env_proxy_var()
             && let Some(host) = parsed_cur.host_str()
             && !is_loopback_host(host)
         {

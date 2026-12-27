@@ -223,6 +223,26 @@ impl AetherEngine {
         let mut prior_seed_secs = item.seeding_elapsed_secs;
         let mut session_ul_baseline: Option<u64> = if resumed_existing { None } else { Some(0) };
         let mut seeding_started_at: Option<Instant> = None;
+        let stop_seed_notify = self.coord.lock().stop_seed_notify_for(download_id);
+        struct StopSeedNotifyGuard<'a> {
+            engine: &'a AetherEngine,
+            download_id: &'a str,
+            run_id: u64,
+        }
+        impl Drop for StopSeedNotifyGuard<'_> {
+            fn drop(&mut self) {
+                if self.engine.is_current_worker(self.download_id, self.run_id) {
+                    let mut coord = self.engine.coord.lock();
+                    coord.set_stop_seed(self.download_id, false);
+                    coord.clear_stop_seed_notify(self.download_id);
+                }
+            }
+        }
+        let _stop_seed_guard = StopSeedNotifyGuard {
+            engine: self,
+            download_id,
+            run_id,
+        };
         let mut was_seeding = false;
         let mut meta_started_at = Instant::now();
         let mut last_persist = Instant::now();
@@ -383,8 +403,10 @@ impl AetherEngine {
                 {
                     break;
                 }
-                if !final_name.is_empty() {
+                let mut filename_changed = false;
+                if !final_name.is_empty() && it.filename != final_name {
                     it.filename = final_name.clone();
+                    filename_changed = true;
                 }
                 if stats.total_bytes > 0 {
                     it.total_bytes = stats.total_bytes;
@@ -398,12 +420,18 @@ impl AetherEngine {
                 it.seeding_elapsed_secs = cum_seed_secs;
                 it.share_ratio = (raw_ratio * 100.0).round() / 100.0;
                 it.eta_seconds = eta;
-                it.status = if seeding_now {
+                let next_status = if seeding_now {
                     DownloadStatus::Seeding
                 } else {
                     DownloadStatus::Downloading
                 };
-                if last_persist.elapsed() >= Duration::from_secs(2) {
+                let status_changed = it.status != next_status;
+                it.status = next_status;
+                if filename_changed || status_changed {
+                    last_persist = now;
+                    self.persist_download(it, false);
+                    None
+                } else if last_persist.elapsed() >= Duration::from_secs(2) {
                     last_persist = now;
                     Some(it.clone())
                 } else {
@@ -468,20 +496,24 @@ impl AetherEngine {
                 was_seeding = false;
             }
 
-            let _ = wait_or_cancel(
-                tokio::time::sleep(Duration::from_millis(500)),
-                None,
-                pause_token,
-                cancel_token,
-                Some(pause_notify),
-                Some(cancel_notify),
-                None,
-            )
-            .await;
+            tokio::select! {
+                _ = stop_seed_notify.notified(), if seeding_now => {}
+                _ = wait_or_cancel(
+                    tokio::time::sleep(Duration::from_millis(500)),
+                    None,
+                    pause_token,
+                    cancel_token,
+                    Some(pause_notify),
+                    Some(cancel_notify),
+                    None,
+                ) => {}
+            }
         }
 
         if self.is_current_worker(download_id, run_id) {
-            self.coord.lock().set_stop_seed(download_id, false);
+            let mut coord = self.coord.lock();
+            coord.set_stop_seed(download_id, false);
+            coord.clear_stop_seed_notify(download_id);
         }
 
         if !completed_cleanly {

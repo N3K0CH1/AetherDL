@@ -3018,6 +3018,7 @@ async fn mega_quota_exceeded_cools_rotating_base_proxy_when_cannot_hop() {
     // Simulate `!can_hop` (e.g. proxy becomes unavailable for further hopping via host filter)
     let mut blocked_settings = settings.clone();
     blocked_settings.proxy_mode = "off".into();
+    blocked_settings.dual_stack_failover = false;
     // Cool direct so `has_alternate_route` returns false, forcing the `!can_hop` fallback path
     engine
         .quotas

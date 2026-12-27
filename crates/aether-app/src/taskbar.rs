@@ -69,9 +69,12 @@ pub fn reset_taskbar_dedup() {
 }
 
 /// Explicitly release any cached Windows COM taskbar interface on the UI thread right
-/// alongside `cleanup_tray()` before event-loop / thread teardown.
+/// alongside `cleanup_tray()` before event-loop / thread teardown, and clear any active
+/// Linux Unity launcher progress/badge on quit.
 pub fn cleanup_taskbar() {
     reset_taskbar_dedup();
+    #[cfg(target_os = "linux")]
+    clear_linux_unity_launcher();
     #[cfg(windows)]
     win_taskbar::cleanup();
 }
@@ -130,6 +133,42 @@ pub fn update_dock_progress(
 }
 
 #[cfg(target_os = "linux")]
+static LINUX_LAUNCHER_TX: std::sync::OnceLock<tokio::sync::watch::Sender<(TaskbarState, f64, u32)>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+static LINUX_CLEAR_ACK: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn linux_clear_ack() -> &'static tokio::sync::Notify {
+    LINUX_CLEAR_ACK.get_or_init(tokio::sync::Notify::new)
+}
+
+#[cfg(target_os = "linux")]
+fn clear_linux_unity_launcher() {
+    if let Some(tx) = LINUX_LAUNCHER_TX.get() {
+        let _ = tx.send((TaskbarState::Idle, 0.0, 0));
+    }
+}
+
+/// Flush the final `progress-visible=false` Unity launcher D-Bus signal on Linux before
+/// Tokio runtime teardown, bounded to 300ms so shutdown never hangs if D-Bus is absent.
+pub async fn flush_linux_taskbar_clear() {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(tx) = LINUX_LAUNCHER_TX.get() else {
+            return;
+        };
+        let ack = linux_clear_ack();
+        let notified = ack.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let _ = tx.send((TaskbarState::Idle, 0.0, 0));
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), notified).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn emit_linux_unity_launcher(
     rt: &tokio::runtime::Handle,
     state: TaskbarState,
@@ -137,19 +176,17 @@ fn emit_linux_unity_launcher(
     count: u32,
 ) {
     use std::collections::HashMap;
-    use std::sync::OnceLock;
     use tokio::sync::watch;
     use zbus::zvariant::Value;
 
-    static LAUNCHER_TX: OnceLock<watch::Sender<(TaskbarState, f64, u32)>> = OnceLock::new();
-
     let mut initialized_here = false;
-    let tx = LAUNCHER_TX.get_or_init(|| {
+    let tx = LINUX_LAUNCHER_TX.get_or_init(|| {
         initialized_here = true;
         let (tx, mut rx) = watch::channel((state, progress, count));
         let app_uri = format!("application://{}.desktop", aether_core::APP_ID);
         rt.spawn(async move {
             let Ok(conn) = zbus::Connection::session().await else {
+                linux_clear_ack().notify_waiters();
                 return;
             };
             loop {
@@ -171,6 +208,9 @@ fn emit_linux_unity_launcher(
                         &(app_uri.as_str(), props),
                     )
                     .await;
+                if st == TaskbarState::Idle && cnt == 0 {
+                    linux_clear_ack().notify_waiters();
+                }
                 if rx.changed().await.is_err() {
                     break;
                 }
@@ -282,11 +322,13 @@ mod win_taskbar {
             unsafe {
                 let this = self.ptr.cast::<c_void>();
                 let vtbl = &*(*self.ptr).vtbl;
-                let _ = (vtbl.SetProgressState)(this, hwnd, flags);
+                // Call SetProgressValue BEFORE SetProgressState so Windows Explorer never
+                // resets TBPF_PAUSED / TBPF_ERROR back to TBPF_NORMAL when setting the bar value.
                 if state != TaskbarState::Idle {
                     let completed = windows_taskbar_completed(state, progress);
                     let _ = (vtbl.SetProgressValue)(this, hwnd, completed, 1000);
                 }
+                let _ = (vtbl.SetProgressState)(this, hwnd, flags);
             }
         }
     }

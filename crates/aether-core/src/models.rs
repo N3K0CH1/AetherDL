@@ -903,7 +903,11 @@ impl AppSettings {
         if !VALID_PROXY_MODES.contains(&self.proxy_mode.as_str()) {
             self.proxy_mode = "off".into();
         }
-        self.reconnect_command = self.reconnect_command.trim().to_string();
+        self.reconnect_command = self
+            .reconnect_command
+            .replace(['\r', '\n', '\0'], " ")
+            .trim()
+            .to_string();
         self.proxy_hosts_filter = self.proxy_hosts_filter.trim().to_string();
         if self.window_width != 0 {
             self.window_width = self.window_width.clamp(760, 7680);

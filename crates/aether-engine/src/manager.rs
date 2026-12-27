@@ -342,6 +342,7 @@ pub struct AetherEngine {
     pub(crate) scheduler_notify: Arc<Notify>,
     pub(crate) bg_started: Arc<AtomicBool>,
     pub(crate) ticker_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    pub(crate) proxy_scan_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) grab_semaphore: Arc<tokio::sync::Semaphore>,
     pub(crate) grab_tasks: Arc<Mutex<Vec<GrabTaskEntry>>>,
     pub(crate) capture_bridge_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -466,6 +467,7 @@ impl AetherEngine {
             scheduler_notify: Arc::new(Notify::new()),
             bg_started: Arc::new(AtomicBool::new(false)),
             ticker_handle: Arc::new(Mutex::new(None)),
+            proxy_scan_handle: Arc::new(Mutex::new(None)),
             grab_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_GRAB_CONCURRENCY)),
             grab_tasks: Arc::new(Mutex::new(Vec::new())),
             capture_bridge_handles: Arc::new(Mutex::new(Vec::new())),
@@ -910,7 +912,7 @@ impl AetherEngine {
             == Some("1");
         if auto_scan && !skip_scan {
             let eng = Arc::clone(self);
-            rt.spawn(async move {
+            let scan_handle = rt.spawn(async move {
                 if eng.shutting_down.load(Ordering::Acquire) {
                     return;
                 }
@@ -920,6 +922,7 @@ impl AetherEngine {
                     eng.scheduler_notify.notify_one();
                 }
             });
+            *self.proxy_scan_handle.lock() = Some(scan_handle);
         }
 
         // 500ms scheduler & telemetry loop
@@ -1781,6 +1784,7 @@ impl AetherEngine {
         let mut cancelled_guids = Vec::new();
         {
             let mut map = self.downloads.write();
+            let mut coord = self.coord.lock();
             let mut to_persist: Vec<DownloadItem> = Vec::with_capacity(ids.len());
             for raw_id in ids {
                 let id = raw_id.as_str();
@@ -1802,7 +1806,7 @@ impl AetherEngine {
                     .get(id)
                     .map(|it| it.engine.eq_ignore_ascii_case("webkit"))
                     .unwrap_or(false);
-                cancelled_guids.extend(self.coord.lock().pause_download(id, is_webkit));
+                cancelled_guids.extend(coord.pause_download(id, is_webkit));
                 if let Some(item) = map.get_mut(id) {
                     item.status = DownloadStatus::Paused;
                     item.speed_bps = 0.0;
@@ -1812,6 +1816,7 @@ impl AetherEngine {
                     count += 1;
                 }
             }
+            drop(coord);
             if !to_persist.is_empty() {
                 self.persist_downloads_batch(&to_persist);
             }
@@ -2927,6 +2932,43 @@ impl AetherEngine {
         Ok(new_s)
     }
 
+    /// Persist window position/size/maximized geometry quietly without broadcasting
+    /// full `DownloadsUpdated` snapshots or waking the download scheduler.
+    pub fn save_window_geometry(
+        &self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        maximized: bool,
+    ) -> Result<()> {
+        let _persist_guard = self.settings_persist_lock.lock();
+        let (prev, next, changed) = {
+            let mut guard = self.settings.write();
+            let prev = guard.clone();
+            guard.window_x = x;
+            guard.window_y = y;
+            guard.window_width = width;
+            guard.window_height = height;
+            guard.window_maximized = maximized;
+            guard.sanitize();
+            let changed = prev.window_x != guard.window_x
+                || prev.window_y != guard.window_y
+                || prev.window_width != guard.window_width
+                || prev.window_height != guard.window_height
+                || prev.window_maximized != guard.window_maximized;
+            (prev, guard.clone(), changed)
+        };
+        if !changed {
+            return Ok(());
+        }
+        if let Err(err) = self.persist_settings(&next) {
+            *self.settings.write() = prev;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub fn add_proxies_from_text(self: &Arc<Self>, text: &str) -> Result<Vec<ProxyEntry>> {
         let added = self.proxies.add_proxies_from_text(text)?;
         if !added.is_empty() {
@@ -3576,9 +3618,14 @@ impl AetherEngine {
             }
         }
 
-        // Stop ticker task
+        // Stop ticker task and any in-flight startup local proxy discovery scan
         let ticker = self.ticker_handle.lock().take();
         if let Some(handle) = ticker {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let proxy_scan = self.proxy_scan_handle.lock().take();
+        if let Some(handle) = proxy_scan {
             handle.abort();
             let _ = handle.await;
         }
@@ -3805,6 +3852,14 @@ pub(crate) fn compute_snapshot_fingerprint(snap: &EngineSnapshot) -> u64 {
         fnv_mix_u64(&mut h, d.seeders as u64);
         fnv_mix_u64(&mut h, d.peers as u64);
         fnv_mix_u64(&mut h, (d.share_ratio.max(0.0) * 100.0).round() as u64);
+        fnv_mix_u64(&mut h, d.seeding_elapsed_secs.max(0.0).round() as u64);
+        fnv_mix_str(&mut h, &d.quality_label);
+        fnv_mix_u64(&mut h, d.chunks.len() as u64);
+        for c in &d.chunks {
+            fnv_mix_u64(&mut h, c.current);
+            fnv_mix_u64(&mut h, c.start);
+            fnv_mix_u64(&mut h, c.end);
+        }
         fnv_mix_str(&mut h, &d.route_id);
         fnv_mix_str(&mut h, &d.route_label);
         fnv_mix_u64(&mut h, d.quota_reset_at.max(0.0) as u64);

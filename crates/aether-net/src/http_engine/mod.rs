@@ -32,8 +32,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
-    ensure_disk_space, is_enospc, part_path, pread_at, safe_replace_async, safe_unlink_async,
-    unique_target_filename, win_long_fs_path,
+    ensure_disk_space, is_enospc, part_path, pread_at, reserve_unique_target_filename,
+    safe_replace_async, safe_unlink_async, win_long_fs_path, ReservedTargetGuard,
 };
 use aether_core::models::{ChunkState, RouteSpec};
 use aether_core::proxy::is_debrid_cdn_url;
@@ -478,6 +478,7 @@ pub(crate) struct SharedTransferState {
     pub(crate) used_multi_chunk: bool,
     pub(crate) used_stream_first_split: bool,
     pub(crate) verdict_sent: bool,
+    pub(crate) target_slot_guard: Option<ReservedTargetGuard>,
 }
 
 // ── Shared Helper Functions ────────────────────────────────────────────────────────────────
@@ -1142,8 +1143,8 @@ pub async fn download_http(opts: HttpDownloadOptions) -> NetResult<HttpDownloadO
                 .map(|m| m.len() > 0)
                 .unwrap_or(false));
 
-    let (initial_filename, initial_part_path) = if resuming {
-        (clean_filename, candidate_part)
+    let (initial_filename, initial_part_path, target_slot_guard) = if resuming {
+        (clean_filename, candidate_part, None)
     } else {
         if part_exists
             && let Ok(m) = fs::metadata(win_long_fs_path(&candidate_part))
@@ -1151,9 +1152,9 @@ pub async fn download_http(opts: HttpDownloadOptions) -> NetResult<HttpDownloadO
         {
             let _ = safe_unlink_async(&candidate_part).await;
         }
-        let uniq = unique_target_filename(&opts.save_dir, &clean_filename);
+        let (uniq, guard) = reserve_unique_target_filename(&opts.save_dir, &clean_filename);
         let tp = opts.save_dir.join(&uniq);
-        (uniq, part_path(&tp))
+        (uniq, part_path(&tp), Some(guard))
     };
 
     if opts.total_bytes > 0
@@ -1192,6 +1193,7 @@ pub async fn download_http(opts: HttpDownloadOptions) -> NetResult<HttpDownloadO
         used_multi_chunk: false,
         used_stream_first_split: false,
         verdict_sent: false,
+        target_slot_guard,
     }));
 
     let desired_clamped = opts.desired_chunks.clamp(1, MAX_CHUNKS);
@@ -1413,10 +1415,13 @@ pub async fn download_http(opts: HttpDownloadOptions) -> NetResult<HttpDownloadO
         (st.filename.clone(), st.part_path.clone())
     };
     let mut final_path = opts.save_dir.join(&filename);
+    let mut _finalize_guard: Option<ReservedTargetGuard> = None;
     if win_long_fs_path(&final_path).exists() && src_part != final_path {
-        filename = unique_target_filename(&opts.save_dir, &filename);
+        let (uniq, guard) = reserve_unique_target_filename(&opts.save_dir, &filename);
+        filename = uniq;
         final_path = opts.save_dir.join(&filename);
         state.lock().filename = filename.clone();
+        _finalize_guard = Some(guard);
     }
     // Re-check cancel/pause immediately before finalizing so concurrent remove cannot race safe_replace
     if opts.cancel_token.load(Ordering::Acquire) {

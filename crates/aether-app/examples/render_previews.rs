@@ -3,7 +3,7 @@
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
 //! Headless Slint software-renderer screenshot generator for visual UI/UX verification
-//! and `docs/screenshots/*.png` generation of AetherDL 3.1.0 across Obsidian Studio,
+//! and `docs/screenshots/*.png` generation of AetherDL 3.2.0 across Obsidian Studio,
 //! Light Pearl, LinkGrabber (with video thumbnail), Host Quotas, Proxies Settings,
 //! Command Palette, and German Localization.
 
@@ -12,16 +12,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-slint::include_modules!();
-#[path = "../src/sparkline.rs"]
-mod sparkline;
-#[path = "../src/motion.rs"]
-mod motion;
-#[path = "../src/software_canvas.rs"]
-mod software_canvas;
-#[allow(dead_code)]
-#[path = "../src/i18n_sync.rs"]
-mod i18n_sync;
+use aether_app::{i18n_sync, motion, software_canvas, sparkline, *};
 
 use aether_core::platform::detect_system_monospace_font;
 use slint::platform::software_renderer::{
@@ -375,7 +366,7 @@ fn main() {
         })
         .collect();
 
-    app.set_app_version(s("3.1.0"));
+    app.set_app_version(s("3.2.0"));
     app.set_speed_text(s("129.4 MB/s"));
     app.set_active_status_text(s("4 active"));
     app.set_has_active_downloads(true);
@@ -561,8 +552,8 @@ fn main() {
             has_thumbnail: false,
             is_pkg_header: false,
             pkg_collapsed: false,
-            pkg_count: 0,
-            pkg_selected_count: 0,
+            pkg_count: 2,
+            pkg_selected_count: 1,
             pkg_size_text: s(""),
             pkg_summary_text: s(""),
             speed_tier: s("debrid"),
@@ -596,8 +587,8 @@ fn main() {
             has_thumbnail: false,
             is_pkg_header: false,
             pkg_collapsed: false,
-            pkg_count: 0,
-            pkg_selected_count: 0,
+            pkg_count: 2,
+            pkg_selected_count: 1,
             pkg_size_text: s(""),
             pkg_summary_text: s(""),
             speed_tier: s("fast"),
@@ -630,7 +621,7 @@ fn main() {
         QuotaRow {
             host: s("mega"),
             label: s("MEGA.nz"),
-            used_text: s("5.0 GB / ~5.0 GB (6h) • Est. this device"),
+            used_text: s("5.0 GB / ~5.0 GB (6h)"),
             limit_text: s("5.0 GB"),
             window_text: s("6h"),
             percent_used: 1.0,
@@ -646,7 +637,7 @@ fn main() {
         QuotaRow {
             host: s("1fichier"),
             label: s("1Fichier"),
-            used_text: s("3.6 GB transferred (1h window) • Est. this device"),
+            used_text: s("3.6 GB transferred (1h window)"),
             limit_text: s(""),
             window_text: s("1h"),
             percent_used: 0.72,
@@ -678,7 +669,7 @@ fn main() {
         QuotaRow {
             host: s("dropbox"),
             label: s("Dropbox"),
-            used_text: s("640 MB transferred (24h window) • Est. this device"),
+            used_text: s("640 MB transferred (24h window)"),
             limit_text: s(""),
             window_text: s("24h"),
             percent_used: 0.22,
@@ -694,7 +685,7 @@ fn main() {
         QuotaRow {
             host: s("pixeldrain"),
             label: s("Pixeldrain"),
-            used_text: s("2.3 GB / ~6.0 GB (24h) • Est. this device"),
+            used_text: s("2.3 GB / ~6.0 GB (24h)"),
             limit_text: s("6.0 GB"),
             window_text: s("24h"),
             percent_used: 0.38,
@@ -710,7 +701,7 @@ fn main() {
         QuotaRow {
             host: s("gofile"),
             label: s("GoFile"),
-            used_text: s("1000 MB transferred (24h window) • Est. this device"),
+            used_text: s("1000 MB transferred (24h window)"),
             limit_text: s(""),
             window_text: s("24h"),
             percent_used: 0.28,

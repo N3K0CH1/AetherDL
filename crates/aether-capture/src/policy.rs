@@ -651,10 +651,28 @@ pub fn same_host_family(a: &str, b: &str) -> bool {
             return true;
         }
     }
-    // Domains in explicit alias groups MUST NOT cross-match unrelated TLDs (e.g. dropbox.com vs dropbox.xyz)
+    // Domains in explicit alias groups or pinned single-TLD filehosts MUST NOT cross-match
+    // unrelated TLDs (e.g. dropbox.com vs dropbox.xyz, mediafire.com vs mediafire.online).
+    const PINNED_SINGLE_TLD_HOSTS: &[&str] = &[
+        "1fichier.com",
+        "mediafire.com",
+        "pixeldrain.com",
+        "gofile.io",
+        "workupload.com",
+        "krakenfiles.com",
+        "filebin.net",
+        "catbox.moe",
+        "swisstransfer.com",
+        "fileq.net",
+        "usersdrive.com",
+        "datanodes.to",
+        "qiwi.gg",
+    ];
     if HOST_ALIAS_GROUPS
         .iter()
         .any(|g| g.contains(&reg_a.as_str()) || g.contains(&reg_b.as_str()))
+        || PINNED_SINGLE_TLD_HOSTS.contains(&reg_a.as_str())
+        || PINNED_SINGLE_TLD_HOSTS.contains(&reg_b.as_str())
     {
         return false;
     }
@@ -1490,7 +1508,7 @@ pub enum FlowProbeState {
 impl FlowProbeState {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
-            "idle" => Some(Self::Idle),
+            "idle" | "no_button" => Some(Self::Idle),
             "already_clicked" => Some(Self::AlreadyClicked),
             "clicked" => Some(Self::Clicked),
             "cdp_click" => Some(Self::CdpClick),
@@ -2491,15 +2509,33 @@ pub fn build_cdp_fetch_enable_params(handle_auth: bool) -> serde_json::Value {
         "*://localhost4/*",
         "*://localhost4:*/*",
         "*://localhost4.*/*",
+        "*://*.localhost4/*",
+        "*://*.localhost4:*/*",
+        "*://*.localhost4.*/*",
+        "*://localhost4.localdomain4/*",
+        "*://localhost4.localdomain4:*/*",
+        "*://localhost4.localdomain4.*/*",
         "*://localhost6/*",
         "*://localhost6:*/*",
         "*://localhost6.*/*",
+        "*://*.localhost6/*",
+        "*://*.localhost6:*/*",
+        "*://*.localhost6.*/*",
+        "*://localhost6.localdomain6/*",
+        "*://localhost6.localdomain6:*/*",
+        "*://localhost6.localdomain6.*/*",
         "*://ip6-localhost/*",
         "*://ip6-localhost:*/*",
         "*://ip6-localhost.*/*",
+        "*://*.ip6-localhost/*",
+        "*://*.ip6-localhost:*/*",
+        "*://*.ip6-localhost.*/*",
         "*://ip6-loopback/*",
         "*://ip6-loopback:*/*",
         "*://ip6-loopback.*/*",
+        "*://*.ip6-loopback/*",
+        "*://*.ip6-loopback:*/*",
+        "*://*.ip6-loopback.*/*",
         "*://*.local/*",
         "*://*.local:*/*",
         "*://*.local.*/*",
@@ -2518,6 +2554,10 @@ pub fn build_cdp_fetch_enable_params(handle_auth: bool) -> serde_json::Value {
         "*://[2002:*/*",
         "*://[2001::*/*",
         "*://[2001:0:*/*",
+        "*://[2001:1*/*",
+        "*://[2001:2*/*",
+        "*://[2001:db8:*/*",
+        "*://[3fff:*/*",
         "*://[100::*/*",
         "*://169.254.*/*",
         "*://10.*/*",
@@ -2536,6 +2576,9 @@ pub fn build_cdp_fetch_enable_params(handle_auth: bool) -> serde_json::Value {
         "*://metadata.goog/*",
         "*://metadata.goog:*/*",
         "*://metadata.goog.*/*",
+        "*://*.metadata.goog/*",
+        "*://*.metadata.goog:*/*",
+        "*://*.metadata.goog.*/*",
         "*://metadata.google.internal/*",
         "*://metadata.google.internal:*/*",
         "*://metadata.google.internal.*/*",
@@ -2807,14 +2850,45 @@ pub fn default_accept_language() -> String {
     DEFAULT_ACCEPT_LANGUAGE.into()
 }
 
-/// Build sanitized Chromium-coherent headers for native HTTP handoff.
-pub fn build_capture_request_headers(
+fn sanitize_referer_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_fragment(None);
+            return parsed.to_string();
+        }
+        return String::new();
+    }
+    trimmed
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Build sanitized Chromium-coherent headers for native HTTP handoff, enforcing
+/// HTTPS → HTTP `Referer` downgrade suppression against `target_url` and honoring
+/// Chromium's omitted `Referer` (e.g. `Referrer-Policy: no-referrer`) when request headers
+/// were captured directly from Chromium.
+pub fn build_capture_request_headers_for_target(
     req_headers: &HashMap<String, String>,
     ua: &str,
     referer: &str,
+    target_url: &str,
     cookie_hdr: &str,
     fallback_accept_language: &str,
 ) -> HashMap<String, String> {
+    let target_is_http = target_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("http://");
+    let has_captured_headers = !req_headers.is_empty();
     let mut extra = HashMap::new();
     let base_ua = if ua.trim().is_empty() {
         DEFAULT_CAPTURE_USER_AGENT
@@ -2822,7 +2896,16 @@ pub fn build_capture_request_headers(
         ua
     };
     extra.insert("User-Agent".into(), base_ua.replace("HeadlessChrome/", "Chrome/"));
-    let mut eff_referer = referer.trim().to_string();
+
+    // Only use fallback `referer` when Chromium didn't supply request headers at all (e.g.
+    // `downloadWillBegin` without cached request headers). Strip userinfo & `#fragment` from
+    // fallback URLs per RFC 9110 §10.1.3, and never downgrade an `https://` Referer onto a
+    // plaintext `http://` target URL!
+    let mut eff_referer = if has_captured_headers {
+        String::new()
+    } else {
+        sanitize_referer_url(referer)
+    };
 
     for (k, v) in req_headers {
         let kl = k.trim().to_ascii_lowercase();
@@ -2868,6 +2951,9 @@ pub fn build_capture_request_headers(
         };
         extra.insert("Accept-Language".into(), lang);
     }
+    if target_is_http && eff_referer.to_ascii_lowercase().starts_with("https://") {
+        eff_referer.clear();
+    }
     if !eff_referer.is_empty() {
         extra.insert("Referer".into(), eff_referer);
     }
@@ -2875,6 +2961,24 @@ pub fn build_capture_request_headers(
         extra.insert("Cookie".into(), cookie_hdr.trim().to_string());
     }
     extra
+}
+
+/// Build sanitized Chromium-coherent headers for native HTTP handoff.
+pub fn build_capture_request_headers(
+    req_headers: &HashMap<String, String>,
+    ua: &str,
+    referer: &str,
+    cookie_hdr: &str,
+    fallback_accept_language: &str,
+) -> HashMap<String, String> {
+    build_capture_request_headers_for_target(
+        req_headers,
+        ua,
+        referer,
+        "",
+        cookie_hdr,
+        fallback_accept_language,
+    )
 }
 
 #[cfg(test)]
@@ -3493,7 +3597,7 @@ mod tests {
             .get("patterns")
             .and_then(|v| v.as_array())
             .expect("patterns array");
-        assert_eq!(patterns.len(), 99);
+        assert_eq!(patterns.len(), 124);
         assert!(
             patterns.contains(&json!({
                 "urlPattern": "*",
@@ -3519,6 +3623,15 @@ mod tests {
             "*://localhost.*/*",
             "*://*.localhost/*",
             "*://*.localhost:*/*",
+            "*://*.localhost4/*",
+            "*://*.localhost6/*",
+            "*://*.ip6-localhost/*",
+            "*://*.ip6-loopback/*",
+            "*://*.metadata.goog/*",
+            "*://[2001:1*/*",
+            "*://[2001:2*/*",
+            "*://[2001:db8:*/*",
+            "*://[3fff:*/*",
             "*://*.localhost.*/*",
             "*://localhost.localdomain/*",
             "*://localhost.localdomain:*/*",
@@ -3639,7 +3752,7 @@ mod tests {
                 .get("patterns")
                 .and_then(|v| v.as_array())
                 .map(Vec::len),
-            Some(99)
+            Some(124)
         );
     }
 
@@ -3824,5 +3937,52 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(bad_proxy_err, CaptureError::Launch(_)));
+    }
+
+    #[test]
+    fn capture_headers_strip_https_referer_on_http_downgrade_and_keep_same_scheme() {
+        let empty = HashMap::new();
+        let down = build_capture_request_headers_for_target(
+            &empty,
+            "AetherTestUA/1.0",
+            "https://hoster.example/dl/123",
+            "http://cdn.hoster.example/file.zip",
+            "",
+            "en-US",
+        );
+        assert!(
+            !down.contains_key("Referer"),
+            "HTTPS Referer must be stripped on HTTP downgrade"
+        );
+        assert_eq!(down.get("User-Agent").map(String::as_str), Some("AetherTestUA/1.0"));
+
+        let same = build_capture_request_headers_for_target(
+            &empty,
+            "AetherTestUA/1.0",
+            "https://hoster.example/dl/123",
+            "https://cdn.hoster.example/file.zip",
+            "",
+            "en-US",
+        );
+        assert_eq!(
+            same.get("Referer").map(String::as_str),
+            Some("https://hoster.example/dl/123")
+        );
+
+        // When Chromium supplied captured headers without Referer (no-referrer policy), do NOT re-inject fallback Referer
+        let mut captured = HashMap::new();
+        captured.insert("Accept".into(), "*/*".into());
+        let no_ref = build_capture_request_headers_for_target(
+            &captured,
+            "AetherTestUA/1.0",
+            "https://hoster.example/dl/123",
+            "https://cdn.hoster.example/file.zip",
+            "",
+            "en-US",
+        );
+        assert!(
+            !no_ref.contains_key("Referer"),
+            "Captured headers without Referer must not be overridden by fallback referer"
+        );
     }
 }

@@ -2,6 +2,36 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.2.0] — 2026-12-27
+
+### 2-Pass Full-Codebase Deep QC, Maximum-Throughput Engine, GPU/Visual Craft & Accessibility Polish (762 Rust Tests + 301 JS Security Assertions)
+
+#### Throughput, Networking, MEGA & Disk Pipeline (`aether-core`, `aether-net`)
+- **Zero-Bottleneck Parallel HTTP, Stream-First & MEGA Speed Pipeline:**
+  - Upgraded `ChunkPool` dynamic straggler bisection to clear stale worker speeds on peer yield (preventing false re-bisects) and hardened `reserve_unique_target_filename` with Windows extended-path `\\?\` normalization and RAII `ReservedTargetGuard` cleanup.
+  - Tuned `LocalSocksHttpRelay` idle timeouts to honor sub-250ms budgets cleanly and fail closed on premature header EOF, and hardened `MegaMacHasher` streaming condensed CBC-MAC verification across arbitrary chunk boundaries returning typed `NetError::MegaPermanent` on bit-tamper mismatch.
+  - Hardened archive extraction, single-stream/stream-first ETag checks, `yt-dlp` proxy/URL sanitization, and clean post-upgrade application restart in Linux/Windows installers (`scripts/build-release.sh`, `scripts/installer.iss`).
+
+#### Browser Capture, Resolvers & BitTorrent Hardening (`aether-capture`, `aether-resolvers`)
+- **Capture Assistant Flow, SOCKS5 & SSRF Hardening (`chromium/{flow,launcher,fetch}.rs`, `policy.rs`, `assets/js/*`, `cookies.rs`):**
+  - Tightened Flow Assistant polling (`2500ms` clamp), preserved the post-12th-click settle tick, and surfaced `human_gate` cleanly on post-cap `Idle`/`AlreadyClicked` states.
+  - Added `socks://` URI normalization, fail-closed invalid auth SOCKS5 endpoint rejection, upstream SOCKS relay signature reuse, `build_capture_request_headers_for_target` on `downloadWillBegin`, userinfo/`#fragment` stripping in `sanitize_referer_url`, and expanded CDP `Fetch.enable` subresource SSRF coverage from 99 to **124 patterns** (25 new IPv6 & subdomain guards).
+  - Hardened all 3 inline capture JS probes against member/optional-chain/`.call`/`.apply`/`.bind`/bracket obfuscation, added intrinsic-safe `PINNED_SINGLE_TLD_HOSTS` in `sameFamily()` (**301/301 JS security assertions passing**), and guarded macOS Keychain cookie imports when secrets are missing.
+- **BitTorrent Live Privacy, `librqbit` Pause-Race Fix & Resolver Hardening (`torrent_native.rs`, `torrent_rpc/*`, `bencode.rs`, `filehosters.rs`, `cloud_shares.rs`, `analyzer.rs`):**
+  - Fixed upstream `librqbit` `Initializing -> Live` race in `NativeTorrentManager::pause()` (occurring during `try_update_persistence_metadata()` or `store_initial_check()`) with `op_epoch` coordination against concurrent `resume`/`remove`.
+  - Enforced fail-closed live DHT/PEX disabling across all 5 BitTorrent engines (including `XmlRpcParam::I64(0/1)` for rTorrent `protocol.pex.set`), dead-daemon sibling GID eviction across all 4 RPC daemons, BEP 52 v2 64-hex tracker scrape & cache matching, and BEP 47 v2 symlink index accounting.
+  - Extended `extract_html_form_fields` to support `button[name]`, `textarea[name]`, and single/`multiple` `select[name]` (skipping disabled options/optgroups), enforced strict SwissTransfer `fid` allowlisting, stripped HTTPS referers on HTTP downgrades, and scanned `yt-dlp` `manifest_url`/`formats`/`requested_formats` for internal SSRF targets.
+
+#### Engine Concurrency, 3-Layer GPU Shaders & Optical Kinetic Glass Polish (`aether-engine`, `aether-app`, `aether-i18n`)
+- **Engine Lifecycle & Batching (`coordinator.rs`, `worker/*`, `capture_bridge.rs`, `database.rs`, `taskbar.rs`, `controller/*`):**
+  - Added RAII `StopSeedNotifyGuard`, immediate DB persistence on filename/status transitions, `commit_or_unlink_promoted_file` containment cleanup for removed/redownloaded rows, full cleanup parity in `handle_browser_stream_started`, and draining pause/requeue checkpoint persistence in `update_download_progress`.
+  - Wired Linux `Unity.LauncherEntry` progress updates into `refresh_tray_tooltip_only()` with bounded 300ms shutdown clear (`flush_linux_taskbar_clear()`), Windows DWM unmaximized-bounds monitor probing, batched LinkGrabber `Shift+Click` / `Shift+Up`/`Down` range selection, and batched `Retry Failed` resume.
+- **3-Layer OpenGL Shaders & Porcelain Light Pigment Calibration (`gpu_renderer.rs`, `motion.rs`, `software_canvas.rs`):**
+  - Fixed widget-local `starmap_cursor_uv` (clearing cleanly to `[-1, -1]` outside the sky or on `CursorLeft`), decoupled search spotlights (`sc.w > 1.2`) from cursor proximity rings, added display-aspect SDF rounded-corner masking in `STARMAP_FS`, reset `gl.blend_equation_separate(FUNC_ADD, FUNC_ADD)` in `render_particle_overlay`, and deepened Porcelain Paper RGB pigments across Prism/Aurora/Ember/Mint in `CORE_FS` & `WAVEFORM_FS` plus full High Contrast support in `render_starmap_software`.
+- **Optical Kinetic Glass UI/UX, WCAG AA/AAA & 12-Locale Craft (`tokens.toml`, `ui/*`, `models_bridge.rs`, `aether-i18n`):**
+  - Deepened `purple_light` (`#6d28d9`) and `CategoryIcon` vivid gradient starts for full WCAG AA contrast; made HC `aurora-edge`, `omnibar` focus, `GlassCard` keyboard-focus, `MenuRow`, Live Speed Pill, and Window Close focus rings razor-sharp across Dark & Light High Contrast; gated remaining animations cleanly on `Theme.motion-enabled`.
+  - Grouped the Keyboard Shortcuts modal contiguously into exactly 3 headers (`Ctrl+F / /` combined) with word-wrap and zero binding loops, added **Focus Mode (`F`)** and **High Contrast** to the Command Palette (**41 commands**), surfaced always-visible subtle edit-pencils on LinkGrabber rows, disabled empty-input `Add` CTAs in Proxies & Archive Passwords, widened narrow/wide Inspector & Settings dropdown breakpoints, and expanded localization to **803 keys × 12 languages = 9,636 verified strings**.
+
 ## [3.1.0] — 2026-12-26
 
 ### Full 3-Phase Architecture Overhaul & 4-Round Deep Codebase + Visual Audit (135 Fixes · 749 Verified Tests)

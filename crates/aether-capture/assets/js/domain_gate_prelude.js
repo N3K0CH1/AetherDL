@@ -1232,7 +1232,19 @@
       h === 'localhost' ||
       _safeEndsWith(h, '.localhost') ||
       h === 'localhost.localdomain' ||
+      h === 'localhost4' ||
+      _safeEndsWith(h, '.localhost4') ||
+      h === 'localhost4.localdomain4' ||
+      h === 'localhost6' ||
+      _safeEndsWith(h, '.localhost6') ||
+      h === 'localhost6.localdomain6' ||
+      h === 'ip6-localhost' ||
+      _safeEndsWith(h, '.ip6-localhost') ||
+      h === 'ip6-loopback' ||
+      _safeEndsWith(h, '.ip6-loopback') ||
       h === 'metadata.google.internal' ||
+      h === 'metadata.goog' ||
+      _safeEndsWith(h, '.metadata.goog') ||
       h === 'metadata' ||
       _safeEndsWith(h, '.internal') ||
       _safeEndsWith(h, '.local')
@@ -1257,6 +1269,11 @@
       if ((g[0] & 0xff00) === 0xff00) return true;
       if (g[0] === 0x2002) return true;
       if (g[0] === 0x2001 && g[1] === 0x0000) return true;
+      if (g[0] === 0x2001 && g[1] === 0x0002 && g[2] === 0x0000) return true;
+      if (g[0] === 0x2001 && (g[1] & 0xfff0) === 0x0010) return true;
+      if (g[0] === 0x2001 && (g[1] & 0xfff0) === 0x0020) return true;
+      if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
+      if (g[0] === 0x3fff && (g[1] & 0xf000) === 0x0000) return true;
       if (g[0] === 0x0064 && g[1] === 0xff9b) return true;
       if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
     }
@@ -1327,6 +1344,22 @@
     'hair', 'beauty', 'skin', 'makeup', 'boats', 'homes'
   ]);
 
+  const PINNED_SINGLE_TLD_HOSTS = new Set([
+    '1fichier.com',
+    'mediafire.com',
+    'pixeldrain.com',
+    'gofile.io',
+    'workupload.com',
+    'krakenfiles.com',
+    'filebin.net',
+    'catbox.moe',
+    'swisstransfer.com',
+    'fileq.net',
+    'usersdrive.com',
+    'datanodes.to',
+    'qiwi.gg'
+  ]);
+
   const sameFamily = (a, b) => {
     const ra = regDomain(a);
     const rb = regDomain(b);
@@ -1344,8 +1377,10 @@
       if (hasA && hasB) return true;
       if (hasA || hasB) anyAliasMatch = true;
     }
-    // Domains with curated alias groups must not cross-match unrelated TLDs (e.g. dropbox.com vs dropbox.xyz)
-    if (anyAliasMatch) return false;
+    // Domains with curated alias groups or pinned single-TLD filehosts must not cross-match unrelated TLDs
+    if (anyAliasMatch || _safeSetHas(PINNED_SINGLE_TLD_HOSTS, ra) || _safeSetHas(PINNED_SINGLE_TLD_HOSTS, rb)) {
+      return false;
+    }
     const dotA = _safeIndexOf(ra, '.');
     const dotB = _safeIndexOf(rb, '.');
     const sldA = dotA > 0 ? _safeSlice(ra, 0, dotA) : '';

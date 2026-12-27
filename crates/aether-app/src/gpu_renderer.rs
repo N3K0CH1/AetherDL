@@ -18,6 +18,7 @@
 use std::ffi::CStr;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use glow::HasContext;
 use parking_lot::Mutex;
@@ -26,7 +27,7 @@ use slint::{
 };
 use tracing::{info, warn};
 
-use crate::motion::VisualSceneState;
+use crate::motion::{adapt_rgb_for_light_mode, VisualSceneState};
 
 /// Callback invoked inside `AfterRendering` when a deterministic GPU frame capture is requested.
 pub type FrameCaptureCallback = Box<dyn FnMut(u32, u32, Vec<u8>) + Send + 'static>;
@@ -138,6 +139,8 @@ struct SavedGlState {
     blend_dst_rgb: i32,
     blend_src_a: i32,
     blend_dst_a: i32,
+    blend_eq_rgb: i32,
+    blend_eq_a: i32,
     clear_color: [f32; 4],
     color_mask: [bool; 4],
     pack_alignment: i32,
@@ -168,6 +171,8 @@ impl SavedGlState {
                 blend_dst_rgb: gl.get_parameter_i32(glow::BLEND_DST_RGB),
                 blend_src_a: gl.get_parameter_i32(glow::BLEND_SRC_ALPHA),
                 blend_dst_a: gl.get_parameter_i32(glow::BLEND_DST_ALPHA),
+                blend_eq_rgb: gl.get_parameter_i32(glow::BLEND_EQUATION_RGB),
+                blend_eq_a: gl.get_parameter_i32(glow::BLEND_EQUATION_ALPHA),
                 clear_color,
                 color_mask,
                 pack_alignment: gl.get_parameter_i32(glow::PACK_ALIGNMENT),
@@ -225,6 +230,7 @@ impl SavedGlState {
                 self.blend_src_a as u32,
                 self.blend_dst_a as u32,
             );
+            gl.blend_equation_separate(self.blend_eq_rgb as u32, self.blend_eq_a as u32);
             gl.clear_color(
                 self.clear_color[0],
                 self.clear_color[1],
@@ -433,6 +439,8 @@ impl CoreUniforms {
 struct WaveformUniforms {
     u_time: Option<glow::UniformLocation>,
     u_dark: Option<glow::UniformLocation>,
+    u_hc: Option<glow::UniformLocation>,
+    u_aspect: Option<glow::UniformLocation>,
     u_record: Option<glow::UniformLocation>,
     u_error: Option<glow::UniformLocation>,
     u_accent: Option<glow::UniformLocation>,
@@ -446,6 +454,8 @@ impl WaveformUniforms {
             Self {
                 u_time: gl.get_uniform_location(p, "u_time"),
                 u_dark: gl.get_uniform_location(p, "u_dark"),
+                u_hc: gl.get_uniform_location(p, "u_hc"),
+                u_aspect: gl.get_uniform_location(p, "u_aspect"),
                 u_record: gl.get_uniform_location(p, "u_record"),
                 u_error: gl.get_uniform_location(p, "u_error"),
                 u_accent: gl.get_uniform_location(p, "u_accent"),
@@ -470,6 +480,7 @@ struct StarmapUniforms {
     u_frost: Option<glow::UniformLocation>,
     u_capture: Option<glow::UniformLocation>,
     u_parallax: Option<glow::UniformLocation>,
+    u_cursor: Option<glow::UniformLocation>,
     u_star_count: Option<glow::UniformLocation>,
     u_star_pos: Option<glow::UniformLocation>,
     u_star_col: Option<glow::UniformLocation>,
@@ -492,6 +503,7 @@ impl StarmapUniforms {
                 u_frost: gl.get_uniform_location(p, "u_frost"),
                 u_capture: gl.get_uniform_location(p, "u_capture"),
                 u_parallax: gl.get_uniform_location(p, "u_parallax"),
+                u_cursor: gl.get_uniform_location(p, "u_cursor"),
                 u_star_count: gl.get_uniform_location(p, "u_star_count"),
                 u_star_pos: gl.get_uniform_location(p, "u_star_pos"),
                 u_star_col: gl.get_uniform_location(p, "u_star_col"),
@@ -567,6 +579,8 @@ struct GlResources {
     starmap_initialized: bool,
     /// Previous FBOs kept alive until `frames_left == 0` AND Slint has bound a newer texture.
     retired_targets: Vec<(u8, OffscreenTarget)>,
+    /// Debounces Star Map FBO reallocation during continuous window drag-resizing (~80ms).
+    starmap_pending_resize: Option<((u32, u32), Instant)>,
 }
 
 #[inline]
@@ -763,8 +777,9 @@ void main() {
         }
 
         bg += causticTint * (caustic * 0.105 + ribbon2 * 0.07) * energy * (0.42 + heroPool * 1.15);
-        bg += mix(cA, cB, 0.55) * heroPool * (0.075 + u_speed * 0.085);
-        bg += cA * mousePool * 0.028;
+        float glowMul = clamp(u_glow, 0.0, 1.5);
+        bg += mix(cA, cB, 0.55) * heroPool * (0.075 + u_speed * 0.085) * glowMul;
+        bg += cA * mousePool * 0.028 * glowMul;
         bg += vec3(0.70, 0.78, 0.95) * exp(-pow((1.0 - uv.y) * 9.0, 2.0)) * 0.025;
         bg += gold * (recWave * 0.35 + heroPool * u_record * 0.16);
         if (u_error > 0.005) {
@@ -883,30 +898,36 @@ mat2 rot2(float a) {
     return mat2(c, -s, s, c);
 }
 
-void spectrum(float v, float accent, out vec3 cA, out vec3 cB, out vec3 cC) {
+void spectrum(float v, float accent, float dark, out vec3 cA, out vec3 cB, out vec3 cC) {
+    float d = clamp(dark, 0.0, 1.0);
     if (accent < 0.5) {
-        cA = vec3(0.133, 0.827, 0.933);
-        cB = vec3(0.388, 0.400, 0.945);
-        cC = vec3(0.910, 0.475, 0.976);
+        // Prism: deep teal/indigo/magenta inks on Porcelain Light; electric cyan/indigo/orchid on Obsidian Dark
+        cA = mix(vec3(0.031, 0.569, 0.698), vec3(0.133, 0.827, 0.933), d);
+        cB = mix(vec3(0.310, 0.275, 0.898), vec3(0.388, 0.400, 0.945), d);
+        cC = mix(vec3(0.753, 0.149, 0.827), vec3(0.910, 0.475, 0.976), d);
     } else if (accent < 1.5) {
-        cA = vec3(0.204, 0.827, 0.600);
-        cB = vec3(0.133, 0.827, 0.933);
-        cC = vec3(0.388, 0.400, 0.945);
+        // Aurora: rich emerald/cerulean/indigo on Porcelain Light; mint/cyan/indigo on Obsidian Dark
+        cA = mix(vec3(0.020, 0.588, 0.412), vec3(0.204, 0.827, 0.600), d);
+        cB = mix(vec3(0.008, 0.518, 0.780), vec3(0.133, 0.827, 0.933), d);
+        cC = mix(vec3(0.310, 0.275, 0.898), vec3(0.388, 0.400, 0.945), d);
     } else if (accent < 2.5) {
-        cA = vec3(0.984, 0.443, 0.522);
-        cB = vec3(0.910, 0.475, 0.976);
-        cC = vec3(0.961, 0.620, 0.043);
+        // Ember: deep crimson/orchid/amber on Porcelain Light; coral/fuchsia/gold on Obsidian Dark
+        cA = mix(vec3(0.882, 0.114, 0.282), vec3(0.984, 0.443, 0.522), d);
+        cB = mix(vec3(0.753, 0.149, 0.827), vec3(0.910, 0.475, 0.976), d);
+        cC = mix(vec3(0.851, 0.467, 0.024), vec3(0.961, 0.620, 0.043), d);
     } else if (accent < 3.5) {
-        cA = vec3(0.176, 0.831, 0.749);
-        cB = vec3(0.220, 0.741, 0.973);
-        cC = vec3(0.204, 0.827, 0.600);
+        // Mint: deep teal/ocean/emerald on Porcelain Light; aqua/sky/mint on Obsidian Dark
+        cA = mix(vec3(0.051, 0.580, 0.533), vec3(0.176, 0.831, 0.749), d);
+        cB = mix(vec3(0.012, 0.369, 0.569), vec3(0.220, 0.741, 0.973), d);
+        cC = mix(vec3(0.020, 0.588, 0.412), vec3(0.204, 0.827, 0.600), d);
     } else {
-        cA = vec3(0.84, 0.88, 0.95);
-        cB = vec3(0.55, 0.62, 0.75);
-        cC = vec3(0.95, 0.97, 1.0);
+        // Monochrome: crisp slate/graphite on Porcelain Light, lunar silver on Obsidian Dark
+        cA = mix(vec3(0.20, 0.25, 0.34), vec3(0.84, 0.88, 0.95), d);
+        cB = mix(vec3(0.34, 0.40, 0.50), vec3(0.55, 0.62, 0.75), d);
+        cC = mix(vec3(0.14, 0.18, 0.26), vec3(0.95, 0.97, 1.0), d);
     }
     // Velocity temperature shift: idle cool lunar -> fast rich prism -> overdrive hot core
-    vec3 idleTone = vec3(0.52, 0.68, 0.88);
+    vec3 idleTone = mix(vec3(0.28, 0.42, 0.62), vec3(0.52, 0.68, 0.88), d);
     float wake = smoothstep(0.0, 0.35, v);
     cA = mix(idleTone, cA, 0.45 + 0.55 * wake);
     cC = mix(cB, cC, 0.35 + 0.65 * smoothstep(0.2, 0.9, v));
@@ -940,13 +961,18 @@ void drawSatellites(vec2 p, vec2 coreCenter, float coreR, bool frontPass, inout 
         vec2 spos = sp.xy;
         float sr = sp.w * depthScale;
         vec3 srgb = sc.rgb;
+        bool isExtracting = sc.w > 2.5;
         if (sc.w > 1.5 && sc.w < 2.5) {
             float flick = 0.65 + 0.35 * sin(u_time * 18.0);
             srgb = vec3(0.984, 0.443, 0.522) * flick;
         } else if (sc.w > 0.5 && sc.w < 1.5) {
             srgb = vec3(0.204, 0.827, 0.600);
+        } else if (isExtracting) {
+            float unfold = 0.5 + 0.5 * sin(u_time * 5.2 + float(i) * 1.4);
+            srgb = mix(vec3(0.663, 0.333, 0.969), vec3(0.204, 0.827, 0.600), unfold);
         }
 
+        float dSat = clamp(u_dark, 0.0, 1.0);
         // Curved luminous particle filament streaming between satellite and Core
         vec2 toCore = coreCenter - spos;
         float len = max(length(toCore), 0.001);
@@ -959,16 +985,22 @@ void drawSatellites(vec2 p, vec2 coreCenter, float coreR, bool frontPass, inout 
         float beads = 0.55 + 0.45 * sin(proj * 26.0 - u_time * 7.5 * streamDir + float(i) * 2.1);
         float streamMask = exp(-dCurve * dCurve * 1900.0) * smoothstep(0.0, 0.12, proj) * smoothstep(1.0, 0.28, proj);
         float streamIntensity = streamMask * (0.35 + 0.65 * beads) * (0.45 + 0.55 * u_speed);
-        acc = glowBlend(acc, srgb, streamIntensity * (u_dark > 0.5 ? 0.92 : 0.78), u_dark);
+        acc = glowBlend(acc, srgb, streamIntensity * mix(0.78, 0.92, dSat), u_dark);
 
-        // Satellite glass bead + soft pure-color halo (zero dark fringe in light mode!)
+        // Satellite glass bead + soft pure-color halo + unfolding dual ring when extracting
         float ds = length(p - spos);
         float halo = exp(-ds * ds / max(sr * sr * 6.0, 0.0001));
         float bead = smoothstep(sr, sr * 0.60, ds);
         float spec = smoothstep(sr * 0.48, 0.0, length(p - spos - vec2(-sr * 0.28, sr * 0.28)));
         vec3 beadCol = mix(srgb, vec3(1.0), 0.30 + spec * 0.70);
 
-        acc = glowBlend(acc, srgb, halo * (u_dark > 0.5 ? 0.55 : 0.32), u_dark);
+        acc = glowBlend(acc, srgb, halo * mix(0.32, 0.55, dSat), u_dark);
+        if (isExtracting) {
+            float ringPhase = fract(u_time * 1.15 + float(i) * 0.33);
+            float exR = sr * (1.35 + ringPhase * 1.45);
+            float exRing = smoothstep(sr * 0.32, sr * 0.06, abs(ds - exR)) * (1.0 - ringPhase);
+            acc = glowBlend(acc, vec3(0.204, 0.827, 0.600), exRing * 0.85, u_dark);
+        }
         acc = overPma(acc, beadCol, bead);
     }
 }
@@ -1012,7 +1044,7 @@ void main() {
     float rBezel = length(pBezel);
 
     vec3 cA, cB, cC;
-    spectrum(u_speed, u_accent, cA, cB, cC);
+    spectrum(u_speed, u_accent, u_dark, cA, cB, cC);
     vec3 errA = vec3(0.988, 0.282, 0.388);
     vec3 errB = vec3(0.882, 0.114, 0.282);
     vec3 errC = vec3(1.000, 0.480, 0.340);
@@ -1209,7 +1241,8 @@ void main() {
                 pow(1.0 - NoV, 4.2)
             ) * mix(mix(cA, cC, 0.48), goldHi, u_record);
 
-            float errFlicker = 1.0 + 0.14 * sin(u_time * 18.0) * u_error;
+            float idleBreath = 1.0 + 0.045 * sin(u_time * 1.8) * (1.0 - smoothstep(0.0, 0.3, u_speed));
+            float errFlicker = (1.0 + 0.14 * sin(u_time * 18.0) * u_error) * idleBreath;
             vec3 darkSphere = vec3(0.0);
             if (dMix > 0.001) {
                 vec3 obsidianCore = mix(vec3(0.018, 0.024, 0.056), vec3(0.075, 0.014, 0.028), u_error * 0.75);
@@ -1270,31 +1303,61 @@ out vec4 fragColor;
 
 uniform float u_time;
 uniform float u_dark;
+uniform float u_hc;
+uniform float u_aspect;
 uniform float u_record;
 uniform float u_error;
 uniform float u_accent;
 uniform float u_peak_norm;
 uniform float u_samples[60];
 
-float sampleCubic(float x) {
-    float idx = clamp(x, 0.0, 1.0) * 59.0;
-    int i1 = int(floor(idx));
-    int i0 = max(i1 - 1, 0);
-    int i2 = min(i1 + 1, 59);
-    int i3 = min(i1 + 2, 59);
-    float t = fract(idx);
-    float y0 = u_samples[i0];
+float hermiteTangent(int idx) {
+    if (idx <= 0) return u_samples[1] - u_samples[0];
+    if (idx >= 59) return u_samples[59] - u_samples[58];
+    float d0 = u_samples[idx] - u_samples[idx - 1];
+    float d1 = u_samples[idx + 1] - u_samples[idx];
+    if (d0 * d1 <= 0.0) return 0.0;
+    return 0.5 * (d0 + d1);
+}
+
+// Fritsch-Carlson monotonic cubic Hermite spline (zero overshoot/ringing on spikes!)
+float sampleMonotonic(float x, out float dy_dx_norm) {
+    float pos = clamp(x, 0.0, 1.0) * 59.0;
+    int i1 = min(int(floor(pos)), 58);
+    int i2 = i1 + 1;
+    float t = clamp(pos - float(i1), 0.0, 1.0);
     float y1 = u_samples[i1];
     float y2 = u_samples[i2];
-    float y3 = u_samples[i3];
-    // Catmull-Rom spline
+    float delta = y2 - y1;
+    float m1 = hermiteTangent(i1);
+    float m2 = hermiteTangent(i2);
+    if (abs(delta) < 0.0001) {
+        m1 = 0.0;
+        m2 = 0.0;
+    } else {
+        float a = m1 / delta;
+        float b = m2 / delta;
+        float h2 = a * a + b * b;
+        if (h2 > 9.0) {
+            float tau = 3.0 / sqrt(h2);
+            m1 = tau * a * delta;
+            m2 = tau * b * delta;
+        }
+    }
     float t2 = t * t;
     float t3 = t2 * t;
-    float v = 0.5 * ((2.0 * y1)
-        + (-y0 + y2) * t
-        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
-        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3);
-    return clamp(v, 0.0, 1.0);
+    float h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    float h10 = t3 - 2.0 * t2 + t;
+    float h01 = -2.0 * t3 + 3.0 * t2;
+    float h11 = t3 - t2;
+    float val = clamp(h00 * y1 + h10 * m1 + h01 * y2 + h11 * m2, 0.0, 1.0);
+    // Analytic derivative wrt normalized x (for gradient-normalized Euclidean AA!)
+    float dh00 = 6.0 * t2 - 6.0 * t;
+    float dh10 = 3.0 * t2 - 4.0 * t + 1.0;
+    float dh01 = -6.0 * t2 + 6.0 * t;
+    float dh11 = 3.0 * t2 - 2.0 * t;
+    dy_dx_norm = (dh00 * y1 + dh10 * m1 + dh01 * y2 + dh11 * m2) * 59.0;
+    return val;
 }
 
 vec4 overW(vec4 dst, vec3 rgb, float a) {
@@ -1308,6 +1371,8 @@ void main() {
     float padBot = 0.08;
     float padTop = 0.14;
     float plotH = 1.0 - padBot - padTop;
+    bool isHc = u_hc > 0.5;
+    float aspect = clamp(u_aspect, 1.5, 12.0);
 
     // Pure premultiplied RGBA accumulator (zero dark-fringe smudge on Porcelain Light!)
     vec4 acc = vec4(0.0);
@@ -1319,8 +1384,10 @@ void main() {
         float gy = padBot + plotH * (float(g) * 0.25);
         float dash = step(0.45, fract(uv.x * 48.0));
         float line = smoothstep(0.008, 0.001, abs(uv.y - gy)) * dash;
-        vec3 gCol = mix(vec3(0.24, 0.28, 0.38), vec3(0.85, 0.90, 1.0), dMix);
-        acc = overW(acc, gCol, line * mix(0.10, 0.08, dMix));
+        vec3 gCol = isHc
+            ? mix(vec3(0.08, 0.10, 0.16), vec3(0.92, 0.95, 1.0), dMix)
+            : mix(vec3(0.24, 0.28, 0.38), vec3(0.85, 0.90, 1.0), dMix);
+        acc = overW(acc, gCol, line * (isHc ? 0.30 : mix(0.10, 0.08, dMix)));
     }
 
     // Peak / Record dotted horizon line
@@ -1328,34 +1395,41 @@ void main() {
         float py = padBot + plotH * clamp(u_peak_norm, 0.05, 0.98);
         float dash = step(0.4, fract(uv.x * 64.0));
         float pline = smoothstep(0.009, 0.001, abs(uv.y - py)) * dash;
-        vec3 pCol = u_record > 0.05
-            ? vec3(0.961, 0.725, 0.259)
-            : mix(vec3(0.31, 0.275, 0.898), vec3(0.388, 0.400, 0.945), dMix);
-        acc = overW(acc, pCol, pline * (u_record > 0.05 ? 0.55 : 0.22));
+        vec3 pCol = isHc
+            ? mix(vec3(0.01, 0.41, 0.63), vec3(0.22, 0.74, 0.97), dMix)
+            : (u_record > 0.05
+                ? vec3(0.961, 0.725, 0.259)
+                : mix(vec3(0.31, 0.275, 0.898), vec3(0.388, 0.400, 0.945), dMix));
+        acc = overW(acc, pCol, pline * (isHc ? 0.70 : (u_record > 0.05 ? 0.55 : 0.22)));
     }
 
     float sx = clamp((uv.x - padX) / (1.0 - padX * 2.0), 0.0, 1.0);
-    float curveVal = sampleCubic(sx);
+    float dyDx = 0.0;
+    float curveVal = sampleMonotonic(sx, dyDx);
     float curveY = padBot + curveVal * plotH;
 
-    // Energy Spectrum palette along horizontal sweep
+    // Energy Spectrum palette along horizontal sweep (or WCAG AAA High Contrast)
     vec3 cCyan, cIndigo, cOrchid;
-    if (u_accent < 0.5) {
+    if (isHc) {
+        cCyan = mix(vec3(0.012, 0.412, 0.631), vec3(0.220, 0.741, 0.973), dMix);
+        cIndigo = mix(vec3(0.118, 0.227, 0.541), vec3(0.576, 0.773, 0.992), dMix);
+        cOrchid = mix(vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0), dMix);
+    } else if (u_accent < 0.5) {
         cCyan = mix(vec3(0.031, 0.569, 0.698), vec3(0.133, 0.827, 0.933), dMix);
         cIndigo = mix(vec3(0.310, 0.275, 0.898), vec3(0.388, 0.400, 0.945), dMix);
         cOrchid = mix(vec3(0.753, 0.149, 0.827), vec3(0.910, 0.475, 0.976), dMix);
     } else if (u_accent < 1.5) {
-        cCyan = vec3(0.204, 0.827, 0.600);
-        cIndigo = vec3(0.133, 0.827, 0.933);
-        cOrchid = vec3(0.388, 0.400, 0.945);
+        cCyan = mix(vec3(0.020, 0.588, 0.412), vec3(0.204, 0.827, 0.600), dMix);
+        cIndigo = mix(vec3(0.008, 0.518, 0.780), vec3(0.133, 0.827, 0.933), dMix);
+        cOrchid = mix(vec3(0.310, 0.275, 0.898), vec3(0.388, 0.400, 0.945), dMix);
     } else if (u_accent < 2.5) {
-        cCyan = vec3(0.984, 0.443, 0.522);
-        cIndigo = vec3(0.910, 0.475, 0.976);
-        cOrchid = vec3(0.961, 0.620, 0.043);
+        cCyan = mix(vec3(0.882, 0.114, 0.282), vec3(0.984, 0.443, 0.522), dMix);
+        cIndigo = mix(vec3(0.753, 0.149, 0.827), vec3(0.910, 0.475, 0.976), dMix);
+        cOrchid = mix(vec3(0.851, 0.467, 0.024), vec3(0.961, 0.620, 0.043), dMix);
     } else if (u_accent < 3.5) {
-        cCyan = vec3(0.176, 0.831, 0.749);
-        cIndigo = vec3(0.220, 0.741, 0.973);
-        cOrchid = vec3(0.204, 0.827, 0.600);
+        cCyan = mix(vec3(0.051, 0.580, 0.533), vec3(0.176, 0.831, 0.749), dMix);
+        cIndigo = mix(vec3(0.012, 0.369, 0.569), vec3(0.220, 0.741, 0.973), dMix);
+        cOrchid = mix(vec3(0.020, 0.588, 0.412), vec3(0.204, 0.827, 0.600), dMix);
     } else {
         cCyan = mix(vec3(0.22, 0.25, 0.32), vec3(0.84, 0.88, 0.95), dMix);
         cIndigo = mix(vec3(0.38, 0.42, 0.50), vec3(0.62, 0.68, 0.78), dMix);
@@ -1365,43 +1439,50 @@ void main() {
     vec3 strokeCol = sx < 0.55
         ? mix(cCyan, cIndigo, sx / 0.55)
         : mix(cIndigo, cOrchid, (sx - 0.55) / 0.45);
-    if (u_error > 0.01 && u_record <= 0.05) {
+    if (!isHc && u_error > 0.01 && u_record <= 0.05) {
         strokeCol = mix(strokeCol, vec3(0.961, 0.263, 0.380), u_error * 0.65);
     }
-    if (u_record > 0.05) {
+    if (!isHc && u_record > 0.05) {
         strokeCol = mix(strokeCol, gold, u_record * 0.85);
     }
 
-    // Translucent area fill below curve with gentle traveling shimmer
+    // Translucent area fill below curve with gentle traveling shimmer (flat crisp fill in HC)
     if (uv.y >= padBot && uv.y <= curveY && uv.x >= padX && uv.x <= 1.0 - padX) {
         float vGrad = smoothstep(padBot, curveY, uv.y);
-        float shimmer = 0.88 + 0.12 * sin(uv.x * 16.0 - u_time * 3.5);
-        float fillA = pow(vGrad, 1.6) * mix(0.18, 0.34, dMix) * shimmer;
+        float shimmer = isHc ? 1.0 : (0.88 + 0.12 * sin(uv.x * 16.0 - u_time * 3.5));
+        float fillA = pow(vGrad, 1.6) * (isHc ? mix(0.16, 0.24, dMix) : mix(0.18, 0.34, dMix)) * shimmer;
         acc = overW(acc, strokeCol, fillA);
     }
 
-    // Crisp anti-aliased curve stroke + pure chromatic halo
-    float dy = abs(uv.y - curveY);
-    float halo = exp(-dy * dy * 420.0) * mix(0.18, 0.42, dMix);
-    float line = smoothstep(0.022, 0.005, dy);
-    vec4 haloDark = vec4(acc.rgb + strokeCol * halo, max(acc.a, halo * 0.80));
-    vec4 haloLight = overW(acc, strokeCol, halo * 0.65);
-    acc = mix(haloLight, haloDark, dMix);
-    acc = overW(acc, mix(strokeCol, vec3(1.0), mix(0.06, 0.28, dMix)), line);
+    // Gradient-normalized Euclidean AA distance -> uniform crisp stroke width on steep spikes!
+    float slopeScreen = (dyDx * plotH) / (aspect * (1.0 - padX * 2.0));
+    float dPerp = abs(uv.y - curveY) / sqrt(1.0 + slopeScreen * slopeScreen);
+    if (!isHc) {
+        float halo = exp(-dPerp * dPerp * 420.0) * mix(0.18, 0.42, dMix);
+        vec4 haloDark = vec4(acc.rgb + strokeCol * halo, max(acc.a, halo * 0.80));
+        vec4 haloLight = overW(acc, strokeCol, halo * 0.65);
+        acc = mix(haloLight, haloDark, dMix);
+    }
+    float line = smoothstep(isHc ? 0.028 : 0.022, 0.005, dPerp);
+    acc = overW(acc, mix(strokeCol, vec3(1.0), isHc ? 0.0 : mix(0.06, 0.28, dMix)), line);
 
     // Trailing live beacon dot on rightmost sample (with smooth right-edge containment)
     vec2 tip = vec2(1.0 - padX, padBot + u_samples[59] * plotH);
-    vec2 dTip = (uv - tip) * vec2(5.6, 1.0);
+    vec2 dTip = (uv - tip) * vec2(aspect, 1.0);
     float rTip = length(dTip);
-    float tipHalo = exp(-rTip * rTip * 22.0) * mix(0.30, 0.72, dMix);
-    float tipDot = smoothstep(0.052, 0.020, rTip);
-    vec3 tipCol = u_record > 0.05
-        ? gold
-        : mix(cOrchid, vec3(0.988, 0.320, 0.420), u_error * 0.72);
-    vec4 tipDark = vec4(acc.rgb + tipCol * tipHalo, max(acc.a, tipHalo * 0.70));
-    vec4 tipLight = overW(acc, tipCol, tipHalo * 0.65);
-    acc = mix(tipLight, tipDark, dMix);
-    acc = overW(acc, mix(tipCol, vec3(1.0), 0.45), tipDot);
+    vec3 tipCol = isHc
+        ? cOrchid
+        : (u_record > 0.05
+            ? gold
+            : mix(cOrchid, vec3(0.988, 0.320, 0.420), u_error * 0.72));
+    if (!isHc) {
+        float tipHalo = exp(-rTip * rTip * 22.0) * mix(0.30, 0.72, dMix);
+        vec4 tipDark = vec4(acc.rgb + tipCol * tipHalo, max(acc.a, tipHalo * 0.70));
+        vec4 tipLight = overW(acc, tipCol, tipHalo * 0.65);
+        acc = mix(tipLight, tipDark, dMix);
+    }
+    float tipDot = smoothstep(isHc ? 0.060 : 0.052, 0.020, rTip);
+    acc = overW(acc, mix(tipCol, vec3(1.0), isHc ? 0.0 : 0.45), tipDot);
 
     // Smooth edge fades (left emergence from Core + clean right tip fade)
     // Output straight RGBA (FemtoVG BorrowedOpenGLTexture premultiplies during composite).
@@ -1432,6 +1513,7 @@ uniform float u_error;
 uniform float u_frost;
 uniform float u_capture;
 uniform vec2 u_parallax;
+uniform vec2 u_cursor;
 uniform int u_star_count;
 uniform vec4 u_star_pos[48]; // xy = pos, z = size, w = cluster
 uniform vec4 u_star_col[48]; // rgb = color, w = brightness
@@ -1472,7 +1554,9 @@ float sdSegment(vec2 p, vec2 a, vec2 b, out float segT) {
 }
 
 // 100% isotropic true-circle razor-sharp pinpoint starfield (NEVER squished or oval-stretched!)
-vec3 pinpointStars(
+// Returns vec4(tintRgb, alphaIntensity) so Light mode alpha-blends crisp ink stars cleanly
+// instead of subtracting RGB!
+vec4 pinpointStars(
     vec2 uv, vec2 asp, float px, float scale, float density, float drift,
     vec2 par, float time, float seed, float darkMix
 ) {
@@ -1482,7 +1566,7 @@ vec3 pinpointStars(
     vec2 id = floor(p);
     vec2 gv = fract(p) - 0.5;
     float rnd = hash21(id + seed * 13.7);
-    if (rnd < density) return vec3(0.0);
+    if (rnd < density) return vec4(0.0);
     vec2 offs = (vec2(hash21(id + 31.1), hash21(id + 73.9)) - 0.5) * 0.68;
     // Isotropic true Euclidean distance in physical sky units (1.0 * px == 1 physical pixel!)
     vec2 dv = (gv - offs) / scale;
@@ -1503,9 +1587,10 @@ vec3 pinpointStars(
     }
     float tw = 0.60 + 0.40 * sin(time * (2.2 + mag * 4.0) + rnd * 180.0);
     vec3 darkTint = mix(vec3(0.78, 0.91, 1.0), vec3(1.0, 0.94, 0.82), fract(rnd * 43.1));
-    vec3 lightTint = mix(vec3(0.22, 0.30, 0.54), vec3(0.54, 0.40, 0.18), fract(rnd * 43.1));
+    vec3 lightTint = mix(vec3(0.16, 0.24, 0.46), vec3(0.46, 0.30, 0.10), fract(rnd * 43.1));
     vec3 tint = mix(lightTint, darkTint, darkMix);
-    return tint * (core + tightHalo + glint) * tw * (0.50 + 0.50 * (1.0 - mag));
+    float intensity = (core + tightHalo + glint) * tw * (0.50 + 0.50 * (1.0 - mag));
+    return vec4(tint, intensity);
 }
 
 void nebulaPalette(float idx, out vec3 cA, out vec3 cB) {
@@ -1685,11 +1770,18 @@ void main() {
     // 3. Three Razor-Sharp True-Circle Parallax Pinpoint Star Layers (gliding cleanly, NEVER stretched!)
     if (u_hc < 0.5) {
         float sMult = mix(1.0 + u_speed * 2.2, 0.12, u_frost);
-        vec3 sfFar  = pinpointStars(uv, asp, px, 24.0, 0.78, 0.008 * sMult, u_parallax * 0.007, u_time, 1.3, dMix);
-        vec3 sfMid  = pinpointStars(uv, asp, px, 14.0, 0.81, 0.017 * sMult, u_parallax * 0.015, u_time, 5.7, dMix);
-        vec3 sfNear = pinpointStars(uv, asp, px,  8.5, 0.87, 0.030 * sMult, u_parallax * 0.024, u_time, 11.2, dMix);
-        vec3 starfield = sfFar * 0.58 + sfMid * 0.86 + sfNear * 1.0;
-        col = mix(col - starfield * 0.38, col + starfield, dMix);
+        vec4 sfFar  = pinpointStars(uv, asp, px, 24.0, 0.78, 0.008 * sMult, u_parallax * 0.007, u_time, 1.3, dMix);
+        vec4 sfMid  = pinpointStars(uv, asp, px, 14.0, 0.81, 0.017 * sMult, u_parallax * 0.015, u_time, 5.7, dMix);
+        vec4 sfNear = pinpointStars(uv, asp, px,  8.5, 0.87, 0.030 * sMult, u_parallax * 0.024, u_time, 11.2, dMix);
+        float wFar = sfFar.a * 0.58;
+        float wMid = sfMid.a * 0.86;
+        float wNear = sfNear.a;
+        vec3 sfAdd = sfFar.rgb * wFar + sfMid.rgb * wMid + sfNear.rgb * wNear;
+        float sfTotalA = wFar + wMid + wNear;
+        vec3 sfLightCol = sfTotalA > 0.001 ? sfAdd / sfTotalA : vec3(0.18, 0.26, 0.48);
+        vec3 colLightSf = mix(col, sfLightCol, clamp(sfTotalA * 0.68, 0.0, 0.86));
+        vec3 colDarkSf = col + sfAdd;
+        col = mix(colLightSf, colDarkSf, dMix);
     }
 
     // Speed Record Champagne Gold Cosmic Shockwave expanding across the starfield
@@ -1754,9 +1846,19 @@ void main() {
         vec2 d = (uv - liveP) * asp;
         float dist = length(d);
 
-        float bright = sc.w;
+        float baseBright = sc.w;
+        bool isSpotlight = baseBright > 1.2;
+        // Subtle cursor-proximity brightening ONLY when the cursor is inside the Star Map sky
+        // (kept strictly separate from `isSpotlight` so hovering never falsifies sonar pings!).
+        float curProx = 0.0;
+        if (u_cursor.x >= 0.0 && u_cursor.y >= 0.0) {
+            vec2 curUv = vec2(u_cursor.x, 1.0 - u_cursor.y);
+            float curDist = length((curUv - liveP) * asp);
+            curProx = exp(-curDist * curDist * 9.0) * 0.28 * (1.0 - u_hc);
+        }
+        float bright = baseBright + curProx;
         float twinkle = 0.82 + 0.18 * sin(u_time * (3.0 + mod(float(i), 5.0) * 0.65) + float(i) * 2.17);
-        float boost = bright > 1.2 ? 1.22 : 1.0;
+        float boost = isSpotlight ? 1.22 : 1.0;
 
         // Razor-sharp physical pixel diamond nucleus + tight optical Airy halo (zero hazy fog!)
         float rCore = (1.55 + sp.z * 2.35) * px * boost;
@@ -1788,7 +1890,7 @@ void main() {
         col = mix(lightStar, darkStar, dMix);
 
         // Razor-sharp 1px concentric true-circle sonar ping ripples on spotlighted / record stars
-        if (bright > 1.2) {
+        if (isSpotlight) {
             for (int rIdx = 0; rIdx < 2; rIdx++) {
                 float pulse = fract(u_time * (0.95 + u_speed * 0.35) + float(rIdx) * 0.5);
                 float pr = rCore * 1.8 + pulse * 0.135;
@@ -1799,13 +1901,15 @@ void main() {
         }
     }
 
-    // Exact 1px-antialiased rounded-corner SDF mask in physical display pixels so the
-    // Star Map sits cleanly inside GlassSurface's rounded border without FemtoVG clip caching.
-    vec2 halfBox = 0.5 * u_res;
-    float cornerR = clamp(u_corner_frac * u_res.y, 0.0, halfBox.y);
-    vec2 q = abs(v_uv * u_res - halfBox) - (halfBox - vec2(cornerR));
+    // Exact 1px-antialiased rounded-corner SDF mask in display-aspect space (`vec2(aspect, 1.0)`)
+    // so corners stay mathematically circular at any resize/HiDPI/debounce state without FemtoVG clip caching.
+    vec2 boxSize = vec2(aspect, 1.0);
+    vec2 halfBox = 0.5 * boxSize;
+    float cornerR = clamp(u_corner_frac, 0.0, 0.5);
+    vec2 q = abs(v_uv * boxSize - halfBox) - (halfBox - vec2(cornerR));
     float sdBox = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - cornerR;
-    float cornerAlpha = smoothstep(0.65, -0.65, sdBox);
+    float aa = max(0.85 * px, 0.001);
+    float cornerAlpha = smoothstep(aa, -aa, sdBox);
 
     fragColor = vec4(clamp(col, 0.0, 1.0), cornerAlpha);
 }
@@ -1857,7 +1961,8 @@ float hash11(float n) {
 
 vec4 overlayAccum(vec4 acc, vec3 darkRgb, vec3 lightRgb, float a, float dMix) {
     a = clamp(a, 0.0, 1.0);
-    vec4 darkOut = vec4(acc.rgb + darkRgb * a, max(acc.a, a * 0.92));
+    // Pure additive optical light in Dark mode (alpha 0 adds luminescence without darkening UI beneath)
+    vec4 darkOut = vec4(acc.rgb + darkRgb * a, acc.a);
     vec4 lightOut = vec4(lightRgb * a + acc.rgb * (1.0 - a), a + acc.a * (1.0 - a));
     return mix(lightOut, darkOut, dMix);
 }
@@ -2059,9 +2164,10 @@ fn compute_satellites_uniforms(scene: &VisualSceneState) -> (i32, [f32; 32], [f3
         } else {
             0.0
         };
-        col[i * 4] = sat.category_rgb[0];
-        col[i * 4 + 1] = sat.category_rgb[1];
-        col[i * 4 + 2] = sat.category_rgb[2];
+        let rgb = adapt_rgb_for_light_mode(sat.category_rgb, scene.dark_blend);
+        col[i * 4] = rgb[0];
+        col[i * 4 + 1] = rgb[1];
+        col[i * 4 + 2] = rgb[2];
         col[i * 4 + 3] = flag;
     }
     (count as i32, pos, col)
@@ -2141,6 +2247,11 @@ unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, r
         }
         gl.uniform_1_f32(uw.u_time.as_ref(), scene.time_secs);
         gl.uniform_1_f32(uw.u_dark.as_ref(), scene.dark_blend);
+        gl.uniform_1_f32(uw.u_hc.as_ref(), if scene.high_contrast { 1.0 } else { 0.0 });
+        gl.uniform_1_f32(
+            uw.u_aspect.as_ref(),
+            res.waveform_target.width as f32 / res.waveform_target.height.max(1) as f32,
+        );
         gl.uniform_1_f32(uw.u_record.as_ref(), scene.record_flare);
         gl.uniform_1_f32(uw.u_error.as_ref(), scene.error_blend);
         gl.uniform_1_f32(uw.u_accent.as_ref(), scene.accent_index as f32);
@@ -2165,9 +2276,16 @@ unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, r
                 spos[i * 4 + 2] = st.size;
                 spos[i * 4 + 3] = st.cluster as f32;
                 let rgb = if st.is_record {
-                    crate::motion::tokens::GOLD_DARK
+                    let dk = crate::motion::tokens::GOLD_DARK;
+                    let lt = crate::motion::tokens::GOLD_LIGHT;
+                    let d = scene.dark_blend.clamp(0.0, 1.0);
+                    [
+                        lt[0] + (dk[0] - lt[0]) * d,
+                        lt[1] + (dk[1] - lt[1]) * d,
+                        lt[2] + (dk[2] - lt[2]) * d,
+                    ]
                 } else {
-                    st.rgb
+                    adapt_rgb_for_light_mode(st.rgb, scene.dark_blend)
                 };
                 scol[i * 4] = rgb[0];
                 scol[i * 4 + 1] = rgb[1];
@@ -2186,7 +2304,8 @@ unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, r
                 res.starmap_target.height as f32,
             );
             gl.uniform_1_f32(us.u_aspect.as_ref(), scene.starmap_aspect.clamp(1.5, 10.0));
-            let corner_frac = (crate::motion::tokens::RADIUS_LG - 1.0).max(0.0) / 236.0;
+            let corner_frac =
+                (crate::motion::tokens::RADIUS_LG - 1.0).max(0.0) / scene.starmap_logical_h.max(120.0);
             gl.uniform_1_f32(us.u_corner_frac.as_ref(), corner_frac);
             gl.uniform_1_f32(us.u_time.as_ref(), scene.time_secs);
             gl.uniform_1_f32(us.u_dark.as_ref(), scene.dark_blend);
@@ -2201,6 +2320,11 @@ unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, r
                 us.u_parallax.as_ref(),
                 scene.cursor_parallax[0],
                 scene.cursor_parallax[1],
+            );
+            gl.uniform_2_f32(
+                us.u_cursor.as_ref(),
+                scene.starmap_cursor_uv[0],
+                scene.starmap_cursor_uv[1],
             );
             gl.uniform_1_i32(us.u_star_count.as_ref(), scnt as i32);
             gl.uniform_4_f32_slice(us.u_star_pos.as_ref(), &spos);
@@ -2281,6 +2405,7 @@ unsafe fn render_particle_overlay(res: &GlResources, saved: &SavedGlState, scene
         gl.disable(glow::STENCIL_TEST);
         gl.enable(glow::BLEND);
         gl.color_mask(true, true, true, true);
+        gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
         gl.blend_func_separate(
             glow::ONE,
             glow::ONE_MINUS_SRC_ALPHA,
@@ -2345,6 +2470,26 @@ unsafe fn render_particle_overlay(res: &GlResources, saved: &SavedGlState, scene
     }
 }
 
+impl GlResources {
+    unsafe fn destroy(self) {
+        let gl = self.gl;
+        unsafe {
+            self.core_target.destroy(&gl);
+            self.waveform_target.destroy(&gl);
+            self.starmap_target.destroy(&gl);
+            for (_, old) in self.retired_targets {
+                old.destroy(&gl);
+            }
+            gl.delete_program(self.prog_atmosphere);
+            gl.delete_program(self.prog_core);
+            gl.delete_program(self.prog_waveform);
+            gl.delete_program(self.prog_starmap);
+            gl.delete_program(self.prog_overlay);
+            gl.delete_vertex_array(self.vao);
+        }
+    }
+}
+
 /// Attach the 3-layer OpenGL renderer to a Slint `Window`.
 /// Returns `Ok(())` if installed, or `Err` on software renderer (caller uses `software_canvas`).
 pub fn attach_gpu_renderer(
@@ -2356,6 +2501,25 @@ pub fn attach_gpu_renderer(
     window.set_rendering_notifier(move |state, graphics_api| {
         match state {
             RenderingState::RenderingSetup => {
+                if let Some(old) = resources.take() {
+                    let on_teardown = {
+                        let mut g = shared.lock();
+                        g.core_tex = None;
+                        g.waveform_tex = None;
+                        g.starmap_tex = None;
+                        g.starmap_failed_size = None;
+                        g.bound_starmap_tex_id = 0;
+                        g.gl_epoch = g.gl_epoch.wrapping_add(1);
+                        g.active_gpu = false;
+                        g.on_teardown.clone()
+                    };
+                    if let Some(cb) = on_teardown {
+                        cb();
+                    }
+                    unsafe {
+                        old.destroy();
+                    }
+                }
                 if let GraphicsAPI::NativeOpenGL { get_proc_address } = graphics_api {
                     let gl = unsafe {
                         glow::Context::from_loader_function(|s| {
@@ -2458,6 +2622,7 @@ pub fn attach_gpu_renderer(
                                 starmap_target: st,
                                 starmap_initialized: false,
                                 retired_targets: Vec::new(),
+                                starmap_pending_resize: None,
                             };
                             let core_desc = res.core_target.tex_descriptor();
                             let wave_desc = res.waveform_target.tex_descriptor();
@@ -2553,12 +2718,24 @@ pub fn attach_gpu_renderer(
                             }
                         }
 
-                        // Dynamically match Star Map FBO to exact 1:1 physical display pixels (zero downscale blur!)
+                        // Dynamically match Star Map FBO to exact 1:1 physical display pixels
+                        // with ~80ms resize debounce so continuous window dragging never churns VRAM.
                         if render_starmap {
                             if res.starmap_target.width != desired_sm.0
                                 || res.starmap_target.height != desired_sm.1
                             {
-                                if starmap_failed_size != Some(desired_sm) {
+                                let now = Instant::now();
+                                let ready_to_resize = match res.starmap_pending_resize {
+                                    Some((pending_sz, since)) if pending_sz == desired_sm => {
+                                        now.saturating_duration_since(since) >= Duration::from_millis(80)
+                                    }
+                                    _ => {
+                                        res.starmap_pending_resize = Some((desired_sm, now));
+                                        !res.starmap_initialized
+                                    }
+                                };
+                                if ready_to_resize && starmap_failed_size != Some(desired_sm) {
+                                    res.starmap_pending_resize = None;
                                     match OffscreenTarget::create(
                                         &res.gl,
                                         desired_sm.0,
@@ -2582,8 +2759,11 @@ pub fn attach_gpu_renderer(
                                         }
                                     }
                                 }
-                            } else if starmap_failed_size.is_some() {
-                                shared.lock().starmap_failed_size = None;
+                            } else {
+                                res.starmap_pending_resize = None;
+                                if starmap_failed_size.is_some() {
+                                    shared.lock().starmap_failed_size = None;
+                                }
                             }
                         }
 
@@ -2662,19 +2842,7 @@ pub fn attach_gpu_renderer(
                         cb();
                     }
                     unsafe {
-                        let gl = res.gl;
-                        res.core_target.destroy(&gl);
-                        res.waveform_target.destroy(&gl);
-                        res.starmap_target.destroy(&gl);
-                        for (_, old) in res.retired_targets {
-                            old.destroy(&gl);
-                        }
-                        gl.delete_program(res.prog_atmosphere);
-                        gl.delete_program(res.prog_core);
-                        gl.delete_program(res.prog_waveform);
-                        gl.delete_program(res.prog_starmap);
-                        gl.delete_program(res.prog_overlay);
-                        gl.delete_vertex_array(res.vao);
+                        res.destroy();
                     }
                 }
             }
@@ -2752,6 +2920,44 @@ mod tests {
         assert!(
             star_tex_ready,
             "failed StarMap FBO size must count as settled so the motion timer can sleep at 0 Hz"
+        );
+    }
+
+    #[test]
+    fn glsl_shaders_declare_every_rust_uniform_and_clean_light_mode_blending() {
+        for name in [
+            "u_res", "u_time", "u_speed", "u_dark", "u_record", "u_frost", "u_focus",
+            "u_error", "u_orb_center", "u_parallax", "u_mouse", "u_accent", "u_glow",
+        ] {
+            assert!(ATMOSPHERE_FS.contains(name), "ATMOSPHERE_FS missing uniform {name}");
+        }
+        for name in [
+            "u_time", "u_speed", "u_dark", "u_hc", "u_record", "u_frost", "u_capture",
+            "u_capture_prog", "u_offline", "u_error", "u_error_agitation", "u_accent",
+            "u_sat_count", "u_sat_pos", "u_sat_col",
+        ] {
+            assert!(CORE_FS.contains(name), "CORE_FS missing uniform {name}");
+        }
+        for name in [
+            "u_time", "u_dark", "u_hc", "u_aspect", "u_record", "u_error", "u_accent",
+            "u_peak_norm", "u_samples",
+        ] {
+            assert!(WAVEFORM_FS.contains(name), "WAVEFORM_FS missing uniform {name}");
+        }
+        for name in [
+            "u_res", "u_aspect", "u_corner_frac", "u_time", "u_dark", "u_hc", "u_accent",
+            "u_speed", "u_record", "u_error", "u_frost", "u_capture", "u_parallax",
+            "u_cursor", "u_star_count", "u_star_pos", "u_star_col",
+        ] {
+            assert!(STARMAP_FS.contains(name), "STARMAP_FS missing uniform {name}");
+        }
+        assert!(
+            !STARMAP_FS.contains("col - starfield"),
+            "STARMAP_FS must never subtract starfield RGB in Porcelain Light mode"
+        );
+        assert!(
+            OVERLAY_FS.contains("vec4(acc.rgb + darkRgb * a, acc.a)"),
+            "OVERLAY_FS dark mode must use pure additive light without darkening UI beneath"
         );
     }
 }

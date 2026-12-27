@@ -330,9 +330,9 @@ pub fn parse_archive_org_metadata(identifier: &str, data: &Value) -> Vec<Grabbed
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(identifier),
     );
-    let mut items = Vec::new();
+    let mut items: Vec<(bool, u64, GrabbedItem)> = Vec::new();
     let Some(files) = data.get("files").and_then(Value::as_array) else {
-        return items;
+        return Vec::new();
     };
     for f in files {
         let Some(name) = f.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
@@ -364,22 +364,30 @@ pub fn parse_archive_org_metadata(identifier: &str, data: &Value) -> Vec<Grabbed
         let leaf = name.rsplit('/').next().unwrap_or(name);
         let fname = sanitize_filename(leaf);
         let sz = json_u64(f.get("size"));
-        items.push(make_direct_item(
-            &dl_url,
-            &dl_url,
-            &fname,
-            &pkg,
+        let is_original = f
+            .get("source")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("original"));
+        items.push((
+            is_original,
             sz,
-            true,
-            "",
-            HashMap::new(),
-            "",
+            make_direct_item(
+                &dl_url,
+                &dl_url,
+                &fname,
+                &pkg,
+                sz,
+                true,
+                "",
+                HashMap::new(),
+                "",
+            ),
         ));
-        if items.len() >= 80 {
-            break;
-        }
     }
-    items
+    // Prioritize `source == "original"` and larger primary files before applying the 80-file cap
+    // so derived thumbnails/previews never crowd out the primary archive/ISO/media files.
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    items.into_iter().take(80).map(|(_, _, it)| it).collect()
 }
 
 /// Resolve an Archive.org `/details/{id}` item into its public files (up to 80).
@@ -822,6 +830,7 @@ pub async fn resolve_bunkr_cyberdrop(
             .map(|link| {
                 let mut hdrs = HashMap::new();
                 hdrs.insert("Referer".into(), res.final_url.clone());
+                crate::strip_https_referer_on_http_target(&mut hdrs, &link);
                 let ck = scoped_cookie_header(&jar, &link, &res.final_url);
                 if !ck.is_empty() {
                     hdrs.insert("Cookie".into(), ck);
@@ -889,6 +898,7 @@ pub async fn resolve_bunkr_cyberdrop(
                                 }
                                 let mut h = HashMap::new();
                                 h.insert("Referer".into(), sub_res.final_url.clone());
+                                crate::strip_https_referer_on_http_target(&mut h, &dl);
                                 let ck = scoped_cookie_header(&sub_jar, &dl, &sub_res.final_url);
                                 if !ck.is_empty() {
                                     h.insert("Cookie".into(), ck);

@@ -1111,12 +1111,29 @@ async fn download_and_verify_app_update_with_base(
     hdrs.insert("Accept".into(), "*/*".into());
 
     let enforce_https_only = !is_local_test;
+    let is_github_release_host = |hop: &str| -> bool {
+        url::Url::parse(hop)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .is_some_and(|h| {
+                h == "github.com"
+                    || h.ends_with(".github.com")
+                    || h == "githubusercontent.com"
+                    || h.ends_with(".githubusercontent.com")
+                    || h == "githubassets.com"
+                    || h.ends_with(".githubassets.com")
+            })
+    };
     let hop_guard_fn = move |hop: &str| -> Result<(), String> {
         if enforce_https_only {
-            if hop.starts_with("https://") {
-                Ok(())
-            } else {
+            if !hop.starts_with("https://") {
                 Err(format!("Update download blocked non-HTTPS redirect hop: {hop}"))
+            } else if !is_github_release_host(hop) {
+                Err(format!(
+                    "Update download blocked redirect outside GitHub release hosts: {hop}"
+                ))
+            } else {
+                Ok(())
             }
         } else if is_loopback_url(hop) {
             Ok(())

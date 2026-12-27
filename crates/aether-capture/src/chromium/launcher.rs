@@ -997,6 +997,19 @@ impl CaptureSessionManager {
 
             if !seed_cookies.is_empty() {
                 let _ = cdp.storage_set_cookies(&seed_cookies).await;
+            } else if profile_is_live {
+                // When an existing browser holds the persistent capture profile lock and we
+                // fell back to an ephemeral profile dir, seed our persisted capture cookies
+                // for the target origin so prior login/verification state still carries over.
+                let nav_for_cookies = nav_url.clone();
+                let fallback_cookies = tokio::task::spawn_blocking(move || {
+                    crate::cookies::load_capture_cookies_for_url(&nav_for_cookies)
+                })
+                .await
+                .unwrap_or_default();
+                if !fallback_cookies.is_empty() {
+                    let _ = cdp.storage_set_cookies(&fallback_cookies).await;
+                }
             }
 
             if !self.navigate_existing(&nav_url, !eff_hidden).await {
@@ -1077,7 +1090,60 @@ impl CaptureSessionManager {
         CaptureError,
     > {
         if let Some((srv, u, p)) = &req.chromium_proxy_endpoint {
-            return Ok((split_proxy_url_credentials(srv, u, p), None, None));
+            let (clean_srv, clean_u, clean_p) = split_proxy_url_credentials(srv, u, p);
+            let low = clean_srv.to_ascii_lowercase();
+            // Chromium cannot authenticate SOCKS5 proxies via Fetch.authRequired; route any
+            // authenticated SOCKS5 endpoint through our local authenticated HTTP CONNECT relay.
+            let is_socks5 = low.starts_with("socks5://")
+                || low.starts_with("socks5h://")
+                || low.starts_with("socks://");
+            if is_socks5 && (!clean_u.is_empty() || !clean_p.is_empty()) {
+                let parsed = Url::parse(&clean_srv).map_err(|e| {
+                    CaptureError::Other(format!(
+                        "Invalid authenticated SOCKS5 endpoint configured for capture browser: {e}"
+                    ))
+                })?;
+                let host_raw = parsed.host_str().unwrap_or("").trim();
+                let clean_h = host_raw
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_string();
+                let port = parsed.port().unwrap_or(0);
+                if clean_h.is_empty() || port == 0 {
+                    return Err(CaptureError::Other(
+                        "Invalid authenticated SOCKS5 endpoint configured for capture browser (missing host or port); refusing unauthenticated fallback".into(),
+                    ));
+                }
+                let upstream_sig = upstream_socks_relay_sig(&clean_h, port, &clean_u, &clean_p);
+                let reused_sig = {
+                    let inner = self.shared.inner.lock();
+                    if inner.is_running()
+                        && inner.relay.is_some()
+                        && inner.active_upstream_proxy_sig.as_deref()
+                            == Some(upstream_sig.as_str())
+                        && !inner.active_proxy_sig.0.is_empty()
+                    {
+                        Some((
+                            inner.active_proxy_sig.0.clone(),
+                            inner.active_proxy_sig.1.clone(),
+                            inner.active_proxy_sig.2.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(existing_sig) = reused_sig {
+                    return Ok((existing_sig, None, Some(upstream_sig)));
+                }
+                let relay = LocalSocksHttpRelay::start(clean_h, port, clean_u, clean_p)
+                    .await
+                    .map_err(|e| {
+                        CaptureError::Launch(format!("Failed starting local SOCKS5 relay: {e}"))
+                    })?;
+                let sig = split_proxy_url_credentials(&relay.proxy_url, "", "");
+                return Ok((sig, Some(relay), Some(upstream_sig)));
+            }
+            return Ok(((clean_srv, clean_u, clean_p), None, None));
         }
         if req.route.is_direct {
             return Ok(((String::new(), String::new(), String::new()), None, None));

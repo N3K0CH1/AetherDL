@@ -8,7 +8,7 @@ import { Tr } from "i18n.slint";
 import { SettingsState, ProxyRow } from "types.slint";
 import {
     GlassSurface, GlowButton, GlassTextInput, GlassScrollView,
-    SegmentButton, SegmentedTrack
+    SegmentButton, SegmentedTrack, VectorIcon
 } from "widgets.slint";
 
 import { SettingsLeftColumn } from "settings/left_column.slint";
@@ -20,7 +20,7 @@ export component SettingsView inherits VerticalLayout {
     in property <image> core-image;
     in-out property <string> active-category: "all"; // all|interface|downloads|network|media|integrations
     in-out property <string> search-query: "";
-    in property <string> app-version: "3.1.0";
+    in property <string> app-version: "3.2.0";
     in property <length> pane-width: 1000px;
     in property <length> window-height: 0px;
     in property <bool> is-active-view: false;
@@ -185,21 +185,27 @@ export component SettingsView inherits VerticalLayout {
 
     changed active-category => {
         root.reset-input-focus();
+        settings-scroll.scroll-y = 0px;
     }
 
-    property <bool> show-appearance: (active-category == "all" || active-category == "interface") && match-appearance;
-    property <bool> show-storage:    (active-category == "all" || active-category == "downloads") && match-storage;
-    property <bool> show-speed:      (active-category == "all" || active-category == "downloads") && match-speed;
-    property <bool> show-passwords:  (active-category == "all" || active-category == "downloads") && match-passwords;
-    property <bool> show-proxies:    (active-category == "all" || active-category == "network")   && match-proxies;
-    property <bool> show-browser:    (active-category == "all" || active-category == "network")   && match-browser;
-    property <bool> show-media:      (active-category == "all" || active-category == "media")     && match-media;
-    property <bool> show-torrent:    (active-category == "all" || active-category == "media")     && match-torrent;
-    property <bool> show-debrid:     (active-category == "all" || active-category == "integrations") && match-debrid;
-    property <bool> show-updater:    (active-category == "all" || active-category == "integrations") && match-updater;
+    changed search-query => {
+        settings-scroll.scroll-y = 0px;
+    }
+
+    property <bool> show-appearance:    (active-category == "all" || active-category == "interface") && match-appearance;
+    property <bool> show-storage:       (active-category == "all" || active-category == "downloads") && match-storage;
+    property <bool> show-speed:         (active-category == "all" || active-category == "downloads") && match-speed;
+    property <bool> show-passwords:     (active-category == "all" || active-category == "downloads") && match-passwords;
+    property <bool> show-proxies:       (active-category == "all" || active-category == "network")   && match-proxies;
+    property <bool> show-browser:       (active-category == "all" || active-category == "network")   && match-browser;
+    property <bool> show-routing-rules: (active-category == "all" || active-category == "network")   && (match-proxies || match-browser);
+    property <bool> show-media:         (active-category == "all" || active-category == "media")     && match-media;
+    property <bool> show-torrent:       (active-category == "all" || active-category == "media")     && match-torrent;
+    property <bool> show-debrid:        (active-category == "all" || active-category == "integrations") && match-debrid;
+    property <bool> show-updater:       (active-category == "all" || active-category == "integrations") && match-updater;
 
     property <bool> has-left-cards:  show-appearance || show-speed || show-proxies || show-media || show-debrid;
-    property <bool> has-right-cards: show-storage || show-passwords || show-browser || show-torrent || show-updater;
+    property <bool> has-right-cards: show-storage || show-passwords || show-browser || show-routing-rules || show-torrent || show-updater;
     property <bool> any-card-visible: has-left-cards || has-right-cards;
     property <bool> use-two-cols: root.pane-width >= 820px && has-left-cards && has-right-cards;
     property <bool> narrow-header: root.pane-width < 1000px;
@@ -294,7 +300,7 @@ export component SettingsView inherits VerticalLayout {
     Rectangle {
         vertical-stretch: 1;
 
-        GlassScrollView {
+        settings-scroll := GlassScrollView {
             visible: any-card-visible;
             width: 100%;
             height: 100%;
@@ -362,10 +368,6 @@ export component SettingsView inherits VerticalLayout {
                 toggle-proxy-enabled(id, v)   => { root.toggle-proxy-enabled(id, v); }
                 test-single-proxy(id)         => { root.test-single-proxy(id); }
                 remove-proxy(id)              => { root.remove-proxy(id); }
-                set-proxy-bypass-debrid(v)    => { root.set-proxy-bypass-debrid(v); }
-                set-proxy-capture-affinity(v) => { root.set-proxy-capture-affinity(v); }
-                set-capture-auto-advance(v)   => { root.set-capture-auto-advance(v); }
-                set-dual-stack-failover(v)    => { root.set-dual-stack-failover(v); }
                 set-auto-discover-proxies(v)  => { root.set-auto-discover-proxies(v); }
                 set-proxy-hosts-filter(s)     => { root.set-proxy-hosts-filter(s); }
                 set-reconnect-enabled(v)      => { root.set-reconnect-enabled(v); }
@@ -394,6 +396,7 @@ export component SettingsView inherits VerticalLayout {
                 show-storage: root.show-storage;
                 show-passwords: root.show-passwords;
                 show-browser: root.show-browser;
+                show-routing-rules: root.show-routing-rules;
                 show-torrent: root.show-torrent;
                 show-updater: root.show-updater;
                 app-version: root.app-version;
@@ -428,6 +431,10 @@ export component SettingsView inherits VerticalLayout {
                 set-cookies-file(f)               => { root.set-cookies-file(f); }
                 browse-cookies-file               => { root.browse-cookies-file(); }
                 test-cookies                      => { root.test-cookies(); }
+                set-proxy-bypass-debrid(v)        => { root.set-proxy-bypass-debrid(v); }
+                set-proxy-capture-affinity(v)     => { root.set-proxy-capture-affinity(v); }
+                set-capture-auto-advance(v)       => { root.set-capture-auto-advance(v); }
+                set-dual-stack-failover(v)        => { root.set-dual-stack-failover(v); }
                 set-torrent-engine(e)             => { root.set-torrent-engine(e); }
                 set-torrent-upload-limit-text(s)  => { root.set-torrent-upload-limit-text(s); }
                 set-torrent-seed-ratio(r)         => { root.set-torrent-seed-ratio(r); }
@@ -458,12 +465,38 @@ export component SettingsView inherits VerticalLayout {
 
                 se-col := VerticalLayout {
                     padding: 22px;
-                    spacing: 10px;
+                    spacing: 11px;
                     alignment: center;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 48px;
+                            height: 48px;
+                            border-radius: 14px;
+                            background: Theme.high-contrast
+                                ? Theme.inset-bg
+                                : @linear-gradient(145deg,
+                                    Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.24 : 0.16) 0%,
+                                    Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.12 : 0.08) 100%);
+                            border-width: 1px;
+                            border-color: Theme.high-contrast ? Theme.accent-cyan : Theme.accent-cyan.with-alpha(0.42);
+                            inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                            inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                            inner-shadow-color: Theme.specular-top;
+                            VectorIcon {
+                                width: 22px;
+                                height: 22px;
+                                icon-color: Theme.accent-cyan;
+                                commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+                            }
+                        }
+                    }
 
                     Text {
                         text: Tr.settings-search-empty-title;
-                        font-size: 15.5px;
+                        font-family: Theme.font-display;
+                        font-size: 16px;
                         font-weight: 700;
                         color: Theme.text-primary;
                         horizontal-alignment: center;

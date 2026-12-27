@@ -165,23 +165,53 @@ pub fn render_sparkline_styled(
             })
             .collect();
 
-        // Smooth cubic Bezier path
+        // Fritsch-Carlson monotonic cubic Hermite spline (zero overshoot/ringing on spikes!)
+        let n = pts.len();
+        let mut deltas = vec![0.0f32; n - 1];
+        for i in 0..(n - 1) {
+            let dx = (pts[i + 1].0 - pts[i].0).max(1e-4);
+            deltas[i] = (pts[i + 1].1 - pts[i].1) / dx;
+        }
+        let mut tangents = vec![0.0f32; n];
+        tangents[0] = deltas[0];
+        tangents[n - 1] = deltas[n - 2];
+        for i in 1..(n - 1) {
+            if deltas[i - 1] * deltas[i] <= 0.0 {
+                tangents[i] = 0.0;
+            } else {
+                tangents[i] = 0.5 * (deltas[i - 1] + deltas[i]);
+            }
+        }
+        for i in 0..(n - 1) {
+            if deltas[i].abs() < 1e-6 {
+                tangents[i] = 0.0;
+                tangents[i + 1] = 0.0;
+            } else {
+                let a = tangents[i] / deltas[i];
+                let b = tangents[i + 1] / deltas[i];
+                let h_sq = a * a + b * b;
+                if h_sq > 9.0 {
+                    let tau = 3.0 / h_sq.sqrt();
+                    tangents[i] = tau * a * deltas[i];
+                    tangents[i + 1] = tau * b * deltas[i];
+                }
+            }
+        }
+
         let mut line_pb = PathBuilder::new();
         let mut fill_pb = PathBuilder::new();
         line_pb.move_to(pts[0].0, pts[0].1);
         fill_pb.move_to(pts[0].0, h as f32 - pad_bot);
         fill_pb.line_to(pts[0].0, pts[0].1);
 
-        for i in 0..pts.len() - 1 {
-            let p0 = pts[i.saturating_sub(1)];
+        for i in 0..(n - 1) {
             let p1 = pts[i];
             let p2 = pts[i + 1];
-            let p3 = pts[(i + 2).min(pts.len() - 1)];
-
-            let c1x = p1.0 + (p2.0 - p0.0) / 6.0;
-            let c1y = (p1.1 + (p2.1 - p0.1) / 6.0).clamp(pad_top, h as f32 - pad_bot);
-            let c2x = p2.0 - (p3.0 - p1.0) / 6.0;
-            let c2y = (p2.1 - (p3.1 - p1.1) / 6.0).clamp(pad_top, h as f32 - pad_bot);
+            let dx = p2.0 - p1.0;
+            let c1x = p1.0 + dx / 3.0;
+            let c1y = (p1.1 + tangents[i] * dx / 3.0).clamp(pad_top, h as f32 - pad_bot);
+            let c2x = p2.0 - dx / 3.0;
+            let c2y = (p2.1 - tangents[i + 1] * dx / 3.0).clamp(pad_top, h as f32 - pad_bot);
 
             line_pb.cubic_to(c1x, c1y, c2x, c2y, p2.0, p2.1);
             fill_pb.cubic_to(c1x, c1y, c2x, c2y, p2.0, p2.1);

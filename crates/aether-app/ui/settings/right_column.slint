@@ -18,6 +18,7 @@ export component SettingsRightColumn inherits VerticalLayout {
     in property <bool> show-storage: true;
     in property <bool> show-passwords: true;
     in property <bool> show-browser: true;
+    in property <bool> show-routing-rules: true;
     in property <bool> show-torrent: true;
     in property <bool> show-updater: true;
 
@@ -33,7 +34,7 @@ export component SettingsRightColumn inherits VerticalLayout {
     in property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
     in-out property <bool> show-advanced-torrent: false;
     in property <string> updater-summary-text: "";
-    in property <string> app-version: "3.1.0";
+    in property <string> app-version: "3.2.0";
     in-out property <string> torrent-upload-input: "0";
     in-out property <string> torrent-seed-time-input: "0";
     in-out property <string> torrent-max-peers-input: "200";
@@ -126,6 +127,10 @@ export component SettingsRightColumn inherits VerticalLayout {
     callback set-cookies-file(string);
     callback browse-cookies-file;
     callback test-cookies;
+    callback set-proxy-bypass-debrid(bool);
+    callback set-proxy-capture-affinity(bool);
+    callback set-capture-auto-advance(bool);
+    callback set-dual-stack-failover(bool);
     callback set-torrent-engine(string);
     callback set-torrent-upload-limit-text(string);
     callback set-torrent-seed-ratio(string);
@@ -256,6 +261,7 @@ export component SettingsRightColumn inherits VerticalLayout {
                     GlowButton {
                         text: Tr.common-add;
                         compact: true;
+                        enabled: root.new-password-input != "";
                         clicked => {
                             if (root.new-password-input != "") {
                                 root.add-archive-password(root.new-password-input);
@@ -333,7 +339,7 @@ export component SettingsRightColumn inherits VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
                     DropdownCycleButton {
-                        width: 184px;
+                        width: 228px;
                         popup-min-width: 250px;
                         window-height: root.window-height;
                         align-right: true;
@@ -392,8 +398,8 @@ export component SettingsRightColumn inherits VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
                     DropdownCycleButton {
-                        width: 184px;
-                        popup-min-width: 196px;
+                        width: 228px;
+                        popup-min-width: 212px;
                         window-height: root.window-height;
                         align-right: true;
                         tooltip: Tr.settings-browser-cookies-title;
@@ -404,10 +410,10 @@ export component SettingsRightColumn inherits VerticalLayout {
                             root.settings.cookies-browser == "firefox"   ? "Firefox" :
                             root.settings.cookies-browser == "librewolf" ? "LibreWolf" :
                             root.settings.cookies-browser == "waterfox"  ? "Waterfox" :
-                            root.settings.cookies-browser == "chrome"    ? "Chrome" :
+                            root.settings.cookies-browser == "chrome"    ? "Google Chrome" :
                             root.settings.cookies-browser == "chromium"  ? "Chromium" :
                             root.settings.cookies-browser == "brave"     ? "Brave" :
-                            root.settings.cookies-browser == "edge"      ? "Edge" :
+                            root.settings.cookies-browser == "edge"      ? "Microsoft Edge" :
                             root.settings.cookies-browser == "vivaldi"   ? "Vivaldi" :
                             root.settings.cookies-browser == "opera"     ? "Opera" :
                                                                            Tr.settings-browser-cookies-none;
@@ -477,6 +483,47 @@ export component SettingsRightColumn inherits VerticalLayout {
         }
     }
 
+    // ── 6b. Routing & Failover Rules (balances Proxies & Capture 2-column grid) ─
+    if show-routing-rules: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-routing-rules-title;
+                icon-tone: Theme.accent-cyan;
+                icon-commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
+            }
+
+            SettingToggleRow {
+                title: Tr.proxy-bypass-debrid-title;
+                subtitle: Tr.proxy-bypass-debrid-sub;
+                checked: root.settings.proxy-bypass-debrid;
+                toggled(v) => { root.set-proxy-bypass-debrid(v); }
+            }
+            SettingToggleRow {
+                title: Tr.proxy-capture-affinity-title;
+                subtitle: Tr.proxy-capture-affinity-sub;
+                checked: root.settings.proxy-capture-affinity;
+                toggled(v) => { root.set-proxy-capture-affinity(v); }
+            }
+            SettingToggleRow {
+                title: Tr.proxy-flow-assist-title;
+                subtitle: Tr.proxy-flow-assist-sub;
+                checked: root.settings.capture-auto-advance;
+                toggled(v) => { root.set-capture-auto-advance(v); }
+            }
+            SettingToggleRow {
+                title: Tr.proxy-dual-stack-title;
+                subtitle: Tr.proxy-dual-stack-sub;
+                checked: root.settings.dual-stack-failover;
+                toggled(v) => { root.set-dual-stack-failover(v); }
+            }
+        }
+    }
+
     // ── 8. BitTorrent Engine ──────────────────────────────────────────────
     if show-torrent: GlassCard {
         vertical-stretch: 0;
@@ -506,7 +553,7 @@ export component SettingsRightColumn inherits VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
                     DropdownCycleButton {
-                        width: 184px;
+                        width: 228px;
                         popup-min-width: 250px;
                         window-height: root.window-height;
                         align-right: true;
@@ -541,7 +588,7 @@ export component SettingsRightColumn inherits VerticalLayout {
                     horizontal-stretch: 1;
                     spacing: 2px;
                     Text { text: Tr.settings-torrent-upload-limit; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
-                    Text { text: Tr.settings-torrent-upload-limit-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                    Text { text: Tr.settings-torrent-upload-limit-sub; font-size: 11px; color: root.torrent-upload-invalid ? Theme.accent-rose : Theme.text-muted; wrap: word-wrap; }
                 }
                 VerticalLayout {
                     alignment: center;
@@ -573,7 +620,7 @@ export component SettingsRightColumn inherits VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
                     DropdownCycleButton {
-                        width: 184px;
+                        width: 228px;
                         popup-min-width: 232px;
                         window-height: root.window-height;
                         align-right: true;
@@ -594,7 +641,7 @@ export component SettingsRightColumn inherits VerticalLayout {
                 }
             }
 
-            // Expandable Advanced Swarm Accordion (specular polish + keyboard FocusScope)
+            // Expandable Advanced Swarm Accordion (specular polish + Light lift + keyboard FocusScope)
             Rectangle {
                 border-radius: 10px;
                 background: Theme.high-contrast ? Theme.pill-bg : Theme.btn-glass-grad;
@@ -605,6 +652,9 @@ export component SettingsRightColumn inherits VerticalLayout {
                 inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
                 inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
                 inner-shadow-color: Theme.specular-top;
+                drop-shadow-blur: (Theme.dark-mode || Theme.high-contrast) ? 0px : 8px;
+                drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 2px;
+                drop-shadow-color: rgba(20, 22, 34, 0.06);
 
                 animate border-color { duration: 120ms; easing: ease-out; }
 
@@ -685,35 +735,68 @@ export component SettingsRightColumn inherits VerticalLayout {
 
                         HorizontalLayout {
                             spacing: 8px;
-                            Text { text: Tr.settings-torrent-seed-time; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
-                            GlassTextInput {
-                                width: 96px; compact: true; monospace: true; clearable: false;
-                                invalid: root.torrent-seed-time-invalid;
-                                text <=> root.torrent-seed-time-input;
-                                edited(v) => { root.set-torrent-seed-time-text(v); }
-                                focus-changed(f) => { root.torrent-seed-time-focused = f; }
+                            VerticalLayout {
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                alignment: center;
+                                Text { text: Tr.settings-torrent-seed-time; font-size: 12px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                                Text { text: Tr.settings-torrent-seed-time-sub; font-size: 10.5px; color: root.torrent-seed-time-invalid ? Theme.accent-rose : Theme.text-muted; wrap: word-wrap; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                GlassTextInput {
+                                    width: 96px; compact: true; monospace: true; clearable: false;
+                                    invalid: root.torrent-seed-time-invalid;
+                                    text <=> root.torrent-seed-time-input;
+                                    edited(v) => { root.set-torrent-seed-time-text(v); }
+                                    focus-changed(f) => { root.torrent-seed-time-focused = f; }
+                                }
                             }
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            Text { text: Tr.settings-torrent-max-peers; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
-                            GlassTextInput {
-                                width: 96px; compact: true; monospace: true; clearable: false;
-                                invalid: root.torrent-max-peers-invalid;
-                                text <=> root.torrent-max-peers-input;
-                                edited(v) => { root.set-torrent-max-peers-text(v); }
-                                focus-changed(f) => { root.torrent-max-peers-focused = f; }
+                            VerticalLayout {
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                alignment: center;
+                                Text { text: Tr.settings-torrent-max-peers; font-size: 12px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                                Text { text: Tr.settings-torrent-max-peers-sub; font-size: 10.5px; color: root.torrent-max-peers-invalid ? Theme.accent-rose : Theme.text-muted; wrap: word-wrap; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                GlassTextInput {
+                                    width: 96px; compact: true; monospace: true; clearable: false;
+                                    invalid: root.torrent-max-peers-invalid;
+                                    text <=> root.torrent-max-peers-input;
+                                    edited(v) => { root.set-torrent-max-peers-text(v); }
+                                    focus-changed(f) => { root.torrent-max-peers-focused = f; }
+                                }
                             }
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            Text { text: Tr.settings-torrent-port; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
-                            GlassTextInput {
-                                width: 96px; compact: true; monospace: true; clearable: false;
-                                invalid: root.torrent-listen-port-invalid;
-                                text <=> root.torrent-listen-port-input;
-                                edited(v) => { root.set-torrent-listen-port-text(v); }
-                                focus-changed(f) => { root.torrent-listen-port-focused = f; }
+                            VerticalLayout {
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                alignment: center;
+                                Text { text: Tr.settings-torrent-port; font-size: 12px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                                Text { text: Tr.settings-torrent-port-sub; font-size: 10.5px; color: root.torrent-listen-port-invalid ? Theme.accent-rose : Theme.text-muted; wrap: word-wrap; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                GlassTextInput {
+                                    width: 96px; compact: true; monospace: true; clearable: false;
+                                    invalid: root.torrent-listen-port-invalid;
+                                    text <=> root.torrent-listen-port-input;
+                                    edited(v) => { root.set-torrent-listen-port-text(v); }
+                                    focus-changed(f) => { root.torrent-listen-port-focused = f; }
+                                }
                             }
                         }
 

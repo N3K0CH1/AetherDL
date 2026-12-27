@@ -758,7 +758,7 @@
     return false;
   };
 
-  const INLINE_JS_OBFUSCATION_RE = /(?:^|[^\w$.])(?:eval|Function|atob|fromCharCode)\s*\(/i;
+  const INLINE_JS_OBFUSCATION_RE = /(?:(?:^|[^\w$])(?:eval|Function|atob|fromCharCode|fromCodePoint)\s*(?:\)|\??\.\s*(?:call|apply|bind))?\s*\(|\[\s*['"`](?:eval|Function|atob|fromCharCode|fromCodePoint)['"`]\s*\])/i;
   const INLINE_JS_NAV_HINT_RE = /\b(?:location|href|open|assign|replace|fetch|url|redirect|goto|navigate|submit|action)\b/i;
 
   const inspectInlineJsHandler = (rawCode, baseUrl, inspectedUrlsOut) => {

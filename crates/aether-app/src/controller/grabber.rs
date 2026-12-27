@@ -697,10 +697,7 @@ impl UiController {
             if search.is_empty() {
                 ctrl.engine.grabber_toggle_all(!all_sel);
             } else {
-                let target_val = !all_sel;
-                for id in visible_ids {
-                    ctrl.engine.grabber_toggle_select(&id, target_val);
-                }
+                ctrl.engine.grabber_toggle_select_ids(&visible_ids, !all_sel);
             }
         });
 
@@ -749,26 +746,7 @@ impl UiController {
                 let result = if search.is_empty() {
                     eng.grabber_start_selected()
                 } else {
-                    let mut total_started = 0usize;
-                    let mut first_err = None;
-                    for id in visible_sel_ids {
-                        match eng.grabber_start_item(&id) {
-                            Ok(n) => total_started += n,
-                            Err(e) => {
-                                first_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(e) = first_err {
-                        if total_started > 0 {
-                            Ok(total_started)
-                        } else {
-                            Err(e)
-                        }
-                    } else {
-                        Ok(total_started)
-                    }
+                    eng.grabber_start_ids(&visible_sel_ids)
                 };
 
                 match result {
@@ -931,9 +909,7 @@ impl UiController {
                 if range.is_empty() {
                     ctrl.engine.grabber_toggle_select(&id_str, val);
                 } else {
-                    for item_id in range {
-                        ctrl.engine.grabber_toggle_select(&item_id, val);
-                    }
+                    ctrl.engine.grabber_toggle_select_ids(&range, val);
                 }
             } else {
                 {

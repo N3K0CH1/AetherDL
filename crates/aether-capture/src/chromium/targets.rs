@@ -918,31 +918,24 @@ impl TargetRegistry {
         }
         if was_primary {
             self.primary_id = None;
-            // Prefer promoting an AllowedStep (attached first), then fallback to DemotedPrimary.
+            // Deterministically promote the highest-priority remaining tab (Attached AllowedStep >
+            // AllowedStep > Attached DemotedPrimary > DemotedPrimary, tie-broken deterministically
+            // by target_id instead of arbitrary HashMap iteration order).
+            let rank = |s: &TargetSlot| -> Option<u8> {
+                match (&s.role, s.attach.session_id().is_some()) {
+                    (TargetRole::AllowedStep { .. }, true) => Some(0),
+                    (TargetRole::AllowedStep { .. }, false) => Some(1),
+                    (TargetRole::DemotedPrimary, true) => Some(2),
+                    (TargetRole::DemotedPrimary, false) => Some(3),
+                    _ => None,
+                }
+            };
             let next_tid = self
                 .slots
                 .iter()
-                .find(|(_, s)| {
-                    matches!(s.role, TargetRole::AllowedStep { .. })
-                        && s.attach.session_id().is_some()
-                })
-                .or_else(|| {
-                    self.slots
-                        .iter()
-                        .find(|(_, s)| matches!(s.role, TargetRole::AllowedStep { .. }))
-                })
-                .or_else(|| {
-                    self.slots.iter().find(|(_, s)| {
-                        matches!(s.role, TargetRole::DemotedPrimary)
-                            && s.attach.session_id().is_some()
-                    })
-                })
-                .or_else(|| {
-                    self.slots
-                        .iter()
-                        .find(|(_, s)| matches!(s.role, TargetRole::DemotedPrimary))
-                })
-                .map(|(k, _)| k.clone());
+                .filter_map(|(k, s)| rank(s).map(|r| (r, k)))
+                .min_by(|(ra, ka), (rb, kb)| ra.cmp(rb).then_with(|| ka.cmp(kb)))
+                .map(|(_, k)| k.clone());
 
             if let Some(pt) = next_tid {
                 if let Some(slot) = self.slots.get_mut(&pt) {

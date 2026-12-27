@@ -18,7 +18,7 @@ export component CaptureMissionCard inherits GlassSurface {
     callback show-browser;
     callback cancel-capture;
 
-    property <bool> compact-rail: root.pane-width < 860px;
+    property <bool> compact-rail: root.pane-width < 960px;
     property <bool> is-gate: pill.state == "human_gate";
     property <bool> step-loaded: pill.progress >= 0.15;
     property <bool> step-verify: pill.progress >= 0.40 || is-gate;
@@ -36,6 +36,14 @@ export component CaptureMissionCard inherits GlassSurface {
         ? Theme.border-strong
         : (is-gate ? Theme.accent-amber.with-alpha(0.50) : Theme.accent-cyan.with-alpha(0.42));
     show-specular: !Theme.high-contrast;
+
+    // Subtle top-lit optical glass sheen
+    if !Theme.high-contrast: Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: parent.corner-radius;
+        background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 52%);
+    }
 
     HorizontalLayout {
         padding-left: 12px;

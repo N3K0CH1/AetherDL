@@ -42,8 +42,9 @@ export component DownloadRowItem inherits Rectangle {
     property <bool> has-live-edge:
         item.status == "downloading" || item.status == "seeding" || item.status == "extracting" || item.status == "failed";
     // Spring-driven neon edge grasp: 0.0 = straight vertical bar, 1.0 = wraps corners & grasps box edges
-    property <float> grasp: root.is-active-sel ? 1.0 : 0.0;
-    animate grasp { duration: 320ms; easing: cubic-bezier(0.34, 1.38, 0.64, 1.0); }
+    property <float> raw-grasp: root.is-active-sel ? 1.0 : 0.0;
+    animate raw-grasp { duration: 320ms; easing: cubic-bezier(0.34, 1.38, 0.64, 1.0); }
+    property <float> grasp: Theme.motion-enabled ? self.raw-grasp : (root.is-active-sel ? 1.0 : 0.0);
     property <string> row-status: item.status;
     changed row-status => {
         TooltipState.hide();
@@ -72,12 +73,22 @@ export component DownloadRowItem inherits Rectangle {
     background: root.is-active-sel
         ? Theme.card-selected
         : (card-ta.has-hover ? Theme.card-hover : transparent);
-    border-width: item.is-kb-focused ? 1.5px : (root.is-active-sel ? 1px : 0px);
+    border-width: item.is-kb-focused ? 1.5px : ((root.is-active-sel || card-ta.has-hover) ? 1px : 0px);
     border-color: item.is-kb-focused
         ? Theme.accent-cyan
-        : (root.is-active-sel ? Theme.aurora-edge : transparent);
+        : (root.is-active-sel ? Theme.aurora-edge : (card-ta.has-hover ? Theme.border-card : transparent));
 
-    animate background { duration: 140ms; easing: ease-out; }
+    animate background, border-color { duration: 140ms; easing: ease-out; }
+
+    // Subtle top glass sheen on hovered/selected rows so rows never look flat
+    if !Theme.high-contrast && (root.is-active-sel || card-ta.has-hover): Rectangle {
+        x: 1px;
+        y: 1px;
+        width: max(0px, parent.width - 2px);
+        height: max(0px, (parent.height - 2px) * 0.48);
+        border-radius: 11px;
+        background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 100%);
+    }
 
     // Unselected straight 3px vertical neon bar — slides outward & merges into grasping bracket on select
     if root.has-live-edge && root.grasp < 0.65: Rectangle {

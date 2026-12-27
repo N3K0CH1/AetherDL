@@ -648,6 +648,7 @@ pub fn grabbed_items_to_rows(
             });
 
             if !collapsed {
+                let pkg_len = group.len() as i32;
                 for g in group {
                     out.push(grabbed_item_to_row(
                         g,
@@ -655,6 +656,7 @@ pub fn grabbed_items_to_rows(
                         thumbnails,
                         kb_focused_id,
                         tr,
+                        pkg_len,
                     ));
                 }
             }
@@ -666,6 +668,7 @@ pub fn grabbed_items_to_rows(
                 thumbnails,
                 kb_focused_id,
                 tr,
+                1,
             ));
         }
     }
@@ -678,6 +681,7 @@ fn grabbed_item_to_row(
     thumbnails: &HashMap<String, slint::Image>,
     kb_focused_id: Option<&str>,
     tr: Translator,
+    pkg_count: i32,
 ) -> GrabbedRow {
     let size_text = if g.size_bytes > 0 {
         if g.size_estimated {
@@ -764,7 +768,7 @@ fn grabbed_item_to_row(
         has_thumbnail,
         is_pkg_header: false,
         pkg_collapsed: false,
-        pkg_count: 1,
+        pkg_count,
         pkg_selected_count: i32::from(g.selected),
         pkg_size_text: SharedString::default(),
         pkg_summary_text: SharedString::default(),
@@ -897,20 +901,14 @@ fn host_quota_card_to_row(
     };
     let hours = (card.window_seconds / 3600).max(1);
     let window_text = format!("{hours}h");
-    let est_device = tr.t_or("quotas.est_device", "Est. this device");
     let used_text = if card.soft_limit_bytes > 0 {
-        format!("{used_fmt} / ~{limit_text} ({window_text}) • {est_device}")
+        format!("{used_fmt} / ~{limit_text} ({window_text})")
     } else {
-        let base = tr.fmt_or(
+        tr.fmt_or(
             "quotas.transferred_win",
             "{size} transferred ({hours}h window)",
             &[("size", &used_fmt), ("hours", &hours.to_string())],
-        );
-        if is_global_cap {
-            base
-        } else {
-            format!("{base} • {est_device}")
-        }
+        )
     };
 
     // Slint ProgressTrack expects 0.0..=1.0 while HostQuotaCard.percent_used is 0.0..=100.0
@@ -1439,6 +1437,8 @@ pub fn build_command_palette_items(
         tr.t_or("theme.light_short", "Light")
     };
     push("ui.toggle_theme", &g_ui, tr.t_or("menu.view.toggle_theme", "Switch Dark / Light Theme"), "Ctrl+T", false, &theme_badge, "obsidian pearl appearance mode");
+    push("ui.focus_mode", &g_ui, tr.t_or("menu.view.focus_mode", "Focus Mode"), "F", false, "", "focus zen aquarium full orb distraction");
+    push("ui.high_contrast", &g_ui, tr.t_or("menu.view.high_contrast", "High Contrast Mode"), "", settings.high_contrast, "", "high contrast aaa accessibility hc");
     push("ui.toggle_clipboard", &g_ui, tr.t_or("menu.grabber.clipboard", "Clipboard Monitor"), "Ctrl+M", settings.clipboard_monitor, "", "watch auto copy capture");
     push("ui.toggle_speed_graph", &g_ui, tr.t_or("menu.view.speed_graph", "Show Live Speed Graph"), "", settings.show_speed_graph, "", "sparkline throughput chart");
     push("ui.engines", &g_ui, tr.t_or("menu.tools.engines", "Inspect Active Engines…"), "", false, "", "yt-dlp ffmpeg librqbit mega");
@@ -1498,25 +1498,35 @@ pub fn build_command_palette_items(
     scored.into_iter().map(|(_, _, row)| row).collect()
 }
 
-/// Build all 18 keyboard shortcut rows for the Shortcuts modal (including `/` quick search).
+/// Build all keyboard shortcut rows for the Shortcuts modal, grouped contiguously into
+/// Navigation, Transfers, and Interface so exactly 3 clean group headers render.
 pub fn build_shortcuts_rows(tr: Translator) -> Vec<ShortcutRow> {
     let rows: &[(&str, &str, &str)] = &[
+        // 1. Navigation
         ("Ctrl+K", "cmd.trigger_label", "Command Palette"),
         ("Ctrl+N", "shortcuts.row.omnibar", "Focus Omnibar"),
         ("Ctrl+Shift+V", "shortcuts.row.paste_grab", "Paste & Grab Clipboard"),
         ("Ctrl+Shift+Enter", "shortcuts.row.instant_dl", "Instant Download Now"),
         ("Ctrl+B", "shortcuts.row.batch_gen", "Batch Pattern Generator"),
         ("Ctrl+I", "shortcuts.row.import_links", "Import Link List or .torrent"),
-        ("Ctrl+F", "shortcuts.row.search", "Focus Search in Active View"),
-        ("/", "shortcuts.row.search", "Quick Search in Active View"),
+        ("Ctrl+F / /", "shortcuts.row.search", "Focus Search in Active View"),
+        ("Ctrl+1..5", "shortcuts.row.switch_views", "Switch Views (Downloads / Grabber / Universe / Quotas / Settings)"),
+        ("F", "shortcuts.row.focus_mode", "Toggle Focus Mode"),
+        ("H", "shortcuts.row.toggle_horizon", "Collapse / Expand Aether Core Horizon"),
+        ("Ctrl+O", "shortcuts.row.open_dir", "Open Downloads Folder"),
+        ("Ctrl+,", "shortcuts.row.open_settings", "Open Settings"),
+        // 2. Transfers
+        ("↑ / ↓ / Enter", "shortcuts.row.list_nav", "Navigate & Open List Items"),
+        ("Space / Delete", "shortcuts.row.list_actions", "Toggle Select or Pause/Remove Focused Item"),
+        ("Ctrl+A", "shortcuts.row.select_all", "Select All Visible Items"),
         ("F5", "shortcuts.row.start_all", "Start / Resume All"),
         ("F6", "shortcuts.row.pause_all", "Pause All Downloads"),
         ("Ctrl+Enter", "shortcuts.row.grabber_send", "Send Selected in LinkGrabber"),
         ("Ctrl+M", "shortcuts.row.toggle_clip", "Toggle Clipboard Monitor"),
-        ("Ctrl+O", "shortcuts.row.open_dir", "Open Downloads Folder"),
+        // 3. Interface & Appearance
         ("Ctrl+T", "shortcuts.row.toggle_theme", "Switch Dark / Light Theme"),
-        ("Ctrl+,", "shortcuts.row.open_settings", "Open Settings"),
         ("Shift+Click", "shortcuts.row.skip_confirm", "Skip Active Remove Confirmation"),
+        ("?", "shortcuts.row.shortcuts", "Show Keyboard Shortcuts"),
         ("Esc", "shortcuts.row.dismiss", "Dismiss Modal / Popover / Inspector"),
         ("Ctrl+Q", "shortcuts.row.quit", "Quit AetherDL"),
     ];
@@ -2061,10 +2071,11 @@ mod tests {
     }
 
     #[test]
-    fn command_palette_has_39_commands_proxy_modes_active_view_and_all_12_languages() {
+    fn command_palette_has_41_commands_proxy_modes_active_view_and_all_12_languages() {
         let settings = AppSettings {
             language: "de".into(),
             proxy_mode: "always_proxy".into(),
+            high_contrast: true,
             ..AppSettings::default()
         };
         let tr = Translator::new("en");
@@ -2072,9 +2083,15 @@ mod tests {
         let all = build_command_palette_items("", &settings, "quotas", tr);
         assert_eq!(
             all.len(),
-            39,
-            "Command palette must contain exactly 39 commands (including 3 proxy modes)"
+            41,
+            "Command palette must contain exactly 41 commands (including 3 proxy modes, focus mode, and high contrast)"
         );
+
+        // Focus Mode and High Contrast toggles are discoverable in Command Palette
+        let focus_row = all.iter().find(|c| c.id.as_str() == "ui.focus_mode").unwrap();
+        assert_eq!(focus_row.shortcut.as_str(), "F");
+        let hc_row = all.iter().find(|c| c.id.as_str() == "ui.high_contrast").unwrap();
+        assert!(hc_row.active);
 
         // Current active view must be marked active
         let quotas_row = all.iter().find(|c| c.id.as_str() == "nav.quotas").unwrap();
@@ -2126,20 +2143,63 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_modal_includes_slash_quick_search_and_shift_click() {
+    fn shortcuts_modal_groups_contiguously_and_includes_quick_search_and_shift_click() {
         let tr = Translator::new("en");
         let rows = build_shortcuts_rows(tr);
         assert!(
-            rows.iter().any(|r| r.keys.as_str() == "/"),
-            "Expected '/' quick-search shortcut row"
-        );
-        assert!(
-            rows.iter().any(|r| r.keys.as_str() == "Ctrl+F"),
-            "Expected 'Ctrl+F' search shortcut row"
+            rows.iter().any(|r| r.keys.as_str() == "Ctrl+F / /"),
+            "Expected combined 'Ctrl+F / /' quick-search shortcut row"
         );
         assert!(
             rows.iter().any(|r| r.keys.as_str() == "Shift+Click"),
             "Expected 'Shift+Click' confirm-skip shortcut row"
+        );
+        // Mirror overlays.slint shortcut-group() classification and assert strictly 3 contiguous groups
+        let classify = |k: &str| -> u8 {
+            if matches!(
+                k,
+                "Ctrl+K"
+                    | "Ctrl+N"
+                    | "Ctrl+Shift+V"
+                    | "Ctrl+Shift+Enter"
+                    | "Ctrl+B"
+                    | "Ctrl+I"
+                    | "Ctrl+F / /"
+                    | "Ctrl+O"
+                    | "Ctrl+,"
+                    | "Ctrl+1..5"
+                    | "F"
+                    | "H"
+            ) {
+                0
+            } else if matches!(
+                k,
+                "F5" | "F6" | "Ctrl+Enter" | "Ctrl+M" | "↑ / ↓ / Enter" | "Space / Delete" | "Ctrl+A"
+            ) {
+                1
+            } else {
+                2
+            }
+        };
+        let mut transitions = 0usize;
+        let mut prev: Option<u8> = None;
+        for row in &rows {
+            let g = classify(row.keys.as_str());
+            if let Some(p) = prev {
+                assert!(
+                    g >= p,
+                    "Shortcut group regressed from {p} to {g} at '{}'",
+                    row.keys
+                );
+                if g != p {
+                    transitions += 1;
+                }
+            }
+            prev = Some(g);
+        }
+        assert_eq!(
+            transitions, 2,
+            "Shortcuts modal must emit exactly 3 contiguous groups with zero duplicate headers"
         );
     }
 
@@ -2159,9 +2219,15 @@ mod tests {
                 "CTA hover stop {stop:06x} must keep white text readable"
             );
         }
-        // Vivid category tile gradient ends behind the white glyph (>= 3:1 non-text UI contrast)
-        for stop in [0x9d174d, 0x6b21a8, 0x4c1d95, 0x155e75, 0x92400e, 0x065f46, 0x1e293b] {
-            assert!(wcag_contrast_ratio(stop, 0xffffff) >= 3.0);
+        // Vivid category tile bright gradient starts (`vivid-a`) & dark ends (`vivid-b`) behind white glyph (>= 4.5:1 AA)
+        for stop in [
+            0xbe185d, 0x7e22ce, 0x6d28d9, 0x0e7490, 0xb45309, 0x047857, 0x475569,
+            0x9d174d, 0x6b21a8, 0x4c1d95, 0x155e75, 0x92400e, 0x065f46, 0x1e293b,
+        ] {
+            assert!(
+                wcag_contrast_ratio(stop, 0xffffff) >= 4.5,
+                "CategoryIcon stop {stop:06x} must achieve >= 4.5:1 against white glyph"
+            );
         }
         // GlowButton warning-mode normal & hover vs #ffffff (>= 5.0:1)
         assert!(wcag_contrast_ratio(0x92400e, 0xffffff) >= 6.5);
@@ -2553,5 +2619,27 @@ mod tests {
         let expected_max = format_bytes(u64::MAX);
         assert_eq!(rows[0].pkg_size_text.as_str(), expected_max);
         assert!(rows[0].pkg_summary_text.as_str().contains(&expected_max));
+        // Multi-item package children expose parent pkg_count >= 2 for UI indentation rail
+        assert_eq!(rows[1].pkg_count, 2);
+        assert_eq!(rows[2].pkg_count, 2);
+    }
+
+    #[test]
+    fn shortcuts_rows_cover_new_navigation_and_horizon_bindings() {
+        let tr = Translator::new("en");
+        let rows = build_shortcuts_rows(tr);
+        let keys: Vec<&str> = rows.iter().map(|r| r.keys.as_str()).collect();
+        for expected in ["Ctrl+1..5", "F", "H", "↑ / ↓ / Enter", "Space / Delete", "Ctrl+A", "?"] {
+            assert!(
+                keys.contains(&expected),
+                "Shortcuts modal must document '{expected}'"
+            );
+        }
+        let h_row = rows.iter().find(|r| r.keys.as_str() == "H").unwrap();
+        assert!(
+            h_row.description.as_str().to_lowercase().contains("horizon"),
+            "H shortcut must describe Aether Core Horizon, got: {}",
+            h_row.description
+        );
     }
 }

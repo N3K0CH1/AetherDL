@@ -8,7 +8,7 @@ import { Tr } from "../i18n.slint";
 import { ChunkBarData } from "../types.slint";
 import { TooltipState, UiFocusState } from "focus_tooltip.slint";
 
-// ── Progress Track (Determinate + Indeterminate Shimmer + Trailing Dot) ───
+// ── Progress Track (Recessed Well + Tone-Matched Glow/Dot + Indeterminate Shimmer) ─
 export component ProgressTrack inherits Rectangle {
     in property <float> progress: 0.0; // 0.0 .. 1.0
     in property <bool> indeterminate: false;
@@ -17,8 +17,17 @@ export component ProgressTrack inherits Rectangle {
     in property <length> track-height: 6px;
 
     property <float> clamped: clamp(progress, 0.0, 1.0);
+    property <color> tone-accent:
+        tone == "emerald" ? Theme.accent-emerald :
+        tone == "rose"    ? Theme.accent-rose :
+        tone == "purple"  ? Theme.accent-purple :
+        tone == "amber"   ? Theme.accent-amber :
+                            Theme.accent-cyan;
+    property <color> tone-glow: Theme.high-contrast ? transparent
+        : (Theme.dark-mode
+            ? root.tone-accent.with-alpha(clamp(0.32 * Theme.glow-strength, 0.0, 0.54))
+            : root.tone-accent.with-alpha(0.24));
     property <float> pulse-phase: (indeterminate && Theme.motion-enabled) ? mod(animation-tick() / 1600ms, 1.0) : 0.5;
-    // Light streak gliding across the filled portion while a transfer is live
     property <bool> shimmer-on: !indeterminate && active-glow && Theme.motion-enabled
         && clamped > 0.02 && clamped < 0.995;
     property <float> shimmer-phase: shimmer-on ? mod(animation-tick() / 1900ms, 1.0) : 0.0;
@@ -29,7 +38,11 @@ export component ProgressTrack inherits Rectangle {
     height: track-height;
     border-radius: track-height / 2;
     background: Theme.track-bg;
-    // Only clip for the indeterminate sweep so the live fill can emit a soft neon underglow
+    inner-shadow-blur: Theme.high-contrast ? 0px : 2px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent
+        : (Theme.dark-mode ? rgba(0, 0, 0, 0.46) : rgba(20, 22, 34, 0.14));
+    // Only clip for the indeterminate sweep so the live fill can emit a soft tone-matched underglow
     clip: indeterminate;
 
     // Determinate fill
@@ -52,7 +65,7 @@ export component ProgressTrack inherits Rectangle {
                tone == "amber"   ? @linear-gradient(90deg, #d97706 0%, #fbbf24 100%) :
                                    Theme.progress-grad);
         drop-shadow-blur: (root.active-glow && !Theme.high-contrast) ? (8px * Theme.halo-strength) : 0px;
-        drop-shadow-color: Theme.glow-cyan;
+        drop-shadow-color: root.tone-glow;
 
         animate width { duration: 180ms; easing: ease-out; }
 
@@ -68,27 +81,32 @@ export component ProgressTrack inherits Rectangle {
         }
     }
 
-    // Trailing bright glow dot when actively progressing
+    // Trailing bright tone-matched glow dot when actively progressing
     if !indeterminate && active-glow && !Theme.high-contrast && clamped > 0.01 && clamped < 0.995: Rectangle {
         x: max(0px, parent.width * root.clamped - track-height);
         y: 0px;
         width: track-height;
         height: track-height;
         border-radius: track-height / 2;
-        background: Theme.dark-mode ? #ffffff : Theme.accent-cyan;
+        background: Theme.dark-mode ? #ffffff : root.tone-accent;
         opacity: 0.92;
         drop-shadow-blur: Theme.dark-mode ? (7px * Theme.glow-strength) : 3px;
-        drop-shadow-color: Theme.dark-mode ? rgba(186, 230, 253, 0.85) : rgba(16, 24, 40, 0.30);
+        drop-shadow-color: Theme.dark-mode ? root.tone-accent.with-alpha(0.88) : root.tone-accent.with-alpha(0.36);
     }
 
-    // Indeterminate shimmer sweep
+    // Indeterminate shimmer sweep (also respects tone!)
     if indeterminate: Rectangle {
         x: (parent.width + parent.width * 0.36) * root.pulse-phase - parent.width * 0.36;
         y: 0px;
         width: parent.width * 0.36;
         height: parent.height;
         border-radius: parent.border-radius;
-        background: Theme.high-contrast ? Theme.cta-start : Theme.scan-beam-grad;
+        background: Theme.high-contrast
+            ? root.tone-accent
+            : (tone == "purple"  ? Theme.unpack-grad :
+               tone == "emerald" ? Theme.seeding-grad :
+               tone == "rose"    ? Theme.quota-cool-grad :
+                                   Theme.scan-beam-grad);
     }
 }
 
@@ -98,6 +116,7 @@ export component ProgressRing inherits Rectangle {
     in property <string> tone: "cyan"; // cyan | emerald | rose | purple | amber
     in property <bool> active-glow: false;
     in property <string> center-text: "";
+    in property <bool> compact-label: false;
     in property <length> ring-size: 64px;
 
     property <length> stroke-px: clamp(root.ring-size * 0.095, 3px, 6px);
@@ -170,19 +189,23 @@ export component ProgressRing inherits Rectangle {
     }
 
     Text {
-        width: 100%;
+        x: root.stroke-px + 1px;
+        width: max(0px, parent.width - (root.stroke-px + 1px) * 2);
         height: 100%;
         text: root.center-text;
-        font-size: clamp(root.ring-size * 0.195, 8.5px, 15px);
+        font-size: root.compact-label
+            ? clamp(root.ring-size * 0.145, 7.5px, 11.5px)
+            : clamp(root.ring-size * 0.195, 8.5px, 15px);
         font-weight: 800;
         font-family: Theme.font-mono;
         color: root.text-tone;
         horizontal-alignment: center;
         vertical-alignment: center;
+        overflow: elide;
     }
 }
 
-// ── Segmented Control Button (lives inside a shared glass track) ────────────
+// ── Segmented Control Button (Inner-Shell Deduplicated + Optical Specular & Light Lift) ──
 export component SegmentButton inherits Rectangle {
     in property <string> text;
     in property <string> badge: "";
@@ -196,115 +219,143 @@ export component SegmentButton inherits Rectangle {
     accessible-action-default => { root.clicked(); }
 
     horizontal-stretch: 0;
-    height: 25px;
-    border-radius: 8px;
-    transform-scale: ta.pressed ? 0.965 : 1.0;
-    background: active
-        ? Theme.cta-gradient
-        : (ta.pressed ? Theme.pill-hover : (ta.has-hover ? Theme.pill-bg : transparent));
-    border-width: fs.has-focus ? (active ? 2px : 1.5px) : (active ? 1px : 0px);
-    border-color: fs.has-focus
-        ? (active ? Theme.focus-ring-on-fill : Theme.accent-cyan)
-        : (Theme.high-contrast ? Theme.border-strong : rgba(255, 255, 255, 0.22));
-    drop-shadow-blur: (active && !Theme.high-contrast) ? (10px * Theme.glow-strength) : 0px;
-    drop-shadow-offset-y: (active && !Theme.high-contrast) ? 2px : 0px;
-    drop-shadow-color: Theme.high-contrast ? transparent : Theme.glow-cyan;
+    height: 24px;
+    preferred-width: seg-row.preferred-width;
 
-    animate drop-shadow-blur { duration: 140ms; }
-    animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
-
-    if active && !Theme.high-contrast: Rectangle {
+    Rectangle {
         width: 100%;
-        height: 38%;
-        y: 0px;
-        border-radius: parent.border-radius;
-        background: @linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.0) 100%);
-    }
+        height: 100%;
+        border-radius: 8px;
+        transform-scale: ta.pressed ? 0.965 : 1.0;
+        background: root.active
+            ? (ta.pressed ? Theme.cta-pressed-grad : (ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient))
+            : (ta.pressed
+                ? Theme.btn-glass-pressed-grad
+                : (ta.has-hover ? Theme.btn-glass-hover-grad : transparent));
+        border-width: fs.has-focus ? (root.active ? 2px : 1.5px) : ((root.active || ta.has-hover) ? 1px : 0px);
+        border-color: fs.has-focus
+            ? (root.active ? Theme.focus-ring-on-fill : Theme.accent-cyan)
+            : (root.active
+                ? (Theme.high-contrast ? Theme.border-strong : rgba(255, 255, 255, 0.28))
+                : Theme.border-card);
+        inner-shadow-blur: (!Theme.high-contrast && (root.active || ta.has-hover)) ? 1px : 0px;
+        inner-shadow-offset-y: (!Theme.high-contrast && (root.active || ta.has-hover)) ? 1px : 0px;
+        inner-shadow-color: (!Theme.high-contrast && root.active)
+            ? rgba(255, 255, 255, 0.32)
+            : ((!Theme.high-contrast && ta.has-hover) ? Theme.specular-top : transparent);
+        drop-shadow-blur: (root.active && !Theme.high-contrast)
+            ? (Theme.dark-mode ? (10px * Theme.glow-strength) : 8px)
+            : 0px;
+        drop-shadow-offset-y: (root.active && !Theme.high-contrast) ? 2px : 0px;
+        drop-shadow-color: Theme.high-contrast ? transparent
+            : (root.active
+                ? (Theme.dark-mode ? Theme.glow-cyan : rgba(20, 22, 34, 0.14))
+                : transparent);
 
-    if fs.has-focus && active: Rectangle {
-        x: 2px;
-        y: 2px;
-        width: max(0px, parent.width - 4px);
-        height: max(0px, parent.height - 4px);
-        border-radius: max(0px, parent.border-radius - 2px);
-        border-width: 1px;
-        border-color: Theme.focus-ring-inner;
-        background: transparent;
-    }
+        animate background, border-color, drop-shadow-blur, drop-shadow-color { duration: 130ms; easing: ease-out; }
+        animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
-    fs := FocusScope {
-        enabled: !UiFocusState.overlay-active;
-        key-pressed(ev) => {
-            if (ev.text == Key.Return || ev.text == " ") {
-                root.clicked();
-                return accept;
+        if root.active && !Theme.high-contrast: Rectangle {
+            width: 100%;
+            height: 38%;
+            y: 0px;
+            border-radius: parent.border-radius;
+            background: @linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.0) 100%);
+        }
+
+        if fs.has-focus && root.active: Rectangle {
+            x: 2px;
+            y: 2px;
+            width: max(0px, parent.width - 4px);
+            height: max(0px, parent.height - 4px);
+            border-radius: max(0px, parent.border-radius - 2px);
+            border-width: 1px;
+            border-color: Theme.focus-ring-inner;
+            background: transparent;
+        }
+
+        fs := FocusScope {
+            enabled: !UiFocusState.overlay-active;
+            key-pressed(ev) => {
+                if (ev.text == Key.Return || ev.text == " ") {
+                    root.clicked();
+                    return accept;
+                }
+                return reject;
             }
-            return reject;
-        }
-    }
-
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        spacing: 5px;
-        alignment: center;
-
-        Text {
-            text: root.text;
-            font-size: 11.5px;
-            font-weight: root.active ? 650 : 550;
-            color: root.active ? Theme.text-on-accent : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
-            vertical-alignment: center;
         }
 
-        if badge != "": VerticalLayout {
+        seg-row := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 5px;
             alignment: center;
-            horizontal-stretch: 0;
-            Rectangle {
-                height: 16px;
-                min-width: 17px;
-                border-radius: 8px;
-                background: root.active
-                    ? rgba(0, 0, 0, 0.28)
-                    : (root.badge-tone == "rose" ? Theme.chip-bg("rose")
-                        : (root.badge-tone == "amber" ? Theme.chip-bg("amber") : Theme.pill-hover));
-                HorizontalLayout {
-                    padding-left: 5px;
-                    padding-right: 5px;
-                    alignment: center;
-                    Text {
-                        text: root.badge;
-                        font-size: 10px;
-                        font-weight: 700;
-                        font-family: Theme.font-mono;
-                        color: root.active
-                            ? #ffffff
-                            : (root.badge-tone == "rose" ? Theme.accent-rose
-                                : (root.badge-tone == "amber" ? Theme.accent-amber : Theme.text-secondary));
-                        vertical-alignment: center;
+
+            Text {
+                text: root.text;
+                font-size: 11.5px;
+                font-weight: root.active ? 650 : 550;
+                color: root.active ? Theme.text-on-accent : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+                vertical-alignment: center;
+            }
+
+            if root.badge != "": VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    height: 16px;
+                    min-width: 17px;
+                    border-radius: 8px;
+                    background: root.active
+                        ? rgba(0, 0, 0, 0.28)
+                        : (root.badge-tone == "rose" ? Theme.chip-bg("rose")
+                            : (root.badge-tone == "amber" ? Theme.chip-bg("amber") : Theme.pill-hover));
+                    HorizontalLayout {
+                        padding-left: 5px;
+                        padding-right: 5px;
+                        alignment: center;
+                        Text {
+                            text: root.badge;
+                            font-size: 10px;
+                            font-weight: 700;
+                            font-family: Theme.font-mono;
+                            color: root.active
+                                ? #ffffff
+                                : (root.badge-tone == "rose" ? Theme.accent-rose
+                                    : (root.badge-tone == "amber" ? Theme.accent-amber : Theme.text-secondary));
+                            vertical-alignment: center;
+                        }
                     }
                 }
             }
         }
-    }
 
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            TooltipState.hide();
-            root.clicked();
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                TooltipState.hide();
+                root.clicked();
+            }
         }
     }
 }
 
-// ── Shared Glass Track for Segmented Controls ─────────────────────────────────
+// ── Shared Recessed Glass Trough for Segmented Controls ───────────────────
 export component SegmentedTrack inherits Rectangle {
     accessible-role: tab-list;
     horizontal-stretch: 0;
     border-radius: 11px;
-    background: Theme.segment-bg;
+    background: Theme.high-contrast
+        ? Theme.segment-bg
+        : (Theme.dark-mode
+            ? @linear-gradient(180deg, rgba(6, 8, 14, 0.62) 0%, rgba(255, 255, 255, 0.04) 100%)
+            : @linear-gradient(180deg, #e2ded3 0%, #edeae0 100%));
     border-width: 1px;
     border-color: Theme.border-card;
+    inner-shadow-blur: Theme.high-contrast ? 0px : 3px;
+    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+    inner-shadow-color: Theme.high-contrast ? transparent
+        : (Theme.dark-mode ? rgba(0, 0, 0, 0.45) : rgba(20, 22, 34, 0.10));
 
     HorizontalLayout {
         padding: 3px;
@@ -342,6 +393,10 @@ export component ChunkStrip inherits Rectangle {
         height: parent.height;
         border-radius: parent.height / 2;
         background: Theme.track-bg;
+        inner-shadow-blur: Theme.high-contrast ? 0px : 1.5px;
+        inner-shadow-offset-y: Theme.high-contrast ? 0px : 0.8px;
+        inner-shadow-color: Theme.high-contrast ? transparent
+            : (Theme.dark-mode ? rgba(0, 0, 0, 0.42) : rgba(20, 22, 34, 0.14));
         clip: true;
 
         Rectangle {
@@ -402,17 +457,17 @@ export component ChunkStrip inherits Rectangle {
     }
 }
 
-// ── Custom Liquid Glass Vertical Scroll Container (Draggable & Clickable) ─
+// ── Custom Liquid Glass Vertical Scroll Container (Draggable & High Contrast Safe) ─
 export component GlassScrollView inherits Rectangle {
     in property <length> content-height: 0px;
     in-out property <length> scroll-y <=> flick.content-y;
     out property <length> view-height: flick.height;
+    out property <bool> needs-scroll: content-height > self.height + 2px;
 
     changed scroll-y => {
         TooltipState.hide();
     }
 
-    property <bool> needs-scroll: content-height > self.height + 2px;
     property <length> max-scroll: max(1px, content-height - self.height);
     property <float> scroll-ratio: needs-scroll
         ? clamp(-flick.content-y / max-scroll, 0.0, 1.0)
@@ -438,29 +493,33 @@ export component GlassScrollView inherits Rectangle {
         @children
     }
 
-    // Interactive scrollbar track & draggable thumb
+    // Interactive scrollbar track & draggable thumb (WCAG AAA high-contrast aware)
     if needs-scroll: Rectangle {
         x: parent.width - 12px;
         y: 0px;
         width: 12px;
         height: parent.height;
-        background: track-ta.has-hover || track-ta.pressed
-            ? (Theme.dark-mode ? rgba(255, 255, 255, 0.04) : rgba(15, 23, 42, 0.04))
-            : transparent;
+        background: Theme.high-contrast
+            ? Theme.track-bg
+            : (track-ta.has-hover || track-ta.pressed
+                ? (Theme.dark-mode ? rgba(255, 255, 255, 0.04) : rgba(15, 23, 42, 0.04))
+                : transparent);
         border-radius: 6px;
 
-        // Visual thumb pill (widens & brightens smoothly on hover/drag)
+        // Visual thumb pill (widens & brightens smoothly on hover/drag; solid AAA in High Contrast)
         Rectangle {
             x: parent.width - self.width - 2px;
             y: root.thumb-y;
-            width: track-ta.has-hover || track-ta.pressed ? 6px : 4px;
+            width: Theme.high-contrast ? 8px : (track-ta.has-hover || track-ta.pressed ? 6px : 4px);
             height: root.thumb-h;
             border-radius: self.width / 2;
-            background: track-ta.pressed
-                ? Theme.accent-cyan.with-alpha(0.75)
-                : (track-ta.has-hover
-                    ? (Theme.dark-mode ? rgba(255, 255, 255, 0.44) : rgba(15, 23, 42, 0.42))
-                    : (Theme.dark-mode ? rgba(255, 255, 255, 0.24) : rgba(15, 23, 42, 0.24)));
+            background: Theme.high-contrast
+                ? (track-ta.pressed ? Theme.accent-cyan : (Theme.dark-mode ? #ffffff : #000000))
+                : (track-ta.pressed
+                    ? Theme.accent-cyan.with-alpha(0.75)
+                    : (track-ta.has-hover
+                        ? (Theme.dark-mode ? rgba(255, 255, 255, 0.44) : rgba(15, 23, 42, 0.42))
+                        : (Theme.dark-mode ? rgba(255, 255, 255, 0.24) : rgba(15, 23, 42, 0.24))));
 
             animate width, background { duration: 110ms; }
         }

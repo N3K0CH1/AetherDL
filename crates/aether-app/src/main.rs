@@ -8,16 +8,13 @@
 )]
 #![deny(clippy::significant_drop_in_scrutinee)]
 
-//! AetherDL 2.1 native Rust desktop shell built on Slint 1.19 Liquid Glass & `AetherEngine`.
+//! AetherDL native Rust desktop shell built on Slint 1.19 Optical Kinetic Glass & `AetherEngine`.
+
+pub use aether_app::*;
 
 mod clipboard;
 mod controller;
-mod gpu_renderer;
-mod i18n_sync;
 mod models_bridge;
-mod motion;
-mod software_canvas;
-mod sparkline;
 mod taskbar;
 
 use std::fs::File;
@@ -43,8 +40,6 @@ use tracing::{error, info, warn};
 use crate::clipboard::{ClipboardActor, ClipboardRunner};
 use crate::controller::{cleanup_tray, restore_window_geometry, UiController};
 use crate::taskbar::cleanup_taskbar;
-
-slint::include_modules!();
 
 /// Maximum byte size accepted when importing a dropped/CLI/dialog file (32 MiB + 1 byte sentinel).
 pub(crate) const MAX_IMPORT_READ_BYTES: u64 = 32 * 1024 * 1024 + 1;
@@ -320,6 +315,9 @@ fn spawn_clipboard_monitor(ctrl: Arc<UiController>, runner: ClipboardRunner) {
 }
 
 fn capture_window_geometry(slint_win: &slint::Window, ctrl: &Arc<UiController>, weak: &slint::Weak<AppWindow>) {
+    if ctrl.is_restoring_geometry() {
+        return;
+    }
     let geom_opt = slint_win.with_winit_window(|ww| {
         let is_max = ww.is_maximized();
         let is_min = ww.is_minimized().unwrap_or(false);
@@ -403,6 +401,12 @@ fn register_winit_window_events(window: &AppWindow, ctrl: &Arc<UiController>) {
                 capture_window_geometry(slint_win, &c_ev, &weak);
                 c_ev.wake_motion_timer();
                 c_ev.refresh_clipboard_host_hint();
+            }
+            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+                c_ev.motion.lock().set_cursor_left();
+                if let Some(w) = weak.upgrade() {
+                    w.global::<TooltipState>().invoke_hide();
+                }
             }
             WindowEvent::HoveredFile(_) => {
                 c_ev.motion.lock().set_dragging(true);
@@ -792,6 +796,7 @@ fn main() {
     controller.flush_pending_geometry();
     rt.block_on(controller.flush_db_worker());
     rt.block_on(engine.shutdown());
+    rt.block_on(taskbar::flush_linux_taskbar_clear());
     rt.shutdown_timeout(Duration::from_secs(3));
     drop(instance_guard);
 }

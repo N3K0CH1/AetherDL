@@ -22,15 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-slint::include_modules!();
-
-#[path = "../src/gpu_renderer.rs"]
-mod gpu_renderer;
-#[allow(dead_code)]
-#[path = "../src/i18n_sync.rs"]
-mod i18n_sync;
-#[path = "../src/motion.rs"]
-mod motion;
+use aether_app::{gpu_renderer, i18n_sync, motion, *};
 
 use aether_i18n::Translator;
 use gpu_renderer::{attach_gpu_renderer, borrowed_gl_image, GpuSharedState};
@@ -587,8 +579,8 @@ fn sample_grabbed() -> Vec<GrabbedRow> {
             has_thumbnail: true,
             is_pkg_header: false,
             pkg_collapsed: false,
-            pkg_count: 0,
-            pkg_selected_count: 0,
+            pkg_count: 2,
+            pkg_selected_count: 1,
             pkg_size_text: s(""),
             pkg_summary_text: s(""),
             speed_tier: s("fast"),
@@ -622,8 +614,8 @@ fn sample_grabbed() -> Vec<GrabbedRow> {
             has_thumbnail: false,
             is_pkg_header: false,
             pkg_collapsed: false,
-            pkg_count: 0,
-            pkg_selected_count: 0,
+            pkg_count: 2,
+            pkg_selected_count: 1,
             pkg_size_text: s(""),
             pkg_summary_text: s(""),
             speed_tier: s("fast"),
@@ -702,7 +694,7 @@ fn main() {
 
     let tr = Translator::new("en");
     apply_translations(&window, tr);
-    window.set_app_version(s("3.1.0"));
+    window.set_app_version(s("3.2.0"));
     window.global::<Theme>().set_dark_mode(true);
     window.global::<Theme>().set_glow_intensity(s("vivid"));
     window.global::<Theme>().set_accent_variant(s("prism"));
@@ -751,11 +743,11 @@ fn main() {
     ss.set_settings(settings);
 
     let mut motion = MotionEngine::new();
-    motion.scene.stars = stars;
+    motion.scene.stars = Arc::from(stars);
     motion.scene.effects_tier = 3;
 
     // Speed history buffer (60 samples in bytes/sec)
-    let speed_hist: Rc<RefCell<Vec<f32>>> = Rc::new(RefCell::new(vec![0.0; 60]));
+    let speed_hist: Rc<RefCell<[f32; 60]>> = Rc::new(RefCell::new([0.0; 60]));
     let video_dl_model: Rc<VecModel<DownloadRow>> = Rc::new(VecModel::default());
     let motion_rc = Rc::new(RefCell::new(motion));
     let ffmpeg_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
@@ -854,22 +846,21 @@ fn main() {
                 w.set_capture_pill(CapturePillState::default());
 
                 // Default realistic active speed curve
-                let base_curve: Vec<f32> = (0..60)
-                    .map(|i| {
-                        let t = i as f32 / 59.0;
-                        let mbs = 38.0 + 108.0 * t.powf(0.75) + (t * 14.0).sin() * 14.0 + (t * 29.0).cos() * 6.0;
-                        mbs * 1024.0 * 1024.0
-                    })
-                    .collect();
+                let mut base_curve = [0.0f32; 60];
+                for (i, dst) in base_curve.iter_mut().enumerate() {
+                    let t = i as f32 / 59.0;
+                    let mbs = 38.0 + 108.0 * t.powf(0.75) + (t * 14.0).sin() * 14.0 + (t * 29.0).cos() * 6.0;
+                    *dst = mbs * 1024.0 * 1024.0;
+                }
                 m.scene.speed_samples = base_curve;
                 m.scene.peak_speed_bps = 214.8 * 1024.0 * 1024.0;
                 m.scene.active_downloads = 4;
-                m.scene.satellites = vec![
+                m.scene.satellites = Arc::from(vec![
                     CoreSatellite { category_rgb: category_rgb("software"), share: 0.48, progress: 0.68, seeding: false, extracting: false, error: false, phase_offset: 0.4 },
                     CoreSatellite { category_rgb: category_rgb("archive"), share: 0.34, progress: 0.56, seeding: false, extracting: false, error: false, phase_offset: 2.3 },
                     CoreSatellite { category_rgb: category_rgb("video"), share: 0.24, progress: 0.44, seeding: false, extracting: false, error: false, phase_offset: 4.1 },
                     CoreSatellite { category_rgb: category_rgb("archive"), share: 0.16, progress: 1.0, seeding: true, extracting: false, error: false, phase_offset: 5.4 },
-                ];
+                ]);
                 m.set_throughput_bps(142.6 * 1024.0 * 1024.0, 214.8 * 1024.0 * 1024.0);
                 for _ in 0..45 {
                     m.tick(1.0 / 60.0);
@@ -1023,7 +1014,7 @@ fn main() {
                         w.set_active_status_text(s("Idle"));
                         m.snap_dark_mode(true);
                         m.scene.active_downloads = 0;
-                        m.scene.satellites.clear();
+                        m.scene.satellites = Arc::from([]);
                         m.set_throughput_bps(0.0, 214.8 * 1024.0 * 1024.0);
                         for _ in 0..60 {
                             m.tick(1.0 / 60.0);
@@ -1070,7 +1061,11 @@ fn main() {
                         m.snap_error_alert(true);
                         // Pick a vivid hectic darting moment so the displaced Orb & wake read clearly in still
                         m.scene.time_secs = 2.42;
-                        m.scene.satellites[1].error = true;
+                        let mut sats = m.scene.satellites.to_vec();
+                        if sats.len() > 1 {
+                            sats[1].error = true;
+                        }
+                        m.scene.satellites = Arc::from(sats);
                         m.set_throughput_bps(97.8 * 1024.0 * 1024.0, 214.8 * 1024.0 * 1024.0);
                     }
                 }
@@ -1189,10 +1184,10 @@ fn main() {
                     m.scene.accent_index = 0;
                     m.scene.high_contrast = false;
                     m.scene.overlay = motion::OverlayFxState::default();
-                    m.scene.satellites.clear();
+                    m.scene.satellites = Arc::from([]);
                     m.scene.active_downloads = 0;
                     m.scene.capture_active = false;
-                    m.scene.speed_samples = sh.clone();
+                    m.scene.speed_samples = *sh;
                     m.set_focus_mode(false);
                     m.set_throughput_bps(0.0, 214.8 * 1024.0 * 1024.0);
                     for _ in 0..60 {
@@ -1228,12 +1223,12 @@ fn main() {
                 w.set_queued_count(1);
                 w.set_has_active_downloads(true);
                 m.scene.active_downloads = 4;
-                m.scene.satellites = vec![
+                m.scene.satellites = Arc::from(vec![
                     CoreSatellite { category_rgb: category_rgb("software"), share: 0.48, progress: 0.18, seeding: false, extracting: false, error: false, phase_offset: 0.3 },
                     CoreSatellite { category_rgb: category_rgb("archive"), share: 0.34, progress: 0.12, seeding: false, extracting: false, error: false, phase_offset: 2.1 },
                     CoreSatellite { category_rgb: category_rgb("video"), share: 0.24, progress: 0.08, seeding: false, extracting: false, error: false, phase_offset: 4.0 },
                     CoreSatellite { category_rgb: category_rgb("archive"), share: 0.16, progress: 1.0, seeding: true, extracting: false, error: false, phase_offset: 5.5 },
-                ];
+                ]);
             } else if cur_f == 330 {
                 // 5.50s: Personal Speed Record Champagne Gold Flare — dead-center on live Orb!
                 w.set_speed_record_active(true);
@@ -1252,17 +1247,21 @@ fn main() {
                 w.set_failed_count(1);
                 w.set_active_count(3);
                 m.set_error_alert(true);
-                if m.scene.satellites.len() > 1 {
-                    m.scene.satellites[1].error = true;
+                let mut sats = m.scene.satellites.to_vec();
+                if sats.len() > 1 {
+                    sats[1].error = true;
                 }
+                m.scene.satellites = Arc::from(sats);
             } else if cur_f == 620 {
                 // 10.33s: Retried & recovered -> Smoothly calms back to healthy prism!
                 w.set_failed_count(0);
                 w.set_active_count(4);
                 m.set_error_alert(false);
-                if m.scene.satellites.len() > 1 {
-                    m.scene.satellites[1].error = false;
+                let mut sats = m.scene.satellites.to_vec();
+                if sats.len() > 1 {
+                    sats[1].error = false;
                 }
+                m.scene.satellites = Arc::from(sats);
             } else if cur_f == 660 {
                 // 11.00s: Enter Focus Mode (F) Bandwidth Aquarium!
                 w.set_focus_mode(true);
@@ -1318,9 +1317,9 @@ fn main() {
                     174.0 + (active_t * 5.0).sin() * 12.0
                 };
                 if cur_f % 3 == 0 {
-                    sh.remove(0);
-                    sh.push(total_mbs * 1024.0 * 1024.0);
-                    m.scene.speed_samples = sh.clone();
+                    sh.rotate_left(1);
+                    sh[59] = total_mbs * 1024.0 * 1024.0;
+                    m.scene.speed_samples = *sh;
                 }
                 m.scene.peak_speed_bps = m.scene.peak_speed_bps.max(total_mbs * 1024.0 * 1024.0);
                 m.set_throughput_bps(total_mbs * 1024.0 * 1024.0, 248.6 * 1024.0 * 1024.0);

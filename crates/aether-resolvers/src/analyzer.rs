@@ -2268,7 +2268,10 @@ pub async fn analyze_with_ytdlp(url: &str, ctx: &ResolverContext) -> Vec<Grabbed
             if entry_url.is_empty() {
                 continue;
             }
-            if !entry_url.starts_with("http://") && !entry_url.starts_with("https://") {
+            let entry_is_http = Url::parse(&entry_url)
+                .map(|u| matches!(u.scheme(), "http" | "https"))
+                .unwrap_or(false);
+            if !entry_is_http {
                 let ie_low = entry
                     .get("ie_key")
                     .and_then(Value::as_str)
@@ -2285,9 +2288,37 @@ pub async fn analyze_with_ytdlp(url: &str, ctx: &ResolverContext) -> Vec<Grabbed
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
+            let raw_manifest = entry
+                .get("manifest_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let entry_has_http_internal = |candidate: &str| -> bool {
+                !candidate.is_empty()
+                    && Url::parse(candidate)
+                        .map(|u| matches!(u.scheme(), "http" | "https"))
+                        .unwrap_or(false)
+                    && is_remote_to_internal(url, candidate)
+            };
+            let entry_formats_internal = ["formats", "requested_formats"].iter().any(|arr_key| {
+                entry
+                    .get(*arr_key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|fmt| {
+                            ["url", "manifest_url"].iter().any(|u_key| {
+                                fmt.get(*u_key)
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .is_some_and(entry_has_http_internal)
+                            })
+                        })
+                    })
+            });
             if is_remote_to_internal(url, &entry_url)
-                || ((raw_stream.starts_with("http://") || raw_stream.starts_with("https://"))
-                    && is_remote_to_internal(url, raw_stream))
+                || entry_has_http_internal(raw_stream)
+                || entry_has_http_internal(raw_manifest)
+                || entry_formats_internal
             {
                 blocked_any = true;
                 continue;
@@ -2373,9 +2404,36 @@ pub async fn analyze_with_ytdlp(url: &str, ctx: &ResolverContext) -> Vec<Grabbed
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
+    let raw_manifest = info
+        .get("manifest_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let has_http_internal = |candidate: &str| -> bool {
+        !candidate.is_empty()
+            && Url::parse(candidate)
+                .map(|u| matches!(u.scheme(), "http" | "https"))
+                .unwrap_or(false)
+            && is_remote_to_internal(url, candidate)
+    };
+    let formats_have_internal = ["formats", "requested_formats"].iter().any(|arr_key| {
+        info.get(*arr_key)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|fmt| {
+                    ["url", "manifest_url"].iter().any(|u_key| {
+                        fmt.get(*u_key)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .is_some_and(has_http_internal)
+                    })
+                })
+            })
+    });
     if is_remote_to_internal(url, raw_webpage)
-        || ((raw_stream.starts_with("http://") || raw_stream.starts_with("https://"))
-            && is_remote_to_internal(url, raw_stream))
+        || has_http_internal(raw_stream)
+        || has_http_internal(raw_manifest)
+        || formats_have_internal
     {
         return vec![policy_error_item(
             url,
@@ -2734,6 +2792,7 @@ pub async fn scrape_download_links(url: &str, ctx: &ResolverContext) -> Vec<Grab
         item.selected_format = "best".into();
         if !is_mega {
             item.extra_headers.insert("Referer".into(), base_url.clone());
+            crate::strip_https_referer_on_http_target(&mut item.extra_headers, &link);
         }
         item.host_key = host_key_from_url(&link);
         item.speed_tier = tier.into();
@@ -3082,22 +3141,25 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
                             }
                     return mega_items;
                 }
-                Err(NetError::MegaQuotaExceeded { .. }) if debrid_allowed => {
-                    if let Some(deb) = unrestrict_link_with_local_address(
-                        &eff_ctx.settings.debrid_provider,
-                        &eff_ctx.settings.debrid_api_key,
-                        &url,
-                        deb_proxy.as_deref(),
-                        eff_ctx.local_address.as_deref(),
-                    )
-                    .await
-                        && deb.status == "ready" {
-                            return vec![deb];
-                        }
+                Err(NetError::MegaQuotaExceeded { wait_seconds, .. }) => {
+                    if debrid_allowed
+                        && let Some(deb) = unrestrict_link_with_local_address(
+                            &eff_ctx.settings.debrid_provider,
+                            &eff_ctx.settings.debrid_api_key,
+                            &url,
+                            deb_proxy.as_deref(),
+                            eff_ctx.local_address.as_deref(),
+                        )
+                        .await
+                        && deb.status == "ready"
+                    {
+                        return vec![deb];
+                    }
+                    let mins = ((wait_seconds / 60.0).ceil() as u64).max(1);
                     let mut err = make_error_item(
                         &url,
                         "MEGA",
-                        "MEGA bandwidth quota exceeded.",
+                        &format!("MEGA bandwidth quota exceeded (wait ~{mins} min)."),
                         Some(false),
                     );
                     err.engine = "mega".into();

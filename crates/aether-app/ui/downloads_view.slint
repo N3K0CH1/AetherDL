@@ -9,7 +9,7 @@ import { Tr } from "i18n.slint";
 import { DownloadRow, CapturePillState } from "types.slint";
 import {
     GlassSurface, GlassButton, GlowButton, DangerButton, IconButton,
-    GlassTextInput, GlassChip,
+    GlassTextInput, GlassChip, VectorIcon,
     DropdownCycleButton, GlassScrollView, UiFocusState, TooltipState, SegmentButton, SegmentedTrack
 } from "widgets.slint";
 
@@ -223,6 +223,7 @@ export component DownloadsView inherits VerticalLayout {
                     }
                 }
                 toggle-compact => { root.compact-hero = !root.compact-hero; }
+                filter-failed => { root.set-status-filter("failed"); }
             }
 
             // Inline Capture Flow Assistant Mission Card anchored beneath Horizon so the Core Orb never jumps vertically
@@ -470,7 +471,7 @@ export component DownloadsView inherits VerticalLayout {
                     alignment: stretch;
 
                     Text {
-                        text: root.multi-selected-label != "" ? root.multi-selected-label : (root.multi-selected-count + " selected");
+                        text: root.multi-selected-label != "" ? root.multi-selected-label : ("" + root.multi-selected-count);
                         font-size: 12px;
                         font-weight: 700;
                         font-family: Theme.font-mono;
@@ -505,7 +506,9 @@ export component DownloadsView inherits VerticalLayout {
                 surface-border: Theme.border-card;
                 blur-amount: 0px;
 
-                GlassScrollView {
+                dl-scroll := GlassScrollView {
+                    property <string> reset-sig: root.status-filter + "|" + root.active-category + "|" + root.search-query;
+                    changed reset-sig => { self.scroll-y = 0px; }
                     x: 4px;
                     y: 4px;
                     width: parent.width - 8px;
@@ -624,9 +627,34 @@ export component DownloadsView inherits VerticalLayout {
                     surface-bg: Theme.card-bg;
 
                     filt-col := VerticalLayout {
-                        padding: 20px;
-                        spacing: 10px;
+                        padding: 22px;
+                        spacing: 11px;
                         alignment: center;
+
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 48px;
+                                height: 48px;
+                                border-radius: 14px;
+                                background: Theme.high-contrast
+                                    ? Theme.inset-bg
+                                    : @linear-gradient(145deg,
+                                        Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.24 : 0.16) 0%,
+                                        Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.12 : 0.08) 100%);
+                                border-width: 1px;
+                                border-color: Theme.high-contrast ? Theme.accent-cyan : Theme.accent-cyan.with-alpha(0.42);
+                                inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                                inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                                inner-shadow-color: Theme.specular-top;
+                                VectorIcon {
+                                    width: 22px;
+                                    height: 22px;
+                                    icon-color: Theme.accent-cyan;
+                                    commands: "M22 3H2l8 9.46V19l4 2v-8.54L22 3z";
+                                }
+                            }
+                        }
 
                         Text {
                             text: Tr.dl-empty-filtered-title;
@@ -690,6 +718,7 @@ export component DownloadsView inherits VerticalLayout {
                     (parent.height - self.preferred-height) / 2 - (self.compact-sanctuary ? 4px : 14px)
                 );
                 width: min(660px, parent.width - 24px);
+                height: self.preferred-height;
                 spacing: self.compact-sanctuary ? 10px : 14px;
                 alignment: center;
 
@@ -789,7 +818,80 @@ export component DownloadsView inherits VerticalLayout {
                     GlassChip { text: "BitTorrent"; tone: "emerald"; monospace: true; }
                     GlassChip { text: "yt-dlp"; tone: "pink"; monospace: true; }
                     GlassChip { text: Tr.dl-badge-auto-extract; tone: "purple"; monospace: true; }
-                    GlassChip { text: "Ctrl+K"; tone: "indigo"; monospace: true; clickable: true; clicked => { root.open-command-palette(); } }
+
+                    // Tactile 3D KeyCap trigger pill (distinct from passive engine chips)
+                    Rectangle {
+                        height: 24px;
+                        width: kbd-row.preferred-width;
+                        border-radius: 8px;
+                        transform-scale: kbd-ta.pressed ? 0.95 : (kbd-ta.has-hover ? 1.03 : 1.0);
+                        background: kbd-ta.pressed
+                            ? Theme.btn-glass-pressed-grad
+                            : ((kbd-ta.has-hover || kbd-fs.has-focus) ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad);
+                        border-width: kbd-fs.has-focus ? 1.5px : 1px;
+                        border-color: kbd-fs.has-focus
+                            ? Theme.accent-cyan
+                            : (kbd-ta.has-hover ? Theme.accent-indigo.with-alpha(0.68) : Theme.border-strong);
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
+                        drop-shadow-blur: Theme.high-contrast ? 0px : (kbd-ta.has-hover ? 8px : 4px);
+                        drop-shadow-offset-y: Theme.high-contrast ? 0px : (kbd-ta.pressed ? 1px : 2px);
+                        drop-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.35) : rgba(20, 22, 34, 0.10);
+                        accessible-role: button;
+                        accessible-label: Tr.cmd-trigger-title + " Ctrl+K";
+                        accessible-action-default => { root.open-command-palette(); }
+
+                        animate background, border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+                        animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+                        kbd-fs := FocusScope {
+                            enabled: !UiFocusState.overlay-active;
+                            key-pressed(ev) => {
+                                if (ev.text == Key.Return || ev.text == " ") {
+                                    root.open-command-palette();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+
+                        kbd-row := HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 5px;
+                            alignment: center;
+                            VerticalLayout {
+                                alignment: center;
+                                VectorIcon {
+                                    width: 11px;
+                                    height: 11px;
+                                    icon-color: Theme.accent-indigo;
+                                    commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+                                }
+                            }
+                            Text {
+                                text: "Ctrl+K";
+                                font-size: 10.5px;
+                                font-weight: 700;
+                                font-family: Theme.font-mono;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        kbd-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            changed has-hover => {
+                                if (self.has-hover) {
+                                    TooltipState.show(Tr.cmd-trigger-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                } else {
+                                    TooltipState.hide-if(Tr.cmd-trigger-title);
+                                }
+                            }
+                            clicked => { TooltipState.hide(); root.open-command-palette(); }
+                        }
+                    }
                 }
             }
         }

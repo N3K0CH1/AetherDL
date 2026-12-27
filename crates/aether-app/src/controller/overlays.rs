@@ -812,6 +812,13 @@ impl UiController {
             "cap.open" => self.open_modal_by_name(window, "capture"),
 
             "ui.toggle_theme" => window.invoke_toggle_theme(),
+            "ui.focus_mode" => {
+                window.invoke_toggle_focus_mode();
+            }
+            "ui.high_contrast" => {
+                let cur = self.engine.get_settings().high_contrast;
+                ss.invoke_set_high_contrast(!cur);
+            }
             "ui.toggle_clipboard" => {
                 let cur = self.engine.get_settings().clipboard_monitor;
                 ss.invoke_set_clipboard_monitor(!cur);

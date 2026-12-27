@@ -1761,6 +1761,62 @@ pub fn is_safe_kill_target_pid(pid: u32) -> bool {
     true
 }
 
+#[cfg(unix)]
+fn unix_pid_or_group_alive(raw_pid: libc::pid_t) -> bool {
+    let self_alive = unsafe { libc::kill(raw_pid, 0) == 0 };
+    #[cfg(target_os = "linux")]
+    let self_alive = self_alive && !is_linux_zombie_pid(raw_pid);
+    if self_alive {
+        return true;
+    }
+    let pgid_alive = unsafe { libc::kill(-raw_pid, 0) == 0 };
+    #[cfg(target_os = "linux")]
+    if pgid_alive && is_linux_zombie_pid(raw_pid) {
+        return has_live_linux_pgid_member(raw_pid);
+    }
+    pgid_alive
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_zombie_pid(raw_pid: libc::pid_t) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{raw_pid}/stat")) else {
+        return false;
+    };
+    let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) else {
+        return false;
+    };
+    after_comm.starts_with('Z') || after_comm.starts_with('X')
+}
+
+#[cfg(target_os = "linux")]
+fn has_live_linux_pgid_member(target_pgid: libc::pid_t) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    let pgid_str = target_pgid.to_string();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) else {
+            continue;
+        };
+        let mut fields = after_comm.split_whitespace();
+        let state = fields.next().unwrap_or("");
+        let _ppid = fields.next();
+        let pgrp = fields.next().unwrap_or("");
+        if pgrp == pgid_str && state != "Z" && state != "X" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Kill a spawned child process and its descendant process group safely across Linux & Windows.
 /// Guards against `pid <= 1`, signed overflow (`pid > i32::MAX`), and self-termination.
 pub fn kill_process_tree(pid: u32) {
@@ -1787,7 +1843,14 @@ pub fn kill_process_tree(pid: u32) {
             let _ = libc::kill(pgid, libc::SIGTERM);
             let _ = libc::kill(raw_pid, libc::SIGTERM);
         }
-        std::thread::sleep(Duration::from_millis(120));
+        // Poll briefly so fast-exiting children return immediately without a fixed 120ms stall
+        // or unnecessarily signaling a reused PID.
+        for _ in 0..12 {
+            if !unix_pid_or_group_alive(raw_pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // SAFETY: same validated `raw_pid` / `-raw_pid` range as above.
         unsafe {
             let pgid = -raw_pid;
@@ -1822,7 +1885,12 @@ pub async fn kill_process_tree_async(pid: u32) {
             let _ = libc::kill(pgid, libc::SIGTERM);
             let _ = libc::kill(raw_pid, libc::SIGTERM);
         }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        for _ in 0..12 {
+            if !unix_pid_or_group_alive(raw_pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         // SAFETY: same validated `raw_pid` / `-raw_pid` range as above.
         unsafe {
             let pgid = -raw_pid;
@@ -2441,11 +2509,14 @@ fn acquire_windows_app_mutex() -> std::io::Result<WindowsMutexResult> {
 
 /// Bind `127.0.0.1:0` with `SO_EXCLUSIVEADDRUSE` on Windows and never `SO_REUSEADDR`.
 pub fn bind_exclusive_loopback() -> std::io::Result<TcpListener> {
-    let sock = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
+    bind_exclusive_loopback_with_backlog(16)
+}
+
+/// Bind an exclusive IPv4 loopback TCP listener with a caller-specified listen backlog
+/// (e.g. `256` for `LocalSocksHttpRelay`, `16` for single-instance IPC).
+pub fn bind_exclusive_loopback_with_backlog(backlog: i32) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawSocket;
@@ -2469,7 +2540,7 @@ pub fn bind_exclusive_loopback() -> std::io::Result<TcpListener> {
     }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     sock.bind(&addr.into())?;
-    sock.listen(16)?;
+    sock.listen(backlog.max(16))?;
     Ok(sock.into())
 }
 

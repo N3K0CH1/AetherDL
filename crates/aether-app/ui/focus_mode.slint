@@ -314,13 +314,23 @@ export component FocusModeOverlay inherits Rectangle {
                                         background: Theme.high-contrast
                                             ? (f-cls-ta.pressed ? #7f1d1d : ((f-cls-ta.has-hover || f-cls-fs.has-focus) ? #991b1b : transparent))
                                             : (f-cls-ta.pressed ? #be123c : ((f-cls-ta.has-hover || f-cls-fs.has-focus) ? #e11d48 : transparent));
-                                        border-width: f-cls-fs.has-focus ? 1.5px : 0px;
+                                        border-width: f-cls-fs.has-focus ? 2px : 0px;
                                         border-color: Theme.focus-ring-on-fill;
                                         animate background { duration: 100ms; }
                                         animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                                         accessible-role: button;
                                         accessible-label: Tr.win-close;
                                         accessible-action-default => { root.close-window(); }
+                                        if f-cls-fs.has-focus: Rectangle {
+                                            x: 2px;
+                                            y: 2px;
+                                            width: max(0px, parent.width - 4px);
+                                            height: max(0px, parent.height - 4px);
+                                            border-radius: max(0px, parent.border-radius - 2px);
+                                            border-width: 1px;
+                                            border-color: Theme.focus-ring-inner;
+                                            background: transparent;
+                                        }
                                         f-cls-fs := FocusScope {
                                             enabled: root.open && !root.modal-above;
                                             key-pressed(ev) => {
@@ -373,6 +383,25 @@ export component FocusModeOverlay inherits Rectangle {
                         ? clamp(root.height * 0.25, 132px, 180px)
                         : clamp(root.height * 0.33, 210px, 286px);
                     height: self.width;
+                    border-radius: self.width / 2;
+                    border-width: orb-fs.has-focus ? 2px : 0px;
+                    border-color: Theme.accent-cyan;
+                    accessible-role: button;
+                    accessible-label: Tr.focus-return-workspace;
+                    accessible-action-default => { root.close-focus(); }
+
+                    orb-fs := FocusScope {
+                        enabled: root.open && !root.modal-above;
+                        key-pressed(ev) => {
+                            if (ev.text == Key.Return || ev.text == " ") {
+                                TooltipState.hide();
+                                root.close-focus();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+
                     Image {
                         x: 0px;
                         y: 0px;
@@ -487,18 +516,36 @@ export component FocusModeOverlay inherits Rectangle {
                 }
             }
 
-            // Dedicated Velocity Waveform Strip (clean vertical rhythm, zero text overlap)
+            // Dedicated Velocity Waveform Strip (optical glass frame without clip: true to preserve live GPU texture)
             HorizontalLayout {
                 alignment: center;
                 padding-top: root.compact-h ? 0px : 4px;
                 Rectangle {
                     width: min(860px, root.width - 96px);
-                    height: root.compact-h ? 42px : 68px;
-                    Image {
-                        x: 0px;
+                    height: root.compact-h ? 46px : 72px;
+                    border-radius: 12px;
+                    background: Theme.high-contrast
+                        ? Theme.inset-bg
+                        : (Theme.dark-mode ? rgba(10, 14, 24, 0.36) : rgba(255, 255, 255, 0.48));
+                    border-width: 1px;
+                    border-color: Theme.border-card;
+                    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                    inner-shadow-color: Theme.specular-top;
+
+                    if !Theme.high-contrast: Rectangle {
+                        x: 12px;
                         y: 0px;
-                        width: parent.width;
-                        height: parent.height;
+                        width: max(0px, parent.width - 24px);
+                        height: 1px;
+                        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                    }
+
+                    Image {
+                        x: 4px;
+                        y: 3px;
+                        width: max(0px, parent.width - 8px);
+                        height: max(0px, parent.height - 6px);
                         source: root.sparkline-image;
                         image-fit: fill;
                         accessible-role: none;
@@ -526,14 +573,17 @@ export component FocusModeOverlay inherits Rectangle {
                             height: 28px;
                             width: sat-row.preferred-width;
                             border-radius: 14px;
-                            background: sat-ta.has-hover ? Theme.pill-hover : Theme.floating-pill-bg;
+                            background: Theme.floating-pill-bg;
                             border-width: 1px;
                             border-color: Theme.high-contrast ? Theme.border-strong : Theme.category-color(dl.category).with-alpha(sat-ta.has-hover ? 0.72 : 0.42);
+                            inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                            inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                            inner-shadow-color: Theme.specular-top;
                             drop-shadow-blur: Theme.dark-mode ? 0px : (Theme.high-contrast ? 0px : 10px);
                             drop-shadow-offset-y: Theme.dark-mode ? 0px : 2px;
                             drop-shadow-color: rgba(20, 22, 34, 0.06);
 
-                            animate background, border-color { duration: 110ms; }
+                            animate border-color { duration: 110ms; }
 
                             sat-row := HorizontalLayout {
                                 padding-left: 9px;

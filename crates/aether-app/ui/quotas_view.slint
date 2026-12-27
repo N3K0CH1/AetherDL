@@ -9,7 +9,7 @@ import { QuotaRow } from "types.slint";
 import {
     GlassSurface, GlassCard, GlassButton, GlowButton, GlassTextInput,
     GlassSwitch, GlassChip, ProgressRing, GlassScrollView,
-    SegmentButton, SegmentedTrack, VectorIcon, UiFocusState
+    SegmentButton, SegmentedTrack, VectorIcon, UiFocusState, TooltipState
 } from "widgets.slint";
 
 component QuotaHostCard inherits GlassCard {
@@ -25,7 +25,25 @@ component QuotaHostCard inherits GlassCard {
     show-accent: item.is-cooling;
     accent-color: Theme.accent-amber;
 
-    qta := TouchArea {}
+    // Subtle status aura wash along top edge for active cooldown / heavy usage
+    if !Theme.high-contrast && (item.is-cooling || item.percent-used > 0.75): Rectangle {
+        width: 100%;
+        height: 46%;
+        y: 0px;
+        background: @linear-gradient(180deg,
+            (item.is-cooling ? Theme.accent-amber : Theme.accent-rose).with-alpha(Theme.dark-mode ? 0.12 : 0.07) 0%,
+            transparent 100%);
+    }
+
+    qta := TouchArea {
+        changed has-hover => {
+            if (self.has-hover && !item.is-global-cap && Tr.quotas-est-device != "") {
+                TooltipState.show(Tr.quotas-est-device, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else {
+                TooltipState.hide-if(Tr.quotas-est-device);
+            }
+        }
+    }
 
     VerticalLayout {
         padding: Theme.card-pad;
@@ -45,6 +63,7 @@ component QuotaHostCard inherits GlassCard {
                     tone: item.is-cooling ? "amber" : (item.percent-used > 0.75 ? "rose" : "cyan");
                     active-glow: item.is-cooling || item.percent-used > 0.05;
                     center-text: root.ring-label;
+                    compact-label: item.is-cooling;
                 }
             }
 
@@ -216,12 +235,17 @@ export component QuotasView inherits VerticalLayout {
     property <bool> narrow-toolbar: root.pane-width < 840px;
 
     changed narrow-toolbar => {
+        TooltipState.hide();
         if (root.narrow-toolbar && q-search-wide.has-focus) {
             q-search-narrow.focus-input();
         } else if (!root.narrow-toolbar && q-search-narrow.has-focus) {
             q-search-wide.focus-input();
         }
     }
+
+    changed quotas => { TooltipState.hide(); }
+    changed filter-mode => { TooltipState.hide(); quotas-scroll.scroll-y = 0px; }
+    changed search-query => { TooltipState.hide(); quotas-scroll.scroll-y = 0px; }
 
     spacing: 10px;
 
@@ -284,9 +308,16 @@ export component QuotasView inherits VerticalLayout {
                         width: 36px;
                         height: 36px;
                         border-radius: 10px;
-                        background: Theme.high-contrast ? Theme.inset-bg : tone-c.with-alpha(Theme.dark-mode ? 0.18 : 0.12);
+                        background: Theme.high-contrast
+                            ? Theme.inset-bg
+                            : @linear-gradient(145deg,
+                                tone-c.with-alpha(Theme.dark-mode ? 0.24 : 0.16) 0%,
+                                tone-c.with-alpha(Theme.dark-mode ? 0.10 : 0.06) 100%);
                         border-width: 1px;
-                        border-color: Theme.high-contrast ? tone-c : tone-c.with-alpha(0.38);
+                        border-color: Theme.high-contrast ? tone-c : tone-c.with-alpha(0.42);
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
                         VectorIcon {
                             width: 17px;
                             height: 17px;
@@ -320,7 +351,14 @@ export component QuotasView inherits VerticalLayout {
 
             kpi1-ta := TouchArea {
                 mouse-cursor: pointer;
-                clicked => { root.set-filter-mode(root.filter-mode == "cooldown" ? "all" : "cooldown"); }
+                changed has-hover => {
+                    if (self.has-hover && Tr.quotas-kpi-cooldowns-tip != "") {
+                        TooltipState.show(Tr.quotas-kpi-cooldowns-tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                    } else {
+                        TooltipState.hide-if(Tr.quotas-kpi-cooldowns-tip);
+                    }
+                }
+                clicked => { TooltipState.hide(); root.set-filter-mode(root.filter-mode == "cooldown" ? "all" : "cooldown"); }
             }
         }
 
@@ -378,9 +416,16 @@ export component QuotasView inherits VerticalLayout {
                         width: 36px;
                         height: 36px;
                         border-radius: 10px;
-                        background: Theme.high-contrast ? Theme.inset-bg : tone-c.with-alpha(Theme.dark-mode ? 0.18 : 0.12);
+                        background: Theme.high-contrast
+                            ? Theme.inset-bg
+                            : @linear-gradient(145deg,
+                                tone-c.with-alpha(Theme.dark-mode ? 0.24 : 0.16) 0%,
+                                tone-c.with-alpha(Theme.dark-mode ? 0.10 : 0.06) 100%);
                         border-width: 1px;
-                        border-color: Theme.high-contrast ? tone-c : tone-c.with-alpha(0.38);
+                        border-color: Theme.high-contrast ? tone-c : tone-c.with-alpha(0.42);
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
                         VectorIcon {
                             width: 17px;
                             height: 17px;
@@ -414,13 +459,21 @@ export component QuotasView inherits VerticalLayout {
 
             kpi2-ta := TouchArea {
                 mouse-cursor: pointer;
-                clicked => { root.set-filter-mode(root.filter-mode == "used" ? "all" : "used"); }
+                changed has-hover => {
+                    if (self.has-hover && Tr.quotas-kpi-usage-tip != "") {
+                        TooltipState.show(Tr.quotas-kpi-usage-tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                    } else {
+                        TooltipState.hide-if(Tr.quotas-kpi-usage-tip);
+                    }
+                }
+                clicked => { TooltipState.hide(); root.set-filter-mode(root.filter-mode == "used" ? "all" : "used"); }
             }
         }
 
         // KPI 3: Healthy Proxy Routes -> resets to All Hosts & refreshes
         GlassSurface {
             property <color> tone-c: Theme.accent-indigo;
+            property <bool> is-active: root.filter-mode == "all";
             accessible-role: button;
             accessible-label: Tr.quotas-stat-proxies + ": " + root.kpi-proxies-text;
             accessible-action-default => {
@@ -434,8 +487,10 @@ export component QuotasView inherits VerticalLayout {
             surface-border: kpi3-fs.has-focus
                 ? Theme.accent-cyan
                 : (Theme.high-contrast
-                    ? (kpi3-ta.has-hover ? Theme.border-strong : Theme.border-card)
-                    : (kpi3-ta.has-hover ? tone-c.with-alpha(0.45) : Theme.border-card));
+                    ? (is-active ? tone-c : (kpi3-ta.has-hover ? Theme.border-strong : Theme.border-card))
+                    : (kpi3-ta.has-hover
+                        ? tone-c.with-alpha(0.55)
+                        : (is-active ? tone-c.with-alpha(0.36) : Theme.border-card)));
             blur-amount: 0px;
             transform-scale: kpi3-ta.pressed ? 0.975 : (kpi3-ta.has-hover ? 1.015 : 1.0);
             animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
@@ -471,9 +526,16 @@ export component QuotasView inherits VerticalLayout {
                         width: 36px;
                         height: 36px;
                         border-radius: 10px;
-                        background: Theme.high-contrast ? Theme.inset-bg : tone-c.with-alpha(Theme.dark-mode ? 0.18 : 0.12);
+                        background: Theme.high-contrast
+                            ? Theme.inset-bg
+                            : @linear-gradient(145deg,
+                                tone-c.with-alpha(Theme.dark-mode ? 0.24 : 0.16) 0%,
+                                tone-c.with-alpha(Theme.dark-mode ? 0.10 : 0.06) 100%);
                         border-width: 1px;
-                        border-color: Theme.high-contrast ? tone-c : tone-c.with-alpha(0.38);
+                        border-color: Theme.high-contrast ? tone-c : tone-c.with-alpha(0.42);
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
                         VectorIcon {
                             width: 17px;
                             height: 17px;
@@ -507,7 +569,15 @@ export component QuotasView inherits VerticalLayout {
 
             kpi3-ta := TouchArea {
                 mouse-cursor: pointer;
+                changed has-hover => {
+                    if (self.has-hover && Tr.quotas-kpi-proxies-tip != "") {
+                        TooltipState.show(Tr.quotas-kpi-proxies-tip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                    } else {
+                        TooltipState.hide-if(Tr.quotas-kpi-proxies-tip);
+                    }
+                }
                 clicked => {
+                    TooltipState.hide();
                     root.set-filter-mode("all");
                     root.refresh-quotas();
                 }
@@ -567,26 +637,53 @@ export component QuotasView inherits VerticalLayout {
                 }
             }
 
-            HorizontalLayout {
-                horizontal-stretch: 0;
-                spacing: 7px;
+            // Clickable Auto-Resume toggle pill (clicking label OR switch toggles cleanly)
+            VerticalLayout {
                 alignment: center;
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 0;
-                    GlassSwitch {
-                        checked: root.auto-resume;
-                        a11y-label: Tr.quotas-auto-resume;
-                        tooltip: Tr.quotas-auto-resume-title;
-                        toggled(v) => { root.toggle-auto-resume(v); }
+                horizontal-stretch: 0;
+                Rectangle {
+                    height: 28px;
+                    width: ar-row.preferred-width;
+                    border-radius: 9px;
+                    background: ar-ta.has-hover ? Theme.pill-hover : transparent;
+                    border-width: ar-ta.has-hover ? 1px : 0px;
+                    border-color: Theme.border-card;
+                    animate background, border-color { duration: 110ms; easing: ease-out; }
+
+                    ar-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        changed has-hover => {
+                            if (self.has-hover && Tr.quotas-auto-resume-title != "") {
+                                TooltipState.show(Tr.quotas-auto-resume-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                            } else {
+                                TooltipState.hide-if(Tr.quotas-auto-resume-title);
+                            }
+                        }
+                        clicked => { TooltipState.hide(); root.toggle-auto-resume(!root.auto-resume); }
                     }
-                }
-                Text {
-                    text: Tr.quotas-auto-resume;
-                    font-size: 12px;
-                    font-weight: 550;
-                    color: Theme.text-secondary;
-                    vertical-alignment: center;
+
+                    ar-row := HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 8px;
+                        spacing: 7px;
+                        alignment: center;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            GlassSwitch {
+                                checked: root.auto-resume;
+                                a11y-label: Tr.quotas-auto-resume;
+                                toggled(v) => { root.toggle-auto-resume(v); }
+                            }
+                        }
+                        Text {
+                            text: Tr.quotas-auto-resume;
+                            font-size: 12px;
+                            font-weight: 550;
+                            color: ar-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                    }
                 }
             }
 
@@ -613,7 +710,7 @@ export component QuotasView inherits VerticalLayout {
     }
 
     // ── Responsive 3-Column Host Quota Grid (v1.8.14 parity) + Disclaimer Footer ──
-    GlassScrollView {
+    quotas-scroll := GlassScrollView {
         vertical-stretch: 1;
         content-height: quotas-body.preferred-height + 12px;
 
@@ -651,8 +748,34 @@ export component QuotasView inherits VerticalLayout {
                 surface-bg: Theme.card-bg;
                 VerticalLayout {
                     padding: 24px;
-                    spacing: 10px;
+                    spacing: 11px;
                     alignment: center;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 48px;
+                            height: 48px;
+                            border-radius: 14px;
+                            background: Theme.high-contrast
+                                ? Theme.inset-bg
+                                : @linear-gradient(145deg,
+                                    Theme.accent-emerald.with-alpha(Theme.dark-mode ? 0.24 : 0.15) 0%,
+                                    Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.12 : 0.08) 100%);
+                            border-width: 1px;
+                            border-color: Theme.high-contrast ? Theme.accent-emerald : Theme.accent-emerald.with-alpha(0.42);
+                            inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                            inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                            inner-shadow-color: Theme.specular-top;
+                            VectorIcon {
+                                width: 22px;
+                                height: 22px;
+                                icon-color: Theme.accent-emerald;
+                                commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z";
+                            }
+                        }
+                    }
+
                     Text {
                         text: Tr.quotas-empty-title;
                         font-family: Theme.font-display;
@@ -678,16 +801,32 @@ export component QuotasView inherits VerticalLayout {
                 }
             }
 
-            // Disclaimer Footer Card
+            // Disclaimer Footer Card (optical sheen + info glyph)
             GlassSurface {
                 vertical-stretch: 0;
                 corner-radius: 12px;
                 surface-bg: Theme.card-bg;
-                show-specular: false;
+                show-specular: !Theme.high-contrast;
 
-                VerticalLayout {
+                HorizontalLayout {
                     padding: 12px;
+                    spacing: 9px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        alignment: start;
+                        padding-top: 2px;
+                        horizontal-stretch: 0;
+                        VectorIcon {
+                            width: 14px;
+                            height: 14px;
+                            icon-color: Theme.accent-cyan;
+                            commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 16v-4 M12 8h.01";
+                        }
+                    }
+
                     Text {
+                        horizontal-stretch: 1;
                         text: Tr.quotas-disclaimer;
                         font-size: 11.5px;
                         color: Theme.text-muted;

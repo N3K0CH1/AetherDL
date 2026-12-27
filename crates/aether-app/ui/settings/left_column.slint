@@ -8,7 +8,7 @@ import { SettingsState, ProxyRow } from "../types.slint";
 import {
     GlassCard, GlassButton, GlowButton, DangerButton, IconButton,
     GlassTextInput, GlassTextArea, GlassCheckbox, GlassSlider,
-    GlassChip, DropdownCycleButton, VectorIcon, ProgressTrack, UiFocusState
+    GlassChip, DropdownCycleButton, VectorIcon, ProgressTrack, UiFocusState, TooltipState
 } from "../widgets.slint";
 import { SettingCardHeader, SettingToggleRow, ThemeSwatchCard, SpectrumOptionButton } from "helpers.slint";
 
@@ -79,6 +79,9 @@ export component SettingsLeftColumn inherits VerticalLayout {
     changed has-debrid-key-input => {
         if (!root.has-debrid-key-input) { root.debrid-key-focused = false; }
     }
+    changed proxies => {
+        TooltipState.hide();
+    }
 
     property <bool> speed-limit-invalid:
         root.speed-limit-input != ""
@@ -109,10 +112,6 @@ export component SettingsLeftColumn inherits VerticalLayout {
     callback toggle-proxy-enabled(string, bool);
     callback test-single-proxy(string);
     callback remove-proxy(string);
-    callback set-proxy-bypass-debrid(bool);
-    callback set-proxy-capture-affinity(bool);
-    callback set-capture-auto-advance(bool);
-    callback set-dual-stack-failover(bool);
     callback set-auto-discover-proxies(bool);
     callback set-proxy-hosts-filter(string);
     callback set-reconnect-enabled(bool);
@@ -161,7 +160,7 @@ export component SettingsLeftColumn inherits VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
                     DropdownCycleButton {
-                        width: 202px;
+                        width: 228px;
                         popup-min-width: 252px;
                         window-height: root.window-height;
                         align-right: true;
@@ -200,6 +199,21 @@ export component SettingsLeftColumn inherits VerticalLayout {
                 background: Theme.inset-bg;
                 border-width: 1px;
                 border-color: Theme.aurora-edge;
+
+                if !Theme.high-contrast: Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    border-radius: 12px;
+                    background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 52%);
+                }
+
+                if !Theme.high-contrast: Rectangle {
+                    x: 10px;
+                    y: 0px;
+                    width: max(0px, parent.width - 20px);
+                    height: 1px;
+                    background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                }
 
                 HorizontalLayout {
                     padding-left: 10px;
@@ -278,7 +292,13 @@ export component SettingsLeftColumn inherits VerticalLayout {
             // Curated Energy Spectrum Accents with live tri-color orb swatch dots
             VerticalLayout {
                 spacing: 6px;
-                Text { text: Tr.settings-spectrum-title; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                FlexboxLayout {
+                    spacing-horizontal: 8px;
+                    spacing-vertical: 4px;
+                    alignment: start;
+                    Text { text: Tr.settings-spectrum-title; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; wrap: word-wrap; }
+                    if Theme.high-contrast: GlassChip { text: Tr.settings-hc-override-badge; tone: "amber"; elide-text: true; max-width: parent.width; }
+                }
                 Text { text: Tr.settings-spectrum-desc; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
                 FlexboxLayout {
                     spacing-horizontal: 6px;
@@ -287,30 +307,35 @@ export component SettingsLeftColumn inherits VerticalLayout {
                     SpectrumOptionButton {
                         label: Tr.settings-spectrum-prism;
                         active: Theme.accent-variant == "prism";
+                        enabled: !Theme.high-contrast;
                         stop-a: #22d3ee; stop-b: #6366f1; stop-c: #e879f9;
                         clicked => { Theme.accent-variant = "prism"; root.set-accent-variant("prism"); }
                     }
                     SpectrumOptionButton {
                         label: Tr.settings-spectrum-aurora;
                         active: Theme.accent-variant == "aurora";
+                        enabled: !Theme.high-contrast;
                         stop-a: #34d399; stop-b: #22d3ee; stop-c: #6366f1;
                         clicked => { Theme.accent-variant = "aurora"; root.set-accent-variant("aurora"); }
                     }
                     SpectrumOptionButton {
                         label: Tr.settings-spectrum-ember;
                         active: Theme.accent-variant == "ember";
+                        enabled: !Theme.high-contrast;
                         stop-a: #fb7185; stop-b: #e879f9; stop-c: #f97316;
                         clicked => { Theme.accent-variant = "ember"; root.set-accent-variant("ember"); }
                     }
                     SpectrumOptionButton {
                         label: Tr.settings-spectrum-mint;
                         active: Theme.accent-variant == "mint";
+                        enabled: !Theme.high-contrast;
                         stop-a: #2dd4bf; stop-b: #38bdf8; stop-c: #34d399;
                         clicked => { Theme.accent-variant = "mint"; root.set-accent-variant("mint"); }
                     }
                     SpectrumOptionButton {
                         label: Tr.settings-spectrum-mono;
                         active: Theme.accent-variant == "mono";
+                        enabled: !Theme.high-contrast;
                         stop-a: #f1f5f9; stop-b: #94a3b8; stop-c: #475569;
                         clicked => { Theme.accent-variant = "mono"; root.set-accent-variant("mono"); }
                     }
@@ -327,14 +352,20 @@ export component SettingsLeftColumn inherits VerticalLayout {
             // Glow Intensity pills
             VerticalLayout {
                 spacing: 5px;
-                Text { text: Tr.menu-view-glow; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
+                FlexboxLayout {
+                    spacing-horizontal: 8px;
+                    spacing-vertical: 4px;
+                    alignment: start;
+                    Text { text: Tr.menu-view-glow; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; wrap: word-wrap; }
+                    if Theme.high-contrast: GlassChip { text: Tr.settings-hc-override-badge; tone: "amber"; elide-text: true; max-width: parent.width; }
+                }
                 Text { text: Tr.settings-glow-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 6px;
-                    GlassButton { horizontal-stretch: 1; compact: true; text: Tr.glow-none;   active: root.settings.glow-intensity == "none";   clicked => { root.set-glow-intensity("none"); } }
-                    GlassButton { horizontal-stretch: 1; compact: true; text: Tr.glow-subtle; active: root.settings.glow-intensity == "subtle"; clicked => { root.set-glow-intensity("subtle"); } }
-                    GlassButton { horizontal-stretch: 1; compact: true; text: Tr.glow-vivid;  active: root.settings.glow-intensity == "vivid";  clicked => { root.set-glow-intensity("vivid"); } }
-                    GlassButton { horizontal-stretch: 1; compact: true; text: Tr.glow-ultra;  active: root.settings.glow-intensity == "ultra";  clicked => { root.set-glow-intensity("ultra"); } }
+                    GlassButton { horizontal-stretch: 1; compact: true; enabled: !Theme.high-contrast; text: Tr.glow-none;   active: root.settings.glow-intensity == "none";   clicked => { root.set-glow-intensity("none"); } }
+                    GlassButton { horizontal-stretch: 1; compact: true; enabled: !Theme.high-contrast; text: Tr.glow-subtle; active: root.settings.glow-intensity == "subtle"; clicked => { root.set-glow-intensity("subtle"); } }
+                    GlassButton { horizontal-stretch: 1; compact: true; enabled: !Theme.high-contrast; text: Tr.glow-vivid;  active: root.settings.glow-intensity == "vivid";  clicked => { root.set-glow-intensity("vivid"); } }
+                    GlassButton { horizontal-stretch: 1; compact: true; enabled: !Theme.high-contrast; text: Tr.glow-ultra;  active: root.settings.glow-intensity == "ultra";  clicked => { root.set-glow-intensity("ultra"); } }
                 }
             }
 
@@ -436,7 +467,7 @@ export component SettingsLeftColumn inherits VerticalLayout {
                     horizontal-stretch: 1;
                     spacing: 2px;
                     Text { text: Tr.settings-speed-limit; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; wrap: word-wrap; }
-                    Text { text: Tr.settings-speed-limit-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                    Text { text: Tr.settings-speed-limit-sub; font-size: 11px; color: root.speed-limit-invalid ? Theme.accent-rose : Theme.text-muted; wrap: word-wrap; }
                 }
                 VerticalLayout {
                     alignment: center;
@@ -536,6 +567,7 @@ export component SettingsLeftColumn inherits VerticalLayout {
                 GlowButton {
                     compact: true;
                     text: Tr.proxy-btn-add;
+                    enabled: root.proxy-bulk-input != "";
                     clicked => {
                         if (root.proxy-bulk-input != "") {
                             root.add-bulk-proxies(root.proxy-bulk-input);
@@ -568,12 +600,29 @@ export component SettingsLeftColumn inherits VerticalLayout {
                 spacing: 6px;
 
                 for px in root.proxies: Rectangle {
+                    property <float> test-pulse: (px.testing && Theme.motion-enabled)
+                        ? (0.45 + 0.55 * sin(mod(animation-tick() / 1100ms, 1.0) * 360deg))
+                        : 1.0;
                     border-radius: 10px;
-                    background: Theme.input-bg;
+                    background: px-ta.has-hover ? Theme.card-hover : Theme.input-bg;
                     border-width: 1px;
-                    border-color: px.quarantined
-                        ? Theme.accent-amber.with-alpha(0.42)
-                        : (px.healthy ? Theme.accent-emerald.with-alpha(0.30) : Theme.border-card);
+                    border-color: px-ta.has-hover
+                        ? Theme.border-strong
+                        : (px.quarantined
+                            ? Theme.accent-amber.with-alpha(0.42)
+                            : (px.healthy ? Theme.accent-emerald.with-alpha(0.30) : Theme.border-card));
+                    clip: true;
+
+                    animate background, border-color { duration: 120ms; easing: ease-out; }
+
+                    if !Theme.high-contrast: Rectangle {
+                        width: 100%;
+                        height: 48%;
+                        y: 0px;
+                        background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 100%);
+                    }
+
+                    px-ta := TouchArea {}
 
                     HorizontalLayout {
                         padding: 9px;
@@ -590,7 +639,7 @@ export component SettingsLeftColumn inherits VerticalLayout {
                             }
                         }
 
-                        // Health dot
+                        // Health dot (pulsing cyan glow while actively probing)
                         VerticalLayout {
                             alignment: center;
                             horizontal-stretch: 0;
@@ -598,12 +647,15 @@ export component SettingsLeftColumn inherits VerticalLayout {
                                 width: 8px;
                                 height: 8px;
                                 border-radius: 4px;
+                                opacity: px.testing ? test-pulse : 1.0;
                                 background:
                                     !px.enabled    ? Theme.text-muted :
                                     px.testing     ? Theme.accent-cyan :
                                     px.quarantined ? Theme.accent-amber :
                                     px.healthy     ? Theme.accent-emerald :
                                                      Theme.accent-rose;
+                                drop-shadow-blur: (!Theme.high-contrast && px.testing) ? (6px * Theme.halo-strength) : 0px;
+                                drop-shadow-color: Theme.accent-cyan;
                             }
                         }
 
@@ -683,31 +735,7 @@ export component SettingsLeftColumn inherits VerticalLayout {
                 wrap: word-wrap;
             }
 
-            // 5 Proxy Routing & Capture Switches
-            SettingToggleRow {
-                title: Tr.proxy-bypass-debrid-title;
-                subtitle: Tr.proxy-bypass-debrid-sub;
-                checked: root.settings.proxy-bypass-debrid;
-                toggled(v) => { root.set-proxy-bypass-debrid(v); }
-            }
-            SettingToggleRow {
-                title: Tr.proxy-capture-affinity-title;
-                subtitle: Tr.proxy-capture-affinity-sub;
-                checked: root.settings.proxy-capture-affinity;
-                toggled(v) => { root.set-proxy-capture-affinity(v); }
-            }
-            SettingToggleRow {
-                title: Tr.proxy-flow-assist-title;
-                subtitle: Tr.proxy-flow-assist-sub;
-                checked: root.settings.capture-auto-advance;
-                toggled(v) => { root.set-capture-auto-advance(v); }
-            }
-            SettingToggleRow {
-                title: Tr.proxy-dual-stack-title;
-                subtitle: Tr.proxy-dual-stack-sub;
-                checked: root.settings.dual-stack-failover;
-                toggled(v) => { root.set-dual-stack-failover(v); }
-            }
+            // Local Proxy Auto-Discovery switch (remaining 4 routing/capture/failover rules live in balanced Right Column card)
             SettingToggleRow {
                 title: Tr.proxy-auto-discover-title;
                 subtitle: Tr.proxy-auto-discover-sub;
@@ -715,7 +743,7 @@ export component SettingsLeftColumn inherits VerticalLayout {
                 toggled(v) => { root.set-auto-discover-proxies(v); }
             }
 
-            // Expandable Advanced Routing & Reconnect Fallback Accordion (specular polish + keyboard FocusScope)
+            // Expandable Advanced Routing & Reconnect Fallback Accordion (specular polish + Light lift + keyboard FocusScope)
             Rectangle {
                 border-radius: 10px;
                 background: Theme.high-contrast ? Theme.pill-bg : Theme.btn-glass-grad;
@@ -726,6 +754,9 @@ export component SettingsLeftColumn inherits VerticalLayout {
                 inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
                 inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
                 inner-shadow-color: Theme.specular-top;
+                drop-shadow-blur: (Theme.dark-mode || Theme.high-contrast) ? 0px : 8px;
+                drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 2px;
+                drop-shadow-color: rgba(20, 22, 34, 0.06);
 
                 animate border-color { duration: 120ms; easing: ease-out; }
 
@@ -904,7 +935,7 @@ export component SettingsLeftColumn inherits VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
                     DropdownCycleButton {
-                        width: 170px;
+                        width: 196px;
                         popup-min-width: 220px;
                         window-height: root.window-height;
                         align-right: true;
@@ -963,7 +994,7 @@ export component SettingsLeftColumn inherits VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
                     DropdownCycleButton {
-                        width: 170px;
+                        width: 196px;
                         popup-min-width: 320px;
                         window-height: root.window-height;
                         align-right: true;

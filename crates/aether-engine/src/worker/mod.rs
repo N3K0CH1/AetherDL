@@ -52,8 +52,8 @@ use crate::archives_ctrl::{path_has_extractable_archive, ExtractOutcome, PostExt
 use crate::coordinator::CoordinatorState;
 use crate::manager::{
     clean_route_label, normalized_filename_key, normalized_save_dir_key,
-    normalized_save_dir_key_cached, unique_filename_avoiding_set, ActiveTaskGuard, AetherEngine,
-    WorkerRegistration,
+    normalized_save_dir_key_cached, safe_delete_contained_path, unique_filename_avoiding_set,
+    ActiveTaskGuard, AetherEngine, WorkerRegistration,
 };
 use crate::EngineEvent;
 
@@ -543,22 +543,17 @@ impl AetherEngine {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| cur_item.filename.clone());
-                    {
-                        let mut map = self.downloads.write();
-                        if let Some(it) = map.get_mut(download_id)
-                            && self.can_commit_promoted_metadata_locked(
-                                download_id,
-                                run_id,
-                                cancel_token,
-                                it,
-                            )
-                        {
+                    self.commit_or_unlink_promoted_file(
+                        download_id,
+                        run_id,
+                        cancel_token,
+                        &p,
+                        |it| {
                             it.filename = fname_final;
                             it.total_bytes = sz;
                             it.downloaded_bytes = sz;
-                            self.persist_download(it, false);
-                        }
-                    }
+                        },
+                    )?;
                     Ok(Some(p))
                 }
                 "torrent" => {
@@ -901,6 +896,8 @@ impl AetherEngine {
                             && self.safe_reconnect_eligible(&settings, &lq.host_key, &orig_url)
                         {
                             reconnect_attempts += 1;
+                            let non_ip_locked = matches!(lq.host_key.as_str(), "mega" | "pixeldrain")
+                                || engine == "mega";
                             if self
                                 .trigger_worker_reconnect(
                                     download_id,
@@ -909,7 +906,7 @@ impl AetherEngine {
                                     &lq.host_key,
                                     &orig_url,
                                     is_debrid,
-                                    false,
+                                    non_ip_locked,
                                     &mut tried_routes,
                                     pause_token,
                                     cancel_token,
@@ -1059,6 +1056,83 @@ impl AetherEngine {
                 filename: fname,
                 is_completed: true,
             });
+        }
+        Ok(())
+    }
+
+    /// Atomically commit promoted file metadata under `self.downloads.write()`, or cleanly
+    /// unlink `final_path` and return `Err(NetError::Cancelled)` if the item was cancelled
+    /// (removed OR parked for redownload) in the narrow race window between disk promotion
+    /// and DB update — verifying no other download owns `final_path` and enforcing save-dir
+    /// containment before deleting.
+    pub(super) fn commit_or_unlink_promoted_file<F>(
+        &self,
+        download_id: &str,
+        run_id: u64,
+        cancel_token: &CancelToken,
+        final_path: &Path,
+        update_item: F,
+    ) -> NetResult<()>
+    where
+        F: FnOnce(&mut DownloadItem),
+    {
+        let mut unlink_root: Option<PathBuf> = None;
+        {
+            let mut map = self.downloads.write();
+            let cancelled = cancel_token.load(Ordering::Acquire);
+            let shutting_down = self.shutting_down.load(Ordering::Acquire);
+            if let Some(it) = map.get_mut(download_id)
+                && self.can_commit_promoted_metadata_locked(download_id, run_id, cancel_token, it)
+            {
+                update_item(it);
+                self.persist_download(it, false);
+            } else if cancelled && !shutting_down {
+                // Only unlink when the item is either removed from `map` OR still parked in a
+                // non-completed state (e.g. `redownload_item` parked `Paused`/`Queued`), AND no
+                // other download owns `final_path`.
+                let item_non_terminal = match map.get(download_id) {
+                    None => true,
+                    Some(it) => {
+                        it.completed_at.is_none()
+                            && !matches!(
+                                it.status,
+                                DownloadStatus::Completed | DownloadStatus::Extracting
+                            )
+                    }
+                };
+                if item_non_terminal {
+                    let final_dir = final_path.parent().unwrap_or_else(|| Path::new(""));
+                    let final_dir_key = normalized_save_dir_key(final_dir);
+                    let final_name_key = final_path
+                        .file_name()
+                        .map(|n| normalized_filename_key(&n.to_string_lossy()))
+                        .unwrap_or_default();
+                    let other_owns_final = !final_name_key.is_empty()
+                        && map.values().any(|other| {
+                            other.id != download_id
+                                && normalized_save_dir_key(Path::new(&other.save_dir))
+                                    == final_dir_key
+                                && normalized_filename_key(&other.filename) == final_name_key
+                        });
+                    if !other_owns_final {
+                        let root = map
+                            .get(download_id)
+                            .map(|it| PathBuf::from(&it.save_dir))
+                            .unwrap_or_else(|| final_dir.to_path_buf());
+                        unlink_root = Some(root);
+                    } else {
+                        return Err(NetError::Cancelled);
+                    }
+                }
+            }
+        }
+        if let Some(root) = unlink_root {
+            if let Ok(canon_root) = fs::canonicalize(win_long_fs_path(&root)) {
+                safe_delete_contained_path(final_path, &canon_root, false);
+            } else {
+                let _ = safe_unlink(final_path);
+            }
+            return Err(NetError::Cancelled);
         }
         Ok(())
     }

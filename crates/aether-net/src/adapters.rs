@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
     enforce_private_permissions, ensure_disk_space, fast_preallocate_async, is_enospc, part_path,
-    pread_at, safe_replace_async, safe_unlink, safe_unlink_async, unique_target_filename,
-    win_long_fs_path,
+    pread_at, reserve_unique_target_filename, safe_replace_async, safe_unlink,
+    safe_unlink_async, win_long_fs_path,
 };
 use aether_core::models::RouteSpec;
 use aether_core::platform::{
@@ -118,7 +118,7 @@ pub fn download_data_uri(
 
     fs::create_dir_all(win_long_fs_path(save_dir))
         .map_err(|e| NetError::Other(format!("Failed to create save directory: {e}")))?;
-    let unique = unique_target_filename(save_dir, filename);
+    let (unique, _slot_guard) = reserve_unique_target_filename(save_dir, filename);
     let target = save_dir.join(&unique);
     let mut f = OpenOptions::new()
         .create(true)
@@ -691,48 +691,6 @@ fn flush_ftp_wbuf_checking_enospc<W: Write>(fp: &mut W, wbuf: &[u8]) -> NetResul
     Ok(())
 }
 
-async fn write_ftp_buf_blocking(
-    fp_slot: &mut Option<File>,
-    wbuf: &mut Vec<u8>,
-    flush_after: bool,
-) -> NetResult<u64> {
-    if wbuf.is_empty() && !flush_after {
-        return Ok(0);
-    }
-    let mut fp = fp_slot
-        .take()
-        .ok_or_else(|| NetError::Other("FTP part file handle unavailable".into()))?;
-    let mut owned_buf = std::mem::take(wbuf);
-    let n = owned_buf.len() as u64;
-    let (ret_fp, ret_buf, io_res) = tokio::task::spawn_blocking(move || {
-        let r = if !owned_buf.is_empty() {
-            fp.write_all(&owned_buf)
-                .and_then(|()| if flush_after { fp.flush() } else { Ok(()) })
-        } else if flush_after {
-            fp.flush()
-        } else {
-            Ok(())
-        };
-        owned_buf.clear();
-        (fp, owned_buf, r)
-    })
-    .await
-    .map_err(|e| NetError::Other(format!("FTP write join error: {e}")))?;
-
-    *fp_slot = Some(ret_fp);
-    *wbuf = ret_buf;
-
-    if let Err(io_e) = io_res {
-        if is_enospc(&io_e) {
-            return Err(NetError::InsufficientDiskSpace(
-                "Disk became full writing FTP download".into(),
-            ));
-        }
-        return Err(NetError::Other(format!("FTP write error: {io_e}")));
-    }
-    Ok(n)
-}
-
 async fn check_ftp_tail_encryption_async(
     part_file_path: &Path,
     written: u64,
@@ -882,12 +840,12 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
     let cand_part = part_path(&cand_target);
     let can_resume =
         win_long_fs_path(&cand_part).exists() && opts.persisted_downloaded_bytes > 0;
-    let (mut filename, mut target_path, part_file_path) = if can_resume {
-        (clean_filename, cand_target, cand_part)
+    let (mut filename, mut target_path, part_file_path, _target_slot_guard) = if can_resume {
+        (clean_filename, cand_target, cand_part, None)
     } else {
-        let uniq = unique_target_filename(&opts.save_dir, &clean_filename);
+        let (uniq, guard) = reserve_unique_target_filename(&opts.save_dir, &clean_filename);
         let tp = opts.save_dir.join(&uniq);
-        (uniq, tp.clone(), part_path(&tp))
+        (uniq, tp.clone(), part_path(&tp), Some(guard))
     };
 
     let raw_part_sz = fs::metadata(win_long_fs_path(&part_file_path))
@@ -1016,9 +974,12 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
                 &opts.on_encryption_detected,
             )
             .await;
+            let mut _fin_guard = None;
             if win_long_fs_path(&target_path).exists() && part_file_path != target_path {
-                filename = unique_target_filename(&opts.save_dir, &filename);
+                let (uniq, guard) = reserve_unique_target_filename(&opts.save_dir, &filename);
+                filename = uniq;
                 target_path = opts.save_dir.join(&filename);
+                _fin_guard = Some(guard);
             }
             safe_replace_async(&part_file_path, &target_path)
                 .await
@@ -1093,7 +1054,10 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
     if !use_rest && total_sz > 0 {
         let _ = fast_preallocate_async(&fp, total_sz, true).await;
     }
-    let mut fp_slot = Some(fp);
+    let mut writer = crate::http_engine::SequentialWritePipeline::new(
+        fp,
+        Vec::with_capacity(HTTP_SLICE_MAX),
+    );
 
     let mut written = existing;
     let mut meter = SpeedMeter::new();
@@ -1131,6 +1095,19 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
                 biased;
                 _ = &mut stop_fut => break None,
                 r = data_stream.read(&mut recv_buf[..read_cap]) => {
+                    if let Ok(n) = r
+                        && n > 0
+                    {
+                        let now_t = tokio::time::Instant::now();
+                        last_data_at = now_t;
+                        let next_dl = now_t + stall_limit;
+                        if next_dl.saturating_duration_since(armed_deadline)
+                            >= Duration::from_millis(250)
+                        {
+                            armed_deadline = next_dl;
+                            stall_sleep.as_mut().reset(armed_deadline);
+                        }
+                    }
                     break Some(Ok(r));
                 }
                 _ = &mut stall_sleep => {
@@ -1153,30 +1130,31 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
                 if should_stop() {
                     break;
                 }
-                if !wbuf.is_empty() {
-                    write_ftp_buf_blocking(&mut fp_slot, &mut wbuf, true).await?;
-                }
+                let _ = writer.flush_all(&mut wbuf).await;
                 return Err(NetError::Other(format!("FTP data read error: {e}")));
             }
             Some(Err(())) => {
                 if should_stop() {
                     break;
                 }
-                if !wbuf.is_empty() {
-                    write_ftp_buf_blocking(&mut fp_slot, &mut wbuf, true).await?;
-                }
+                let _ = writer.flush_all(&mut wbuf).await;
                 return Err(NetError::Stalled(
                     "FTP transfer timed out while waiting for data (25s stall)".into(),
                 ));
             }
         };
 
-        opts.limiter.consume_async(n as u64, should_stop).await;
-        last_data_at = tokio::time::Instant::now();
-        armed_deadline = last_data_at + stall_limit;
-        stall_sleep.as_mut().reset(armed_deadline);
-        if should_stop() {
-            break;
+        if opts.limiter.is_throttled() {
+            opts.limiter.consume_async(n as u64, should_stop).await;
+            last_data_at = tokio::time::Instant::now();
+            let next_dl = last_data_at + stall_limit;
+            if next_dl.saturating_duration_since(armed_deadline) >= Duration::from_millis(250) {
+                armed_deadline = next_dl;
+                stall_sleep.as_mut().reset(armed_deadline);
+            }
+            if should_stop() {
+                break;
+            }
         }
         wbuf.extend_from_slice(&recv_buf[..n]);
         if !enc_done {
@@ -1196,22 +1174,25 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
             }
         }
 
-        let thresh = opts
-            .limiter
-            .effective_flush_bytes(written + wbuf.len() as u64);
+        let live_done = written
+            .saturating_add(writer.pending_bytes())
+            .saturating_add(wbuf.len() as u64);
+        let thresh = opts.limiter.effective_flush_bytes(live_done);
         let flush_interval = if opts.limiter.is_throttled() {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(250)
         };
         if wbuf.len() >= thresh || last_flush.elapsed() >= flush_interval {
-            let flushed = write_ftp_buf_blocking(&mut fp_slot, &mut wbuf, false).await?;
+            let flushed = writer.submit_and_drain(&mut wbuf).await?;
             written += flushed;
             last_flush = Instant::now();
         }
 
         meter.record(n as u64);
-        let cur_done = written + wbuf.len() as u64;
+        let cur_done = written
+            .saturating_add(writer.pending_bytes())
+            .saturating_add(wbuf.len() as u64);
         if last_ui.elapsed() >= Duration::from_millis(100) || (total_sz > 0 && cur_done >= total_sz)
         {
             last_ui = Instant::now();
@@ -1233,9 +1214,9 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
         }
     }
 
-    let flushed_tail = write_ftp_buf_blocking(&mut fp_slot, &mut wbuf, true).await?;
+    let flushed_tail = writer.flush_all(&mut wbuf).await?;
     written += flushed_tail;
-    drop(fp_slot);
+    drop(writer);
     if !should_stop() {
         let _ = tokio::time::timeout(Duration::from_secs(5), data_stream.shutdown()).await;
     }
@@ -1329,9 +1310,12 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
     )
     .await;
 
+    let mut _fin_guard = None;
     if win_long_fs_path(&target_path).exists() && part_file_path != target_path {
-        filename = unique_target_filename(&opts.save_dir, &filename);
+        let (uniq, guard) = reserve_unique_target_filename(&opts.save_dir, &filename);
+        filename = uniq;
         target_path = opts.save_dir.join(&filename);
+        _fin_guard = Some(guard);
     }
     safe_replace_async(&part_file_path, &target_path)
         .await
@@ -1416,7 +1400,7 @@ struct TempCookieCopyGuard {
 impl TempCookieCopyGuard {
     fn stage_copy(src: &Path) -> NetResult<Self> {
         use std::io::Read;
-        let file = File::open(win_long_fs_path(src))
+        let file = aether_core::fs_io::open_regular_file_nofollow(src)
             .map_err(|e| NetError::Other(format!("Failed reading cookies file: {e}")))?;
         let mut data = Vec::new();
         file.take((MAX_STAGED_COOKIES_BYTES + 1) as u64)

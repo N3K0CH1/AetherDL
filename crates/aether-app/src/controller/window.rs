@@ -5,7 +5,7 @@
 //! Window lifecycle, frameless drag/resize, persisted geometry restore/debounce,
 //! system tray integration, and OS bring-to-front handling.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +22,19 @@ const MAX_WINDOW_WIDTH: u32 = 7680;
 const MAX_WINDOW_HEIGHT: u32 = 4320;
 const MAX_WINDOW_COORD: i32 = 16384;
 const GEOMETRY_SAVE_DEBOUNCE_MS: u64 = 500;
+
+static RESTORING_GEOMETRY: AtomicBool = AtomicBool::new(false);
+
+struct RestoringGeometryGuard;
+impl Drop for RestoringGeometryGuard {
+    fn drop(&mut self) {
+        RESTORING_GEOMETRY.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn is_restoring_geometry() -> bool {
+    RESTORING_GEOMETRY.load(Ordering::Acquire)
+}
 
 /// Validated window geometry restored from persisted `AppSettings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +150,9 @@ pub fn restore_window_geometry(window: &AppWindow, settings: &AppSettings) {
         if should_maximize {
             window.global::<Theme>().set_is_maximized(true);
         }
+        RESTORING_GEOMETRY.store(true, Ordering::Release);
         let _ = slint::spawn_local(async move {
+            let _restore_guard = RestoringGeometryGuard;
             let Some(w) = weak.upgrade() else {
                 return;
             };
@@ -152,16 +167,26 @@ pub fn restore_window_geometry(window: &AppWindow, settings: &AppSettings) {
                 // Wayland does not expose or allow absolute window positioning.
                 false
             } else {
-                let scale = ww.scale_factor().max(0.5);
-                let phys_w = (geom_w as f64 * scale).round() as u32;
-                let monitors: Vec<MonitorRect> = ww
-                    .available_monitors()
-                    .map(|m| {
-                        let mp = m.position();
-                        let ms = m.size();
-                        ((mp.x, mp.y), (ms.width, ms.height))
-                    })
-                    .collect();
+                // Use the target monitor's scale factor on mixed-DPI multi-monitor setups.
+                // Probe `(px + 24, py + 24)` inside the window interior so Windows DWM's
+                // invisible `-8px` resize-frame overhang never misidentifies a neighbor monitor.
+                let probe_x = px.saturating_add(24);
+                let probe_y = py.saturating_add(24);
+                let mut target_scale = ww.scale_factor().max(0.5);
+                let mut monitors: Vec<MonitorRect> = Vec::new();
+                for m in ww.available_monitors() {
+                    let mp = m.position();
+                    let ms = m.size();
+                    if probe_x >= mp.x
+                        && probe_x < mp.x.saturating_add(ms.width as i32)
+                        && probe_y >= mp.y
+                        && probe_y < mp.y.saturating_add(ms.height as i32)
+                    {
+                        target_scale = m.scale_factor().max(0.5);
+                    }
+                    monitors.push(((mp.x, mp.y), (ms.width, ms.height)));
+                }
+                let phys_w = (geom_w as f64 * target_scale).round() as u32;
                 position_visible_on_monitors((px, py), phys_w, &monitors)
             };
             // Drop Arc<winit::window::Window> immediately so native window teardown is never pinned.
@@ -258,7 +283,8 @@ impl UiController {
             let mut st = self.state.lock();
             let prev = st.pending_geometry;
             // When maximized, preserve the previous unmaximized size/position if known so
-            // un-maximizing later restores the user's normal window bounds.
+            // un-maximizing later restores the user's normal window bounds (even if the user
+            // dragged to a new monitor and clicked Maximize within the 500ms debounce window).
             let next = if maximized {
                 if let Some(p) = prev {
                     PendingWindowGeometry {
@@ -267,6 +293,7 @@ impl UiController {
                         x: p.x,
                         y: p.y,
                         maximized: true,
+                        has_unmaximized_bounds: p.has_unmaximized_bounds,
                     }
                 } else {
                     PendingWindowGeometry {
@@ -275,6 +302,7 @@ impl UiController {
                         x: pos_x,
                         y: pos_y,
                         maximized: true,
+                        has_unmaximized_bounds: false,
                     }
                 }
             } else {
@@ -286,6 +314,7 @@ impl UiController {
                     x: pos_x.or_else(|| prev.and_then(|p| p.x)),
                     y: pos_y.or_else(|| prev.and_then(|p| p.y)),
                     maximized: false,
+                    has_unmaximized_bounds: true,
                 }
             };
             if prev == Some(next) {
@@ -312,17 +341,18 @@ impl UiController {
             return;
         };
         self.run_bg_db(move |eng| {
-            let _ = eng.update_settings(|s| {
-                if !g.maximized || s.window_width == 0 {
-                    s.window_width = g.width;
-                    s.window_height = g.height;
-                    if let (Some(x), Some(y)) = (g.x, g.y) {
-                        s.window_x = x;
-                        s.window_y = y;
-                    }
-                }
-                s.window_maximized = g.maximized;
-            });
+            let cur = eng.get_settings();
+            let (w, h, x, y) = if !g.maximized || g.has_unmaximized_bounds || cur.window_width == 0
+            {
+                let (nx, ny) = match (g.x, g.y) {
+                    (Some(px), Some(py)) => (px, py),
+                    _ => (cur.window_x, cur.window_y),
+                };
+                (g.width, g.height, nx, ny)
+            } else {
+                (cur.window_width, cur.window_height, cur.window_x, cur.window_y)
+            };
+            let _ = eng.save_window_geometry(x, y, w, h, g.maximized);
         });
     }
 

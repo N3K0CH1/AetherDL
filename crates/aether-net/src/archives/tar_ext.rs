@@ -128,6 +128,7 @@ pub(super) fn safe_extract_tar_reader<R: Read>(
     let mut copy_buf = vec![0u8; 256 * 1024];
     let mut entry_count: usize = 0;
     let mut total_written: u64 = 0;
+    let mut bytes_since_space_check: u64 = 0;
 
     for entry_res in entries {
         check_cancelled(cancel)?;
@@ -185,7 +186,15 @@ pub(super) fn safe_extract_tar_reader<R: Read>(
                 budget.root_archive_disk_size
             )));
         }
-        ensure_disk_space(dest_dir, size, None).map_err(ArchiveError::InsufficientDiskSpace)?;
+        if bytes_since_space_check == 0
+            || size >= 4 * 1024 * 1024
+            || bytes_since_space_check.saturating_add(size) >= 16 * 1024 * 1024
+        {
+            ensure_disk_space(dest_dir, size, None)
+                .map_err(ArchiveError::InsufficientDiskSpace)?;
+            bytes_since_space_check = 0;
+        }
+        bytes_since_space_check = bytes_since_space_check.saturating_add(size.max(4096));
         if let Some(parent) = target.parent() {
             fs::create_dir_all(win_long_fs_path(parent))
                 .map_err(|e| map_io_err(e, "Failed to create TAR parent dir"))?;

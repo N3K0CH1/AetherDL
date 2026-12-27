@@ -770,8 +770,47 @@ pub fn enforce_private_permissions(path: &Path, is_dir: bool) {
     }
 }
 
-fn is_target_slot_free(p: &Path) -> bool {
-    fs::symlink_metadata(win_long_fs_path(p)).is_err()
+fn reserved_target_slots() -> &'static parking_lot::Mutex<std::collections::HashSet<PathBuf>> {
+    static SLOTS: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| parking_lot::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn target_reservation_key(p: &Path) -> PathBuf {
+    let stripped = strip_win_long_prefix(p);
+    let norm = lexical_normalize_path(&stripped);
+    #[cfg(windows)]
+    {
+        PathBuf::from(norm.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        norm
+    }
+}
+
+/// RAII guard releasing an in-process filename reservation created by
+/// [`reserve_unique_target_filename`]. Prevents concurrent same-name downloads from racing
+/// onto the same `.aetherpart` before either opens the file on disk.
+#[derive(Debug)]
+pub struct ReservedTargetGuard {
+    key: Option<PathBuf>,
+}
+
+impl Drop for ReservedTargetGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            reserved_target_slots().lock().remove(&key);
+        }
+    }
+}
+
+fn is_target_slot_free_locked(
+    p: &Path,
+    reserved: &std::collections::HashSet<PathBuf>,
+) -> bool {
+    !reserved.contains(&target_reservation_key(p))
+        && fs::symlink_metadata(win_long_fs_path(p)).is_err()
         && fs::symlink_metadata(win_long_fs_path(&part_path(p))).is_err()
 }
 
@@ -784,38 +823,74 @@ fn format_suffixed_filename(stem: &str, suffix: &str) -> String {
     format!("{}{suffix}", &stem[..end])
 }
 
-fn unique_target_filename_with_limit(dir: &Path, desired: &str, max_numeric: u32) -> String {
+fn unique_target_filename_inner(
+    dir: &Path,
+    desired: &str,
+    max_numeric: u32,
+    reserve: bool,
+) -> (String, ReservedTargetGuard) {
+    let mut slots = reserved_target_slots().lock();
     let base = sanitize_filename(desired);
     let candidate = dir.join(&base);
-    if is_target_slot_free(&candidate) {
-        return base;
-    }
-    let ext = extract_compound_ext(&base);
-    let stem = &base[..base.len() - ext.len()];
-    for n in 1u32..max_numeric {
-        let suffix = format!(" ({n}){ext}");
-        let name = format_suffixed_filename(stem, &suffix);
-        let p = dir.join(&name);
-        if is_target_slot_free(&p) {
-            return name;
+    let chosen = if is_target_slot_free_locked(&candidate, &slots) {
+        base
+    } else {
+        let ext = extract_compound_ext(&base);
+        let stem = &base[..base.len() - ext.len()];
+        let mut found = None;
+        for n in 1u32..max_numeric {
+            let suffix = format!(" ({n}){ext}");
+            let name = format_suffixed_filename(stem, &suffix);
+            let p = dir.join(&name);
+            if is_target_slot_free_locked(&p, &slots) {
+                found = Some(name);
+                break;
+            }
         }
-    }
-    for _ in 0..16 {
-        let suffix = format!(" ({}){ext}", new_short_id());
-        let name = format_suffixed_filename(stem, &suffix);
-        let p = dir.join(&name);
-        if is_target_slot_free(&p) {
-            return name;
+        if found.is_none() {
+            for _ in 0..16 {
+                let suffix = format!(" ({}){ext}", new_short_id());
+                let name = format_suffixed_filename(stem, &suffix);
+                let p = dir.join(&name);
+                if is_target_slot_free_locked(&p, &slots) {
+                    found = Some(name);
+                    break;
+                }
+            }
         }
-    }
-    let suffix = format!(" ({}){ext}", new_short_id());
-    format_suffixed_filename(stem, &suffix)
+        found.unwrap_or_else(|| {
+            let suffix = format!(" ({}){ext}", new_short_id());
+            format_suffixed_filename(stem, &suffix)
+        })
+    };
+    let guard = if reserve {
+        let key = target_reservation_key(&dir.join(&chosen));
+        slots.insert(key.clone());
+        ReservedTargetGuard { key: Some(key) }
+    } else {
+        ReservedTargetGuard { key: None }
+    };
+    (chosen, guard)
+}
+
+#[cfg(test)]
+fn unique_target_filename_with_limit(dir: &Path, desired: &str, max_numeric: u32) -> String {
+    unique_target_filename_inner(dir, desired, max_numeric, false).0
 }
 
 /// Choose a unique target filename in `dir` that collides neither with an existing entry
-/// (including dangling symlinks) nor with its `.aetherpart` companion.
+/// (including dangling symlinks), its `.aetherpart` companion, nor an active in-process
+/// reservation held by [`reserve_unique_target_filename`].
 pub fn unique_target_filename(dir: &Path, desired: &str) -> String {
-    unique_target_filename_with_limit(dir, desired, 10_000)
+    unique_target_filename_inner(dir, desired, 10_000, false).0
+}
+
+/// Atomically choose and reserve a unique target filename in `dir` until the returned
+/// [`ReservedTargetGuard`] is dropped (typically after `.aetherpart` or the final file is
+/// created on disk). Eliminates TOCTOU `.aetherpart` collisions between concurrent same-name
+/// downloads.
+pub fn reserve_unique_target_filename(dir: &Path, desired: &str) -> (String, ReservedTargetGuard) {
+    unique_target_filename_inner(dir, desired, 10_000, true)
 }
 
 /// Return the `.aetherpart` companion path for a target file.
@@ -1196,5 +1271,44 @@ mod tests {
         assert_eq!(rc, 0, "mkfifo must succeed");
         let err_fifo = open_regular_file_nofollow(&fifo).unwrap_err();
         assert!(is_unsafe_file_io_err(&err_fifo));
+    }
+
+    #[test]
+    fn reserve_unique_target_filename_prevents_concurrent_collision_and_releases_on_drop() {
+        let dir = tempdir().unwrap();
+        let (name1, guard1) = reserve_unique_target_filename(dir.path(), "archive.zip");
+        let (name2, guard2) = reserve_unique_target_filename(dir.path(), "archive.zip");
+        assert_eq!(name1, "archive.zip");
+        assert_eq!(name2, "archive (1).zip");
+        drop(guard1);
+        let (name3, guard3) = reserve_unique_target_filename(dir.path(), "archive.zip");
+        assert_eq!(name3, "archive.zip", "dropped guard must release its reservation slot");
+        drop(guard2);
+        drop(guard3);
+    }
+
+    #[test]
+    fn target_reservation_key_strips_win_long_prefix() {
+        let plain = Path::new("/tmp/aether_dl_test/file.bin");
+        let prefixed = Path::new(r"\\?\tmp/aether_dl_test/file.bin");
+        // On all platforms strip_win_long_prefix must normalize a leading `\\?\` when present.
+        assert!(!target_reservation_key(prefixed)
+            .to_string_lossy()
+            .starts_with(r"\\?\"));
+        let win_plain = Path::new(r"C:\Downloads\file.bin");
+        let win_long = Path::new(r"\\?\C:\Downloads\file.bin");
+        assert_eq!(
+            target_reservation_key(win_plain),
+            target_reservation_key(win_long),
+            "target_reservation_key must match with and without \\\\?\\ prefix"
+        );
+        let unc_plain = Path::new(r"\\server\share\file.bin");
+        let unc_long = Path::new(r"\\?\UNC\server\share\file.bin");
+        assert_eq!(
+            target_reservation_key(unc_plain),
+            target_reservation_key(unc_long),
+            "target_reservation_key must normalize \\\\?\\UNC\\ to \\\\"
+        );
+        let _ = plain;
     }
 }

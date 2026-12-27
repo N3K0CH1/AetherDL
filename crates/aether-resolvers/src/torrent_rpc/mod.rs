@@ -741,6 +741,9 @@ pub(crate) trait TorrentBackend: Send + Sync {
         sequential: Option<bool>,
     ) -> BoxFuture<'a, ()>;
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()>;
+    fn take_evicted_gids(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 impl TorrentBackend for NativeTorrentManager {
@@ -884,6 +887,10 @@ impl TorrentBackend for QBittorrentRpc {
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(QBittorrentRpc::shutdown(self))
     }
+
+    fn take_evicted_gids(&self) -> Vec<String> {
+        QBittorrentRpc::take_evicted_gids(self)
+    }
 }
 
 impl TorrentBackend for TransmissionRpc {
@@ -962,6 +969,10 @@ impl TorrentBackend for TransmissionRpc {
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(TransmissionRpc::shutdown(self))
     }
+
+    fn take_evicted_gids(&self) -> Vec<String> {
+        TransmissionRpc::take_evicted_gids(self)
+    }
 }
 
 impl TorrentBackend for Aria2Rpc {
@@ -1029,6 +1040,10 @@ impl TorrentBackend for Aria2Rpc {
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(Aria2Rpc::shutdown(self))
+    }
+
+    fn take_evicted_gids(&self) -> Vec<String> {
+        Aria2Rpc::take_evicted_gids(self)
     }
 }
 
@@ -1106,6 +1121,10 @@ impl TorrentBackend for RtorrentScgi {
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(RtorrentScgi::shutdown(self))
+    }
+
+    fn take_evicted_gids(&self) -> Vec<String> {
+        RtorrentScgi::take_evicted_gids(self)
     }
 }
 
@@ -1265,11 +1284,49 @@ impl TorrentSession {
         ]
     }
 
+    fn evict_session_gid(&self, key: &str) {
+        self.active_engines.lock().remove(key);
+        let mapped_ih = self.gid_to_infohash.lock().remove(key);
+        let canon_key = crate::bencode::canonical_infohash_key(key);
+        let mut active_ih = self.active_infohashes.lock();
+        if let Some(ih) = mapped_ih
+            && let Some((gids, _)) = active_ih.get_mut(&ih)
+        {
+            gids.remove(key);
+            if gids.is_empty() {
+                active_ih.remove(&ih);
+            }
+        }
+        if let Some((gids, _)) = active_ih.get_mut(&canon_key) {
+            gids.remove(key);
+            if gids.is_empty() {
+                active_ih.remove(&canon_key);
+            }
+        }
+        active_ih.retain(|_, (gids, _)| {
+            gids.remove(key);
+            !gids.is_empty()
+        });
+    }
+
+    /// Reconcile any GIDs invalidated when an external RPC daemon died and respawned.
+    fn prune_evicted_gids(&self) {
+        for backend in self.all_backends() {
+            for gid in backend.take_evicted_gids() {
+                let key = Self::normalize_session_gid(&gid);
+                if !key.is_empty() {
+                    self.evict_session_gid(&key);
+                }
+            }
+        }
+    }
+
     fn reserve_infohash_for_engine(
         &self,
         infohash_hex: &str,
         kind: TorrentEngineKind,
     ) -> Result<Option<SessionInfohashGuard<'_>>, String> {
+        self.prune_evicted_gids();
         let raw_key = Self::normalize_session_gid(infohash_hex);
         let canon = crate::bencode::canonical_infohash_key(&raw_key);
         if canon.is_empty() {
@@ -1451,29 +1508,9 @@ impl TorrentSession {
             .copied()
             .unwrap_or(TorrentEngineKind::Native);
         let res = self.backend_for(kind).remove(gid, delete_files).await;
+        self.prune_evicted_gids();
         if res.is_ok() {
-            self.active_engines.lock().remove(&key);
-            let mapped_ih = self.gid_to_infohash.lock().remove(&key);
-            let canon_key = crate::bencode::canonical_infohash_key(&key);
-            let mut active_ih = self.active_infohashes.lock();
-            if let Some(ih) = mapped_ih
-                && let Some((gids, _)) = active_ih.get_mut(&ih)
-            {
-                gids.remove(&key);
-                if gids.is_empty() {
-                    active_ih.remove(&ih);
-                }
-            }
-            if let Some((gids, _)) = active_ih.get_mut(&canon_key) {
-                gids.remove(&key);
-                if gids.is_empty() {
-                    active_ih.remove(&canon_key);
-                }
-            }
-            active_ih.retain(|_, (gids, _)| {
-                gids.remove(&key);
-                !gids.is_empty()
-            });
+            self.evict_session_gid(&key);
         }
         res
     }
@@ -2548,6 +2585,7 @@ mod tests {
             let mut st = qb.state.lock().await;
             st.base_url = format!("http://127.0.0.1:{port}");
             st.client = Some(build_loopback_http_client(4).unwrap());
+            st.allow_dht = true;
         }
 
         let mut info = BTreeMap::new();
@@ -3054,6 +3092,7 @@ mod tests {
             st.base_url = format!("http://127.0.0.1:{qb_port}");
             st.client = Some(build_loopback_http_client(4).unwrap());
             st.require_encryption = false;
+            st.allow_dht = true;
         }
         qb_fail.store(true, std::sync::atomic::Ordering::SeqCst);
         let qb_err = qb.ensure_running_for(&enc_cfg, false).await.unwrap_err();
@@ -3113,6 +3152,7 @@ mod tests {
             st.rpc_url = format!("http://127.0.0.1:{tr_port}/transmission/rpc");
             st.client = Some(build_loopback_http_client(4).unwrap());
             st.require_encryption = false;
+            st.allow_dht = true;
         }
         tr_fail.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(tr.ensure_running_for(&enc_cfg, false).await.is_err());
@@ -3165,6 +3205,7 @@ mod tests {
             st.secret = "tok".into();
             st.client = Some(build_loopback_http_client(4).unwrap());
             st.require_encryption = false;
+            st.allow_dht = true;
         }
         aria_fail.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(aria.ensure_running_for(&enc_cfg, false).await.is_err());
@@ -3212,6 +3253,7 @@ mod tests {
             st.proc = Some(spawn_dummy_child());
             st.sock_path = sock_path.clone();
             st.require_encryption = false;
+            st.allow_dht = true;
         }
         rt_fail.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(rt.ensure_running_for(&enc_cfg, false).await.is_err());
@@ -3225,6 +3267,28 @@ mod tests {
                 && r.contains("require")
                 && r.contains("require_RC4")
         }));
+
+        // 5. Pass 2B: Live DHT/PEX disable sends integer I64(0) to rTorrent protocol.pex.set and fails closed on RPC error
+        let no_dht_cfg = NativeTorrentConfig {
+            enable_dht: false,
+            require_encryption: true,
+            ..NativeTorrentConfig::default()
+        };
+        rt_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let rt_dht_err = rt.ensure_running_for(&no_dht_cfg, false).await.unwrap_err();
+        assert!(rt_dht_err.contains("DHT/PEX"), "got: {rt_dht_err}");
+        assert!(rt.state.lock().await.allow_dht);
+        rt_fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        rt_reqs.lock().clear();
+        rt.ensure_running_for(&no_dht_cfg, false).await.unwrap();
+        assert!(!rt.state.lock().await.allow_dht);
+        assert!(
+            rt_reqs.lock().iter().any(|r| {
+                r.contains("protocol.pex.set") && (r.contains("<i8>0</i8>") || r.contains("<i4>0</i4>"))
+            }),
+            "rTorrent protocol.pex.set must receive integer 0, got: {:?}",
+            *rt_reqs.lock()
+        );
         rt.shutdown().await;
     }
 

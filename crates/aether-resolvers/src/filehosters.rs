@@ -1924,7 +1924,6 @@ fn extract_1fichier_adz_form(html_text: &str, page_url: &str) -> Option<(String,
     let adz_val = adz_el.value().attr("value").unwrap_or("").to_string();
 
     let form_sel = Selector::parse("form").ok()?;
-    let input_sel = Selector::parse("input").ok()?;
 
     // Locate the form containing input[name="adz"]
     let mut fields: HashMap<String, String> = HashMap::new();
@@ -1938,17 +1937,9 @@ fn extract_1fichier_adz_form(html_text: &str, page_url: &str) -> Option<(String,
                 && let Some(joined) = resolve_relative_url(page_url, act) {
                     action = joined;
                 }
-            for inp in form.select(&input_sel) {
-                if let Some(name) = inp.value().attr("name").filter(|s| !s.is_empty()) {
-                    // Never send `dl_no_ssl` so 1Fichier downloads remain strictly HTTPS
-                    if name.eq_ignore_ascii_case("dl_no_ssl") {
-                        continue;
-                    }
-                    fields.insert(
-                        name.to_string(),
-                        inp.value().attr("value").unwrap_or("").to_string(),
-                    );
-                }
+            let mut fields_vec = extract_html_form_fields(form, &["dl_no_ssl"], None);
+            for (k, v) in fields_vec.drain(..) {
+                fields.insert(k, v);
             }
             break;
         }
@@ -2305,6 +2296,118 @@ pub async fn resolve_qiwigg(
     }
 }
 
+/// Extract HTML `<form>` input fields following standard browser form-submission semantics:
+/// skips `button`/`reset`/`image`/`file` and `disabled` inputs, skips unchecked `checkbox`/`radio`
+/// inputs, and includes at most one `submit` button (preferring `preferred_submit_hint`, e.g.
+/// `"method_free"`, so competing premium submit buttons are never sent together).
+fn extract_html_form_fields(
+    form: scraper::ElementRef<'_>,
+    skip_names: &[&str],
+    preferred_submit_hint: Option<&str>,
+) -> Vec<(String, String)> {
+    let Ok(ctrl_sel) = Selector::parse("input, button, textarea, select") else {
+        return Vec::new();
+    };
+    let opt_sel = Selector::parse("option").ok();
+    let mut fields = Vec::new();
+    let mut submits: Vec<(String, String)> = Vec::new();
+    for ctrl in form.select(&ctrl_sel) {
+        let el = ctrl.value();
+        if el.attr("disabled").is_some() {
+            continue;
+        }
+        let Some(name) = el.attr("name").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if skip_names.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+            continue;
+        }
+        let tag = el.name();
+        if tag.eq_ignore_ascii_case("input") {
+            let itype = el.attr("type").unwrap_or("text").trim().to_ascii_lowercase();
+            let val = el.attr("value").unwrap_or("").to_string();
+            match itype.as_str() {
+                "button" | "reset" | "image" | "file" => continue,
+                "checkbox" | "radio" => {
+                    if el.attr("checked").is_some() {
+                        let v = if val.is_empty() { "on".to_string() } else { val };
+                        fields.push((name.to_string(), v));
+                    }
+                }
+                "submit" => submits.push((name.to_string(), val)),
+                _ => fields.push((name.to_string(), val)),
+            }
+        } else if tag.eq_ignore_ascii_case("button") {
+            let btype = el.attr("type").unwrap_or("submit").trim().to_ascii_lowercase();
+            if btype.is_empty() || btype == "submit" {
+                let val = el.attr("value").unwrap_or("").to_string();
+                submits.push((name.to_string(), val));
+            }
+        } else if tag.eq_ignore_ascii_case("textarea") {
+            let text_val: String = ctrl.text().collect();
+            fields.push((name.to_string(), text_val));
+        } else if tag.eq_ignore_ascii_case("select")
+            && let Some(ref osel) = opt_sel
+        {
+            let is_multiple = el.attr("multiple").is_some();
+            let mut selected_vals: Vec<String> = Vec::new();
+            let mut first_enabled: Option<String> = None;
+            for opt in ctrl.select(osel) {
+                let oel = opt.value();
+                if oel.attr("disabled").is_some() {
+                    continue;
+                }
+                let in_disabled_optgroup = opt.ancestors().any(|anc| {
+                    anc.value().as_element().is_some_and(|ae| {
+                        ae.name().eq_ignore_ascii_case("optgroup")
+                            && ae.attr("disabled").is_some()
+                    })
+                });
+                if in_disabled_optgroup {
+                    continue;
+                }
+                let oval = match oel.attr("value") {
+                    Some(v) => v.to_string(),
+                    None => opt.text().collect::<String>().trim().to_string(),
+                };
+                if first_enabled.is_none() {
+                    first_enabled = Some(oval.clone());
+                }
+                if oel.attr("selected").is_some() {
+                    selected_vals.push(oval);
+                }
+            }
+            if is_multiple {
+                for v in selected_vals {
+                    fields.push((name.to_string(), v));
+                }
+            } else if let Some(v) = selected_vals.pop().or(first_enabled) {
+                fields.push((name.to_string(), v));
+            }
+        }
+    }
+    if !submits.is_empty() {
+        let chosen = preferred_submit_hint
+            .and_then(|hint| {
+                let hl = hint.to_ascii_lowercase();
+                submits.iter().find(|(n, v)| {
+                    n.to_ascii_lowercase().contains(&hl) || v.to_ascii_lowercase().contains(&hl)
+                })
+            })
+            .or_else(|| {
+                submits.iter().find(|(n, v)| {
+                    !n.to_ascii_lowercase().contains("premium")
+                        && !v.to_ascii_lowercase().contains("premium")
+                })
+            })
+            .or_else(|| submits.first());
+        if let Some((n, v)) = chosen {
+            fields.push((n.clone(), v.clone()));
+        }
+    }
+    fields
+}
+
 // ── 10. Send.cm / Send.now & DataNodes (XFileSharing) ──────────────────────────────────────
 
 fn extract_xfs_form(html_text: &str, page_url: &str) -> Option<(String, Vec<(String, String)>)> {
@@ -2313,22 +2416,13 @@ fn extract_xfs_form(html_text: &str, page_url: &str) -> Option<(String, Vec<(Str
     let form_sel = Selector::parse("form").ok()?;
     let op_sel = Selector::parse(r#"input[name="op"]"#).ok()?;
     let id_sel = Selector::parse(r#"input[name="id"]"#).ok()?;
-    let input_sel = Selector::parse("input").ok()?;
 
     let form = doc.select(&f1_sel).next().or_else(|| {
         doc.select(&form_sel)
             .find(|f| f.select(&op_sel).next().is_some() || f.select(&id_sel).next().is_some())
     })?;
 
-    let mut fields = Vec::new();
-    for inp in form.select(&input_sel) {
-        if let Some(name) = inp.value().attr("name").filter(|s| !s.is_empty()) {
-            fields.push((
-                name.to_string(),
-                inp.value().attr("value").unwrap_or("").to_string(),
-            ));
-        }
-    }
+    let fields = extract_html_form_fields(form, &[], Some("method_free"));
     let action = form
         .value()
         .attr("action")

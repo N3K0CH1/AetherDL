@@ -105,17 +105,17 @@ impl AetherEngine {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| item.filename.clone());
-        {
-            let mut map = self.downloads.write();
-            if let Some(it) = map.get_mut(download_id)
-                && self.can_commit_promoted_metadata_locked(download_id, run_id, cancel_token, it)
-            {
+        self.commit_or_unlink_promoted_file(
+            download_id,
+            run_id,
+            cancel_token,
+            &out_path,
+            |it| {
                 it.filename = final_name;
                 it.total_bytes = final_sz.max(it.total_bytes);
                 it.downloaded_bytes = final_sz;
-                self.persist_download(it, false);
-            }
-        }
+            },
+        )?;
         Ok(out_path)
     }
 
@@ -191,6 +191,7 @@ impl AetherEngine {
                         filename: fname.to_string(),
                         is_completed: false,
                     });
+                    eng.emit_downloads_updated(true);
                 }
             })
         };
@@ -227,18 +228,18 @@ impl AetherEngine {
             }
         };
 
-        {
-            let mut map = self.downloads.write();
-            if let Some(it) = map.get_mut(download_id)
-                && self.can_commit_promoted_metadata_locked(download_id, run_id, cancel_token, it)
-            {
+        self.commit_or_unlink_promoted_file(
+            download_id,
+            run_id,
+            cancel_token,
+            &outcome.final_path,
+            |it| {
                 it.filename = outcome.filename.clone();
                 it.total_bytes = outcome.total_bytes;
                 it.downloaded_bytes = outcome.downloaded_bytes;
                 it.password_protected |= outcome.password_protected;
-                self.persist_download(it, false);
-            }
-        }
+            },
+        )?;
         Ok(outcome.final_path)
     }
 

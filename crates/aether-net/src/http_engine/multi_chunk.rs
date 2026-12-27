@@ -220,14 +220,21 @@ pub(super) async fn execute_multi_chunk_with_stepdown(
                     .any(|c| c.current > c.start && c.start >= keep_prefix);
 
                 let dom = url_host(&mc_url);
-                let is_server_cap_signal = matches!(ds.status_code, 429 | 503 | 403 | 502 | 200);
-                // Do NOT poison host_caps when ALL workers hit 403 (e.g. expired auth/link after prior progress)
-                let next_chunks = if ds.status_code == 403
-                    && (ds.all_workers_failed_403 || (keep_prefix == 0 && !has_non_prefix))
-                {
-                    1
-                } else {
-                    let next = if ds.preserve_range {
+                // Mid-download 403/401 when prior progress proves the link worked and then
+                // expired (URL refresh absent or failed) — fail fast without poisoning host_caps
+                // or wasting step-down retries. At byte 0, allow single-stream fallback so strict
+                // 1-connection WAF/anti-leech servers that 403 parallel bursts still succeed.
+                if matches!(ds.status_code, 401 | 403) && (keep_prefix > 0 || has_non_prefix) {
+                    return Err(NetError::permanent_http(
+                        ds.status_code,
+                        format!("HTTP {} while downloading (link/session expired)", ds.status_code),
+                    ));
+                }
+                let is_server_cap_signal = matches!(ds.status_code, 429 | 503 | 502 | 200);
+                let next_chunks = {
+                    let next = if matches!(ds.status_code, 401 | 403) {
+                        1
+                    } else if ds.preserve_range {
                         (cur_chunks / 2).max(1)
                     } else {
                         1
@@ -532,7 +539,8 @@ async fn run_multi_chunk_once(
     let head_done = Arc::new(AtomicBool::new(false));
     let tail_ready = Arc::new(AtomicBool::new(false));
     let tail_done = Arc::new(AtomicBool::new(false));
-    let last_report = Arc::new(Mutex::new(Instant::now()));
+    let transfer_started = Instant::now();
+    let last_report_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     let mut handles = Vec::with_capacity(active_initial);
 
@@ -572,7 +580,7 @@ async fn run_multi_chunk_once(
         let head_done = head_done.clone();
         let tail_ready = tail_ready.clone();
         let tail_done = tail_done.clone();
-        let last_report = last_report.clone();
+        let last_report_ms = last_report_ms.clone();
         let on_progress = opts.on_progress.clone();
         let on_verdict = opts.on_preintercept.clone();
         let on_enc = opts.on_encryption_detected.clone();
@@ -844,7 +852,9 @@ async fn run_multi_chunk_once(
                             let mut dm = downshift_meta.lock();
                             dm.status_code = status;
                             dm.preserve_range = true;
-                            dm.all_workers_failed_403 = status == 403 && !now_any_ok;
+                            dm.all_workers_failed_403 = status == 403
+                                && !now_any_ok
+                                && rejected_workers.lock().len() >= active_initial.max(1);
                         }
                         stop_any.store(true, Ordering::Release);
                         coord.notify_all();
@@ -1302,13 +1312,20 @@ async fn run_multi_chunk_once(
                             break;
                         }
 
-                        limiter.consume_async(take as u64, chunk_stop).await;
-                        last_data_at = tokio::time::Instant::now();
-                        armed_deadline = last_data_at
-                            + dynamic_stall_timeout(healthy_worker_count.load(Ordering::Relaxed));
-                        stall_sleep.as_mut().reset(armed_deadline);
-                        if chunk_stop() {
-                            break;
+                        if limiter.is_throttled() {
+                            limiter.consume_async(take as u64, chunk_stop).await;
+                            last_data_at = tokio::time::Instant::now();
+                            let next_dl = last_data_at
+                                + dynamic_stall_timeout(healthy_worker_count.load(Ordering::Relaxed));
+                            if next_dl.saturating_duration_since(armed_deadline)
+                                >= Duration::from_millis(250)
+                            {
+                                armed_deadline = next_dl;
+                                stall_sleep.as_mut().reset(armed_deadline);
+                            }
+                            if chunk_stop() {
+                                break;
+                            }
                         }
 
                         wbuf.extend_from_slice(&slice[..take]);
@@ -1348,10 +1365,22 @@ async fn run_multi_chunk_once(
                                         )
                                         .await;
                                     }
-                                    let mut lr = last_report.lock();
-                                    if lr.elapsed() >= Duration::from_millis(120) || finished {
-                                        *lr = Instant::now();
-                                        drop(lr);
+                                    let now_ms = transfer_started.elapsed().as_millis() as u64;
+                                    let prev_ms = last_report_ms.load(Ordering::Relaxed);
+                                    let should_emit = finished
+                                        || (now_ms.saturating_sub(prev_ms) >= 120
+                                            && last_report_ms
+                                                .compare_exchange(
+                                                    prev_ms,
+                                                    now_ms,
+                                                    Ordering::AcqRel,
+                                                    Ordering::Relaxed,
+                                                )
+                                                .is_ok());
+                                    if should_emit {
+                                        if finished {
+                                            last_report_ms.store(now_ms, Ordering::Relaxed);
+                                        }
                                         if let Some(ref cb) = on_progress {
                                             let (snap, done) =
                                                 coord.snapshot_chunks_and_downloaded();
@@ -1381,10 +1410,18 @@ async fn run_multi_chunk_once(
                                 }
                             }
                         } else if let Some(ref cb) = on_progress {
-                            let mut lr = last_report.lock();
-                            if lr.elapsed() >= Duration::from_millis(120) {
-                                *lr = Instant::now();
-                                drop(lr);
+                            let now_ms = transfer_started.elapsed().as_millis() as u64;
+                            let prev_ms = last_report_ms.load(Ordering::Relaxed);
+                            if now_ms.saturating_sub(prev_ms) >= 120
+                                && last_report_ms
+                                    .compare_exchange(
+                                        prev_ms,
+                                        now_ms,
+                                        Ordering::AcqRel,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                            {
                                 let (snap, committed_done) =
                                     coord.snapshot_chunks_and_downloaded();
                                 let ui_done = committed_done
@@ -1569,9 +1606,8 @@ async fn run_multi_chunk_once(
                 if let Some(snap) = bisect_snap {
                     state.lock().chunks = snap.clone();
                     if let Some(ref cb) = on_progress {
-                        let mut lr = last_report.lock();
-                        *lr = Instant::now();
-                        drop(lr);
+                        last_report_ms
+                            .store(transfer_started.elapsed().as_millis() as u64, Ordering::Relaxed);
                         let bps = meter.lock().sample();
                         let eta = if total_bytes > bisect_done && bps > 1.0 {
                             ((total_bytes - bisect_done) as f64 / bps) as u64

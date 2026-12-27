@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 N3K0CH1
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
-// Global overlay focus isolation state and hover tooltip primitives.
+// Global overlay focus isolation state and hover tooltip primitives (360ms delay + instant handoff).
 
 import { Theme } from "../theme.slint";
 
@@ -18,6 +18,7 @@ export global TooltipState {
     in-out property <length> anchor-y: 0px;
     in-out property <length> anchor-height: 28px;
     in-out property <bool> align-right: false;
+    in-out property <int> request-seq: 0;
 
     public function show(txt: string, ax: length, ay: length, ah: length) {
         if (txt != "") {
@@ -27,6 +28,7 @@ export global TooltipState {
             anchor-height = ah;
             align-right = false;
             visible = true;
+            request-seq += 1;
         }
     }
 
@@ -38,6 +40,7 @@ export global TooltipState {
             anchor-height = ah;
             align-right = true;
             visible = true;
+            request-seq += 1;
         }
     }
 
@@ -57,13 +60,72 @@ export component GlassTooltipOverlay inherits Rectangle {
     // Non-interactive overlay: zero TouchArea so hover/clicks pass right through
     background: transparent;
 
-    property <bool> tip-active: TooltipState.visible && TooltipState.text != "";
+    property <bool> display-visible: false;
+    property <bool> req-visible: TooltipState.visible && TooltipState.text != "";
+    property <int> req-seq: TooltipState.request-seq;
+
+    open-timer := Timer {
+        interval: 360ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (root.req-visible) {
+                root.display-visible = true;
+            }
+        }
+    }
+
+    handoff-timer := Timer {
+        interval: 320ms;
+        running: false;
+        triggered => {
+            self.running = false;
+        }
+    }
+
+    changed req-visible => {
+        if (root.req-visible) {
+            if (root.display-visible || handoff-timer.running) {
+                open-timer.running = false;
+                root.display-visible = true;
+            } else {
+                open-timer.restart();
+            }
+        } else {
+            if (root.display-visible) {
+                handoff-timer.restart();
+            }
+            open-timer.running = false;
+            root.display-visible = false;
+        }
+    }
+
+    changed req-seq => {
+        if (root.req-visible && !root.display-visible) {
+            if (handoff-timer.running) {
+                open-timer.running = false;
+                root.display-visible = true;
+            } else {
+                open-timer.restart();
+            }
+        }
+    }
+
+    property <bool> tip-active: root.display-visible && TooltipState.visible && TooltipState.text != "";
     property <float> raw-t: root.tip-active ? 1.0 : 0.0;
     animate raw-t { duration: 110ms; easing: ease-out; }
     property <float> anim-t: Theme.motion-enabled ? self.raw-t : (root.tip-active ? 1.0 : 0.0);
 
+    // Off-box unwrapped text probe avoids circular box-w <-> wrapped preferred-height coupling
+    tip-measure := Text {
+        visible: false;
+        text: TooltipState.text;
+        font-size: 11.5px;
+        font-weight: 520;
+    }
+
     Rectangle {
-        property <length> box-w: min(320px, tip-txt.preferred-width + 20px);
+        property <length> box-w: min(320px, tip-measure.preferred-width + 22px);
         property <length> box-h: tip-txt.preferred-height + 12px;
         property <bool> flip-below: TooltipState.anchor-y < box-h + 14px;
 
@@ -79,7 +141,7 @@ export component GlassTooltipOverlay inherits Rectangle {
                 : max(8px, TooltipState.anchor-y - box-h - 6px));
         width: box-w;
         height: box-h;
-        border-radius: 8px;
+        border-radius: 9px;
         background: Theme.dropdown-bg;
         border-width: 1px;
         border-color: Theme.border-strong;
@@ -90,6 +152,13 @@ export component GlassTooltipOverlay inherits Rectangle {
         drop-shadow-blur: Theme.high-contrast ? 0px : 16px;
         drop-shadow-offset-y: Theme.high-contrast ? 0px : 4px;
         drop-shadow-color: Theme.shadow-deep;
+        clip: true;
+
+        if !Theme.high-contrast: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 55%);
+        }
 
         if !Theme.high-contrast: Rectangle {
             x: 6px;

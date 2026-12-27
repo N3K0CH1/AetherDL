@@ -372,11 +372,10 @@ impl UiController {
                     Ok(None) => {
                         c.push_toast(
                             "info",
-                            tr.t_or("toast.proxy_added", "Proxy Added"),
-                            tr.fmt_or(
-                                "toast.proxy_added_msg",
-                                "Added {count} proxy endpoint(s) to pool.",
-                                &[("count", "0")],
+                            tr.t_or("proxy.card_title", "Proxies & IP Rotation"),
+                            tr.t_or(
+                                "toast.proxy_already_present",
+                                "This preset proxy is already in your pool.",
                             ),
                             false,
                             "",
@@ -925,9 +924,18 @@ impl UiController {
                 trimmed.parse::<u64>().ok()
             };
             if let Some(v) = val {
-                ctrl.run_bg_db(move |eng| {
-                    let _ = eng.update_settings(|s| s.torrent_upload_limit_kbps = v);
-                });
+                ctrl.update_settings_async(
+                    move |s| s.torrent_upload_limit_kbps = v,
+                    move |c, w, ns| {
+                        let ss = w.global::<SettingsStore>();
+                        if v > ns.torrent_upload_limit_kbps {
+                            ss.set_torrent_upload_input(SharedString::from(
+                                ns.torrent_upload_limit_kbps.to_string(),
+                            ));
+                        }
+                        c.sync_settings_to_window(w, &ns, false);
+                    },
+                );
             }
         });
 
@@ -953,27 +961,54 @@ impl UiController {
                 trimmed.parse::<u32>().ok()
             };
             if let Some(v) = val {
-                ctrl.run_bg_db(move |eng| {
-                    let _ = eng.update_settings(|s| s.torrent_seed_time_mins = v);
-                });
+                ctrl.update_settings_async(
+                    move |s| s.torrent_seed_time_mins = v,
+                    move |c, w, ns| {
+                        let ss = w.global::<SettingsStore>();
+                        if v > ns.torrent_seed_time_mins {
+                            ss.set_torrent_seed_time_input(SharedString::from(
+                                ns.torrent_seed_time_mins.to_string(),
+                            ));
+                        }
+                        c.sync_settings_to_window(w, &ns, false);
+                    },
+                );
             }
         });
 
         let ctrl = Arc::clone(self);
         ss.on_set_torrent_max_peers_text(move |txt| {
             if let Ok(v) = txt.trim().parse::<u32>() {
-                ctrl.run_bg_db(move |eng| {
-                    let _ = eng.update_settings(|s| s.torrent_max_peers = v);
-                });
+                ctrl.update_settings_async(
+                    move |s| s.torrent_max_peers = v,
+                    move |c, w, ns| {
+                        let ss = w.global::<SettingsStore>();
+                        if v > ns.torrent_max_peers {
+                            ss.set_torrent_max_peers_input(SharedString::from(
+                                ns.torrent_max_peers.to_string(),
+                            ));
+                        }
+                        c.sync_settings_to_window(w, &ns, false);
+                    },
+                );
             }
         });
 
         let ctrl = Arc::clone(self);
         ss.on_set_torrent_listen_port_text(move |txt| {
             if let Ok(v) = txt.trim().parse::<u16>() {
-                ctrl.run_bg_db(move |eng| {
-                    let _ = eng.update_settings(|s| s.torrent_listen_port = v);
-                });
+                ctrl.update_settings_async(
+                    move |s| s.torrent_listen_port = v,
+                    move |c, w, ns| {
+                        let ss = w.global::<SettingsStore>();
+                        if v > ns.torrent_listen_port {
+                            ss.set_torrent_listen_port_input(SharedString::from(
+                                ns.torrent_listen_port.to_string(),
+                            ));
+                        }
+                        c.sync_settings_to_window(w, &ns, false);
+                    },
+                );
             }
         });
 

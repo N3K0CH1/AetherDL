@@ -31,17 +31,19 @@ export component Omnibar inherits GlassSurface {
 
     property <float> beam-phase: (analyzing-count > 0 && Theme.motion-enabled) ? mod(animation-tick() / 1200ms, 1.0) : 0.5;
     property <bool> compact-actions: root.pane-width < 820px;
-    property <bool> show-cmd-cap: root.pane-width >= 860px;
+    property <bool> show-cmd-cap: root.pane-width >= 920px && root.clipboard-url-host == "" && root.analyzing-count == 0;
     property <bool> text-empty: root.text == "";
 
     changed text-empty => { TooltipState.hide(); }
     changed clipboard-url-host => { TooltipState.hide(); }
+    changed compact-actions => { TooltipState.hide(); }
+    changed show-cmd-cap => { TooltipState.hide(); }
 
     height: 46px;
     corner-radius: 14px;
     surface-bg: Theme.floating-pill-bg;
     surface-border: omni-input.has-focus
-        ? Theme.accent-cyan.with-alpha(0.72)
+        ? (Theme.high-contrast ? Theme.accent-cyan : Theme.accent-cyan.with-alpha(0.72))
         : Theme.border-card;
     blur-amount: Theme.blur-chrome;
     drop-shadow-blur: Theme.high-contrast ? 0px
@@ -107,6 +109,7 @@ export component Omnibar inherits GlassSurface {
                 selection-foreground-color: Theme.text-primary;
                 vertical-alignment: center;
                 single-line: true;
+                accessible-placeholder-text: Tr.omnibar-placeholder;
 
                 accepted => {
                     if (root.text != "") {
@@ -129,19 +132,29 @@ export component Omnibar inherits GlassSurface {
             }
         }
 
-        // Clear button when non-empty
+        // Clear button when non-empty (beveled glass hover + spring press)
         if root.text != "": VerticalLayout {
             alignment: center;
             Rectangle {
                 width: 22px;
                 height: 22px;
                 border-radius: 11px;
-                background: (clr-ta.has-hover || clr-fs.has-focus) ? Theme.pill-hover : transparent;
-                border-width: clr-fs.has-focus ? 1.5px : 0px;
-                border-color: Theme.accent-cyan;
+                transform-scale: clr-ta.pressed ? 0.90 : 1.0;
+                background: clr-ta.pressed
+                    ? Theme.btn-glass-pressed-grad
+                    : ((clr-ta.has-hover || clr-fs.has-focus) ? Theme.btn-glass-hover-grad : transparent);
+                border-width: clr-fs.has-focus ? 1.5px : (clr-ta.has-hover ? 1px : 0px);
+                border-color: clr-fs.has-focus ? Theme.accent-cyan : Theme.border-card;
+                inner-shadow-blur: (!Theme.high-contrast && clr-ta.has-hover) ? 1px : 0px;
+                inner-shadow-offset-y: (!Theme.high-contrast && clr-ta.has-hover) ? 1px : 0px;
+                inner-shadow-color: (!Theme.high-contrast && clr-ta.has-hover) ? Theme.specular-top : transparent;
                 accessible-role: button;
                 accessible-label: Tr.omnibar-clear-title;
                 accessible-action-default => { root.text = ""; }
+
+                animate background, border-color { duration: 100ms; easing: ease-out; }
+                animate transform-scale { duration: 130ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
                 clr-fs := FocusScope {
                     enabled: !UiFocusState.overlay-active;
                     key-pressed(ev) => {
@@ -157,7 +170,7 @@ export component Omnibar inherits GlassSurface {
                     text: "×";
                     font-size: 15px;
                     font-weight: 600;
-                    color: Theme.text-muted;
+                    color: (clr-ta.has-hover || clr-fs.has-focus) ? Theme.text-primary : Theme.text-muted;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -172,14 +185,14 @@ export component Omnibar inherits GlassSurface {
         if analyzing-count > 0: VerticalLayout {
             alignment: center;
             GlassChip {
-                text: analyzing-text != "" ? analyzing-text : ("Probing " + analyzing-count + "…");
+                text: analyzing-text != "" ? analyzing-text : Tr.omnibar-probing;
                 tone: "cyan";
                 dot: true;
                 pulse: true;
             }
         }
 
-        // Ctrl+K Command Palette Shortcut KeyCap Trigger (progressively hidden < 860px)
+        // Ctrl+K Command Palette Shortcut KeyCap Trigger (with 3D bevel + Light lift)
         if root.text == "" && root.show-cmd-cap: VerticalLayout {
             alignment: center;
             Rectangle {
@@ -198,8 +211,11 @@ export component Omnibar inherits GlassSurface {
                 inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
                 inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
                 inner-shadow-color: Theme.specular-top;
+                drop-shadow-blur: Theme.high-contrast ? 0px : (Theme.dark-mode ? 2px : (kta.pressed ? 2px : (kta.has-hover ? 8px : 5px)));
+                drop-shadow-offset-y: Theme.high-contrast ? 0px : (kta.pressed ? 1px : 1.5px);
+                drop-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.50) : rgba(20, 22, 34, 0.10);
 
-                animate border-color { duration: 110ms; }
+                animate background, border-color, drop-shadow-blur { duration: 110ms; easing: ease-out; }
                 animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
                 kfs := FocusScope {

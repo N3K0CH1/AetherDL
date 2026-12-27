@@ -498,14 +498,12 @@ impl AetherEngine {
         };
         quota_batcher.flush();
 
-        let mut orphaned_final: Option<PathBuf> = None;
-        {
-            let mut map = self.downloads.write();
-            let cancelled = cancel_token.load(Ordering::Acquire);
-            let shutting_down = self.shutting_down.load(Ordering::Acquire);
-            if let Some(it) = map.get_mut(download_id)
-                && self.can_commit_promoted_metadata_locked(download_id, run_id, cancel_token, it)
-            {
+        self.commit_or_unlink_promoted_file(
+            download_id,
+            run_id,
+            cancel_token,
+            &outcome.final_path,
+            |it| {
                 it.filename = outcome.filename.clone();
                 it.resolved_url = outcome.final_url.clone();
                 it.total_bytes = outcome.total_bytes;
@@ -515,17 +513,8 @@ impl AetherEngine {
                 it.last_modified = outcome.last_modified.clone();
                 it.chunks.clear();
                 it.password_protected |= outcome.password_protected;
-                self.persist_download(it, false);
-            } else if cancelled && !shutting_down && !map.contains_key(download_id) {
-                // Item was cancelled & removed in the microsecond window between file promotion
-                // and DB recording — unlink the newly promoted file so it is not orphaned on disk.
-                orphaned_final = Some(outcome.final_path.clone());
-            }
-        }
-        if let Some(orphan) = orphaned_final {
-            let _ = safe_unlink(&orphan);
-            return Err(NetError::Cancelled);
-        }
+            },
+        )?;
         Ok(outcome.final_path)
     }
 

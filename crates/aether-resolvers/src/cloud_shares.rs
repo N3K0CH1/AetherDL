@@ -947,6 +947,14 @@ pub async fn resolve_pcloud(
             }
         }
         if code.is_empty() {
+            if let Some(reason) = detect_captcha_or_challenge(&res.html, res.status_code) {
+                return Ok(vec![make_error_item(
+                    url,
+                    "pCloud",
+                    &format!("pCloud verification required ({reason}) — click Verify in App."),
+                    Some(true),
+                )]);
+            }
             return Ok(vec![make_error_item(
                 url,
                 "pCloud",
@@ -1057,7 +1065,13 @@ pub fn parse_swisstransfer_json(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if fid.is_empty() || fid.contains('/') || fid.contains('\\') || fid.contains("..") {
+            if fid.is_empty()
+                || fid.len() > 128
+                || fid.contains("..")
+                || !fid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
                 continue;
             }
             let fname = sanitize_filename(

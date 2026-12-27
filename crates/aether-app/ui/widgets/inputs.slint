@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 N3K0CH1
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
-// Switches, checkboxes, sliders, text inputs/areas, and smart-flip glass dropdowns.
+// Switches, checkboxes (with indeterminate state), sliders, recessed glass inputs/areas,
+// and smart-flip glass dropdowns.
 
 import { Theme } from "../theme.slint";
 import { Tr } from "../i18n.slint";
@@ -9,7 +10,7 @@ import { TooltipState, UiFocusState } from "focus_tooltip.slint";
 import { VectorIcon } from "icons.slint";
 import { GlassScrollView } from "progress.slint";
 
-// ── Animated Liquid Glass Switch ──────────────────────────────────────────
+// ── Animated Liquid Glass Switch (Inner-Shell Deduplicated + Pearl Knob) ──
 export component GlassSwitch inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> enabled: true;
@@ -48,93 +49,109 @@ export component GlassSwitch inherits Rectangle {
 
     width: 38px;
     height: 21px;
-    border-radius: 11px;
-    opacity: enabled ? 1.0 : 0.48;
-    background: checked
-        ? Theme.switch-checked-grad
-        : Theme.track-bg;
-    border-width: fs.has-focus ? (checked ? 2px : 1.5px) : 1px;
-    border-color: fs.has-focus
-        ? (checked ? Theme.focus-ring-on-fill : Theme.accent-cyan)
-        : (checked
-            ? Theme.accent-cyan.with-alpha(sw-ta.has-hover ? 0.80 : 0.55)
-            : (sw-ta.has-hover ? Theme.border-strong : Theme.border-card));
-    inner-shadow-blur: Theme.high-contrast ? 0px : (checked ? 1px : 3px);
-    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
-    inner-shadow-color: Theme.high-contrast ? transparent
-        : (checked
-            ? rgba(255, 255, 255, 0.28)
-            : (Theme.dark-mode ? rgba(0, 0, 0, 0.48) : rgba(20, 22, 34, 0.14)));
-    drop-shadow-blur: (!Theme.high-contrast && checked)
-        ? (Theme.dark-mode ? (10px * Theme.glow-strength) : 6px)
-        : 0px;
-    drop-shadow-color: checked ? Theme.glow-cyan : transparent;
 
-    animate background, border-color, drop-shadow-blur { duration: 150ms; easing: ease-out; }
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 11px;
+        opacity: root.enabled ? 1.0 : 0.48;
+        background: root.checked
+            ? Theme.switch-checked-grad
+            : (sw-ta.has-hover ? Theme.pill-hover : Theme.track-bg);
+        border-width: fs.has-focus ? (root.checked ? 2px : 1.5px) : 1px;
+        border-color: fs.has-focus
+            ? (root.checked ? Theme.focus-ring-on-fill : Theme.accent-cyan)
+            : (root.checked
+                ? Theme.accent-cyan.with-alpha(sw-ta.has-hover ? 0.80 : 0.55)
+                : (sw-ta.has-hover ? Theme.border-strong : Theme.border-card));
+        inner-shadow-blur: Theme.high-contrast ? 0px : (root.checked ? 1px : 3px);
+        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+        inner-shadow-color: Theme.high-contrast ? transparent
+            : (root.checked
+                ? rgba(255, 255, 255, 0.28)
+                : (Theme.dark-mode ? rgba(0, 0, 0, 0.48) : rgba(20, 22, 34, 0.14)));
+        drop-shadow-blur: (!Theme.high-contrast && root.checked)
+            ? (Theme.dark-mode ? (10px * Theme.glow-strength) : 6px)
+            : 0px;
+        drop-shadow-color: root.checked ? Theme.glow-cyan : transparent;
 
-    if fs.has-focus && checked: Rectangle {
-        x: 2px;
-        y: 2px;
-        width: max(0px, parent.width - 4px);
-        height: max(0px, parent.height - 4px);
-        border-radius: max(0px, parent.border-radius - 2px);
-        border-width: 1px;
-        border-color: Theme.focus-ring-inner;
-        background: transparent;
-    }
+        animate background, border-color, drop-shadow-blur { duration: 150ms; easing: ease-out; }
 
-    fs := FocusScope {
-        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
-        key-pressed(ev) => {
-            if (ev.text == Key.Return || ev.text == " ") {
+        if fs.has-focus && root.checked: Rectangle {
+            x: 2px;
+            y: 2px;
+            width: max(0px, parent.width - 4px);
+            height: max(0px, parent.height - 4px);
+            border-radius: max(0px, parent.border-radius - 2px);
+            border-width: 1px;
+            border-color: Theme.focus-ring-inner;
+            background: transparent;
+        }
+
+        fs := FocusScope {
+            enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+            key-pressed(ev) => {
+                if (ev.text == Key.Return || ev.text == " ") {
+                    TooltipState.hide();
+                    root.last-shown-tooltip = "";
+                    root.toggled(!root.checked);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        Rectangle {
+            property <length> target-w: (Theme.motion-enabled && sw-ta.pressed) ? 18px : 15px;
+            property <length> raw-w: self.target-w;
+            animate raw-w { duration: 120ms; easing: ease-out; }
+            width: Theme.motion-enabled ? self.raw-w : self.target-w;
+
+            property <length> target-x: root.checked ? (parent.width - self.width - 3px) : 3px;
+            property <length> raw-x: self.target-x;
+            animate raw-x { duration: 210ms; easing: cubic-bezier(0.34, 1.45, 0.64, 1.0); }
+            x: Theme.motion-enabled ? self.raw-x : self.target-x;
+            y: (parent.height - self.height) / 2;
+            height: 15px;
+            border-radius: 8px;
+            background: Theme.high-contrast
+                ? ((!Theme.dark-mode && !root.checked) ? #1e293b : #ffffff)
+                : @linear-gradient(180deg, #ffffff 0%, #e6ecf5 100%);
+            border-width: Theme.high-contrast ? 1px : 0px;
+            border-color: Theme.border-strong;
+            inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+            inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+            inner-shadow-color: rgba(255, 255, 255, 0.90);
+            drop-shadow-blur: Theme.high-contrast ? 0px : 4px;
+            drop-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+            drop-shadow-color: Theme.high-contrast ? transparent : rgba(0, 0, 0, 0.30);
+        }
+
+        sw-ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : not-allowed;
+            changed has-hover => {
+                if (self.has-hover && root.tooltip != "") {
+                    root.last-shown-tooltip = root.tooltip;
+                    TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                } else if (!self.has-hover) {
+                    TooltipState.hide-if(root.last-shown-tooltip);
+                    root.last-shown-tooltip = "";
+                }
+            }
+            clicked => {
                 TooltipState.hide();
                 root.last-shown-tooltip = "";
                 root.toggled(!root.checked);
-                return accept;
             }
-            return reject;
-        }
-    }
-
-    Rectangle {
-        x: root.checked ? (parent.width - self.width - 3px) : 3px;
-        y: (parent.height - self.height) / 2;
-        width: sw-ta.pressed ? 18px : 15px;
-        height: 15px;
-        border-radius: 8px;
-        background: #ffffff;
-        border-width: Theme.high-contrast ? 1px : 0px;
-        border-color: Theme.border-strong;
-        drop-shadow-blur: Theme.high-contrast ? 0px : 4px;
-        drop-shadow-color: Theme.high-contrast ? transparent : rgba(0, 0, 0, 0.30);
-
-        animate x { duration: 210ms; easing: cubic-bezier(0.34, 1.45, 0.64, 1.0); }
-        animate width { duration: 120ms; easing: ease-out; }
-    }
-
-    sw-ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : not-allowed;
-        changed has-hover => {
-            if (self.has-hover && root.tooltip != "") {
-                root.last-shown-tooltip = root.tooltip;
-                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
-            } else if (!self.has-hover) {
-                TooltipState.hide-if(root.last-shown-tooltip);
-                root.last-shown-tooltip = "";
-            }
-        }
-        clicked => {
-            TooltipState.hide();
-            root.last-shown-tooltip = "";
-            root.toggled(!root.checked);
         }
     }
 }
 
-// ── Glass Checkbox (with Shift+Click Range Support) ───────────────────────
+// ── Glass Checkbox (with Indeterminate Partial State & Shift+Click Range Support) ──
 export component GlassCheckbox inherits Rectangle {
     in property <bool> checked: false;
+    in property <bool> indeterminate: false;
     in property <bool> enabled: true;
     in property <bool> in-overlay: false;
     in property <string> a11y-label: "";
@@ -142,6 +159,7 @@ export component GlassCheckbox inherits Rectangle {
     callback toggled-with-shift(bool, bool);
 
     property <bool> pressed-with-shift: false;
+    property <bool> is-lit: root.checked || root.indeterminate;
 
     accessible-role: checkbox;
     accessible-checkable: true;
@@ -157,77 +175,92 @@ export component GlassCheckbox inherits Rectangle {
 
     width: 18px;
     height: 18px;
-    border-radius: 5px;
-    transform-scale: !root.enabled ? 1.0 : (cb-ta.pressed ? 0.90 : (cb-ta.has-hover ? 1.05 : 1.0));
-    opacity: enabled ? 1.0 : 0.48;
-    background: checked ? Theme.cta-gradient : Theme.input-bg;
-    border-width: fs.has-focus ? (checked ? 2px : 1.5px) : 1px;
-    border-color: fs.has-focus
-        ? (checked ? Theme.focus-ring-on-fill : Theme.accent-cyan)
-        : (checked
-            ? (cb-ta.has-hover ? rgba(255, 255, 255, 0.48) : Theme.accent-cyan)
-            : (cb-ta.has-hover ? Theme.accent-cyan.with-alpha(0.75) : Theme.border-strong));
-    inner-shadow-blur: Theme.high-contrast ? 0px : (checked ? 1px : 2px);
-    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
-    inner-shadow-color: Theme.high-contrast ? transparent
-        : (checked
-            ? rgba(255, 255, 255, 0.30)
-            : (Theme.dark-mode ? rgba(0, 0, 0, 0.42) : rgba(20, 22, 34, 0.08)));
-    drop-shadow-blur: (!Theme.high-contrast && checked)
-        ? (Theme.dark-mode ? (8px * Theme.glow-strength) : 5px)
-        : 0px;
-    drop-shadow-color: checked ? Theme.glow-cyan : transparent;
 
-    animate background, border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
-    animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 5px;
+        transform-scale: !root.enabled ? 1.0 : (cb-ta.pressed ? 0.90 : (cb-ta.has-hover ? 1.05 : 1.0));
+        opacity: root.enabled ? 1.0 : 0.48;
+        background: root.is-lit
+            ? Theme.cta-gradient
+            : (cb-ta.has-hover ? Theme.btn-glass-hover-grad : Theme.input-glass-grad);
+        border-width: fs.has-focus ? (root.is-lit ? 2px : 1.5px) : 1px;
+        border-color: fs.has-focus
+            ? (root.is-lit ? Theme.focus-ring-on-fill : Theme.accent-cyan)
+            : (root.is-lit
+                ? (cb-ta.has-hover ? rgba(255, 255, 255, 0.48) : Theme.accent-cyan)
+                : (cb-ta.has-hover ? Theme.accent-cyan.with-alpha(0.75) : Theme.border-strong));
+        inner-shadow-blur: Theme.high-contrast ? 0px : (root.is-lit ? 1px : 2px);
+        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+        inner-shadow-color: Theme.high-contrast ? transparent
+            : (root.is-lit
+                ? rgba(255, 255, 255, 0.30)
+                : (Theme.dark-mode ? rgba(0, 0, 0, 0.42) : rgba(20, 22, 34, 0.08)));
+        drop-shadow-blur: (!Theme.high-contrast && root.is-lit)
+            ? (Theme.dark-mode ? (8px * Theme.glow-strength) : 5px)
+            : 0px;
+        drop-shadow-color: root.is-lit ? Theme.glow-cyan : transparent;
 
-    if fs.has-focus && checked: Rectangle {
-        x: 2px;
-        y: 2px;
-        width: max(0px, parent.width - 4px);
-        height: max(0px, parent.height - 4px);
-        border-radius: max(0px, parent.border-radius - 2px);
-        border-width: 1px;
-        border-color: Theme.focus-ring-inner;
-        background: transparent;
-    }
+        animate background, border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
+        animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
-    fs := FocusScope {
-        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
-        key-pressed(ev) => {
-            if (ev.text == Key.Return || ev.text == " ") {
+        if fs.has-focus && root.is-lit: Rectangle {
+            x: 2px;
+            y: 2px;
+            width: max(0px, parent.width - 4px);
+            height: max(0px, parent.height - 4px);
+            border-radius: max(0px, parent.border-radius - 2px);
+            border-width: 1px;
+            border-color: Theme.focus-ring-inner;
+            background: transparent;
+        }
+
+        fs := FocusScope {
+            enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+            key-pressed(ev) => {
+                if (ev.text == Key.Return || ev.text == " ") {
+                    root.toggled(!root.checked);
+                    root.toggled-with-shift(!root.checked, false);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        if root.checked: VectorIcon {
+            width: 12px;
+            height: 12px;
+            icon-color: #ffffff;
+            icon-stroke: 2.6px;
+            commands: "M20 6L9 17l-5-5";
+        }
+
+        if !root.checked && root.indeterminate: VectorIcon {
+            width: 11px;
+            height: 11px;
+            icon-color: #ffffff;
+            icon-stroke: 2.6px;
+            commands: "M5 12h14";
+        }
+
+        cb-ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    root.pressed-with-shift = ev.modifiers.shift;
+                }
+            }
+            clicked => {
                 root.toggled(!root.checked);
-                root.toggled-with-shift(!root.checked, false);
-                return accept;
+                root.toggled-with-shift(!root.checked, root.pressed-with-shift);
             }
-            return reject;
-        }
-    }
-
-    if checked: VectorIcon {
-        width: 12px;
-        height: 12px;
-        icon-color: #ffffff;
-        icon-stroke: 2.6px;
-        commands: "M20 6L9 17l-5-5";
-    }
-
-    cb-ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                root.pressed-with-shift = ev.modifiers.shift;
-            }
-        }
-        clicked => {
-            root.toggled(!root.checked);
-            root.toggled-with-shift(!root.checked, root.pressed-with-shift);
         }
     }
 }
 
-// ── Interactive Range Glass Slider ────────────────────────────────────────
+// ── Interactive Range Glass Slider (Pearl Knob + Unclipped Focus Ring) ────
 export component GlassSlider inherits Rectangle {
     in property <int> minimum: 1;
     in property <int> maximum: 10;
@@ -274,8 +307,9 @@ export component GlassSlider inherits Rectangle {
 
     // Background track (subtle recessed well)
     Rectangle {
+        x: 3px;
         y: (parent.height - self.height) / 2;
-        width: parent.width;
+        width: max(0px, parent.width - 6px);
         height: 6px;
         border-radius: 3px;
         background: Theme.track-bg;
@@ -294,9 +328,9 @@ export component GlassSlider inherits Rectangle {
         }
     }
 
-    // High-contrast keyboard focus ring around the slider knob (clearly visible in Dark, Light & HC)
+    // Clamped high-contrast keyboard focus ring (never clips at 0% or 100%)
     if fs.has-focus: Rectangle {
-        x: clamp(parent.width * root.ratio - 8px, 0px, parent.width - 16px) - 3px;
+        x: clamp(3px + (parent.width - 6px) * root.ratio - 11px, 0px, max(0px, parent.width - 22px));
         y: (parent.height - self.height) / 2;
         width: 22px;
         height: 22px;
@@ -306,17 +340,22 @@ export component GlassSlider inherits Rectangle {
         border-color: Theme.focus-ring-on-fill;
     }
 
-    // Glowing handle knob with spring scale & drag halo
+    // Glowing pearl handle knob with spring scale & drag halo
     Rectangle {
-        x: clamp(parent.width * root.ratio - self.width / 2, 0px, parent.width - self.width);
+        x: clamp(3px + (parent.width - 6px) * root.ratio - self.width / 2, 3px, max(3px, parent.width - self.width - 3px));
         y: (parent.height - self.height) / 2;
         width: 16px;
         height: 16px;
         border-radius: 8px;
         transform-scale: ta.pressed ? 1.18 : ((ta.has-hover || fs.has-focus) ? 1.10 : 1.0);
-        background: #ffffff;
+        background: Theme.high-contrast
+            ? #ffffff
+            : @linear-gradient(180deg, #ffffff 0%, #e5ecf6 100%);
         border-width: fs.has-focus || ta.pressed ? 2.5px : 2px;
         border-color: Theme.accent-cyan;
+        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+        inner-shadow-color: rgba(255, 255, 255, 0.90);
         drop-shadow-blur: Theme.high-contrast ? 0px
             : ((ta.pressed ? 15px : ((ta.has-hover || fs.has-focus) ? 12px : 8px)) * max(Theme.dark-mode ? 0.35 : 0.65, Theme.glow-strength));
         drop-shadow-color: Theme.glow-cyan;
@@ -330,14 +369,14 @@ export component GlassSlider inherits Rectangle {
 
         pure function value-for-x(px: length) -> int {
             return clamp(
-                round(root.minimum + (px / root.width) * (root.maximum - root.minimum)),
+                round(root.minimum + ((px - 3px) / max(1px, root.width - 6px)) * (root.maximum - root.minimum)),
                 root.minimum,
                 root.maximum
             );
         }
 
         function update-from-x(px: length) {
-            if (root.width > 0px && value-for-x(px) != root.value) {
+            if (root.width > 6px && value-for-x(px) != root.value) {
                 root.changed(value-for-x(px));
             }
         }
@@ -355,7 +394,7 @@ export component GlassSlider inherits Rectangle {
     }
 }
 
-// ── Frosted Text Input ────────────────────────────────────────────────────
+// ── Recessed Optical Glass Text Input (Unified 28px/32px Baseline) ────────
 export component GlassTextInput inherits Rectangle {
     in-out property <string> text: "";
     in property <string> placeholder: "";
@@ -376,9 +415,9 @@ export component GlassTextInput inherits Rectangle {
         inp.focus();
     }
 
-    height: compact ? 30px : 34px;
+    height: compact ? 28px : 32px;
     border-radius: 9px;
-    background: Theme.input-bg;
+    background: Theme.input-glass-grad;
     border-width: root.invalid ? 1.5px : 1px;
     border-color: root.invalid
         ? Theme.accent-rose
@@ -386,7 +425,7 @@ export component GlassTextInput inherits Rectangle {
     inner-shadow-blur: Theme.high-contrast ? 0px : 3px;
     inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
     inner-shadow-color: Theme.high-contrast ? transparent
-        : (Theme.dark-mode ? rgba(0, 0, 0, 0.42) : rgba(20, 22, 34, 0.07));
+        : (Theme.dark-mode ? rgba(0, 0, 0, 0.50) : rgba(20, 22, 34, 0.085));
     drop-shadow-blur: Theme.high-contrast ? 0px
         : (root.invalid
             ? (8px * max(0.5, Theme.glow-strength))
@@ -396,14 +435,14 @@ export component GlassTextInput inherits Rectangle {
     animate border-color, drop-shadow-blur { duration: 120ms; easing: ease-out; }
 
     inp-hover := TouchArea {
-        enabled: !UiFocusState.overlay-active || root.in-overlay;
+        enabled: root.visible && (!UiFocusState.overlay-active || root.in-overlay);
         mouse-cursor: MouseCursor.text;
         clicked => { inp.focus(); }
     }
 
     HorizontalLayout {
         padding-left: 10px;
-        padding-right: 6px;
+        padding-right: 5px;
         spacing: 7px;
         alignment: stretch;
 
@@ -437,7 +476,7 @@ export component GlassTextInput inherits Rectangle {
                 x: 0px;
                 width: parent.width;
                 height: parent.height;
-                enabled: !UiFocusState.overlay-active || root.in-overlay;
+                enabled: root.visible && (!UiFocusState.overlay-active || root.in-overlay);
                 text <=> root.text;
                 font-size: compact ? 12px : 12.5px;
                 font-family: root.monospace ? Theme.font-mono : "";
@@ -461,7 +500,12 @@ export component GlassTextInput inherits Rectangle {
                 width: 20px;
                 height: 20px;
                 border-radius: 10px;
-                background: cta.has-hover ? Theme.pill-hover : transparent;
+                transform-scale: cta.pressed ? 0.90 : 1.0;
+                background: cta.pressed
+                    ? Theme.btn-glass-pressed-grad
+                    : ((cta.has-hover || clr-fs.has-focus) ? Theme.btn-glass-hover-grad : transparent);
+                border-width: clr-fs.has-focus ? 1.5px : (cta.has-hover ? 1px : 0px);
+                border-color: clr-fs.has-focus ? Theme.accent-cyan : Theme.border-card;
                 accessible-role: button;
                 accessible-label: Tr.omnibar-clear-title;
                 accessible-action-default => {
@@ -469,11 +513,28 @@ export component GlassTextInput inherits Rectangle {
                     root.edited("");
                     root.cleared();
                 }
+
+                animate background, border-color { duration: 100ms; easing: ease-out; }
+                animate transform-scale { duration: 130ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+                clr-fs := FocusScope {
+                    enabled: root.visible && (!UiFocusState.overlay-active || root.in-overlay);
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Return || ev.text == " ") {
+                            root.text = "";
+                            root.edited("");
+                            root.cleared();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+
                 Text {
                     text: "×";
                     font-size: 14px;
                     font-weight: 600;
-                    color: Theme.text-muted;
+                    color: (cta.has-hover || clr-fs.has-focus) ? Theme.text-primary : Theme.text-muted;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -490,7 +551,7 @@ export component GlassTextInput inherits Rectangle {
     }
 }
 
-// ── Multiline Frosted TextArea ────────────────────────────────────────────
+// ── Multiline Recessed Optical Glass TextArea ─────────────────────────────
 export component GlassTextArea inherits Rectangle {
     in-out property <string> text: "";
     in property <string> placeholder: "";
@@ -502,13 +563,13 @@ export component GlassTextArea inherits Rectangle {
 
     min-height: 76px;
     border-radius: 10px;
-    background: Theme.input-bg;
+    background: Theme.input-glass-grad;
     border-width: 1px;
     border-color: area.has-focus ? Theme.accent-cyan : (area-hover.has-hover ? Theme.border-strong : Theme.border-card);
     inner-shadow-blur: Theme.high-contrast ? 0px : 3px;
     inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
     inner-shadow-color: Theme.high-contrast ? transparent
-        : (Theme.dark-mode ? rgba(0, 0, 0, 0.42) : rgba(20, 22, 34, 0.07));
+        : (Theme.dark-mode ? rgba(0, 0, 0, 0.50) : rgba(20, 22, 34, 0.085));
     drop-shadow-blur: (!Theme.high-contrast && area.has-focus) ? (10px * max(0.45, Theme.glow-strength)) : 0px;
     drop-shadow-color: Theme.glow-cyan;
     clip: true;
@@ -516,7 +577,7 @@ export component GlassTextArea inherits Rectangle {
     animate border-color, drop-shadow-blur { duration: 130ms; easing: ease-out; }
 
     area-hover := TouchArea {
-        enabled: !UiFocusState.overlay-active || root.in-overlay;
+        enabled: root.visible && (!UiFocusState.overlay-active || root.in-overlay);
         mouse-cursor: MouseCursor.text;
         clicked => { area.focus(); }
     }
@@ -543,7 +604,7 @@ export component GlassTextArea inherits Rectangle {
         area := TextInput {
             width: parent.width;
             height: max(parent.height, self.preferred-height + 4px);
-            enabled: !UiFocusState.overlay-active || root.in-overlay;
+            enabled: root.visible && (!UiFocusState.overlay-active || root.in-overlay);
             text <=> root.text;
             font-size: 11.5px;
             font-family: root.monospace ? Theme.font-mono : "";
@@ -559,7 +620,7 @@ export component GlassTextArea inherits Rectangle {
     }
 }
 
-// ── Inline Glass Dropdown Selector (PopupWindow + Smart Upward-Flip) ──────
+// ── Inline Glass Dropdown Selector (PopupWindow + Smart Flip + Current Highlight) ──
 export component DropdownCycleButton inherits Rectangle {
     in property <string> current-value: "";
     in property <string> display-label: "";
@@ -592,23 +653,58 @@ export component DropdownCycleButton inherits Rectangle {
             && root.space-above > root.space-below);
     property <length> available-space: root.flip-up ? root.space-above : root.space-below;
     property <length> popup-h: root.window-height > 0px
-        ? min(root.desired-popup-h, max(120px, root.available-space))
+        ? min(root.desired-popup-h, max(44px, root.available-space))
         : root.desired-popup-h;
     property <length> popup-view-h: max(32px, root.popup-h - 10px);
+
+    pure function current-option-index() -> int {
+        if (root.options.length > 0  && root.options[0]  == root.current-value) { return 0; }
+        if (root.options.length > 1  && root.options[1]  == root.current-value) { return 1; }
+        if (root.options.length > 2  && root.options[2]  == root.current-value) { return 2; }
+        if (root.options.length > 3  && root.options[3]  == root.current-value) { return 3; }
+        if (root.options.length > 4  && root.options[4]  == root.current-value) { return 4; }
+        if (root.options.length > 5  && root.options[5]  == root.current-value) { return 5; }
+        if (root.options.length > 6  && root.options[6]  == root.current-value) { return 6; }
+        if (root.options.length > 7  && root.options[7]  == root.current-value) { return 7; }
+        if (root.options.length > 8  && root.options[8]  == root.current-value) { return 8; }
+        if (root.options.length > 9  && root.options[9]  == root.current-value) { return 9; }
+        if (root.options.length > 10 && root.options[10] == root.current-value) { return 10; }
+        if (root.options.length > 11 && root.options[11] == root.current-value) { return 11; }
+        if (root.options.length > 12 && root.options[12] == root.current-value) { return 12; }
+        if (root.options.length > 13 && root.options[13] == root.current-value) { return 13; }
+        if (root.options.length > 14 && root.options[14] == root.current-value) { return 14; }
+        if (root.options.length > 15 && root.options[15] == root.current-value) { return 15; }
+        if (root.options.length > 16 && root.options[16] == root.current-value) { return 16; }
+        if (root.options.length > 17 && root.options[17] == root.current-value) { return 17; }
+        if (root.options.length > 18 && root.options[18] == root.current-value) { return 18; }
+        if (root.options.length > 19 && root.options[19] == root.current-value) { return 19; }
+        if (root.options.length > 20 && root.options[20] == root.current-value) { return 20; }
+        if (root.options.length > 21 && root.options[21] == root.current-value) { return 21; }
+        if (root.options.length > 22 && root.options[22] == root.current-value) { return 22; }
+        if (root.options.length > 23 && root.options[23] == root.current-value) { return 23; }
+        if (root.options.length > 24 && root.options[24] == root.current-value) { return 24; }
+        if (root.options.length > 25 && root.options[25] == root.current-value) { return 25; }
+        if (root.options.length > 26 && root.options[26] == root.current-value) { return 26; }
+        if (root.options.length > 27 && root.options[27] == root.current-value) { return 27; }
+        if (root.options.length > 28 && root.options[28] == root.current-value) { return 28; }
+        if (root.options.length > 29 && root.options[29] == root.current-value) { return 29; }
+        if (root.options.length > 30 && root.options[30] == root.current-value) { return 30; }
+        if (root.options.length > 31 && root.options[31] == root.current-value) { return 31; }
+        return 0;
+    }
 
     function open-popup() {
         TooltipState.hide();
         root.last-shown-tooltip = "";
         if (root.options.length > 0) {
-            root.highlighted-index = 0;
+            root.highlighted-index = root.current-option-index();
             root.popup-scroll-y = 0px;
+            root.ensure-highlighted-visible();
             popup.show();
         }
     }
 
     function ensure-highlighted-visible() {
-        // Slint Flickable `content-y` (`popup-scroll-y`) is non-positive (`0px` at top,
-        // negative as the list scrolls downward), so visible viewport is `[-scroll-y .. -scroll-y + view-h]`.
         if (root.highlighted-index * 32px < -root.popup-scroll-y) {
             root.popup-scroll-y = clamp(
                 -(root.highlighted-index * 32px),
@@ -643,12 +739,12 @@ export component DropdownCycleButton inherits Rectangle {
         root.open-popup();
     }
 
-    height: compact ? 27px : 32px;
+    height: compact ? 28px : 32px;
     border-radius: 9px;
-    transform-scale: ta.pressed ? 0.98 : 1.0;
+    transform-scale: (Theme.motion-enabled && ta.pressed) ? 0.98 : 1.0;
     background: ta.pressed
         ? Theme.btn-glass-pressed-grad
-        : (popup.is-open || ta.has-hover ? Theme.btn-glass-hover-grad : Theme.input-glass-grad);
+        : (popup.is-open || ta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad);
     border-width: fs.has-focus ? 1.5px : 1px;
     border-color: fs.has-focus
         ? Theme.accent-cyan
@@ -822,6 +918,12 @@ export component DropdownCycleButton inherits Rectangle {
             }
 
             if !Theme.high-contrast: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 40%);
+            }
+
+            if !Theme.high-contrast: Rectangle {
                 x: 8px;
                 y: 0px;
                 width: max(0px, parent.width - 16px);
@@ -838,7 +940,7 @@ export component DropdownCycleButton inherits Rectangle {
                 scroll-y <=> root.popup-scroll-y;
 
                 opts-col := VerticalLayout {
-                    width: parent.width - 14px;
+                    width: parent.width - (dd-scroll.needs-scroll ? 14px : 0px);
                     spacing: 2px;
 
                     for opt[idx] in root.options: Rectangle {
@@ -852,15 +954,22 @@ export component DropdownCycleButton inherits Rectangle {
                         accessible-label: lbl;
                         accessible-item-selected: is-cur;
 
-                        border-width: is-hl ? 1px : 0px;
-                        border-color: is-hl ? Theme.accent-cyan : transparent;
+                        border-width: (is-hl || is-cur) ? 1px : 0px;
+                        border-color: is-hl ? Theme.accent-cyan : (is-cur ? Theme.accent-cyan.with-alpha(0.35) : transparent);
                         background: row-ta.pressed
-                            ? Theme.pill-hover.darker(0.10)
+                            ? Theme.btn-glass-pressed-grad
                             : (is-cur
-                                ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.18 : 0.12)
-                                : ((row-ta.has-hover || is-hl) ? Theme.pill-hover : transparent));
+                                ? (Theme.high-contrast
+                                    ? Theme.card-selected
+                                    : @linear-gradient(180deg,
+                                        Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.22 : 0.14) 0%,
+                                        Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.12 : 0.08) 100%))
+                                : ((row-ta.has-hover || is-hl) ? Theme.btn-glass-hover-grad : transparent));
+                        inner-shadow-blur: (!Theme.high-contrast && (is-cur || row-ta.has-hover || is-hl)) ? 1px : 0px;
+                        inner-shadow-offset-y: (!Theme.high-contrast && (is-cur || row-ta.has-hover || is-hl)) ? 1px : 0px;
+                        inner-shadow-color: (!Theme.high-contrast && (is-cur || row-ta.has-hover || is-hl)) ? Theme.specular-top : transparent;
 
-                        animate background { duration: 90ms; easing: ease-out; }
+                        animate background, border-color { duration: 90ms; easing: ease-out; }
 
                         HorizontalLayout {
                             padding-left: 9px;

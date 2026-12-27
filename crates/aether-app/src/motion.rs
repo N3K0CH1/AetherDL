@@ -8,6 +8,8 @@
 
 #![allow(dead_code)]
 
+use std::sync::Arc;
+
 pub mod tokens {
     include!(concat!(env!("OUT_DIR"), "/design_tokens.rs"));
 }
@@ -212,15 +214,17 @@ pub struct VisualSceneState {
     pub error_blend: f32,       // 0..1 smooth crimson failure tint & frantic Orb agitation
     pub error_agitation: f32,   // 0..1 kinetic Orb darting amplitude (decays smoothly to 0 before idle-freeze)
     pub orb_center: [f32; 2],   // live normalized [0..1] top-left UI center of the active Aether Core Orb
-    pub starmap_active: bool,   // true while Universe Star Map sky is open (keeps 60fps cosmos alive)
-    pub starmap_aspect: f32,    // logical display aspect ratio (width / height) of the Universe sky panel
+    pub starmap_active: bool,      // true while Universe Star Map sky is open (keeps 60fps cosmos alive)
+    pub starmap_aspect: f32,       // logical display aspect ratio (width / height) of the Universe sky panel
+    pub starmap_logical_h: f32,    // live logical height (px) for exact corner radius SDF matching
+    pub starmap_cursor_uv: [f32; 2], // widget-local [0..1] cursor inside Star Map sky, or [-1, -1] when outside
     pub cursor_parallax: [f32; 2], // -1..1 spring-damped cursor offset
 
-    pub satellites: Vec<CoreSatellite>,
-    pub speed_samples: Vec<f32>, // 60 samples (bytes/sec)
+    pub satellites: Arc<[CoreSatellite]>,
+    pub speed_samples: [f32; 60], // fixed stack array (bytes/sec) — zero heap alloc at 60 Hz
     pub peak_speed_bps: f32,
     pub record_speed_bps: f32,
-    pub stars: Vec<UniverseStar>,
+    pub stars: Arc<[UniverseStar]>,
     pub overlay: OverlayFxState,
 }
 
@@ -251,28 +255,99 @@ impl Default for VisualSceneState {
             orb_center: [0.135, 0.242],
             starmap_active: false,
             starmap_aspect: 4.96,
+            starmap_logical_h: 236.0,
+            starmap_cursor_uv: [-1.0, -1.0],
             cursor_parallax: [0.0, 0.0],
-            satellites: Vec::new(),
-            speed_samples: vec![0.0; 60],
+            satellites: Arc::from([]),
+            speed_samples: [0.0; 60],
             peak_speed_bps: 0.0,
             record_speed_bps: 0.0,
-            stars: Vec::new(),
+            stars: Arc::from([]),
             overlay: OverlayFxState::default(),
         }
     }
 }
 
-/// Maps a category key (`video`, `audio`, `archive`, ...) to its colorblind-safe RGB tuple.
+/// Maps a category key (`video`, `audio`, `archive`, ...) to its colorblind-safe RGB tuple
+/// (Obsidian Dark luminous palette).
 pub fn category_rgb(cat: &str) -> [f32; 3] {
-    match cat {
-        "video" => tokens::CAT_VIDEO_DARK,
-        "audio" => tokens::CAT_AUDIO_DARK,
-        "archive" => tokens::CAT_ARCHIVE_DARK,
-        "software" => tokens::CAT_SOFTWARE_DARK,
-        "document" => tokens::CAT_DOCUMENT_DARK,
-        "image" => tokens::CAT_IMAGE_DARK,
-        _ => tokens::CAT_OTHER_DARK,
+    category_rgb_for_mode(cat, true)
+}
+
+/// Maps a category key to its exact `tokens.toml` RGB tuple for Dark or Porcelain Light mode.
+pub fn category_rgb_for_mode(cat: &str, dark: bool) -> [f32; 3] {
+    if dark {
+        match cat {
+            "video" => tokens::CAT_VIDEO_DARK,
+            "audio" => tokens::CAT_AUDIO_DARK,
+            "archive" => tokens::CAT_ARCHIVE_DARK,
+            "software" => tokens::CAT_SOFTWARE_DARK,
+            "document" => tokens::CAT_DOCUMENT_DARK,
+            "image" => tokens::CAT_IMAGE_DARK,
+            _ => tokens::CAT_OTHER_DARK,
+        }
+    } else {
+        match cat {
+            "video" => tokens::CAT_VIDEO_LIGHT,
+            "audio" => tokens::CAT_AUDIO_LIGHT,
+            "archive" => tokens::CAT_ARCHIVE_LIGHT,
+            "software" => tokens::CAT_SOFTWARE_LIGHT,
+            "document" => tokens::CAT_DOCUMENT_LIGHT,
+            "image" => tokens::CAT_IMAGE_LIGHT,
+            _ => tokens::CAT_OTHER_LIGHT,
+        }
     }
+}
+
+/// Smoothly adapt an Obsidian-Dark category RGB toward its calibrated Porcelain-Light jewel-ink
+/// counterpart according to `dark_blend` (`0.0` = Light, `1.0` = Dark).
+pub fn adapt_rgb_for_light_mode(dark_rgb: [f32; 3], dark_blend: f32) -> [f32; 3] {
+    let d = dark_blend.clamp(0.0, 1.0);
+    if d >= 0.999 {
+        return dark_rgb;
+    }
+    const PAIRS: [([f32; 3], [f32; 3]); 7] = [
+        (tokens::CAT_VIDEO_DARK, tokens::CAT_VIDEO_LIGHT),
+        (tokens::CAT_AUDIO_DARK, tokens::CAT_AUDIO_LIGHT),
+        (tokens::CAT_ARCHIVE_DARK, tokens::CAT_ARCHIVE_LIGHT),
+        (tokens::CAT_SOFTWARE_DARK, tokens::CAT_SOFTWARE_LIGHT),
+        (tokens::CAT_DOCUMENT_DARK, tokens::CAT_DOCUMENT_LIGHT),
+        (tokens::CAT_IMAGE_DARK, tokens::CAT_IMAGE_LIGHT),
+        (tokens::CAT_OTHER_DARK, tokens::CAT_OTHER_LIGHT),
+    ];
+    let light_rgb = PAIRS
+        .iter()
+        .find(|(dk, _)| {
+            (dk[0] - dark_rgb[0]).abs() < 0.015
+                && (dk[1] - dark_rgb[1]).abs() < 0.015
+                && (dk[2] - dark_rgb[2]).abs() < 0.015
+        })
+        .map(|(_, lt)| *lt)
+        .unwrap_or([
+            (dark_rgb[0] * 0.68).clamp(0.0, 1.0),
+            (dark_rgb[1] * 0.68).clamp(0.0, 1.0),
+            (dark_rgb[2] * 0.68).clamp(0.0, 1.0),
+        ]);
+    [
+        light_rgb[0] + (dark_rgb[0] - light_rgb[0]) * d,
+        light_rgb[1] + (dark_rgb[1] - light_rgb[1]) * d,
+        light_rgb[2] + (dark_rgb[2] - light_rgb[2]) * d,
+    ]
+}
+
+/// Pack an arbitrary-length `f64` or `f32` throughput history slice into the fixed 60-slot array.
+pub fn pack_speed_samples_f64(src: &[f64]) -> [f32; 60] {
+    let mut out = [0.0f32; 60];
+    let n = src.len();
+    if n == 0 {
+        return out;
+    }
+    for (i, dst) in out.iter_mut().enumerate() {
+        let idx = if n == 60 { i } else { (i * n) / 60 };
+        let v = src[idx.min(n - 1)];
+        *dst = if v.is_finite() && v > 0.0 { v as f32 } else { 0.0 };
+    }
+    out
 }
 
 /// Duration (seconds) of the hectic Orb agitation/sonar burst after an error alert triggers.
@@ -295,6 +370,8 @@ pub struct MotionEngine {
     error_agitation_secs: f32,
     last_speed_bps: f32,
     scene_dirty: bool,
+    cursor_in_window: bool,
+    starmap_rect_norm: [f32; 4],
 }
 
 impl Default for MotionEngine {
@@ -320,6 +397,8 @@ impl MotionEngine {
             error_agitation_secs: 0.0,
             last_speed_bps: 0.0,
             scene_dirty: false,
+            cursor_in_window: false,
+            starmap_rect_norm: [0.0, 0.0, 0.0, 0.0],
         }
     }
 
@@ -351,13 +430,41 @@ impl MotionEngine {
         }
     }
 
+    fn recompute_starmap_cursor(&mut self) {
+        let [rx, ry, rw, rh] = self.starmap_rect_norm;
+        if !self.cursor_in_window || rw <= 1e-4 || rh <= 1e-4 {
+            self.scene.starmap_cursor_uv = [-1.0, -1.0];
+            return;
+        }
+        let [cx, cy] = self.scene.overlay.cursor_norm;
+        let lx = (cx - rx) / rw;
+        let ly = (cy - ry) / rh;
+        if (0.0..=1.0).contains(&lx) && (0.0..=1.0).contains(&ly) {
+            self.scene.starmap_cursor_uv = [lx, ly];
+        } else {
+            self.scene.starmap_cursor_uv = [-1.0, -1.0];
+        }
+    }
+
+    pub fn set_starmap_rect(&mut self, rect_norm: [f32; 4]) {
+        self.starmap_rect_norm = rect_norm;
+        self.recompute_starmap_cursor();
+    }
+
     pub fn set_cursor(&mut self, nx: f32, ny: f32) {
         let cx = nx.clamp(0.0, 1.0);
         let cy = ny.clamp(0.0, 1.0);
+        self.cursor_in_window = true;
         self.scene.overlay.cursor_norm = [cx, cy];
         self.cursor_x_spring.set_target((cx - 0.5) * 2.0);
         self.cursor_y_spring.set_target((cy - 0.5) * 2.0);
+        self.recompute_starmap_cursor();
         self.idle_secs = 0.0;
+    }
+
+    pub fn set_cursor_left(&mut self) {
+        self.cursor_in_window = false;
+        self.scene.starmap_cursor_uv = [-1.0, -1.0];
     }
 
     pub fn set_dragging(&mut self, dragging: bool) {
@@ -463,18 +570,29 @@ impl MotionEngine {
     }
 
     pub fn set_starmap_view(&mut self, active: bool, aspect: f32) {
+        self.set_starmap_view_with_height(active, aspect, self.scene.starmap_logical_h);
+    }
+
+    pub fn set_starmap_view_with_height(&mut self, active: bool, aspect: f32, logical_h: f32) {
         let next_aspect = if aspect.is_finite() && aspect > 0.5 {
             aspect.clamp(1.5, 10.0)
         } else {
             self.scene.starmap_aspect
         };
+        let next_h = if logical_h.is_finite() && logical_h >= 100.0 {
+            logical_h.clamp(120.0, 1200.0)
+        } else {
+            self.scene.starmap_logical_h
+        };
         if self.scene.starmap_active != active
             || (self.scene.starmap_aspect - next_aspect).abs() > 1e-3
+            || (self.scene.starmap_logical_h - next_h).abs() > 0.5
         {
             self.scene_dirty = true;
         }
         self.scene.starmap_active = active;
         self.scene.starmap_aspect = next_aspect;
+        self.scene.starmap_logical_h = next_h;
         if active {
             self.idle_secs = 0.0;
         }

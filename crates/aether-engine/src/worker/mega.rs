@@ -99,6 +99,7 @@ impl AetherEngine {
                         filename: fname.to_string(),
                         is_completed: false,
                     });
+                    eng.emit_downloads_updated(true);
                 }
             })
         };
@@ -143,19 +144,19 @@ impl AetherEngine {
         };
         quota_batcher.flush();
 
-        {
-            let mut map = self.downloads.write();
-            if let Some(it) = map.get_mut(download_id)
-                && self.can_commit_promoted_metadata_locked(download_id, run_id, cancel_token, it)
-            {
+        self.commit_or_unlink_promoted_file(
+            download_id,
+            run_id,
+            cancel_token,
+            &outcome.final_path,
+            |it| {
                 it.filename = outcome.filename.clone();
                 it.total_bytes = outcome.total_bytes;
                 it.downloaded_bytes = outcome.downloaded_bytes;
                 it.chunks.clear();
                 it.password_protected |= outcome.password_protected;
-                self.persist_download(it, false);
-            }
-        }
+            },
+        )?;
         Ok(outcome.final_path)
     }
 

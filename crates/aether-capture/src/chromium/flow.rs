@@ -215,7 +215,7 @@ impl CaptureSessionManager {
                 let mut inner = self.shared.inner.lock();
                 let d = inner
                     .next_poll_interval
-                    .clamp(Duration::from_millis(450), Duration::from_millis(1500));
+                    .clamp(Duration::from_millis(450), Duration::from_millis(2500));
                 inner.next_poll_interval = Duration::from_millis(1150);
                 d
             };
@@ -230,7 +230,6 @@ impl CaptureSessionManager {
                     || inner.session_seq != expected_seq
                     || inner.unwrap_mode
                     || inner.preintercept_claimed
-                    || inner.flow_step_count >= MAX_FLOW_CLICK_STEPS
                     || inner
                         .live_downloads
                         .values()
@@ -394,7 +393,15 @@ impl CaptureSessionManager {
                             eval_ok = true;
                             raw_val = Some(sv.to_string());
                             eval_sid = sub_sid;
-                            let _ = client.target_activate_target(&sub_tid);
+                            let can_activate = {
+                                let inner = self.shared.inner.lock();
+                                !inner.window_hidden
+                                    && !inner.window_minimized
+                                    && !inner.headless_mode
+                            };
+                            if can_activate {
+                                let _ = client.target_activate_target(&sub_tid);
+                            }
                             break;
                         }
                         Err(err) => {
@@ -500,6 +507,19 @@ impl CaptureSessionManager {
         match probe.state {
             FlowProbeState::CdpClick | FlowProbeState::Clicked => {
                 if probe.state == FlowProbeState::CdpClick && !probe.coords_valid {
+                    let reveal_stuck = {
+                        let mut inner = self.shared.inner.lock();
+                        inner.stuck_ticks += 1;
+                        inner.stuck_ticks >= STUCK_REVEAL_TICKS
+                    };
+                    if reveal_stuck
+                        && let Some(ref client) = cdp
+                        && self.is_window_hidden_or_minimized(client, &tid).await
+                    {
+                        self.emit_activity(true, "human_gate", &probe.url, 0, 0, Some(true));
+                        self.restore_and_focus_window(client, &tid, &sid, "human_gate")
+                            .await;
+                    }
                     return;
                 }
                 let (allow_click, hit_cap) = {
@@ -519,11 +539,14 @@ impl CaptureSessionManager {
                         inner.stuck_ticks = 0;
                         inner.flow_step_count += 1;
                         inner.last_click_at = Some(Instant::now());
-                        inner.next_poll_interval = Duration::from_millis(650);
                         let capped_now = inner.flow_step_count >= MAX_FLOW_CLICK_STEPS;
-                        if capped_now {
-                            inner.flow_stop.notify_waiters();
-                        }
+                        // Give the final (12th) click a brief settle window so it can trigger a
+                        // download/navigation instead of immediately killing headless Chromium.
+                        inner.next_poll_interval = if capped_now {
+                            Duration::from_millis(2200)
+                        } else {
+                            Duration::from_millis(650)
+                        };
                         (true, capped_now)
                     }
                 };
@@ -532,15 +555,20 @@ impl CaptureSessionManager {
                         && let Some(ref client) = cdp
                         && !sid.is_empty()
                     {
-                        if !tid.is_empty() {
+                        let can_activate = {
+                            let inner = self.shared.inner.lock();
+                            !inner.window_hidden
+                                && !inner.window_minimized
+                                && !inner.headless_mode
+                        };
+                        if !tid.is_empty() && can_activate {
                             let _ = client.target_activate_target(&tid);
                         }
                         client.dispatch_trusted_click(probe.x, probe.y, &sid).await;
                     }
-                    if !hit_cap {
-                        self.emit_activity(true, "advancing", &probe.url, 0, 0, None);
-                        return;
-                    }
+                    let _ = hit_cap;
+                    self.emit_activity(true, "advancing", &probe.url, 0, 0, None);
+                    return;
                 }
                 // Click/retry cap hit: reveal browser so user can complete remaining step manually
                 self.emit_activity(true, "human_gate", &probe.url, 0, 0, Some(true));
@@ -630,7 +658,14 @@ impl CaptureSessionManager {
                         } else {
                             Duration::from_millis(1050)
                         };
-                    let stall = inner.countdown_same_ticks >= STALL_IDENTICAL_COUNTDOWN_TICKS
+                    // Minute-only countdowns (e.g. "Please wait 2 minutes" -> 120s) stay unchanged
+                    // for up to 60s before decrementing; don't kill headless Chromium after 3s!
+                    let stall_limit = if probe.seconds >= 60 && probe.seconds.is_multiple_of(60) {
+                        65
+                    } else {
+                        STALL_IDENTICAL_COUNTDOWN_TICKS
+                    };
+                    let stall = inner.countdown_same_ticks >= stall_limit
                         && inner.countdown_stall_revealed_seq != expected_seq;
                     (inner.countdown_initial_secs, stall)
                 };
@@ -723,29 +758,43 @@ impl CaptureSessionManager {
             }
 
             FlowProbeState::Idle | FlowProbeState::AlreadyClicked => {
-                let (had_transient, should_reveal) = {
+                let (had_transient, should_reveal, cap_reached) = {
                     let mut inner = self.shared.inner.lock();
-                    let transient = inner.countdown_last_val.is_some()
-                        || inner.countdown_initial_secs > 0
-                        || inner.in_progress_ticks > 0
-                        || was_in_gate;
-                    inner.countdown_last_val = None;
-                    inner.countdown_initial_secs = 0;
-                    inner.countdown_same_ticks = 0;
-                    inner.in_progress_ticks = 0;
-                    if probe.reason == "blank_page" {
-                        inner.blank_ticks += 1;
-                        if inner.blank_ticks > 4 {
+                    if inner.flow_step_count >= MAX_FLOW_CLICK_STEPS {
+                        inner.flow_stop.notify_waiters();
+                        (false, false, true)
+                    } else {
+                        let transient = inner.countdown_last_val.is_some()
+                            || inner.countdown_initial_secs > 0
+                            || inner.in_progress_ticks > 0
+                            || was_in_gate;
+                        inner.countdown_last_val = None;
+                        inner.countdown_initial_secs = 0;
+                        inner.countdown_same_ticks = 0;
+                        inner.in_progress_ticks = 0;
+                        if probe.reason == "blank_page" {
+                            inner.blank_ticks += 1;
+                            if inner.blank_ticks > 4 {
+                                inner.stuck_ticks += 1;
+                            }
+                        } else {
                             inner.stuck_ticks += 1;
                         }
-                    } else {
-                        inner.stuck_ticks += 1;
+                        let rev = inner.stuck_ticks >= STUCK_REVEAL_TICKS
+                            && inner.stuck_revealed_seq != expected_seq;
+                        (transient, rev, false)
                     }
-                    let rev = inner.stuck_ticks >= STUCK_REVEAL_TICKS
-                        && inner.stuck_revealed_seq != expected_seq;
-                    (transient, rev)
                 };
-                if should_reveal {
+                if cap_reached {
+                    // Final click settled without starting a download: reveal browser so user can finish.
+                    self.emit_activity(true, "human_gate", &probe.url, 0, 0, Some(true));
+                    if let Some(ref client) = cdp
+                        && self.is_window_hidden_or_minimized(client, &tid).await
+                    {
+                        self.restore_and_focus_window(client, &tid, &sid, "human_gate")
+                            .await;
+                    }
+                } else if should_reveal {
                     if let Some(ref client) = cdp
                         && self.is_window_hidden_or_minimized(client, &tid).await
                     {

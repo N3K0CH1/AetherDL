@@ -594,7 +594,9 @@ impl Database {
         Ok(())
     }
 
-    /// Lightweight live progress update restricted to `downloading`/`seeding` rows.
+    /// Lightweight live progress update restricted to non-terminal active/paused/queued rows
+    /// (allowing draining workers to checkpoint final chunk offsets after pause/requeue while
+    /// never overwriting `completed` or `extracting` rows).
     pub fn update_download_progress(&self, item: &DownloadItem) -> Result<()> {
         let chunks_json = serde_json::to_string(&item.chunks).unwrap_or_else(|_| "[]".into());
         // Strict lock order: `conn` -> `tombstones`.
@@ -608,7 +610,7 @@ impl Database {
                 chunks_json=?5, seeders=?6, peers=?7, upload_bps=?8, share_ratio=?9,
                 uploaded_bytes=?10, seeding_elapsed_secs=?11, etag=?12, last_modified=?13,
                 password_protected=?14
-             WHERE id=?15 AND status IN ('downloading', 'seeding')",
+             WHERE id=?15 AND status IN ('downloading', 'seeding', 'paused', 'queued')",
             params![
                 clamp_u64_i64(item.total_bytes),
                 clamp_u64_i64(item.downloaded_bytes),
@@ -736,7 +738,16 @@ impl Database {
                 extracted_dir: r.get::<_, Option<String>>(45)?.unwrap_or_default(),
             })
         })?;
-        Ok(iter.filter_map(|r| r.ok()).collect())
+        let mut out = Vec::new();
+        for row in iter {
+            match row {
+                Ok(item) => out.push(item),
+                Err(err) => {
+                    eprintln!("[aether-core] warning: skipping malformed download row in SQLite: {err}");
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn delete_download(&self, id: &str) -> Result<()> {

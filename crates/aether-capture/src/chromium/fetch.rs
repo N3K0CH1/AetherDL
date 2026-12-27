@@ -22,7 +22,7 @@ use aether_core::security::sanitize_filename;
 use crate::cdp::{CdpClient, CdpEvent, DEFAULT_ISOLATED_WORLD_NAME};
 use crate::cookies::cookie_header_for_url;
 use crate::policy::{
-    build_capture_request_headers, classify_cdp_response_download, guess_preintercept_filename,
+    build_capture_request_headers_for_target, classify_cdp_response_download, guess_preintercept_filename,
     is_ad_or_tracker_url, is_ad_shortener_url, is_allowed_capture_navigation,
     is_allowed_subframe_download, is_blocked_internal_capture_target, is_direct_binary_extension,
     is_known_file_host, is_preintercept_bypassed, is_preintercept_download_url,
@@ -1356,8 +1356,14 @@ impl CaptureSessionManager {
             cur_page_url.clone()
         };
         let fallback_lang = self.shared.inner.lock().accept_language.clone();
-        let headers =
-            build_capture_request_headers(&req_headers, &ua, &referer, &cookie_hdr, &fallback_lang);
+        let headers = crate::policy::build_capture_request_headers_for_target(
+            &req_headers,
+            &ua,
+            &referer,
+            &final_url,
+            &cookie_hdr,
+            &fallback_lang,
+        );
 
         let resp_clen = response_meta.as_ref().map(|m| m.content_length).unwrap_or(0);
         let resp_range = response_meta
@@ -1789,10 +1795,11 @@ impl CaptureSessionManager {
                         .get(dl_url)
                         .cloned()
                         .unwrap_or_default();
-                    let headers = build_capture_request_headers(
+                    let headers = crate::policy::build_capture_request_headers_for_target(
                         &cached_req_hdrs,
                         &inner.user_agent,
                         &referer,
+                        dl_url,
                         &cookie_hdr,
                         &inner.accept_language,
                     );
@@ -1981,10 +1988,11 @@ impl CaptureSessionManager {
                     .get(dl_url)
                     .cloned()
                     .unwrap_or_default();
-                let headers = build_capture_request_headers(
+                let headers = build_capture_request_headers_for_target(
                     &cached_req_hdrs,
                     &inner.user_agent,
                     &referer,
+                    dl_url,
                     &cookie_hdr,
                     &inner.accept_language,
                 );
@@ -2214,11 +2222,7 @@ impl CaptureSessionManager {
         };
 
         let cookie_hdr = dl.headers.get("Cookie").cloned().unwrap_or_default();
-        let referer = dl
-            .headers
-            .get("Referer")
-            .cloned()
-            .unwrap_or_else(|| dl.orig_url.clone());
+        let referer = dl.headers.get("Referer").cloned().unwrap_or_default();
         let user_agent = dl
             .headers
             .get("User-Agent")

@@ -49,6 +49,7 @@ pub(crate) struct DownloadRuntime {
     pub downloaded_ready: bool,
     pub stream_guid: Option<String>,
     pub stop_seed: bool,
+    pub stop_seed_notify: Option<Arc<Notify>>,
     pub item_password: Option<String>,
 }
 
@@ -60,6 +61,7 @@ impl DownloadRuntime {
             && !self.downloaded_ready
             && self.stream_guid.is_none()
             && !self.stop_seed
+            && self.stop_seed_notify.is_none()
             && self.item_password.is_none()
     }
 }
@@ -200,6 +202,10 @@ impl CoordinatorState {
 
     pub(crate) fn cancel_all_tasks_for(&mut self, id: &str) -> Vec<ExitSignal> {
         let exits = if let Some(entry) = self.downloads.get_mut(id) {
+            entry.stop_seed = false;
+            if let Some(n) = entry.stop_seed_notify.take() {
+                n.notify_waiters();
+            }
             if let Some(w) = entry.worker.take() {
                 w.cancel_token.store(true, Ordering::Release);
                 w.cancel_notify.notify_waiters();
@@ -530,9 +536,29 @@ impl CoordinatorState {
             .is_some_and(|e| e.downloaded_ready)
     }
 
+    pub(crate) fn stop_seed_notify_for(&mut self, id: &str) -> Arc<Notify> {
+        let entry = self.downloads.entry(id.to_string()).or_default();
+        Arc::clone(
+            entry
+                .stop_seed_notify
+                .get_or_insert_with(|| Arc::new(Notify::new())),
+        )
+    }
+
+    pub(crate) fn clear_stop_seed_notify(&mut self, id: &str) {
+        if let Some(entry) = self.downloads.get_mut(id) {
+            entry.stop_seed_notify = None;
+            self.prune_if_empty(id);
+        }
+    }
+
     pub(crate) fn set_stop_seed(&mut self, id: &str, stop: bool) {
         if stop {
-            self.downloads.entry(id.to_string()).or_default().stop_seed = true;
+            let entry = self.downloads.entry(id.to_string()).or_default();
+            entry.stop_seed = true;
+            if let Some(ref notify) = entry.stop_seed_notify {
+                notify.notify_waiters();
+            }
         } else if let Some(entry) = self.downloads.get_mut(id) {
             entry.stop_seed = false;
             self.prune_if_empty(id);
@@ -575,11 +601,14 @@ impl CoordinatorState {
         self.prune_if_empty(id);
     }
 
-    /// Clear `stop_seed`, `item_password`, and `downloaded_ready` for `id` (used by `remove_download`
-    /// and `clear_completed`), pruning the slot if empty.
+    /// Clear `stop_seed`, `stop_seed_notify`, `item_password`, and `downloaded_ready` for `id`
+    /// (used by `remove_download` and `clear_completed`), pruning the slot if empty.
     pub(crate) fn clear_download_metadata(&mut self, id: &str) {
         if let Some(entry) = self.downloads.get_mut(id) {
             entry.stop_seed = false;
+            if let Some(n) = entry.stop_seed_notify.take() {
+                n.notify_waiters();
+            }
             entry.item_password = None;
             entry.downloaded_ready = false;
         }

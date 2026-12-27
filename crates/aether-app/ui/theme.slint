@@ -120,8 +120,8 @@ export global Theme {
         ? (dark-mode ? @linear-gradient(180deg, #080a10 0%, #080a10 100%)
                      : @linear-gradient(180deg, #ffffff 0%, #ffffff 100%))
         : (dark-mode
-            ? @linear-gradient(180deg, rgba(255, 255, 255, 0.062) 0%, rgba(6, 8, 14, 0.70) 100%)
-            : @linear-gradient(180deg, #ffffff 0%, #f2efe7 100%));
+            ? @linear-gradient(180deg, rgba(4, 5, 9, 0.82) 0%, rgba(12, 15, 24, 0.72) 100%)
+            : @linear-gradient(180deg, #ebe7dd 0%, #f8f6f0 22%, #fdfcf9 100%));
 
     // ── Depth, Overhead Specular Light & Fallback Canvas ──────────────────
     out property <color> sheen-hi: high-contrast ? transparent : (dark-mode ? rgba(255, 255, 255, 0.04) : rgba(255, 255, 255, 0.35));
@@ -142,26 +142,26 @@ export global Theme {
         accent-cyan.with-alpha(dark-mode ? 0.16 : 0.10) 0%,
         accent-indigo.with-alpha(dark-mode ? 0.16 : 0.10) 100%);
 
-    // ── Accent Variant Energy Stops (3-stop Aether Prism, Gold stays scarce, WCAG AAA in High Contrast) ─
+    // ── Accent Variant Energy Stops (3-stop Aether Prism, Gold stays scarce, WCAG AA/AAA) ─
     out property <color> accent-cyan: high-contrast
         ? (dark-mode ? #67e8f9 : #0c4a6e)
-        : (accent-variant == "aurora" ? (dark-mode ? #34d399 : #047857) :
+        : (accent-variant == "aurora" ? (dark-mode ? #34d399 : #046c4e) :
            accent-variant == "ember"  ? (dark-mode ? #fb7185 : #be123c) :
-           accent-variant == "mint"   ? (dark-mode ? #2dd4bf : #0f766e) :
+           accent-variant == "mint"   ? (dark-mode ? #2dd4bf : #0d6860) :
            accent-variant == "mono"   ? (dark-mode ? #e2e8f0 : #334155) :
                                         (dark-mode ? Tokens.prism-cyan-dark : Tokens.prism-cyan-light));
     out property <color> accent-indigo: high-contrast
         ? (dark-mode ? #a5b4fc : #312e81)
-        : (accent-variant == "aurora" ? (dark-mode ? #22d3ee : #0e7490) :
+        : (accent-variant == "aurora" ? (dark-mode ? #22d3ee : #0c637a) :
            accent-variant == "ember"  ? (dark-mode ? #e879f9 : #a21caf) :
-           accent-variant == "mint"   ? (dark-mode ? #38bdf8 : #0369a1) :
+           accent-variant == "mint"   ? (dark-mode ? #38bdf8 : #035e91) :
            accent-variant == "mono"   ? (dark-mode ? #94a3b8 : #475569) :
                                         (dark-mode ? Tokens.prism-indigo-dark : Tokens.prism-indigo-light));
     out property <color> accent-pink: high-contrast
         ? (dark-mode ? #f5d0fe : #701a75)
         : (accent-variant == "aurora" ? (dark-mode ? #818cf8 : #4f46e5) :
            accent-variant == "ember"  ? (dark-mode ? #f97316 : #a34a08) :
-           accent-variant == "mint"   ? (dark-mode ? #34d399 : #047857) :
+           accent-variant == "mint"   ? (dark-mode ? #34d399 : #046c4e) :
            accent-variant == "mono"   ? (dark-mode ? #cbd5e1 : #475569) :
                                         (dark-mode ? Tokens.prism-orchid-dark : Tokens.prism-orchid-light));
 
@@ -177,10 +177,12 @@ export global Theme {
         err-tint(accent-cyan, accent-rose, accent-rose, 0.52) 0%,
         err-tint(accent-indigo, #e11d48, #be123c, 0.52) 52%,
         err-tint(accent-pink, #fb7185, #e11d48, 0.45) 100%);
-    out property <brush> aurora-edge: @linear-gradient(120deg,
-        err-tint(accent-cyan, accent-rose, accent-rose, 0.55).with-alpha(dark-mode ? 0.78 : 0.65) 0%,
-        err-tint(accent-indigo, #e11d48, #be123c, 0.55).with-alpha(dark-mode ? 0.80 : 0.68) 52%,
-        err-tint(accent-pink, #fb7185, #e11d48, 0.45).with-alpha(dark-mode ? 0.75 : 0.60) 100%);
+    out property <brush> aurora-edge: high-contrast
+        ? @linear-gradient(120deg, accent-cyan 0%, accent-indigo 100%)
+        : @linear-gradient(120deg,
+            err-tint(accent-cyan, accent-rose, accent-rose, 0.55).with-alpha(dark-mode ? 0.78 : 0.65) 0%,
+            err-tint(accent-indigo, #e11d48, #be123c, 0.55).with-alpha(dark-mode ? 0.80 : 0.68) 52%,
+            err-tint(accent-pink, #fb7185, #e11d48, 0.45).with-alpha(dark-mode ? 0.75 : 0.60) 100%);
     out property <brush> gold-record-grad: @linear-gradient(115deg, accent-gold 0%, accent-gold-hi 52%, accent-gold 100%);
 
     // ── Text Hierarchy (WCAG AA/AAA) ──────────────────────────────────────
@@ -296,7 +298,10 @@ export global Theme {
 
     // ── Helper Functions ──────────────────────────────────────────────────
     public pure function badge-fg(tone: string) -> color {
-        if (dark-mode && (high-contrast || tone == "cyan" || tone == "indigo" || tone == "neutral" || tone == "amber" || tone == "gold")) {
+        if (dark-mode && (high-contrast
+            || tone == "cyan" || tone == "indigo" || tone == "neutral"
+            || tone == "amber" || tone == "gold" || tone == "emerald"
+            || tone == "rose" || tone == "purple" || tone == "pink")) {
             return #08090d;
         }
         return #ffffff;

@@ -391,6 +391,9 @@ impl AetherEngine {
             return PostExtractDecision::Cancelled;
         }
 
+        // Snapshot saved archive passwords BEFORE acquiring `downloads.write()` so we strictly
+        // preserve global lock ordering (`settings` never acquired inside `downloads`).
+        let saved_passwords = self.settings.read().archive_passwords.clone();
         let (decision, completed_record_bytes) = {
             let mut map = self.downloads.write();
             let cancelled = cancel_token.load(Ordering::Acquire);
@@ -439,7 +442,11 @@ impl AetherEngine {
             } else if extract_outcome.skipped_disabled && it.auto_extract {
                 extract_outcome.release_locked(self);
                 (PostExtractDecision::RunExtract, None)
-            } else if self.has_untried_auto_extract_password_locked(download_id, extract_outcome) {
+            } else if self.has_untried_auto_extract_password_locked(
+                download_id,
+                extract_outcome,
+                &saved_passwords,
+            ) {
                 (PostExtractDecision::RetryPassword, None)
             } else {
                 extract_outcome.release_locked(self);
@@ -471,12 +478,13 @@ impl AetherEngine {
         decision
     }
 
-    /// Gather deduplicated password candidates in priority order:
-    /// 1) Per-item password, 2) Per-split-set password, 3) Saved `settings.archive_passwords`.
-    pub(crate) fn candidate_passwords_for(
+    /// Gather deduplicated password candidates in priority order using a pre-snapshotted
+    /// `saved_passwords` slice (safe to call while holding `self.downloads.write()`).
+    pub(crate) fn candidate_passwords_with_saved(
         &self,
         download_id: &str,
         set_key: Option<&str>,
+        saved_passwords: &[String],
     ) -> Vec<String> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -497,12 +505,23 @@ impl AetherEngine {
                 out.push(pw);
             }
         }
-        for pw in &self.settings.read().archive_passwords {
+        for pw in saved_passwords {
             if !pw.is_empty() && seen.insert(pw.clone()) {
                 out.push(pw.clone());
             }
         }
         out
+    }
+
+    /// Gather deduplicated password candidates in priority order:
+    /// 1) Per-item password, 2) Per-split-set password, 3) Saved `settings.archive_passwords`.
+    pub(crate) fn candidate_passwords_for(
+        &self,
+        download_id: &str,
+        set_key: Option<&str>,
+    ) -> Vec<String> {
+        let saved = self.settings.read().archive_passwords.clone();
+        self.candidate_passwords_with_saved(download_id, set_key, &saved)
     }
 
     /// Safely delete verified extracted source archive file(s) — including ALL sibling volumes
@@ -786,6 +805,7 @@ impl AetherEngine {
         &self,
         download_id: &str,
         outcome: &ExtractOutcome,
+        saved_passwords: &[String],
     ) -> bool {
         if self.shutting_down.load(Ordering::Acquire)
             || !outcome.password_failed
@@ -799,7 +819,8 @@ impl AetherEngine {
         } else {
             Some(outcome.set_guard.key())
         };
-        let retry_pwds = self.candidate_passwords_for(download_id, set_k_opt);
+        let retry_pwds =
+            self.candidate_passwords_with_saved(download_id, set_k_opt, saved_passwords);
         retry_pwds
             .iter()
             .any(|p| !outcome.tried_passwords.contains(p))
@@ -1880,6 +1901,7 @@ impl AetherEngine {
         tried_pwds: &HashSet<String>,
         can_retry: bool,
     ) -> ManualFinalizeOutcome {
+        let saved_passwords = self.settings.read().archive_passwords.clone();
         let (outcome, fname_opt, is_error, was_shutting_down, completed_record_bytes) = {
             let mut map = self.downloads.write();
             // Load `cancel_tok` BEFORE `shutting_down` so `shutdown()`'s
@@ -1907,7 +1929,11 @@ impl AetherEngine {
                     Some(set_guard.key())
                 };
                 if !shutting_down && password_failed && can_retry {
-                    let retry_pwds = self.candidate_passwords_for(did, set_k_opt);
+                    let retry_pwds = self.candidate_passwords_with_saved(
+                        did,
+                        set_k_opt,
+                        &saved_passwords,
+                    );
                     if retry_pwds.iter().any(|p| !tried_pwds.contains(p)) {
                         // Keep `set_guard` and `Extracting` status so caller retries immediately.
                         return ManualFinalizeOutcome::RetryWithNewPassword;

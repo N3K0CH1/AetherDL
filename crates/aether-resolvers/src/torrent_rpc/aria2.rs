@@ -80,9 +80,11 @@ pub fn build_aria2_add_options_with_files(
     if !is_magnet {
         opts.insert("rpc-save-upload-metadata".into(), json!("false"));
     }
-    if is_priv {
+    if is_priv || !cfg.enable_dht {
         opts.insert("bt-enable-lpd".into(), json!("false"));
         opts.insert("enable-peer-exchange".into(), json!("false"));
+    }
+    if is_priv {
         if is_magnet {
             opts.insert("bt-save-metadata".into(), json!("false"));
         }
@@ -199,6 +201,7 @@ pub(super) struct Aria2State {
     pub(super) tmp_dir: Option<PathBuf>,
     pub(super) client: Option<wreq::Client>,
     pub(super) require_encryption: bool,
+    pub(super) allow_dht: bool,
 }
 
 impl Aria2State {
@@ -210,6 +213,7 @@ impl Aria2State {
             tmp_dir: None,
             client: None,
             require_encryption: false,
+            allow_dht: false,
         }
     }
 
@@ -218,6 +222,7 @@ impl Aria2State {
         self.secret.clear();
         self.client = None;
         self.require_encryption = false;
+        self.allow_dht = false;
     }
 }
 
@@ -230,6 +235,7 @@ pub struct Aria2Rpc {
     pub(super) gid_alias: SyncMutex<HashMap<String, String>>,
     /// Maps lowercase infohash -> slot reservation & committed GID entry.
     pub(super) infohash_slot: SyncMutex<HashMap<String, Aria2InfohashEntry>>,
+    pub(super) evicted_gids: SyncMutex<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,7 +298,12 @@ impl Aria2Rpc {
             gid_is_private: SyncMutex::new(HashMap::new()),
             gid_alias: SyncMutex::new(HashMap::new()),
             infohash_slot: SyncMutex::new(HashMap::new()),
+            evicted_gids: SyncMutex::new(Vec::new()),
         }
+    }
+
+    pub(super) fn take_evicted_gids(&self) -> Vec<String> {
+        std::mem::take(&mut *self.evicted_gids.lock())
     }
 
     pub(super) fn reserve_infohash_slot(
@@ -422,15 +433,35 @@ impl Aria2Rpc {
         is_private: bool,
     ) -> Result<(), String> {
         let effective_private = is_private || cfg.private_mode;
+        let want_dht = cfg.enable_dht && !effective_private;
         let mut st = self.slot_for(effective_private).lock().await;
-        if child_is_alive(&mut st.proc) {
+        let slot_has_active = self
+            .gid_is_private
+            .lock()
+            .values()
+            .any(|&v| v == effective_private);
+        let need_dht_respawn = !effective_private && st.allow_dht != want_dht && !slot_has_active;
+        let dht_downgrade_blocked = !effective_private && st.allow_dht && !want_dht && slot_has_active;
+        if child_is_alive(&mut st.proc) && !need_dht_respawn {
+            if dht_downgrade_blocked {
+                return Err(
+                    "Cannot disable DHT/PEX while active public aria2c torrents are running; pause or stop them first."
+                        .into(),
+                );
+            }
             if cfg.require_encryption && !st.require_encryption {
                 Self::upgrade_encryption_locked(&mut st).await?;
             }
             return Ok(());
         }
         #[cfg(test)]
-        if st.proc.is_none() && st.client.is_some() && !st.rpc_url.is_empty() {
+        if st.proc.is_none() && st.client.is_some() && !st.rpc_url.is_empty() && !need_dht_respawn {
+            if dht_downgrade_blocked {
+                return Err(
+                    "Cannot disable DHT/PEX while active public aria2c torrents are running; pause or stop them first."
+                        .into(),
+                );
+            }
             if cfg.require_encryption && !st.require_encryption {
                 Self::upgrade_encryption_locked(&mut st).await?;
             }
@@ -463,6 +494,9 @@ impl Aria2Rpc {
                 }
             }
             aliases.retain(|k, v| !dead_gids.contains(k) && !dead_gids.contains(v));
+            self.evicted_gids
+                .lock()
+                .extend(dead_gids.iter().map(|g| g.to_ascii_lowercase()));
         }
         {
             let mut ih_map = self.infohash_slot.lock();
@@ -531,6 +565,7 @@ impl Aria2Rpc {
         st.tmp_dir = Some(tmp_dir);
         st.client = Some(client);
         st.require_encryption = cfg.require_encryption;
+        st.allow_dht = want_dht;
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -703,9 +738,20 @@ impl Aria2Rpc {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0)
         };
-        let status = v.get("status").and_then(Value::as_str).unwrap_or("active");
+        let raw_status = v.get("status").and_then(Value::as_str).unwrap_or("active");
         let total = parse_u64("totalLength");
         let done = parse_u64("completedLength");
+        // Detect aria2 magnet metadata-only stub (has `bittorrent` object but no `info` dict yet):
+        // never mark the torrent finished before `followedBy` transitions to the real payload GID!
+        let is_metadata_stub =
+            v.get("bittorrent").is_some() && v.pointer("/bittorrent/info").is_none();
+        let norm_state = match raw_status {
+            "waiting" => "active",
+            "complete" if is_metadata_stub => "active",
+            other => other,
+        };
+        let is_finished =
+            !is_metadata_stub && (raw_status == "complete" || (total > 0 && done >= total));
         Ok(TorrentLiveStats {
             gid: orig_key,
             name: v
@@ -713,15 +759,15 @@ impl Aria2Rpc {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
-            state: status.to_string(),
-            total_bytes: total,
-            downloaded_bytes: done,
+            state: norm_state.to_string(),
+            total_bytes: if is_metadata_stub { 0 } else { total },
+            downloaded_bytes: if is_metadata_stub { 0 } else { done },
             uploaded_bytes: parse_u64("uploadLength"),
             speed_bps: parse_u64("downloadSpeed"),
             upload_bps: parse_u64("uploadSpeed"),
             seeders: parse_u64("numSeeders") as u32,
             peers: parse_u64("connections") as u32,
-            is_finished: status == "complete" || (total > 0 && done >= total),
+            is_finished,
             error: v
                 .get("errorMessage")
                 .and_then(Value::as_str)
@@ -835,6 +881,44 @@ impl Aria2Rpc {
                 let mut dead_chain = vec![orig_norm.clone()];
                 if cached_gid != orig_norm {
                     dead_chain.push(cached_gid.clone());
+                }
+                // Evict all sibling GIDs belonging to this dead slot so stale pollers are notified.
+                let mut slot_dead: HashSet<String> = {
+                    let priv_map = self.gid_is_private.lock();
+                    priv_map
+                        .iter()
+                        .filter(|&(_, &v)| v == is_priv)
+                        .map(|(k, _)| k.clone())
+                        .collect()
+                };
+                if !slot_dead.is_empty() {
+                    let aliases = self.gid_alias.lock();
+                    loop {
+                        let before = slot_dead.len();
+                        for (k, v) in aliases.iter() {
+                            if slot_dead.contains(k) || slot_dead.contains(v) {
+                                slot_dead.insert(k.clone());
+                                slot_dead.insert(v.clone());
+                            }
+                        }
+                        if slot_dead.len() == before {
+                            break;
+                        }
+                    }
+                }
+                let removed_set: HashSet<String> = dead_chain.iter().cloned().collect();
+                let siblings: Vec<String> = slot_dead
+                    .iter()
+                    .filter(|g| !removed_set.contains(*g))
+                    .cloned()
+                    .collect();
+                if !siblings.is_empty() {
+                    self.evicted_gids.lock().extend(siblings);
+                }
+                for g in slot_dead {
+                    if !dead_chain.contains(&g) {
+                        dead_chain.push(g);
+                    }
                 }
                 (None, Vec::new(), dead_chain)
             } else {

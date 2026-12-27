@@ -433,6 +433,13 @@ impl ProxyManager {
         self.generation.load(Ordering::Relaxed)
     }
 
+    /// Refresh the cached dual-stack IPv4+IPv6 availability flag (e.g., after VPN / IP reconnect).
+    pub fn refresh_dual_stack(&self) -> bool {
+        let available = detect_dual_stack_available();
+        self.dual_stack_ok.store(available, Ordering::Relaxed);
+        available
+    }
+
     /// Override the cached dual-stack IPv4+IPv6 availability flag (primarily for tests).
     #[doc(hidden)]
     pub fn set_dual_stack_available(&self, available: bool) {
@@ -859,17 +866,18 @@ impl ProxyManager {
                         return Ok(make_proxy_spec(first, None));
                     }
                 }
-                // Dual-stack direct failover (IPv6 / IPv4)
+                // Dual-stack direct failover: Happy Eyeballs RFC 8305 already prefers IPv6 on
+                // `direct`, so try `direct_ipv4` first to switch IP family on the very first hop.
                 if ip_scoped && settings.dual_stack_failover && self.dual_stack_ok.load(Ordering::Relaxed) {
-                    if !excluded_routes.contains("direct_ipv6")
-                        && quotas.is_route_cooling(&hk, "direct_ipv6").is_none()
-                    {
-                        return Ok(RouteSpec::direct_ipv6());
-                    }
                     if !excluded_routes.contains("direct_ipv4")
                         && quotas.is_route_cooling(&hk, "direct_ipv4").is_none()
                     {
                         return Ok(RouteSpec::direct_ipv4());
+                    }
+                    if !excluded_routes.contains("direct_ipv6")
+                        && quotas.is_route_cooling(&hk, "direct_ipv6").is_none()
+                    {
+                        return Ok(RouteSpec::direct_ipv6());
                     }
                 }
                 Ok(RouteSpec::direct())
@@ -881,15 +889,15 @@ impl ProxyManager {
                     return Ok(RouteSpec::direct());
                 }
                 if settings.dual_stack_failover && self.dual_stack_ok.load(Ordering::Relaxed) {
-                    if !excluded_routes.contains("direct_ipv6")
-                        && quotas.is_route_cooling(&hk, "direct_ipv6").is_none()
-                    {
-                        return Ok(RouteSpec::direct_ipv6());
-                    }
                     if !excluded_routes.contains("direct_ipv4")
                         && quotas.is_route_cooling(&hk, "direct_ipv4").is_none()
                     {
                         return Ok(RouteSpec::direct_ipv4());
+                    }
+                    if !excluded_routes.contains("direct_ipv6")
+                        && quotas.is_route_cooling(&hk, "direct_ipv6").is_none()
+                    {
+                        return Ok(RouteSpec::direct_ipv6());
                     }
                 }
                 Ok(RouteSpec::direct())
@@ -913,8 +921,8 @@ impl ProxyManager {
         if settings.proxy_mode != "always_proxy" {
             ids.insert(0, "direct".into());
             if settings.dual_stack_failover && self.dual_stack_ok.load(Ordering::Relaxed) {
-                ids.push("direct_ipv6".into());
                 ids.push("direct_ipv4".into());
+                ids.push("direct_ipv6".into());
             }
         }
         ids
@@ -1119,8 +1127,9 @@ fn relay_elapsed_ms(start: tokio::time::Instant) -> u64 {
     start.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
-/// Copy bytes from `reader` to `writer` while enforcing a per-read/write idle timeout
-/// so a stalled local client or unresponsive upstream cannot pin a relay task forever.
+/// Copy bytes from `reader` to `writer` while enforcing an idle timeout using a single
+/// hoisted timer (coalesced at 250ms) and 64 KiB heap buffer to minimize syscalls and
+/// Tokio timer-wheel churn at gigabit speeds.
 async fn copy_with_idle_timeout<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -1130,28 +1139,82 @@ where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
+    let mut last_activity = tokio::time::Instant::now();
+    let mut armed = last_activity + idle_timeout;
+    let sleep = tokio::time::sleep_until(armed);
+    tokio::pin!(sleep);
     loop {
-        let n = match tokio::time::timeout(idle_timeout, reader.read(&mut buf)).await {
-            Ok(Ok(0)) => return Ok(total),
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "relay stream idle timeout",
-                ));
+        let n = loop {
+            tokio::select! {
+                biased;
+                res = reader.read(&mut buf) => match res {
+                    Ok(0) => return Ok(total),
+                    Ok(n) => {
+                        last_activity = tokio::time::Instant::now();
+                        let next_dl = last_activity + idle_timeout;
+                        if sleep.is_elapsed()
+                            || next_dl.saturating_duration_since(armed) >= Duration::from_millis(250)
+                        {
+                            armed = next_dl;
+                            sleep.as_mut().reset(armed);
+                        }
+                        break n;
+                    }
+                    Err(e) => return Err(e),
+                },
+                _ = &mut sleep => {
+                    let now_t = tokio::time::Instant::now();
+                    let actual_dl = last_activity + idle_timeout;
+                    if now_t >= actual_dl {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "relay stream idle timeout",
+                        ));
+                    }
+                    armed = actual_dl;
+                    sleep.as_mut().reset(armed);
+                }
             }
         };
-        match tokio::time::timeout(idle_timeout, writer.write_all(&buf[..n])).await {
-            Ok(Ok(())) => total = total.saturating_add(n as u64),
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "relay write idle timeout",
-                ));
+        let mut written = 0usize;
+        while written < n {
+            tokio::select! {
+                biased;
+                res = writer.write(&buf[written..n]) => match res {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "relay write returned 0 bytes",
+                        ));
+                    }
+                    Ok(w) => {
+                        written += w;
+                        total = total.saturating_add(w as u64);
+                        last_activity = tokio::time::Instant::now();
+                        let next_dl = last_activity + idle_timeout;
+                        if sleep.is_elapsed()
+                            || next_dl.saturating_duration_since(armed) >= Duration::from_millis(250)
+                        {
+                            armed = next_dl;
+                            sleep.as_mut().reset(armed);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                },
+                _ = &mut sleep => {
+                    let now_t = tokio::time::Instant::now();
+                    let actual_dl = last_activity + idle_timeout;
+                    if now_t >= actual_dl {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "relay write idle timeout",
+                        ));
+                    }
+                    armed = actual_dl;
+                    sleep.as_mut().reset(armed);
+                }
             }
         }
     }
@@ -1159,8 +1222,7 @@ where
 
 /// Copy one direction of a bidirectional tunnel sharing a monotonic `last_activity_ms`
 /// timestamp across both directions. Only expires when *both* directions have been idle for
-/// `idle_timeout`. If `drain_on_peer_eof` becomes set, exits cleanly once idle for
-/// `peer_eof_drain_timeout` so the relay never lingers for 120s after upstream EOF.
+/// `idle_timeout`, using a single hoisted `Sleep` timer and 64 KiB heap buffer.
 async fn copy_half_with_shared_idle<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -1173,8 +1235,11 @@ where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
+    let mut armed = tokio::time::Instant::now() + idle_timeout;
+    let sleep = tokio::time::sleep_until(armed);
+    tokio::pin!(sleep);
 
     loop {
         let n = loop {
@@ -1204,6 +1269,15 @@ where
             let wait = active_timeout
                 .saturating_sub(since_activity)
                 .max(Duration::from_millis(1));
+            let target_dl = tokio::time::Instant::now() + wait;
+            if peer_closed
+                || sleep.is_elapsed()
+                || target_dl < armed
+                || target_dl.saturating_duration_since(armed) >= Duration::from_millis(250)
+            {
+                armed = target_dl;
+                sleep.as_mut().reset(armed);
+            }
 
             if let Some((flag, notify, _)) = drain_on_peer_eof
                 && !peer_closed
@@ -1215,34 +1289,35 @@ where
                 }
                 tokio::select! {
                     biased;
-                    res = tokio::time::timeout(wait, reader.read(&mut buf)) => {
-                        match res {
-                            Ok(Ok(0)) => {
-                                last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
-                                return Ok(total);
-                            }
-                            Ok(Ok(n)) => {
-                                last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
-                                break n;
-                            }
-                            Ok(Err(e)) => return Err(e),
-                            Err(_) => continue,
+                    res = reader.read(&mut buf) => match res {
+                        Ok(0) => {
+                            last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
+                            return Ok(total);
                         }
-                    }
+                        Ok(n) => {
+                            last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
+                            break n;
+                        }
+                        Err(e) => return Err(e),
+                    },
                     _ = &mut notified => continue,
+                    _ = &mut sleep => continue,
                 }
             } else {
-                match tokio::time::timeout(wait, reader.read(&mut buf)).await {
-                    Ok(Ok(0)) => {
-                        last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
-                        return Ok(total);
-                    }
-                    Ok(Ok(n)) => {
-                        last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
-                        break n;
-                    }
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => continue,
+                tokio::select! {
+                    biased;
+                    res = reader.read(&mut buf) => match res {
+                        Ok(0) => {
+                            last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
+                            return Ok(total);
+                        }
+                        Ok(n) => {
+                            last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
+                            break n;
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    _ = &mut sleep => continue,
                 }
             }
         };
@@ -1275,21 +1350,33 @@ where
             let wait = active_timeout
                 .saturating_sub(since_activity)
                 .max(Duration::from_millis(1));
+            let target_dl = tokio::time::Instant::now() + wait;
+            if peer_closed
+                || sleep.is_elapsed()
+                || target_dl < armed
+                || target_dl.saturating_duration_since(armed) >= Duration::from_millis(250)
+            {
+                armed = target_dl;
+                sleep.as_mut().reset(armed);
+            }
 
-            match tokio::time::timeout(wait, writer.write(&buf[written..n])).await {
-                Ok(Ok(0)) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "relay write returned 0 bytes",
-                    ));
-                }
-                Ok(Ok(w)) => {
-                    written += w;
-                    total = total.saturating_add(w as u64);
-                    last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(_) => continue,
+            tokio::select! {
+                biased;
+                res = writer.write(&buf[written..n]) => match res {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "relay write returned 0 bytes",
+                        ));
+                    }
+                    Ok(w) => {
+                        written += w;
+                        total = total.saturating_add(w as u64);
+                        last_activity_ms.fetch_max(relay_elapsed_ms(start), Ordering::AcqRel);
+                    }
+                    Err(e) => return Err(e),
+                },
+                _ = &mut sleep => continue,
             }
         }
     }
@@ -1411,7 +1498,7 @@ impl LocalSocksHttpRelay {
         username: String,
         password: String,
     ) -> Result<Self> {
-        let std_listener = crate::platform::bind_exclusive_loopback()?;
+        let std_listener = crate::platform::bind_exclusive_loopback_with_backlog(256)?;
         std_listener.set_nonblocking(true)?;
         let port = std_listener.local_addr()?.port();
         let listener = TcpListener::from_std(std_listener)?;
@@ -1437,6 +1524,7 @@ impl LocalSocksHttpRelay {
                     _ = &mut stop_rx => break,
                     res = listener.accept() => {
                         let Ok((client, _)) = res else { continue };
+                        let _ = client.set_nodelay(true);
                         let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
                             drop(client);
                             continue;
@@ -1809,7 +1897,11 @@ where
                     }
                     resp_headers.push(h);
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    return Err(anyhow!(
+                        "upstream closed connection mid-response headers"
+                    ));
+                }
                 Err(RelayLineError::LineTooLong) => {
                     drop(reader);
                     let _ = client_w
@@ -1850,6 +1942,7 @@ where
 
         let mut has_te = false;
         let mut cl_val: Option<u64> = None;
+        let mut cl_conflict = false;
         let mut out = status_line;
         for h in &resp_headers {
             if should_strip_plain_http_resp_header(h) {
@@ -1860,16 +1953,37 @@ where
                 if nl == "transfer-encoding" {
                     has_te = true;
                 } else if nl == "content-length" {
-                    let t = val.trim();
-                    if !t.is_empty()
-                        && t.bytes().all(|b| b.is_ascii_digit())
-                        && let Ok(parsed) = t.parse::<u64>()
-                    {
-                        cl_val = Some(parsed);
+                    for seg in val.split(',') {
+                        let t = seg.trim();
+                        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+                            cl_conflict = true;
+                            break;
+                        }
+                        if let Ok(parsed) = t.parse::<u64>() {
+                            if let Some(prev) = cl_val
+                                && prev != parsed
+                            {
+                                cl_conflict = true;
+                                break;
+                            }
+                            cl_val = Some(parsed);
+                        } else {
+                            cl_conflict = true;
+                            break;
+                        }
                     }
                 }
             }
             out.push_str(h);
+        }
+        if cl_conflict {
+            let _ = client_w
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = client_w.shutdown().await;
+            return Ok(true);
         }
         out.push_str("Connection: close\r\n\r\n");
         client_w.write_all(out.as_bytes()).await?;
@@ -1924,8 +2038,18 @@ async fn handle_relay_client(
         Err(RelayLineError::Timeout) => return Err(anyhow!("relay request timeout")),
         Err(RelayLineError::Io(e)) => return Err(e.into()),
     };
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 3 {
+    let req_trimmed = req_line.trim_end_matches("\r\n");
+    let has_bad_req_ctrl = req_trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+    let parts: Vec<&str> = req_trimmed.split(' ').filter(|s| !s.is_empty()).collect();
+    let method_valid = parts.first().is_some_and(|m| {
+        !m.is_empty()
+            && m.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+    });
+    let version_valid = parts
+        .get(2)
+        .is_some_and(|v| matches!(*v, "HTTP/1.0" | "HTTP/1.1"));
+    if has_bad_req_ctrl || parts.len() != 3 || !method_valid || !version_valid {
         drop(reader);
         let _ = client
             .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -1952,9 +2076,42 @@ async fn handle_relay_client(
                         .await;
                     return Ok(());
                 }
-                headers.push(h);
+                // Reject bare CR/LF smuggling, obs-fold continuations lacking `Name:`, and
+                // invalid header field-name tokens; normalize any leading whitespace so
+                // upstream never receives obs-fold lines while hop-by-hop stripping still works.
+                let line_body = h
+                    .strip_suffix("\r\n")
+                    .or_else(|| h.strip_suffix('\n'))
+                    .unwrap_or(&h);
+                let trimmed_body = line_body.trim_start_matches([' ', '\t']);
+                let bad_hdr = trimmed_body.is_empty()
+                    || line_body.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                    || match trimmed_body.split_once(':') {
+                        Some((name, _)) => {
+                            name.is_empty()
+                                || name.bytes().any(|b| {
+                                    !(b.is_ascii_alphanumeric()
+                                        || matches!(
+                                            b,
+                                            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+'
+                                                | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                                        ))
+                                })
+                        }
+                        None => true,
+                    };
+                if bad_hdr {
+                    drop(reader);
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return Ok(());
+                }
+                headers.push(format!("{trimmed_body}\r\n"));
             }
-            Ok(None) => break,
+            Ok(None) => return Ok(()),
             Err(RelayLineError::LineTooLong) => {
                 drop(reader);
                 let _ = client
@@ -1994,7 +2151,7 @@ async fn handle_relay_client(
                 .await;
             return Ok(());
         }
-        let mut upstream = socks5h_connect(
+        let mut upstream = match socks5h_connect(
             &cfg.socks_host,
             cfg.socks_port,
             &cfg.username,
@@ -2002,7 +2159,18 @@ async fn handle_relay_client(
             &dst_host,
             dst_port,
         )
-        .await?;
+        .await
+        {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = client
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                return Ok(());
+            }
+        };
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
@@ -2066,7 +2234,7 @@ async fn handle_relay_client(
             }
         };
 
-        let mut upstream = socks5h_connect(
+        let mut upstream = match socks5h_connect(
             &cfg.socks_host,
             cfg.socks_port,
             &cfg.username,
@@ -2074,7 +2242,18 @@ async fn handle_relay_client(
             connect_host,
             dst_port,
         )
-        .await?;
+        .await
+        {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = client
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                return Ok(());
+            }
+        };
 
         let mut origin_path = parsed.path().to_string();
         if origin_path.is_empty() {
@@ -3399,7 +3578,8 @@ mod tests {
             .unwrap_err();
         assert!(err_sticky.0.contains("fail-closed"));
 
-        //    - under `auto_rotate` with direct cooling, falls over to dual-stack `direct_ipv6`
+        //    - under `auto_rotate` with direct cooling, falls over to dual-stack `direct_ipv4`
+        //      first (since Happy Eyeballs already prefers IPv6 on `direct`).
         qt.set_cooldown("mega", 120.0, "direct quota", true, "direct");
         let auto_settings = AppSettings {
             proxy_mode: "auto_rotate".into(),
@@ -3417,7 +3597,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(ds_route.route_id, "direct_ipv6");
+        assert_eq!(ds_route.route_id, "direct_ipv4");
 
         //    - when another healthy proxy exists, both `auto_rotate` and `always_proxy` prefer it
         let backup = pm
@@ -3905,5 +4085,59 @@ mod tests {
         assert_eq!(ui_reloaded[0].scheme, "http");
         assert!(!ui_reloaded[0].enabled);
         assert_eq!(ui_reloaded[0].priority, 42);
+    }
+
+    #[tokio::test]
+    async fn copy_with_idle_timeout_handles_sub_250ms_timeout_and_relay_rejects_premature_header_eof()
+    {
+        // 1. Sub-250ms idle timeout stays alive on an active stream sending bytes every 30ms.
+        let (mut writer_end, mut reader_end) = tokio::io::duplex(256);
+        let producer = tokio::spawn(async move {
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                writer_end.write_all(b"ping").await.unwrap();
+            }
+            drop(writer_end);
+        });
+        let mut sink = Vec::new();
+        let copied = copy_with_idle_timeout(&mut reader_end, &mut sink, Duration::from_millis(120))
+            .await
+            .expect("active stream must not expire sub-250ms idle timeout");
+        producer.await.unwrap();
+        assert_eq!(copied, 24);
+        assert_eq!(sink, b"pingpingpingpingpingping");
+
+        // 2. Truly idle stream expires cleanly under a short sub-250ms idle timeout.
+        let (_hold_open, mut stalled_reader) = tokio::io::duplex(64);
+        let mut sink2 = Vec::new();
+        let err =
+            copy_with_idle_timeout(&mut stalled_reader, &mut sink2, Duration::from_millis(80))
+                .await
+                .expect_err("stalled stream must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        // 3. Premature EOF mid-response headers must return Err and never forward a forged response.
+        let (mut up_w, mut up_r) = tokio::io::duplex(256);
+        let mut client_out = Vec::new();
+        up_w.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n")
+            .await
+            .unwrap();
+        drop(up_w); // EOF before terminating `\r\n`
+        let res = relay_upstream_http_response_with_timeout(
+            &mut up_r,
+            &mut client_out,
+            false,
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "premature EOF mid-headers must error instead of synthesizing a 200 OK: {res:?}"
+        );
+        assert!(
+            client_out.is_empty(),
+            "client must receive zero bytes on truncated upstream headers"
+        );
     }
 }

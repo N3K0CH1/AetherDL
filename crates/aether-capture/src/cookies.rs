@@ -1975,11 +1975,16 @@ where
 
     let mut out = Vec::new();
     let mut decrypted_or_nonempty = 0usize;
+    let mut decrypted_encrypted = 0usize;
     let mut failed_decrypt = 0usize;
     let mut saw_v20 = 0usize;
     let mut saw_v11 = 0usize;
     let mut linux_v11_secret_missing = false;
     let mut macos_secret_missing = false;
+    // Pre-derive PBKDF2 AES-128 keys ONCE per DB instead of repeating 1,003 iterations per cookie row!
+    let mut cached_macos_v10_key: Option<Option<Zeroizing<[u8; 16]>>> = None;
+    let mut cached_linux_v10_key: Option<Zeroizing<[u8; 16]>> = None;
+    let mut cached_linux_v11_key: Option<Option<Zeroizing<[u8; 16]>>> = None;
 
     for item in rows.flatten() {
         let (
@@ -2011,12 +2016,15 @@ where
             }
         } else if cfg!(target_os = "macos") {
             if encrypted.starts_with(b"v10") {
-                let secret = macos_v10_secret
-                    .get_or_insert_with(|| macos_secret_loader(def))
-                    .as_deref();
-                match secret {
-                    Some(pw) => {
-                        decrypt_chromium_macos_value(&encrypted, pw, &host_key, meta_version)
+                let key_opt = cached_macos_v10_key.get_or_insert_with(|| {
+                    let secret = macos_v10_secret
+                        .get_or_insert_with(|| macos_secret_loader(def))
+                        .as_deref();
+                    secret.map(|pw| Zeroizing::new(derive_chromium_macos_key(pw)))
+                });
+                match key_opt {
+                    Some(k) => {
+                        decrypt_chromium_cbc_with_key(&encrypted, k, &host_key, meta_version, false)
                     }
                     None => {
                         macos_secret_missing = true;
@@ -2027,17 +2035,27 @@ where
                 None
             }
         } else if encrypted.starts_with(b"v10") {
-            decrypt_chromium_linux_value(&encrypted, b"peanuts", &host_key, meta_version)
+            let k = cached_linux_v10_key
+                .get_or_insert_with(|| Zeroizing::new(derive_chromium_linux_key(b"peanuts")));
+            decrypt_chromium_cbc_with_key(&encrypted, k, &host_key, meta_version, true)
         } else if encrypted.starts_with(b"v11") {
             saw_v11 += 1;
-            let secret = linux_v11_secret
-                .get_or_insert_with(|| linux_secret_loader(def))
-                .as_deref();
-            match secret {
-                Some(pw) => decrypt_chromium_linux_value(&encrypted, pw, &host_key, meta_version),
+            let key_opt = cached_linux_v11_key.get_or_insert_with(|| {
+                let secret = linux_v11_secret
+                    .get_or_insert_with(|| linux_secret_loader(def))
+                    .as_deref();
+                secret.map(|pw| Zeroizing::new(derive_chromium_linux_key(pw)))
+            });
+            match key_opt {
+                Some(k) => {
+                    decrypt_chromium_cbc_with_key(&encrypted, k, &host_key, meta_version, true)
+                }
                 None => {
                     linux_v11_secret_missing = true;
-                    decrypt_chromium_linux_value(&encrypted, b"peanuts", &host_key, meta_version)
+                    let k = cached_linux_v10_key.get_or_insert_with(|| {
+                        Zeroizing::new(derive_chromium_linux_key(b"peanuts"))
+                    });
+                    decrypt_chromium_cbc_with_key(&encrypted, k, &host_key, meta_version, true)
                 }
             }
         } else {
@@ -2070,11 +2088,20 @@ where
             if has_usable_value {
                 decrypted_or_nonempty += 1;
             }
+            if was_encrypted {
+                decrypted_encrypted += 1;
+            }
             out.push(clean);
         }
     }
 
-    if decrypted_or_nonempty == 0 && failed_decrypt > 0 {
+    if failed_decrypt > 0
+        && (decrypted_or_nonempty == 0
+            || (decrypted_encrypted == 0
+                && (saw_v20 > 0
+                    || (saw_v11 > 0 && linux_v11_secret_missing)
+                    || macos_secret_missing)))
+    {
         if saw_v20 > 0 {
             return Err(CaptureError::Cookie(
                 "Chrome/Edge/Brave on Windows encrypt cookies with App-Bound Encryption (v20), which external apps cannot decrypt. Use Firefox, export a cookies.txt file, or sign in via AetherDL's Capture Browser.".into(),

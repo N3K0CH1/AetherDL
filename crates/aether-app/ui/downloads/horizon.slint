@@ -34,6 +34,7 @@ export component AetherCoreHorizon inherits GlassSurface {
     callback core-clicked;
     callback core-double-clicked;
     callback toggle-compact;
+    callback filter-failed;
 
     // Live exact orb center coordinates bound directly to the rendered orb geometry
     out property <length> orb-abs-x: root.compact
@@ -75,7 +76,11 @@ export component AetherCoreHorizon inherits GlassSurface {
     accessible-role: groupbox;
     accessible-label: Tr.widget-live-throughput + " " + root.speed-text;
 
-    height: root.compact ? Tokens.hero-compact-height : (root.roomy ? Tokens.hero-height : 144px);
+    property <length> target-h: root.compact ? Tokens.hero-compact-height : (root.roomy ? Tokens.hero-height : 144px);
+    property <length> anim-h: self.target-h;
+    animate anim-h { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+    height: Theme.motion-enabled ? self.anim-h : self.target-h;
     corner-radius: Theme.radius-lg;
     clip-content: !root.compact && self.height < (root.roomy ? (Tokens.hero-height - 2px) : 142px);
     surface-bg: Theme.chrome-bg;
@@ -97,8 +102,6 @@ export component AetherCoreHorizon inherits GlassSurface {
             : (root.error-alert
                 ? Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.34 : 0.16)
                 : (Theme.dark-mode ? rgba(0, 0, 0, 0.45) : rgba(20, 22, 34, 0.08))));
-
-    animate height { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
     // GPU Living Velocity Waveform emerging seamlessly from behind the Core telemetry
     if root.show-graph && !root.compact: Image {
@@ -321,6 +324,8 @@ export component AetherCoreHorizon inherits GlassSurface {
                         text: root.failed-count + " " + Tr.dl-filter-failed;
                         tone: "rose";
                         dot: true;
+                        clickable: true;
+                        clicked => { root.filter-failed(); }
                     }
                 }
 
@@ -334,67 +339,80 @@ export component AetherCoreHorizon inherits GlassSurface {
                     color: root.speed-record-active ? (Theme.high-contrast ? Theme.accent-gold : Theme.gold-record-grad) : Theme.text-primary;
                 }
 
-                // Secondary Precision Instrument Telemetry Row
-                HorizontalLayout {
-                    spacing: 14px;
-                    alignment: start;
+                // Secondary Precision Instrument Telemetry Row (clipped cleanly in verbose locales)
+                Rectangle {
+                    width: min(sec-tel-row.preferred-width, max(220px, root.pane-width - (root.roomy ? 268px : 230px)));
+                    height: sec-tel-row.preferred-height;
+                    clip: true;
 
-                    HorizontalLayout {
-                        spacing: 5px;
-                        Text {
-                            text: root.active-count;
-                            font-size: 13px;
-                            font-weight: 700;
-                            font-family: Theme.font-mono;
-                            color: root.active-count > 0 ? Theme.accent-cyan : Theme.text-secondary;
-                            vertical-alignment: center;
+                    sec-tel-row := HorizontalLayout {
+                        width: parent.width;
+                        spacing: 14px;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
+                            spacing: 5px;
+                            Text {
+                                text: root.active-count;
+                                font-size: 13px;
+                                font-weight: 700;
+                                font-family: Theme.font-mono;
+                                color: root.active-count > 0 ? Theme.accent-cyan : Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: Tr.dl-filter-active.to-uppercase();
+                                font-size: 9.5px;
+                                font-weight: 700;
+                                letter-spacing: 1.1px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
                         }
-                        Text {
-                            text: Tr.dl-filter-active.to-uppercase();
-                            font-size: 9.5px;
-                            font-weight: 700;
-                            letter-spacing: 1.1px;
+
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
+                            spacing: 5px;
+                            Text {
+                                text: root.queued-count;
+                                font-size: 13px;
+                                font-weight: 700;
+                                font-family: Theme.font-mono;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: Tr.dl-filter-queued.to-uppercase();
+                                font-size: 9.5px;
+                                font-weight: 700;
+                                letter-spacing: 1.1px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.peak-text != "": Text {
+                            text: root.peak-text;
+                            font-size: 11px;
+                            font-weight: 600;
+                            font-family: Theme.font-mono;
+                            color: root.speed-record-active ? Theme.accent-gold : Theme.accent-indigo;
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+
+                        if root.queue-eta-text != "": Text {
+                            text: "· " + root.queue-eta-text;
+                            font-size: 11px;
+                            font-weight: 600;
+                            font-family: Theme.font-mono;
                             color: Theme.text-muted;
                             vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
                         }
-                    }
-
-                    HorizontalLayout {
-                        spacing: 5px;
-                        Text {
-                            text: root.queued-count;
-                            font-size: 13px;
-                            font-weight: 700;
-                            font-family: Theme.font-mono;
-                            color: Theme.text-secondary;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: Tr.dl-filter-queued.to-uppercase();
-                            font-size: 9.5px;
-                            font-weight: 700;
-                            letter-spacing: 1.1px;
-                            color: Theme.text-muted;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    if root.peak-text != "": Text {
-                        text: root.peak-text;
-                        font-size: 11px;
-                        font-weight: 600;
-                        font-family: Theme.font-mono;
-                        color: root.speed-record-active ? Theme.accent-gold : Theme.accent-indigo;
-                        vertical-alignment: center;
-                    }
-
-                    if root.queue-eta-text != "": Text {
-                        text: "· " + root.queue-eta-text;
-                        font-size: 11px;
-                        font-weight: 600;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-muted;
-                        vertical-alignment: center;
                     }
                 }
             }

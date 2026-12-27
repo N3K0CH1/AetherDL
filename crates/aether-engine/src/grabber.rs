@@ -646,6 +646,29 @@ impl AetherEngine {
         self.emit_grabber_updated();
     }
 
+    /// Toggle selection on multiple grabbed items in a single lock & UI update pass.
+    pub fn grabber_toggle_select_ids(&self, ids: &[String], selected: bool) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let target: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut changed = 0usize;
+        {
+            let mut list = self.grabbed.write();
+            for g in list.iter_mut() {
+                if target.contains(g.id.as_str()) && g.status != "error" && g.selected != selected
+                {
+                    g.selected = selected;
+                    changed += 1;
+                }
+            }
+        }
+        if changed > 0 {
+            self.emit_grabber_updated();
+        }
+        changed
+    }
+
     pub fn grabber_toggle_package_select(&self, pkg: &str, selected: bool) {
         {
             let mut list = self.grabbed.write();
@@ -893,8 +916,16 @@ impl AetherEngine {
         let target_url = {
             let mut list = self.grabbed.write();
             if let Some(pos) = list.iter().position(|g| g.id == id) {
-                let removed = list.remove(pos);
-                Some(removed.url)
+                let candidate = list[pos].url.clone();
+                if extract_urls(&candidate).is_empty() {
+                    warn!(
+                        item_id = %id,
+                        "grabber_retry_item: item URL is not extractable; keeping item in grabber"
+                    );
+                    return 0;
+                }
+                list.remove(pos);
+                Some(candidate)
             } else {
                 None
             }
@@ -955,6 +986,15 @@ impl AetherEngine {
     /// Move a single ready LinkGrabber item by `id` into the active download queue.
     pub fn grabber_start_item(self: &Arc<Self>, id: &str) -> Result<usize> {
         self.start_grabbed_matching(|g| g.id == id && g.status == "ready")
+    }
+
+    /// Move a batch of ready LinkGrabber items by `ids` into the active download queue in one pass.
+    pub fn grabber_start_ids(self: &Arc<Self>, ids: &[String]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let target: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.start_grabbed_matching(|g| target.contains(g.id.as_str()) && g.status == "ready")
     }
 
     fn start_grabbed_matching<F>(self: &Arc<Self>, mut pred: F) -> Result<usize>

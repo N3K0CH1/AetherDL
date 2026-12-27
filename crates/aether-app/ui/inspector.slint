@@ -22,11 +22,18 @@ component InspectorBlock inherits Rectangle {
     border-color: Theme.border-card;
     clip: true;
 
-    // Soft top-lit glass sheen
+    // Soft top-lit glass sheen + crisp 1px specular catch
     if !Theme.high-contrast: Rectangle {
         width: 100%;
         height: 100%;
         background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 50%);
+    }
+    if !Theme.high-contrast: Rectangle {
+        x: 10px;
+        y: 0px;
+        width: max(0px, parent.width - 20px);
+        height: 1px;
+        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
     }
 
     blk-col := VerticalLayout {
@@ -170,7 +177,7 @@ export component TransferInspector inherits GlassSurface {
         }
 
         // ── Scrollable Body Blocks ────────────────────────────────────────
-        GlassScrollView {
+        insp-scroll := GlassScrollView {
             vertical-stretch: 1;
             content-height: insp-body.preferred-height + 16px;
 
@@ -192,14 +199,22 @@ export component TransferInspector inherits GlassSurface {
                     border-color: item.status == "downloading" ? Theme.aurora-edge : Theme.border-card;
                     clip: true;
 
-                    if Theme.dark-mode && !Theme.high-contrast: Rectangle {
+                    if !Theme.high-contrast: Rectangle {
                         x: (parent.width - self.width) / 2;
                         y: -40px;
                         width: 260px;
                         height: 230px;
                         background: @radial-gradient(circle,
-                            Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.26 : 0.10) 0%,
+                            Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.26 : 0.11) 0%,
                             transparent 70%);
+                    }
+
+                    if !Theme.high-contrast: Rectangle {
+                        x: 10px;
+                        y: 0px;
+                        width: max(0px, parent.width - 20px);
+                        height: 1px;
+                        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
                     }
 
                     hero-col := VerticalLayout {
@@ -347,16 +362,29 @@ export component TransferInspector inherits GlassSurface {
                         wrap: word-wrap;
                     }
 
-                    // Piece availability heatmap strip (16 quantized piece bands)
-                    HorizontalLayout {
-                        spacing: 2px;
-                        height: 8px;
-                        for idx in 16: Rectangle {
-                            horizontal-stretch: 1;
-                            border-radius: 2px;
-                            background: (idx / 16.0) < item.progress
-                                ? (item.status == "seeding" ? Theme.accent-emerald : Theme.accent-cyan)
-                                : Theme.track-bg;
+                    // Piece availability heatmap strip (16 quantized piece bands in recessed trough)
+                    Rectangle {
+                        height: 12px;
+                        border-radius: 4px;
+                        background: Theme.track-bg;
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 2px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.48) : rgba(20, 22, 34, 0.14);
+
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+                            for idx in 16: Rectangle {
+                                property <bool> filled: (idx / 16.0) < item.progress;
+                                horizontal-stretch: 1;
+                                border-radius: 2px;
+                                background: filled
+                                    ? (item.status == "seeding" ? Theme.accent-emerald : Theme.accent-cyan)
+                                    : Theme.divider;
+                                drop-shadow-blur: (!Theme.high-contrast && filled && (item.status == "downloading" || item.status == "seeding"))
+                                    ? (4px * Theme.halo-strength) : 0px;
+                                drop-shadow-color: item.status == "seeding" ? Theme.accent-emerald.with-alpha(0.55) : Theme.glow-cyan;
+                            }
                         }
                     }
                 }
@@ -493,6 +521,13 @@ export component TransferInspector inherits GlassSurface {
                         height: 100%;
                         background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 50%);
                     }
+                    if !Theme.high-contrast: Rectangle {
+                        x: 10px;
+                        y: 0px;
+                        width: max(0px, parent.width - 20px);
+                        height: 1px;
+                        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                    }
 
                     src-url-col := VerticalLayout {
                         width: parent.width;
@@ -519,7 +554,7 @@ export component TransferInspector inherits GlassSurface {
 
                             GlassButton {
                                 height: 22px;
-                                border-radius: 7px;
+                                corner-radius: 7px;
                                 text: Tr.inspector-copy-url;
                                 icon-commands: "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2 M9 2h6v4H9z";
                                 compact: true;
@@ -532,9 +567,12 @@ export component TransferInspector inherits GlassSurface {
                             vertical-stretch: 0;
                             height: max(30px, url-well.preferred-height);
                             border-radius: 7px;
-                            background: Theme.input-bg;
+                            background: Theme.input-glass-grad;
                             border-width: 1px;
                             border-color: Theme.border-card;
+                            inner-shadow-blur: Theme.high-contrast ? 0px : 3px;
+                            inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                            inner-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.45) : rgba(20, 22, 34, 0.10);
                             url-well := VerticalLayout {
                                 padding: 7px;
                                 url-input := TextInput {
@@ -555,100 +593,202 @@ export component TransferInspector inherits GlassSurface {
                     }
                 }
 
-                // 10. Destination + Copy Path (explicit recessed well — never clips vertically!)
-                InspectorBlock {
-                    label: Tr.inspector-destination;
-                    Rectangle {
-                        vertical-stretch: 0;
-                        height: max(30px, dest-well.preferred-height);
-                        border-radius: 7px;
-                        background: Theme.input-bg;
-                        border-width: 1px;
-                        border-color: Theme.border-card;
-                        dest-well := VerticalLayout {
-                            padding: 7px;
-                            dest-input := TextInput {
-                                height: max(16px, self.preferred-height);
-                                enabled: !UiFocusState.overlay-active || root.in-overlay;
-                                text: item.dest-path != "" ? item.dest-path : (item.save-dir + "/" + item.filename);
-                                read-only: true;
-                                single-line: false;
-                                wrap: word-wrap;
-                                font-size: 11px;
-                                font-family: Theme.font-mono;
-                                color: Theme.text-secondary;
-                                selection-background-color: Theme.accent-cyan.with-alpha(0.35);
-                                selection-foreground-color: Theme.text-primary;
+                // 10. Destination + inline Copy Path on header row (unified with Source URL)
+                Rectangle {
+                    vertical-stretch: 0;
+                    height: dest-blk-col.preferred-height;
+                    border-radius: Theme.radius-md;
+                    background: Theme.inset-bg;
+                    border-width: 1px;
+                    border-color: Theme.border-card;
+                    clip: true;
+
+                    if !Theme.high-contrast: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 50%);
+                    }
+                    if !Theme.high-contrast: Rectangle {
+                        x: 10px;
+                        y: 0px;
+                        width: max(0px, parent.width - 20px);
+                        height: 1px;
+                        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                    }
+
+                    dest-blk-col := VerticalLayout {
+                        width: parent.width;
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        padding-top: 8px;
+                        padding-bottom: 10px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: space-between;
+
+                            Text {
+                                text: Tr.inspector-destination.to-uppercase();
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            GlassButton {
+                                height: 22px;
+                                corner-radius: 7px;
+                                text: Tr.inspector-copy-path;
+                                icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
+                                compact: true;
+                                in-overlay: root.in-overlay;
+                                clicked => { root.copy-path(item.id); }
                             }
                         }
-                    }
-                    GlassButton {
-                        text: Tr.inspector-copy-path;
-                        icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
-                        compact: true;
-                        in-overlay: root.in-overlay;
-                        clicked => { root.copy-path(item.id); }
-                    }
-                }
 
-                // 11. SHA-256 Integrity Checksum (Completed items)
-                if item.status == "completed": InspectorBlock {
-                    label: Tr.inspector-sha-title;
-
-                    if item.sha256 == "": GlassButton {
-                        text: root.sha-computing ? Tr.inspector-sha-computing : Tr.inspector-sha-compute;
-                        enabled: !root.sha-computing;
-                        compact: true;
-                        in-overlay: root.in-overlay;
-                        clicked => { root.compute-sha256(item.id); }
-                    }
-
-                    if item.sha256 != "": VerticalLayout {
-                        spacing: 6px;
                         Rectangle {
+                            vertical-stretch: 0;
+                            height: max(30px, dest-well.preferred-height);
                             border-radius: 7px;
-                            background: Theme.input-bg;
+                            background: Theme.input-glass-grad;
                             border-width: 1px;
                             border-color: Theme.border-card;
-                            VerticalLayout {
+                            inner-shadow-blur: Theme.high-contrast ? 0px : 3px;
+                            inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                            inner-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.45) : rgba(20, 22, 34, 0.10);
+                            dest-well := VerticalLayout {
                                 padding: 7px;
-                                sha256-input := TextInput {
+                                dest-input := TextInput {
+                                    height: max(16px, self.preferred-height);
                                     enabled: !UiFocusState.overlay-active || root.in-overlay;
-                                    text: item.sha256;
+                                    text: item.dest-path != "" ? item.dest-path : (item.save-dir + "/" + item.filename);
                                     read-only: true;
                                     single-line: false;
                                     wrap: word-wrap;
-                                    font-size: 10.5px;
+                                    font-size: 11px;
                                     font-family: Theme.font-mono;
-                                    color: Theme.accent-cyan;
+                                    color: Theme.text-secondary;
                                     selection-background-color: Theme.accent-cyan.with-alpha(0.35);
                                     selection-foreground-color: Theme.text-primary;
-                                    changed has-focus => { root.sha256-input-focused = self.has-focus; }
                                 }
                             }
                         }
-                        GlassButton {
-                            text: Tr.inspector-sha-copy;
+                    }
+                }
+
+                // 11. SHA-256 Integrity Checksum (Completed items — inline Copy SHA-256 on header row)
+                if item.status == "completed": Rectangle {
+                    vertical-stretch: 0;
+                    height: sha-blk-col.preferred-height;
+                    border-radius: Theme.radius-md;
+                    background: Theme.inset-bg;
+                    border-width: 1px;
+                    border-color: Theme.border-card;
+                    clip: true;
+
+                    if !Theme.high-contrast: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 50%);
+                    }
+                    if !Theme.high-contrast: Rectangle {
+                        x: 10px;
+                        y: 0px;
+                        width: max(0px, parent.width - 20px);
+                        height: 1px;
+                        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+                    }
+
+                    sha-blk-col := VerticalLayout {
+                        width: parent.width;
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        padding-top: 8px;
+                        padding-bottom: 10px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: space-between;
+
+                            Text {
+                                text: Tr.inspector-sha-title.to-uppercase();
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            if item.sha256 != "": GlassButton {
+                                height: 22px;
+                                corner-radius: 7px;
+                                text: Tr.inspector-sha-copy;
+                                icon-commands: "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2 M9 2h6v4H9z";
+                                compact: true;
+                                in-overlay: root.in-overlay;
+                                clicked => { root.copy-sha256(item.id); }
+                            }
+                        }
+
+                        if item.sha256 == "": GlassButton {
+                            text: root.sha-computing ? Tr.inspector-sha-computing : Tr.inspector-sha-compute;
+                            enabled: !root.sha-computing;
                             compact: true;
                             in-overlay: root.in-overlay;
-                            clicked => { root.copy-sha256(item.id); }
+                            clicked => { root.compute-sha256(item.id); }
                         }
-                        expected-sha256-input := GlassTextInput {
-                            compact: true;
-                            in-overlay: root.in-overlay;
-                            monospace: true;
-                            text <=> root.expected-sha256;
-                            placeholder: Tr.inspector-sha-placeholder;
-                            edited(v) => { root.expected-sha256-changed(v); }
-                            changed has-focus => { root.expected-sha256-input-focused = self.has-focus; }
-                        }
-                        if root.sha-verify-state == "match": GlassChip {
-                            text: Tr.inspector-sha-match;
-                            tone: "emerald";
-                        }
-                        if root.sha-verify-state == "mismatch": GlassChip {
-                            text: Tr.inspector-sha-mismatch;
-                            tone: "rose";
+
+                        if item.sha256 != "": VerticalLayout {
+                            spacing: 6px;
+                            Rectangle {
+                                border-radius: 7px;
+                                background: Theme.input-glass-grad;
+                                border-width: 1px;
+                                border-color: Theme.border-card;
+                                inner-shadow-blur: Theme.high-contrast ? 0px : 3px;
+                                inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                                inner-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.45) : rgba(20, 22, 34, 0.10);
+                                VerticalLayout {
+                                    padding: 7px;
+                                    sha256-input := TextInput {
+                                        enabled: !UiFocusState.overlay-active || root.in-overlay;
+                                        text: item.sha256;
+                                        read-only: true;
+                                        single-line: false;
+                                        wrap: word-wrap;
+                                        font-size: 10.5px;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.accent-cyan;
+                                        selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                                        selection-foreground-color: Theme.text-primary;
+                                        changed has-focus => { root.sha256-input-focused = self.has-focus; }
+                                    }
+                                }
+                            }
+                            expected-sha256-input := GlassTextInput {
+                                compact: true;
+                                in-overlay: root.in-overlay;
+                                monospace: true;
+                                text <=> root.expected-sha256;
+                                placeholder: Tr.inspector-sha-placeholder;
+                                edited(v) => { root.expected-sha256-changed(v); }
+                                changed has-focus => { root.expected-sha256-input-focused = self.has-focus; }
+                            }
+                            if root.sha-verify-state == "match": GlassChip {
+                                text: Tr.inspector-sha-match;
+                                tone: "emerald";
+                            }
+                            if root.sha-verify-state == "mismatch": GlassChip {
+                                text: Tr.inspector-sha-mismatch;
+                                tone: "rose";
+                            }
                         }
                     }
                 }
@@ -760,6 +900,16 @@ export component TransferInspector inherits GlassSurface {
                     clicked => { root.retry-item(item.id); }
                 }
 
+                if item.status == "extracting": GlassButton {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    in-overlay: root.in-overlay;
+                    text: Tr.dl-status-extracting;
+                    enabled: false;
+                    tone: "purple";
+                    compact: true;
+                }
+
                 if item.status == "queued": GlassButton {
                     horizontal-stretch: 1;
                     min-width: 0px;
@@ -799,7 +949,7 @@ export component TransferInspector inherits GlassSurface {
                     clicked => { root.redownload(item.id); }
                 }
 
-                DangerButton {
+                if item.status != "extracting": DangerButton {
                     horizontal-stretch: 1;
                     min-width: 0px;
                     in-overlay: root.in-overlay;

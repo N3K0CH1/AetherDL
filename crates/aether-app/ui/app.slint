@@ -54,7 +54,7 @@ export component AppWindow inherits Window {
     in-out property <string> active-view: "downloads"; // downloads|grabber|history|quotas|settings
     in-out property <string> active-category: "all";
     in property <string> active-category-label: "";
-    in property <string> app-version: "3.1.0";
+    in property <string> app-version: "3.2.0";
 
     // ── Titlebar & Live Throughput State ──────────────────────────────────
     in property <string> speed-text: "0 B/s";
@@ -95,6 +95,8 @@ export component AppWindow inherits Window {
     out property <float> omnibar-center-x: clamp(omnibar.center-abs-x / max(1px, root.width), 0.10, 0.90);
     out property <float> omnibar-center-y: clamp(omnibar.center-abs-y / max(1px, root.height), 0.06, 0.94);
     out property <float> starmap-aspect: hist-view.sky-aspect;
+    out property <float> starmap-abs-x: hist-view.sky-abs-x / 1px;
+    out property <float> starmap-abs-y: hist-view.sky-abs-y / 1px;
     out property <float> starmap-logical-w: hist-view.sky-width / 1px;
     out property <float> starmap-logical-h: hist-view.sky-height / 1px;
     out property <bool> starmap-visible: hist-view.starmap-visible;
@@ -317,8 +319,9 @@ export component AppWindow inherits Window {
         else if (root.active-view == "settings") { settings-view.focus-search(); }
     }
 
-    // Docked Inspector requires >= 1220px so card metadata is never crushed on narrower windows
-    property <bool> is-narrow: root.width < 1220px;
+    // Docked Inspector requires >= 1280px so workspace stays roomy with a full 336px Inspector
+    property <bool> is-narrow: root.width < 1280px;
+    property <length> inspector-w: 336px;
     property <bool> any-modal-or-palette-open:
         OverlayStore.active-modal != "none"
         || OverlayStore.command-palette-open
@@ -331,6 +334,7 @@ export component AppWindow inherits Window {
     property <bool> show-telemetry-proxy: root.telemetry-proxy-text != "";
     property <bool> show-telemetry-debrid: root.telemetry-debrid-text != "" && root.pane-width >= 910px;
     property <bool> show-telemetry-cooldown: root.telemetry-cooldown-text != "";
+    property <bool> show-telemetry-version: root.pane-width >= 1010px;
 
     changed show-telemetry-proxy => {
         if (!self.show-telemetry-proxy) { TooltipState.hide-if(Tr.telemetry-proxy-title); }
@@ -340,6 +344,9 @@ export component AppWindow inherits Window {
     }
     changed show-telemetry-cooldown => {
         if (!self.show-telemetry-cooldown) { TooltipState.hide-if(Tr.telemetry-quota-title); }
+    }
+    changed show-telemetry-version => {
+        if (!self.show-telemetry-version) { TooltipState.hide-if(Tr.menu-help-about); }
     }
 
     property <string> overlay-tooltip-sig:
@@ -405,7 +412,7 @@ export component AppWindow inherits Window {
     property <length> pane-width: max(320px, root.width
         - (Theme.is-maximized ? 12px : 20px)
         - 78px
-        - (root.inspector-open && !root.is-narrow ? 330px : 0px));
+        - (root.inspector-open && !root.is-narrow ? (root.inspector-w + 10px) : 0px));
 
     // ═══════════════════════════════════════════════════════════════════════
     // OPTICAL AMBIENT BACKDROP (Skipped when Layer 1 OpenGL Underlay is Active!)
@@ -1377,17 +1384,22 @@ export component AppWindow inherits Window {
                                         OverlayStore.context-menu-open = false;
                                         OverlayStore.telemetry-popover-x = self.absolute-position.x;
                                         OverlayStore.telemetry-popover = OverlayStore.telemetry-popover == "slots" ? "none" : "slots";
-                                        root.restore-key-focus();
+                                        if (OverlayStore.telemetry-popover == "none") { root.restore-key-focus(); }
                                     }
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
                                     transform-scale: slt-ta.pressed ? 0.95 : 1.0;
-                                    background: OverlayStore.telemetry-popover == "slots"
-                                        ? Theme.pill-hover
-                                        : ((slt-ta.has-hover || slt-fs.has-focus) ? Theme.pill-bg : transparent);
+                                    background: slt-ta.pressed
+                                        ? Theme.btn-glass-pressed-grad
+                                        : ((OverlayStore.telemetry-popover == "slots" || slt-ta.has-hover || slt-fs.has-focus)
+                                            ? Theme.btn-glass-hover-grad
+                                            : transparent);
                                     border-width: slt-fs.has-focus ? 1.5px : 1px;
                                     border-color: slt-fs.has-focus ? Theme.accent-cyan : ((slt-ta.has-hover || OverlayStore.telemetry-popover == "slots") ? Theme.border-strong : transparent);
+                                    inner-shadow-blur: (!Theme.high-contrast && (slt-ta.has-hover || OverlayStore.telemetry-popover == "slots")) ? 1px : 0px;
+                                    inner-shadow-offset-y: (!Theme.high-contrast && (slt-ta.has-hover || OverlayStore.telemetry-popover == "slots")) ? 1px : 0px;
+                                    inner-shadow-color: (!Theme.high-contrast && (slt-ta.has-hover || OverlayStore.telemetry-popover == "slots")) ? Theme.specular-top : transparent;
                                     animate background, border-color { duration: 100ms; }
                                     animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
@@ -1400,7 +1412,7 @@ export component AppWindow inherits Window {
                                                 OverlayStore.context-menu-open = false;
                                                 OverlayStore.telemetry-popover-x = parent.absolute-position.x;
                                                 OverlayStore.telemetry-popover = OverlayStore.telemetry-popover == "slots" ? "none" : "slots";
-                                                root.restore-key-focus();
+                                                if (OverlayStore.telemetry-popover == "none") { root.restore-key-focus(); }
                                                 return accept;
                                             }
                                             return reject;
@@ -1441,7 +1453,7 @@ export component AppWindow inherits Window {
                                             OverlayStore.context-menu-open = false;
                                             OverlayStore.telemetry-popover-x = self.absolute-position.x;
                                             OverlayStore.telemetry-popover = OverlayStore.telemetry-popover == "slots" ? "none" : "slots";
-                                            root.restore-key-focus();
+                                            if (OverlayStore.telemetry-popover == "none") { root.restore-key-focus(); }
                                         }
                                     }
                                 }
@@ -1459,17 +1471,22 @@ export component AppWindow inherits Window {
                                         OverlayStore.context-menu-open = false;
                                         OverlayStore.telemetry-popover-x = self.absolute-position.x;
                                         OverlayStore.telemetry-popover = OverlayStore.telemetry-popover == "speed" ? "none" : "speed";
-                                        root.restore-key-focus();
+                                        if (OverlayStore.telemetry-popover == "none") { root.restore-key-focus(); }
                                     }
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
                                     transform-scale: lim-ta.pressed ? 0.95 : 1.0;
-                                    background: OverlayStore.telemetry-popover == "speed"
-                                        ? Theme.pill-hover
-                                        : ((lim-ta.has-hover || lim-fs.has-focus) ? Theme.pill-bg : transparent);
+                                    background: lim-ta.pressed
+                                        ? Theme.btn-glass-pressed-grad
+                                        : ((OverlayStore.telemetry-popover == "speed" || lim-ta.has-hover || lim-fs.has-focus)
+                                            ? Theme.btn-glass-hover-grad
+                                            : transparent);
                                     border-width: lim-fs.has-focus ? 1.5px : 1px;
                                     border-color: lim-fs.has-focus ? Theme.accent-cyan : ((lim-ta.has-hover || OverlayStore.telemetry-popover == "speed") ? Theme.border-strong : transparent);
+                                    inner-shadow-blur: (!Theme.high-contrast && (lim-ta.has-hover || OverlayStore.telemetry-popover == "speed")) ? 1px : 0px;
+                                    inner-shadow-offset-y: (!Theme.high-contrast && (lim-ta.has-hover || OverlayStore.telemetry-popover == "speed")) ? 1px : 0px;
+                                    inner-shadow-color: (!Theme.high-contrast && (lim-ta.has-hover || OverlayStore.telemetry-popover == "speed")) ? Theme.specular-top : transparent;
                                     animate background, border-color { duration: 100ms; }
                                     animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
@@ -1482,7 +1499,7 @@ export component AppWindow inherits Window {
                                                 OverlayStore.context-menu-open = false;
                                                 OverlayStore.telemetry-popover-x = parent.absolute-position.x;
                                                 OverlayStore.telemetry-popover = OverlayStore.telemetry-popover == "speed" ? "none" : "speed";
-                                                root.restore-key-focus();
+                                                if (OverlayStore.telemetry-popover == "none") { root.restore-key-focus(); }
                                                 return accept;
                                             }
                                             return reject;
@@ -1525,7 +1542,7 @@ export component AppWindow inherits Window {
                                             OverlayStore.context-menu-open = false;
                                             OverlayStore.telemetry-popover-x = self.absolute-position.x;
                                             OverlayStore.telemetry-popover = OverlayStore.telemetry-popover == "speed" ? "none" : "speed";
-                                            root.restore-key-focus();
+                                            if (OverlayStore.telemetry-popover == "none") { root.restore-key-focus(); }
                                         }
                                     }
                                 }
@@ -1546,9 +1563,17 @@ export component AppWindow inherits Window {
                                     height: 22px;
                                     border-radius: 6px;
                                     clip: true;
-                                    background: (px-ta.has-hover || px-fs.has-focus) ? Theme.pill-hover : transparent;
-                                    border-width: px-fs.has-focus ? 1.5px : 0px;
-                                    border-color: Theme.accent-cyan;
+                                    transform-scale: px-ta.pressed ? 0.95 : 1.0;
+                                    background: px-ta.pressed
+                                        ? Theme.btn-glass-pressed-grad
+                                        : ((px-ta.has-hover || px-fs.has-focus) ? Theme.btn-glass-hover-grad : transparent);
+                                    border-width: px-fs.has-focus ? 1.5px : 1px;
+                                    border-color: px-fs.has-focus ? Theme.accent-cyan : (px-ta.has-hover ? Theme.border-strong : transparent);
+                                    inner-shadow-blur: (!Theme.high-contrast && px-ta.has-hover) ? 1px : 0px;
+                                    inner-shadow-offset-y: (!Theme.high-contrast && px-ta.has-hover) ? 1px : 0px;
+                                    inner-shadow-color: (!Theme.high-contrast && px-ta.has-hover) ? Theme.specular-top : transparent;
+                                    animate background, border-color { duration: 100ms; }
+                                    animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                                     px-fs := FocusScope {
                                         enabled: !UiFocusState.overlay-active;
                                         key-pressed(ev) => {
@@ -1606,9 +1631,17 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
-                                    background: (deb-ta.has-hover || deb-fs.has-focus) ? Theme.pill-hover : transparent;
-                                    border-width: deb-fs.has-focus ? 1.5px : 0px;
-                                    border-color: Theme.accent-cyan;
+                                    transform-scale: deb-ta.pressed ? 0.95 : 1.0;
+                                    background: deb-ta.pressed
+                                        ? Theme.btn-glass-pressed-grad
+                                        : ((deb-ta.has-hover || deb-fs.has-focus) ? Theme.btn-glass-hover-grad : transparent);
+                                    border-width: deb-fs.has-focus ? 1.5px : 1px;
+                                    border-color: deb-fs.has-focus ? Theme.accent-cyan : (deb-ta.has-hover ? Theme.border-strong : transparent);
+                                    inner-shadow-blur: (!Theme.high-contrast && deb-ta.has-hover) ? 1px : 0px;
+                                    inner-shadow-offset-y: (!Theme.high-contrast && deb-ta.has-hover) ? 1px : 0px;
+                                    inner-shadow-color: (!Theme.high-contrast && deb-ta.has-hover) ? Theme.specular-top : transparent;
+                                    animate background, border-color { duration: 100ms; }
+                                    animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                                     deb-fs := FocusScope {
                                         enabled: !UiFocusState.overlay-active;
                                         key-pressed(ev) => {
@@ -1675,9 +1708,16 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
-                                    background: (cd-ta.has-hover || cd-fs.has-focus) ? (Theme.high-contrast ? Theme.pill-hover : Theme.accent-amber.with-alpha(0.16)) : transparent;
-                                    border-width: cd-fs.has-focus ? 1.5px : 0px;
-                                    border-color: Theme.accent-amber;
+                                    transform-scale: cd-ta.pressed ? 0.95 : 1.0;
+                                    background: cd-ta.pressed
+                                        ? Theme.btn-glass-pressed-grad
+                                        : ((cd-ta.has-hover || cd-fs.has-focus) ? (Theme.high-contrast ? Theme.pill-hover : Theme.accent-amber.with-alpha(0.18)) : transparent);
+                                    border-width: cd-fs.has-focus ? 1.5px : 1px;
+                                    border-color: cd-fs.has-focus
+                                        ? Theme.accent-amber
+                                        : (cd-ta.has-hover ? (Theme.high-contrast ? Theme.accent-amber : Theme.accent-amber.with-alpha(0.45)) : transparent);
+                                    animate background, border-color { duration: 100ms; }
+                                    animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                                     cd-fs := FocusScope {
                                         enabled: !UiFocusState.overlay-active;
                                         key-pressed(ev) => {
@@ -1714,20 +1754,29 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                if root.pane-width >= 1010px: Rectangle {
+                                if root.show-telemetry-version: Rectangle {
                                     accessible-role: button;
                                     accessible-label: Tr.menu-help-about;
                                     accessible-action-default => { OverlayStore.legal-doc-mode = ""; root.open-modal("about"); }
                                     horizontal-stretch: 0;
                                     height: 22px;
                                     border-radius: 6px;
-                                    background: (ver-ta.has-hover || ver-fs.has-focus) ? Theme.pill-hover : transparent;
-                                    border-width: ver-fs.has-focus ? 1.5px : 0px;
-                                    border-color: Theme.accent-cyan;
+                                    transform-scale: ver-ta.pressed ? 0.95 : 1.0;
+                                    background: ver-ta.pressed
+                                        ? Theme.btn-glass-pressed-grad
+                                        : ((ver-ta.has-hover || ver-fs.has-focus) ? Theme.btn-glass-hover-grad : transparent);
+                                    border-width: ver-fs.has-focus ? 1.5px : 1px;
+                                    border-color: ver-fs.has-focus ? Theme.accent-cyan : (ver-ta.has-hover ? Theme.border-strong : transparent);
+                                    inner-shadow-blur: (!Theme.high-contrast && ver-ta.has-hover) ? 1px : 0px;
+                                    inner-shadow-offset-y: (!Theme.high-contrast && ver-ta.has-hover) ? 1px : 0px;
+                                    inner-shadow-color: (!Theme.high-contrast && ver-ta.has-hover) ? Theme.specular-top : transparent;
+                                    animate background, border-color { duration: 100ms; }
+                                    animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                                     ver-fs := FocusScope {
                                         enabled: !UiFocusState.overlay-active;
                                         key-pressed(ev) => {
                                             if (ev.text == Key.Return || ev.text == " ") {
+                                                TooltipState.hide();
                                                 OverlayStore.legal-doc-mode = "";
                                                 root.open-modal("about");
                                                 return accept;
@@ -1736,19 +1785,26 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     HorizontalLayout {
-                                        padding-left: compact-bar ? 3px : 4px;
-                                        padding-right: compact-bar ? 3px : 4px;
+                                        padding-left: compact-bar ? 4px : 6px;
+                                        padding-right: compact-bar ? 4px : 6px;
                                         Text {
                                             text: Tr.app-name + " v" + root.app-version;
                                             font-size: compact-bar ? 10px : 11px;
                                             font-family: Theme.font-mono;
-                                            color: Theme.text-muted;
+                                            color: (ver-ta.has-hover || ver-fs.has-focus) ? Theme.text-primary : Theme.text-muted;
                                             vertical-alignment: center;
                                         }
                                     }
                                     ver-ta := TouchArea {
                                         mouse-cursor: pointer;
-                                        clicked => { OverlayStore.legal-doc-mode = ""; root.open-modal("about"); }
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                TooltipState.show(Tr.menu-help-about, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                            } else {
+                                                TooltipState.hide-if(Tr.menu-help-about);
+                                            }
+                                        }
+                                        clicked => { TooltipState.hide(); OverlayStore.legal-doc-mode = ""; root.open-modal("about"); }
                                     }
                                 }
                             }
@@ -1756,17 +1812,17 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Right Collapsible Transfer Inspector (320px + 10px left gap animated smoothly, zero phantom gap when closed)
+                // Right Collapsible Transfer Inspector (316–336px + 10px left gap animated smoothly, zero phantom gap when closed)
                 Rectangle {
                     horizontal-stretch: 0;
                     visible: root.insp-dock-t > 0.005;
-                    width: (320px + 10px) * root.insp-dock-t;
+                    width: (root.inspector-w + 10px) * root.insp-dock-t;
                     clip: true;
 
                     TransferInspector {
                         x: 10px + (1.0 - root.insp-dock-t) * 28px;
                         y: 0px;
-                        width: 320px;
+                        width: root.inspector-w;
                         height: parent.height;
                         opacity: root.insp-dock-t;
                         item: root.inspected-item;
@@ -1813,14 +1869,14 @@ export component AppWindow inherits Window {
         // OVERLAYS (Declaration Order = Z-Order; Inside key-scope for Shortcuts)
         // ═══════════════════════════════════════════════════════════════════
 
-        // 1. Narrow-Screen Floating Inspector Drawer (Smooth right-edge slide)
+        // 1. Narrow-Screen Floating Inspector Drawer (Full-window scrim prevents TitleBar click-through)
         Rectangle {
             visible: root.insp-drawer-t > 0.005;
             opacity: root.insp-drawer-t;
             x: 0px;
-            y: Theme.is-maximized ? 56px : 60px;
+            y: 0px;
             width: parent.width;
-            height: parent.height - self.y;
+            height: parent.height;
             background: Theme.scrim-bg;
             clip: true;
 
@@ -1831,8 +1887,9 @@ export component AppWindow inherits Window {
 
             TransferInspector {
                 x: parent.width - self.width - 10px + (1.0 - root.insp-drawer-t) * 48px;
-                y: 4px;
-                height: parent.height - 14px;
+                y: Theme.is-maximized ? 54px : 58px;
+                width: min(336px, parent.width - 28px);
+                height: parent.height - self.y - 10px;
                 in-overlay: root.inspector-open && root.is-narrow && !root.focus-mode
                     && !(OverlayStore.active-modal != "none"
                         || OverlayStore.command-palette-open
@@ -1910,8 +1967,8 @@ export component AppWindow inherits Window {
             close-window      => { root.close-window(); }
         }
 
-        // 2. Telemetry Quick Popovers (Speed Limit & Max Slots)
-        if OverlayStore.telemetry-popover != "none": TelemetryPopoverOverlay {
+        // 2. Telemetry Quick Popovers (Speed Limit & Max Slots — smooth scale-fade entry)
+        TelemetryPopoverOverlay {
             width: 100%;
             height: 100%;
             active-popover: OverlayStore.telemetry-popover;
@@ -1930,10 +1987,11 @@ export component AppWindow inherits Window {
             dismiss => { OverlayStore.telemetry-popover = "none"; root.restore-key-focus(); }
         }
 
-        // 3. Right-Click Context Menu
-        if OverlayStore.context-menu-open: ContextMenuOverlay {
+        // 3. Right-Click Context Menu (smooth scale-fade entry + Arrow/Esc nav)
+        ContextMenuOverlay {
             width: 100%;
             height: 100%;
+            open: OverlayStore.context-menu-open;
             items: OverlayStore.context-menu-items;
             anchor-x: OverlayStore.context-menu-x;
             anchor-y: OverlayStore.context-menu-y;
@@ -1946,11 +2004,12 @@ export component AppWindow inherits Window {
             dismiss => { OverlayStore.context-menu-open = false; key-scope.focus(); }
         }
 
-        // 4. Toast Notification Stack
+        // 4. Toast Notification Stack (lifts above Focus Mode playback dock on narrow screens)
         if OverlayStore.toasts.length > 0: ToastStackOverlay {
             width: min(370px, parent.width - 28px);
             x: parent.width - self.width - 16px;
-            y: parent.height - self.height - 50px;
+            y: parent.height - self.height - (root.focus-mode ? 78px : 50px);
+            covered-by-modal: OverlayStore.active-modal != "none" || OverlayStore.command-palette-open || root.is-dragging-files;
             toasts: OverlayStore.toasts;
             toast-clicked(id)   => { OverlayStore.toast-clicked(id); }
             toast-dismissed(id) => { OverlayStore.toast-dismissed(id); }
@@ -2019,8 +2078,9 @@ export component AppWindow inherits Window {
             about-open-legal(doc)      => { OverlayStore.legal-doc-mode = doc; OverlayStore.about-open-legal(doc); }
         }
 
-        // 7. Full-Window Drag-and-Drop Overlay
-        if root.is-dragging-files: DragDropOverlay {
+        // 7. Full-Window Drag-and-Drop Overlay (smooth fade-scale entry)
+        DragDropOverlay {
+            open: root.is-dragging-files;
             width: 100%;
             height: 100%;
             dismiss => {

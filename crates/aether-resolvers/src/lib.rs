@@ -132,7 +132,6 @@ pub const FAST_FREE_HOSTS: &[&str] = &[
     "pcloud.link",
     "disk.yandex.com",
     "disk.yandex.ru",
-    "1fichier.com",
     "mega.nz",
     "mega.co.nz",
     "github.com",
@@ -276,7 +275,6 @@ const COOKIE_ALIAS_GROUPS: &[&[&str]] = &[
     &["1drv.ms", "live.com", "sharepoint.com", "onedrive.com"],
     &["dropbox.com", "dropboxusercontent.com"],
     &["box.com", "boxcloud.com"],
-    &["google.com", "googleusercontent.com"],
 ];
 
 /// Unified error type returned by resolvers and link analyzers.
@@ -842,9 +840,68 @@ pub(crate) fn scoped_cookie_header(
         return direct_ck;
     }
     if same_site_for_cookies(origin_url, target_url) {
-        return jar.cookie_header_for_url(origin_url);
+        // Never leak `__Host-` prefix cookies across different hosts/paths during alias/sibling
+        // fallback: RFC 6265bis requires `__Host-` cookies to be strictly host-only & Path=/.
+        let fallback = jar.cookie_header_for_url(origin_url);
+        let filtered: Vec<&str> = fallback
+            .split(';')
+            .map(str::trim)
+            .filter(|pair| {
+                if let Some((name, _)) = pair.split_once('=') {
+                    let n = name.trim();
+                    !n.is_empty()
+                        && !n
+                            .as_bytes()
+                            .get(..7)
+                            .is_some_and(|p| p.eq_ignore_ascii_case(b"__host-"))
+                } else {
+                    false
+                }
+            })
+            .collect();
+        return filtered.join("; ");
     }
     String::new()
+}
+
+/// Enforce RFC 9110 §10.1.3 Referer safety: remove `https://` Referer headers when targeting
+/// a plaintext `http://` URL, and strip `#fragment` and `user:pass@` userinfo from any Referer.
+pub(crate) fn strip_https_referer_on_http_target(
+    headers: &mut HashMap<String, String>,
+    target_url: &str,
+) {
+    let target_is_http = Url::parse(target_url.trim())
+        .map(|u| u.scheme().eq_ignore_ascii_case("http"))
+        .unwrap_or_else(|_| target_url.trim().to_ascii_lowercase().starts_with("http://"));
+    let ref_keys: Vec<String> = headers
+        .keys()
+        .filter(|k| k.eq_ignore_ascii_case("referer"))
+        .cloned()
+        .collect();
+    for k in ref_keys {
+        let Some(raw) = headers.get(&k).cloned() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            headers.remove(&k);
+            continue;
+        }
+        if let Ok(mut parsed) = Url::parse(trimmed) {
+            if !matches!(parsed.scheme(), "http" | "https")
+                || (target_is_http && parsed.scheme().eq_ignore_ascii_case("https"))
+            {
+                headers.remove(&k);
+                continue;
+            }
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_fragment(None);
+            headers.insert(k, parsed.to_string());
+        } else if target_is_http && trimmed.to_ascii_lowercase().starts_with("https://") {
+            headers.remove(&k);
+        }
+    }
 }
 
 pub(crate) fn finalize_probed_headers(
@@ -854,6 +911,12 @@ pub(crate) fn finalize_probed_headers(
     resolved_url: &str,
     probed_cookie_header: &str,
 ) -> HashMap<String, String> {
+    let eff_target = if resolved_url.is_empty() {
+        direct_url
+    } else {
+        resolved_url
+    };
+    strip_https_referer_on_http_target(&mut extra, eff_target);
     let probed_ck = probed_cookie_header.trim();
     if !probed_ck.is_empty() {
         extra.insert("Cookie".into(), probed_ck.to_string());
@@ -1288,6 +1351,7 @@ pub(crate) async fn fetch_html_or_direct(
                 extra_out.insert("Referer".into(), hv.clone());
             }
         }
+        strip_https_referer_on_http_target(&mut extra_out, &rr.final_url);
         let ck = if !rr.resolved_cookie_header.is_empty() {
             rr.resolved_cookie_header.clone()
         } else {
@@ -1455,6 +1519,7 @@ pub(crate) async fn send_post_form(
                 if !can_forward_cookies(target_url, &next_url) {
                     next_hdrs.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
                 }
+                strip_https_referer_on_http_target(&mut next_hdrs, &next_url);
                 let hop_guard = make_proxy_hop_guard_for(ctx, origin_url, target_url);
                 let rr = send_with_redirects_guarded(
                     client,
@@ -1528,6 +1593,13 @@ pub(crate) async fn resolve_generic_direct(
     };
     let client = build_resolver_client(direct_url, ctx, 12)?;
     let mut hdrs = extra_headers.clone();
+    // Never downgrade an `https://` Referer onto a plaintext `http://` target URL!
+    if direct_url.trim().to_ascii_lowercase().starts_with("http://") {
+        hdrs.retain(|k, v| {
+            !(k.eq_ignore_ascii_case("referer")
+                && v.trim().to_ascii_lowercase().starts_with("https://"))
+        });
+    }
     if (eff_origin == direct_url || same_site_for_cookies(eff_origin, direct_url))
         && let Some(ref ck) = ctx.cookie_header
         && !ck.trim().is_empty()
@@ -1539,6 +1611,12 @@ pub(crate) async fn resolve_generic_direct(
     if !info.is_html && info.status_code < 400 {
         let mut out_hdrs = extra_headers.clone();
         out_hdrs.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+        if info.final_url.trim().to_ascii_lowercase().starts_with("http://") {
+            out_hdrs.retain(|k, v| {
+                !(k.eq_ignore_ascii_case("referer")
+                    && v.trim().to_ascii_lowercase().starts_with("https://"))
+            });
+        }
         if !info.resolved_cookie_header.is_empty() {
             out_hdrs.insert("Cookie".into(), info.resolved_cookie_header);
         }
@@ -1586,7 +1664,9 @@ mod tests {
     #[test]
     fn host_list_counts_match_specification() {
         assert_eq!(DEBRID_ONLY_DOMAINS.len(), 30);
-        assert_eq!(FAST_FREE_HOSTS.len(), 30);
+        // 1fichier.com is strictly cooldown-gated (HOST_COOLDOWN_DEFAULTS), not a fast-free host.
+        assert_eq!(FAST_FREE_HOSTS.len(), 29);
+        assert!(!FAST_FREE_HOSTS.contains(&"1fichier.com"));
         assert_eq!(KNOWN_MEDIA_HOSTS.len(), 21);
         assert_eq!(DIRECT_EPHEMERAL_HOSTS.len(), 10);
     }

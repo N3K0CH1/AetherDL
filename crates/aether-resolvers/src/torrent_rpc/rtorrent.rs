@@ -218,6 +218,7 @@ pub(super) struct RtState {
     pub(super) tmp_dir: Option<PathBuf>,
     pub(super) sock_path: PathBuf,
     pub(super) require_encryption: bool,
+    pub(super) allow_dht: bool,
 }
 
 impl RtState {
@@ -227,12 +228,14 @@ impl RtState {
             tmp_dir: None,
             sock_path: PathBuf::new(),
             require_encryption: false,
+            allow_dht: false,
         }
     }
 
     fn reset_state_locked(&mut self) {
         self.sock_path.clear();
         self.require_encryption = false;
+        self.allow_dht = false;
     }
 }
 
@@ -244,6 +247,7 @@ pub struct RtorrentScgi {
     pub(super) gid_is_private: SyncMutex<HashMap<String, bool>>,
     pub(super) gid_save_dir: SyncMutex<HashMap<String, PathBuf>>,
     inflight_slots: SyncMutex<HashMap<String, (bool, usize)>>,
+    pub(super) evicted_gids: SyncMutex<Vec<String>>,
 }
 
 struct RtSlotGuard<'a> {
@@ -290,7 +294,12 @@ impl RtorrentScgi {
             gid_is_private: SyncMutex::new(HashMap::new()),
             gid_save_dir: SyncMutex::new(HashMap::new()),
             inflight_slots: SyncMutex::new(HashMap::new()),
+            evicted_gids: SyncMutex::new(Vec::new()),
         }
+    }
+
+    pub(super) fn take_evicted_gids(&self) -> Vec<String> {
+        std::mem::take(&mut *self.evicted_gids.lock())
     }
 
     fn slot_for(&self, is_private: bool) -> &AsyncMutex<RtState> {
@@ -419,6 +428,38 @@ impl RtorrentScgi {
         self.ensure_running_for(cfg, cfg.private_mode).await
     }
 
+    async fn sync_dht_locked(st: &mut RtState, want_dht: bool) -> Result<(), String> {
+        let sock = st.sock_path.clone();
+        let dht_mode = if want_dht { "on" } else { "off" }.to_string();
+        let pex_flag = if want_dht { 1i64 } else { 0i64 };
+        let res1 = Self::scgi_call(
+            sock.clone(),
+            "dht.mode.set",
+            vec![XmlRpcParam::Str(String::new()), XmlRpcParam::Str(dht_mode)],
+        )
+        .await;
+        let res2 = Self::scgi_call(
+            sock,
+            "protocol.pex.set",
+            vec![XmlRpcParam::Str(String::new()), XmlRpcParam::I64(pex_flag)],
+        )
+        .await;
+        match (res1, res2) {
+            (Ok(_), Ok(_)) => {
+                st.allow_dht = want_dht;
+                Ok(())
+            }
+            (r1, r2) => {
+                if st.allow_dht && !want_dht {
+                    let detail = r1.err().or_else(|| r2.err()).unwrap_or_default();
+                    Err(format!("Failed to disable rTorrent DHT/PEX live: {detail}"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
     pub(super) async fn ensure_running_for(
         &self,
         cfg: &NativeTorrentConfig,
@@ -426,10 +467,14 @@ impl RtorrentScgi {
     ) -> Result<(), String> {
         let effective_private = is_private || cfg.private_mode;
         let eff_cfg = daemon_config_for_slot(cfg, effective_private, 11);
+        let want_dht = eff_cfg.enable_dht && !effective_private;
         let mut st = self.slot_for(effective_private).lock().await;
         if child_is_alive(&mut st.proc) {
             if eff_cfg.require_encryption && !st.require_encryption {
                 Self::upgrade_encryption_locked(&mut st).await?;
+            }
+            if !effective_private && st.allow_dht != want_dht {
+                Self::sync_dht_locked(&mut st, want_dht).await?;
             }
             return Ok(());
         }
@@ -437,6 +482,9 @@ impl RtorrentScgi {
         if st.proc.is_none() && !st.sock_path.as_os_str().is_empty() && st.sock_path.exists() {
             if eff_cfg.require_encryption && !st.require_encryption {
                 Self::upgrade_encryption_locked(&mut st).await?;
+            }
+            if !effective_private && st.allow_dht != want_dht {
+                Self::sync_dht_locked(&mut st, want_dht).await?;
             }
             return Ok(());
         }
@@ -457,6 +505,9 @@ impl RtorrentScgi {
             for g in &dead_gids {
                 save_map.remove(g);
             }
+            self.evicted_gids
+                .lock()
+                .extend(dead_gids.iter().map(|g| g.to_ascii_lowercase()));
         }
         if let Some(old_dir) = st.tmp_dir.take() {
             remove_dir_async(old_dir).await;
@@ -530,6 +581,7 @@ impl RtorrentScgi {
         st.tmp_dir = Some(tmp_dir);
         st.sock_path = sock_path.clone();
         st.require_encryption = eff_require_encryption;
+        st.allow_dht = want_dht;
 
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
@@ -599,6 +651,7 @@ impl RtorrentScgi {
         let (payload, is_priv) = prepare_rpc_torrent_bytes(raw, cfg);
         let _slot_guard = self.reserve_slot(&ih, is_priv)?;
         self.ensure_running_for(cfg, is_priv).await?;
+        let _ = std::fs::create_dir_all(save_dir);
         let dir_cmd = format!("d.directory.set=\"{escaped_dir}\"");
         let sock = self.slot_for(is_priv).lock().await.sock_path.clone();
         Self::scgi_call(
@@ -612,10 +665,11 @@ impl RtorrentScgi {
         )
         .await?;
         let _ = Self::scgi_call(sock, "d.start", vec![XmlRpcParam::Str(ih.clone())]).await;
+        let canonical_dir = std::fs::canonicalize(save_dir).unwrap_or_else(|_| save_dir.to_path_buf());
         self.gid_is_private.lock().insert(ih.clone(), is_priv);
         self.gid_save_dir
             .lock()
-            .insert(ih.clone(), save_dir.to_path_buf());
+            .insert(ih.clone(), canonical_dir);
         Ok(ih)
     }
 
@@ -636,6 +690,7 @@ impl RtorrentScgi {
         let (target_url, is_priv) = prepare_rpc_magnet_url(clean_url, cfg);
         let _slot_guard = self.reserve_slot(&ih, is_priv)?;
         self.ensure_running_for(cfg, is_priv).await?;
+        let _ = std::fs::create_dir_all(save_dir);
         let dir_cmd = format!("d.directory.set=\"{escaped_dir}\"");
         let sock = self.slot_for(is_priv).lock().await.sock_path.clone();
         Self::scgi_call(
@@ -649,10 +704,11 @@ impl RtorrentScgi {
         )
         .await?;
         let _ = Self::scgi_call(sock, "d.start", vec![XmlRpcParam::Str(ih.clone())]).await;
+        let canonical_dir = std::fs::canonicalize(save_dir).unwrap_or_else(|_| save_dir.to_path_buf());
         self.gid_is_private.lock().insert(ih.clone(), is_priv);
         self.gid_save_dir
             .lock()
-            .insert(ih.clone(), save_dir.to_path_buf());
+            .insert(ih.clone(), canonical_dir);
         Ok(ih)
     }
 
@@ -751,8 +807,32 @@ impl RtorrentScgi {
                     remove_dir_async(dir).await;
                 }
                 drop(st);
-                self.gid_is_private.lock().remove(&h);
-                self.gid_save_dir.lock().remove(&h);
+                let dead_gids: Vec<String> = {
+                    let mut priv_map = self.gid_is_private.lock();
+                    let dead: Vec<String> = priv_map
+                        .iter()
+                        .filter(|&(_, &v)| v == is_priv)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    priv_map.retain(|_, &mut v| v != is_priv);
+                    priv_map.remove(&h);
+                    dead
+                };
+                {
+                    let mut save_map = self.gid_save_dir.lock();
+                    save_map.remove(&h);
+                    for g in &dead_gids {
+                        save_map.remove(g);
+                    }
+                }
+                let siblings: Vec<String> = dead_gids
+                    .into_iter()
+                    .filter(|g| g != &h)
+                    .map(|g| g.to_ascii_lowercase())
+                    .collect();
+                if !siblings.is_empty() {
+                    self.evicted_gids.lock().extend(siblings);
+                }
                 return Ok(());
             }
             st.sock_path.clone()

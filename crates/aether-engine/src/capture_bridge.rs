@@ -1317,50 +1317,157 @@ impl AetherEngine {
             c
         };
 
+        let mut old_resolved_url = String::new();
+        let mut stale_torrent_gid = String::new();
         {
             let mut map = self.downloads.write();
             if self.shutting_down.load(Ordering::Acquire) {
                 return;
             }
             let dir_key = normalized_save_dir_key_cached(&mut dir_cache, &meta_dir_str);
+            let replace_target_id = meta.replace_download_id.as_ref().and_then(|rid| {
+                let can_replace = map.get(rid).is_some_and(|ex| {
+                    !matches!(
+                        ex.status,
+                        DownloadStatus::Completed
+                            | DownloadStatus::Extracting
+                            | DownloadStatus::Downloading
+                            | DownloadStatus::Seeding
+                    )
+                }) && !self.coord.lock().has_live_active_task(rid);
+                can_replace.then(|| rid.clone())
+            });
+
             let occupied: HashSet<String> = map
                 .values()
                 .filter(|other| {
-                    normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir) == dir_key
+                    replace_target_id.as_deref() != Some(other.id.as_str())
+                        && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
+                            == dir_key
                 })
                 .map(|other| normalized_filename_key(&other.filename))
                 .collect();
             let unique_name = unique_filename_avoiding_set(&meta.save_dir, &safe_name, &occupied);
 
-            let mut item = DownloadItem::new(
-                if meta.orig_url.is_empty() {
-                    url.clone()
-                } else {
-                    meta.orig_url.clone()
-                },
-                unique_name,
-                meta_dir_str,
-            );
-            item.resolved_url = url;
-            item.engine = "webkit".into();
-            item.quality_label = "Browser Stream".into();
-            item.package_name = "Browser Downloads".into();
-            item.total_bytes = total_bytes;
-            item.status = DownloadStatus::Downloading;
-            item.auto_extract = settings.auto_extract;
-            item.extra_headers = headers;
-            item.host_key = eff_hk;
-            item.route_id = eff_route.clone();
-            item.route_label = clean_route_label(&eff_route, &meta.route_label);
+            let dl_id = if let Some(rid) = replace_target_id {
+                let other_owns_old_path = map.get(&rid).is_some_and(|existing_ref| {
+                    let old_dir_key =
+                        normalized_save_dir_key_cached(&mut dir_cache, &existing_ref.save_dir);
+                    let old_name_key = normalized_filename_key(&existing_ref.filename);
+                    map.values().any(|other| {
+                        other.id != rid
+                            && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
+                                == old_dir_key
+                            && normalized_filename_key(&other.filename) == old_name_key
+                    })
+                });
+                let old_item = map.get_mut(&rid).expect("replace_target_id checked above");
+                if !old_item.torrent_gid.is_empty() {
+                    stale_torrent_gid = std::mem::take(&mut old_item.torrent_gid);
+                    self.coord
+                        .lock()
+                        .torrent_gid_engines
+                        .remove(&stale_torrent_gid);
+                }
+                if !other_owns_old_path {
+                    let save_root = PathBuf::from(&old_item.save_dir);
+                    let old_target = save_root.join(sanitize_filename(&old_item.filename));
+                    let old_part = part_path(&old_target);
+                    if let Ok(canon_root) = fs::canonicalize(win_long_fs_path(&save_root)) {
+                        safe_delete_contained_path(&old_part, &canon_root, false);
+                    }
+                }
+                old_resolved_url = std::mem::replace(&mut old_item.resolved_url, url);
+                old_item.filename = unique_name.clone();
+                old_item.category = infer_category(&unique_name, "");
+                old_item.save_dir = meta_dir_str;
+                old_item.engine = "webkit".into();
+                old_item.quality_label = "Browser Stream".into();
+                if old_item.package_name.trim().is_empty() {
+                    old_item.package_name = "Browser Downloads".into();
+                }
+                old_item.total_bytes = total_bytes;
+                old_item.downloaded_bytes = 0;
+                old_item.speed_bps = 0.0;
+                old_item.upload_bps = 0.0;
+                old_item.eta_seconds = 0;
+                old_item.uploaded_bytes = 0;
+                old_item.seeding_elapsed_secs = 0.0;
+                old_item.share_ratio = 0.0;
+                old_item.seeders = 0;
+                old_item.peers = 0;
+                old_item.is_live = false;
+                old_item.live_from_start = false;
+                old_item.bitrate_kbps = 0;
+                old_item.password_protected = false;
+                old_item.format_id = "best".into();
+                old_item.container = "auto".into();
+                old_item.codec = "auto".into();
+                old_item.ydl_format_spec.clear();
+                old_item.chunks.clear();
+                old_item.etag.clear();
+                old_item.last_modified.clear();
+                old_item.supports_range = false;
+                old_item.completed_at = None;
+                old_item.sha256.clear();
+                old_item.extracted_dir.clear();
+                old_item.error.clear();
+                old_item.quota_reset_at = 0.0;
+                old_item.status = DownloadStatus::Downloading;
+                old_item.auto_extract = settings.auto_extract;
+                old_item.extra_headers = headers;
+                old_item.host_key = eff_hk;
+                old_item.route_id = eff_route.clone();
+                old_item.route_label = clean_route_label(&eff_route, &meta.route_label);
+                self.coord.lock().clear_item_password(&rid);
+                self.persist_download(old_item, false);
+                rid
+            } else {
+                let mut item = DownloadItem::new(
+                    if meta.orig_url.is_empty() {
+                        url.clone()
+                    } else {
+                        meta.orig_url.clone()
+                    },
+                    unique_name,
+                    meta_dir_str,
+                );
+                item.resolved_url = url;
+                item.engine = "webkit".into();
+                item.quality_label = "Browser Stream".into();
+                item.package_name = "Browser Downloads".into();
+                item.total_bytes = total_bytes;
+                item.status = DownloadStatus::Downloading;
+                item.auto_extract = settings.auto_extract;
+                item.extra_headers = headers;
+                item.host_key = eff_hk;
+                item.route_id = eff_route.clone();
+                item.route_label = clean_route_label(&eff_route, &meta.route_label);
 
-            let dl_id = item.id.clone();
-            self.persist_download(&item, true);
-            map.insert(dl_id.clone(), item);
+                let dl_id = item.id.clone();
+                self.persist_download(&item, true);
+                map.insert(dl_id.clone(), item);
+                dl_id
+            };
             let run_id = self.next_run_id.fetch_add(1, Ordering::SeqCst);
             let mut coord = self.coord.lock();
+            coord.set_downloaded_ready(&dl_id, false);
+            coord.set_stop_seed(&dl_id, false);
             coord.bind_browser_stream(guid, dl_id.clone());
             // Register cooperative pause/cancel tokens atomically so Pause and Remove work on webkit streams
             let _ = coord.register_browser_stream_tokens(&dl_id, run_id);
+        }
+
+        if !stale_torrent_gid.is_empty()
+            && let Some(rt) = self.runtime_handle()
+        {
+            let torrents = Arc::clone(&self.torrents);
+            rt.spawn(async move {
+                let _ = torrents.remove(&stale_torrent_gid, false).await;
+            });
+        }
+        if !old_resolved_url.is_empty() {
+            self.cleanup_orphan_torrent_file(&old_resolved_url);
         }
 
         if self.shutting_down.load(Ordering::Acquire) {

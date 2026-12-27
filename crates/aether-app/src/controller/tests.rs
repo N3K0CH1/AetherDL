@@ -1204,7 +1204,7 @@ fn build_universe_stars_marks_only_single_largest_record_star() {
         mk_done("d2", 1200),
         mk_done("d3", 2400),
     ];
-    let (stars, ids, biggest, total, count) = build_universe_stars(&downloads, "", "");
+    let (stars, ids, biggest, total, count) = build_universe_stars(&downloads, "", "all", "");
     assert_eq!(count, 3);
     assert_eq!(biggest, 2400 * 1024 * 1024);
     assert_eq!(total, (600 + 1200 + 2400) * 1024 * 1024);
@@ -1215,6 +1215,16 @@ fn build_universe_stars_marks_only_single_largest_record_star() {
         .map(|(_, id)| id.as_str())
         .collect();
     assert_eq!(record_stars, vec!["d3"]);
+
+    // Category filter spotlights matching stars and dims non-matching stars
+    let mut mixed = downloads.clone();
+    mixed[0].category = "video".into();
+    mixed[1].category = "archive".into();
+    mixed[2].category = "software".into();
+    let (cat_stars, _, _, _, _) = build_universe_stars(&mixed, "", "video", "");
+    assert!(cat_stars[0].highlighted && !cat_stars[0].dimmed);
+    assert!(!cat_stars[1].highlighted && cat_stars[1].dimmed);
+    assert!(!cat_stars[2].highlighted && cat_stars[2].dimmed);
 }
 
 #[test]

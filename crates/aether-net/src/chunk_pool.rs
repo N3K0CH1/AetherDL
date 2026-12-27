@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ struct PoolInner {
     in_flight_end: HashMap<usize, u64>,
     chunk_claimed_ts: HashMap<usize, Instant>,
     last_byte_ts: HashMap<usize, Instant>,
+    speed_accum: HashMap<usize, (u64, Instant)>,
     worker_speed: HashMap<usize, f64>,
     pending_queue: VecDeque<usize>,
     min_split_bytes: u64,
@@ -54,6 +55,7 @@ pub struct ChunkPoolCoordinator {
     cond: Condvar,
     notify: Notify,
     bisect_version: AtomicU64,
+    alive_worker_count: AtomicUsize,
 }
 
 impl ChunkPoolCoordinator {
@@ -88,6 +90,7 @@ impl ChunkPoolCoordinator {
             claimed.insert(w_id, w_id);
             chunk_claimed_ts.insert(w_id, now);
         }
+        let init_alive = alive_workers.len();
         Self {
             inner: Mutex::new(PoolInner {
                 chunks,
@@ -96,6 +99,7 @@ impl ChunkPoolCoordinator {
                 in_flight_end: HashMap::new(),
                 chunk_claimed_ts,
                 last_byte_ts: HashMap::new(),
+                speed_accum: HashMap::new(),
                 worker_speed: HashMap::new(),
                 pending_queue: pending_chunks.into_iter().collect(),
                 min_split_bytes: min_split_bytes.max(2),
@@ -107,6 +111,7 @@ impl ChunkPoolCoordinator {
             cond: Condvar::new(),
             notify: Notify::new(),
             bisect_version: AtomicU64::new(0),
+            alive_worker_count: AtomicUsize::new(init_alive),
         }
     }
 
@@ -200,8 +205,36 @@ impl ChunkPoolCoordinator {
             .count()
     }
 
+    /// Lock-free count of currently alive workers (updated under `inner.lock()`).
+    #[inline]
     pub fn alive_worker_count(&self) -> usize {
-        self.inner.lock().alive_workers.len()
+        self.alive_worker_count.load(Ordering::Relaxed)
+    }
+
+    fn record_worker_write_speed_locked(
+        g: &mut PoolInner,
+        chunk_idx: usize,
+        n_write: usize,
+        now: Instant,
+    ) {
+        let (acc_bytes, start_ts) = g
+            .speed_accum
+            .entry(chunk_idx)
+            .or_insert_with(|| (0, g.last_byte_ts.get(&chunk_idx).copied().unwrap_or(now)));
+        *acc_bytes = acc_bytes.saturating_add(n_write as u64);
+        let dt = now.saturating_duration_since(*start_ts).as_secs_f64();
+        if dt >= 0.025 || (*acc_bytes >= 1024 * 1024 && dt >= 0.001) {
+            let inst = (*acc_bytes as f64) / dt;
+            let entry = g.worker_speed.entry(chunk_idx).or_insert(0.0);
+            *entry = if *entry <= 0.0 {
+                inst
+            } else {
+                0.35 * inst + 0.65 * (*entry)
+            };
+            *acc_bytes = 0;
+            *start_ts = now;
+        }
+        g.last_byte_ts.insert(chunk_idx, now);
     }
 
     pub fn has_other_alive_workers(&self, worker_id: usize) -> bool {
@@ -286,6 +319,8 @@ impl ChunkPoolCoordinator {
             g.claimed.insert(wid, cid);
             g.chunk_claimed_ts.entry(cid).or_insert(now);
         }
+        self.alive_worker_count
+            .store(g.alive_workers.len(), Ordering::Relaxed);
         g.dynamic_split_active = true;
         self.bisect_version.fetch_add(1, Ordering::Release);
         let snapshot = g.chunks.clone();
@@ -395,18 +430,7 @@ impl ChunkPoolCoordinator {
             let mut g = self.inner.lock();
             g.chunks[chunk_idx].current = new_pos;
             g.in_flight_end.remove(&chunk_idx);
-            if let Some(prev_ts) = g.last_byte_ts.insert(chunk_idx, now) {
-                let dt = now.saturating_duration_since(prev_ts).as_secs_f64();
-                if dt >= 0.005 {
-                    let inst = n_write as f64 / dt;
-                    let entry = g.worker_speed.entry(chunk_idx).or_insert(0.0);
-                    *entry = if *entry <= 0.0 {
-                        inst
-                    } else {
-                        0.35 * inst + 0.65 * (*entry)
-                    };
-                }
-            }
+            Self::record_worker_write_speed_locked(&mut g, chunk_idx, n_write, now);
             g.chunks[chunk_idx].end
         };
 
@@ -471,18 +495,9 @@ impl ChunkPoolCoordinator {
                         let mut g = coord_clone.inner.lock();
                         g.chunks[chunk_idx].current = new_pos;
                         g.in_flight_end.remove(&chunk_idx);
-                        if let Some(prev_ts) = g.last_byte_ts.insert(chunk_idx, now) {
-                            let dt = now.saturating_duration_since(prev_ts).as_secs_f64();
-                            if dt >= 0.005 {
-                                let inst = n_write as f64 / dt;
-                                let entry = g.worker_speed.entry(chunk_idx).or_insert(0.0);
-                                *entry = if *entry <= 0.0 {
-                                    inst
-                                } else {
-                                    0.35 * inst + 0.65 * (*entry)
-                                };
-                            }
-                        }
+                        ChunkPoolCoordinator::record_worker_write_speed_locked(
+                            &mut g, chunk_idx, n_write, now,
+                        );
                         g.chunks[chunk_idx].end
                     };
                     Ok((owned_buf, new_pos, cur_end, now))
@@ -574,6 +589,8 @@ impl ChunkPoolCoordinator {
         let new_id = Self::bisect_largest_locked(&mut g, now)?;
         self.bisect_version.fetch_add(1, Ordering::Release);
         g.alive_workers.insert(new_id);
+        self.alive_worker_count
+            .store(g.alive_workers.len(), Ordering::Relaxed);
         g.claimed.insert(new_id, new_id);
         g.chunk_claimed_ts.insert(new_id, now);
         Some(new_id)
@@ -843,9 +860,13 @@ impl ChunkPoolCoordinator {
             return false;
         }
         g.claimed.remove(&worker_id);
+        g.worker_speed.remove(&chunk_idx);
         g.last_byte_ts.remove(&chunk_idx);
+        g.speed_accum.remove(&chunk_idx);
         g.pending_queue.push_back(chunk_idx);
         g.alive_workers.remove(&worker_id);
+        self.alive_worker_count
+            .store(g.alive_workers.len(), Ordering::Relaxed);
         drop(g);
         self.notify_all();
         true
@@ -879,11 +900,16 @@ impl ChunkPoolCoordinator {
                 let mut g = self.inner.lock();
                 if should_stop() {
                     g.alive_workers.remove(&worker_id);
+                    self.alive_worker_count
+                        .store(g.alive_workers.len(), Ordering::Relaxed);
                     drop(g);
                     self.notify_all();
                     return (None, None, 0);
                 }
                 if let Some(idx) = g.pending_queue.pop_front() {
+                    g.worker_speed.remove(&idx);
+                    g.last_byte_ts.remove(&idx);
+                    g.speed_accum.remove(&idx);
                     g.claimed.insert(worker_id, idx);
                     g.chunk_claimed_ts.insert(idx, Instant::now());
                     return (Some(idx), None, 0);
@@ -902,6 +928,8 @@ impl ChunkPoolCoordinator {
                     notified.as_mut().enable();
                 } else {
                     g.alive_workers.remove(&worker_id);
+                    self.alive_worker_count
+                        .store(g.alive_workers.len(), Ordering::Relaxed);
                     drop(g);
                     self.notify_all();
                     return (None, None, 0);
@@ -931,11 +959,16 @@ impl ChunkPoolCoordinator {
         loop {
             if should_stop() {
                 g.alive_workers.remove(&worker_id);
+                self.alive_worker_count
+                    .store(g.alive_workers.len(), Ordering::Relaxed);
                 self.cond.notify_all();
                 self.notify.notify_waiters();
                 return (None, None, 0);
             }
             if let Some(idx) = g.pending_queue.pop_front() {
+                g.worker_speed.remove(&idx);
+                g.last_byte_ts.remove(&idx);
+                g.speed_accum.remove(&idx);
                 g.claimed.insert(worker_id, idx);
                 g.chunk_claimed_ts.insert(idx, Instant::now());
                 return (Some(idx), None, 0);
@@ -954,6 +987,8 @@ impl ChunkPoolCoordinator {
                 continue;
             }
             g.alive_workers.remove(&worker_id);
+            self.alive_worker_count
+                .store(g.alive_workers.len(), Ordering::Relaxed);
             self.cond.notify_all();
             self.notify.notify_waiters();
             return (None, None, 0);
@@ -965,6 +1000,8 @@ impl ChunkPoolCoordinator {
         let mut g = self.inner.lock();
         g.claimed.remove(&worker_id);
         g.alive_workers.remove(&worker_id);
+        self.alive_worker_count
+            .store(g.alive_workers.len(), Ordering::Relaxed);
         drop(g);
         self.notify_all();
     }
@@ -1155,18 +1192,9 @@ impl ChunkWritePipeline {
                         let mut g = coord_clone.inner.lock();
                         g.chunks[chunk_idx].current = new_pos;
                         g.in_flight_end.remove(&chunk_idx);
-                        if let Some(prev_ts) = g.last_byte_ts.insert(chunk_idx, now) {
-                            let dt = now.saturating_duration_since(prev_ts).as_secs_f64();
-                            if dt >= 0.005 {
-                                let inst = n_write as f64 / dt;
-                                let entry = g.worker_speed.entry(chunk_idx).or_insert(0.0);
-                                *entry = if *entry <= 0.0 {
-                                    inst
-                                } else {
-                                    0.35 * inst + 0.65 * (*entry)
-                                };
-                            }
-                        }
+                        ChunkPoolCoordinator::record_worker_write_speed_locked(
+                            &mut g, chunk_idx, n_write, now,
+                        );
                         g.chunks[chunk_idx].end
                     };
                     Ok((owned_buf, new_pos, cur_end, now, n_write))
@@ -1760,5 +1788,44 @@ mod tests {
         assert!(!ro_done);
         assert!(wbuf_ro.is_empty());
         assert!(std::fs::read(&p_ro).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn yield_chunk_to_peer_clears_stale_speed_and_prevents_false_straggler_bisect() {
+        let chunks = vec![
+            ChunkState {
+                id: 0,
+                start: 0,
+                end: 512 * 1024 - 1, // 512 KiB (< 1 MiB cold-start floor, >= 256 KiB P2 floor)
+                current: 0,
+            },
+            ChunkState {
+                id: 1,
+                start: 512 * 1024,
+                end: 1024 * 1024 - 1,
+                current: 512 * 1024,
+            },
+        ];
+        let coord = ChunkPoolCoordinator::new(chunks, [0, 1], []);
+        let now = Instant::now();
+        // Worker 0 had a terrible stale speed (10 KiB/s) while worker 1 is fast (5 MiB/s).
+        coord.record_telemetry(0, 10.0 * 1024.0, now - Duration::from_secs(3));
+        coord.record_telemetry(1, 5.0 * 1024.0 * 1024.0, now);
+
+        // Worker 0 yields chunk 0 back to pending queue.
+        coord.yield_chunk_to_peer(0, 0, true);
+
+        // Worker 1 finishes chunk 1 and re-claims chunk 0 from pending_queue.
+        let (claimed, _, _) = coord
+            .claim_next_chunk_async(1, || false, || false, false)
+            .await;
+        assert_eq!(claimed, Some(0));
+
+        // Because stale speed & timestamp were purged, chunk 0 (512 KiB) must NOT immediately
+        // trigger a false Priority 1 stall or Priority 2 straggler bisection!
+        assert!(
+            coord.try_bisect().is_none(),
+            "freshly re-claimed chunk must not inherit stale speed/stall telemetry from prior worker"
+        );
     }
 }

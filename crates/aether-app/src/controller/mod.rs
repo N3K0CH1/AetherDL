@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,7 +49,9 @@ use crate::models_bridge::{
     capture_activity_to_pill, compute_settings_search_matches, format_bytes, format_limit_kbps,
     format_speed, proxy_ui_to_row, quota_snapshot_to_rows, settings_to_slint,
 };
-use crate::motion::{category_rgb, CoreSatellite, MotionEngine, UniverseStar};
+use crate::motion::{
+    category_rgb, pack_speed_samples_f64, CoreSatellite, MotionEngine, UniverseStar,
+};
 use crate::software_canvas::{render_core_software, render_starmap_software};
 use crate::sparkline::render_sparkline_styled;
 use crate::taskbar::{update_dock_progress, TaskbarState};
@@ -125,6 +127,7 @@ pub(super) enum ConfirmKey {
     ClearPasswords,
     ClearProxies,
     ActiveCancel,
+    BatchRemove,
     InspectorDelete,
 }
 
@@ -169,6 +172,7 @@ pub(super) struct PendingWindowGeometry {
     pub(super) x: Option<i32>,
     pub(super) y: Option<i32>,
     pub(super) maximized: bool,
+    pub(super) has_unmaximized_bounds: bool,
 }
 
 pub(super) struct UiState {
@@ -210,7 +214,9 @@ pub(super) struct UiState {
     pub(super) capture_activity: CaptureActivity,
     pub(super) last_sparkline_key: Option<SparklineKey>,
     pub(super) last_tray_tooltip: String,
+    pub(super) last_window_title: String,
     pub(super) last_history_completed_count: Option<usize>,
+    pub(super) last_stars_cache_key: Option<(usize, String, String, String)>,
     pub(super) latest_app_update_tag: Option<String>,
     pub(super) pending_geometry: Option<PendingWindowGeometry>,
     pub(super) has_tray: bool,
@@ -264,7 +270,9 @@ impl UiState {
             capture_activity: CaptureActivity::default(),
             last_sparkline_key: None,
             last_tray_tooltip: String::new(),
+            last_window_title: String::new(),
             last_history_completed_count: None,
+            last_stars_cache_key: None,
             latest_app_update_tag: None,
             pending_geometry: None,
             has_tray: false,
@@ -371,15 +379,18 @@ impl UiState {
         }
     }
 
-    /// Recompute Universe Constellation stars preserving active `hist_search` highlights and
-    /// combining them with `hovered_history_star_id`.
-    pub(super) fn compute_universe_stars(&self) -> Vec<UniverseStar> {
-        build_universe_stars(
-            &self.last_snapshot.downloads,
-            &self.hist_search,
-            &self.hovered_history_star_id,
+    /// Recompute Universe Constellation stars preserving active `hist_search`, `active_category`,
+    /// and `hovered_history_star_id`.
+    pub(super) fn compute_universe_stars(&self) -> Arc<[UniverseStar]> {
+        Arc::from(
+            build_universe_stars(
+                &self.last_snapshot.downloads,
+                &self.hist_search,
+                &self.active_category,
+                &self.hovered_history_star_id,
+            )
+            .0,
         )
-        .0
     }
 }
 
@@ -465,7 +476,9 @@ pub struct UiController {
     pub(crate) motion: Arc<Mutex<MotionEngine>>,
     pub(super) celebrated_record_bps: Mutex<f64>,
     pub(super) record_flare_until: Mutex<Option<Instant>>,
-    pub(super) last_completed_count: Mutex<Option<usize>>,
+    pub(super) last_lifetime_completed_count: Mutex<Option<u64>>,
+    pub(super) cached_grab_err_count: AtomicI32,
+    pub(super) cached_err_toast_count: AtomicI32,
 }
 
 /// Build an `rfd::AsyncFileDialog` parented to the live `AppWindow` (when available) so
@@ -573,7 +586,9 @@ impl UiController {
             motion: Arc::new(Mutex::new(MotionEngine::new())),
             celebrated_record_bps: Mutex::new(initial_record_bps),
             record_flare_until: Mutex::new(None),
-            last_completed_count: Mutex::new(None),
+            last_lifetime_completed_count: Mutex::new(None),
+            cached_grab_err_count: AtomicI32::new(0),
+            cached_err_toast_count: AtomicI32::new(0),
         });
 
         // Register synchronous GPU lifecycle hooks so RenderingTeardown drops every
@@ -650,6 +665,9 @@ impl UiController {
                 if let Some(w) = w_weak.upgrade() {
                     let fm = w.get_focus_mode();
                     w.global::<Theme>().set_focus_mode(fm);
+                    if fm {
+                        c.refresh_downloads_and_history(&w);
+                    }
                     c.motion.lock().set_focus_mode(fm);
                     c.wake_motion_timer();
                     w.window().request_redraw();
@@ -866,17 +884,9 @@ impl UiController {
 
                 let (scene_snap, frozen, scene_dirty, settled_this_tick) = {
                     let orb_center = [w.get_orb_center_x(), w.get_orb_center_y()];
-                    let (grab_err_cnt, err_toast_cnt) = {
-                        let st = ctrl.state.lock();
-                        let g_err = st
-                            .last_grabber
-                            .items
-                            .iter()
-                            .filter(|g| g.status == "error")
-                            .count() as i32;
-                        let t_err = st.toasts.iter().filter(|t| t.kind == "error").count() as i32;
-                        (g_err, t_err)
-                    };
+                    // Lock-free atomic read of grabber/toast error counts (zero UiState lock at 60Hz!)
+                    let grab_err_cnt = ctrl.cached_grab_err_count.load(Ordering::Relaxed);
+                    let err_toast_cnt = ctrl.cached_err_toast_count.load(Ordering::Relaxed);
                     let failure_total = w
                         .get_failed_count()
                         .saturating_add(grab_err_cnt)
@@ -896,7 +906,24 @@ impl UiController {
                     m.scene.glow_scale = if hc { 0.0 } else { glow_scale };
                     // Software Star Map is static between scene/resize/theme updates, so only keep
                     // the 60 Hz sky-drift animation active when the live GPU shader is running.
-                    m.set_starmap_view(starmap_open && gpu_active_hint, starmap_aspect);
+                    m.set_starmap_view_with_height(
+                        starmap_open && gpu_active_hint,
+                        starmap_aspect,
+                        w.get_starmap_logical_h(),
+                    );
+                    let win_sz = w.window().size();
+                    let win_lw = (win_sz.width as f32 / scale).max(1.0);
+                    let win_lh = (win_sz.height as f32 / scale).max(1.0);
+                    if starmap_open {
+                        m.set_starmap_rect([
+                            w.get_starmap_abs_x() / win_lw,
+                            w.get_starmap_abs_y() / win_lh,
+                            w.get_starmap_logical_w() / win_lw,
+                            w.get_starmap_logical_h() / win_lh,
+                        ]);
+                    } else {
+                        m.set_starmap_rect([0.0, 0.0, 0.0, 0.0]);
+                    }
                     if hc {
                         m.snap_dark_mode(dark);
                         m.snap_error_alert(has_failure);
@@ -1053,13 +1080,36 @@ impl UiController {
 
     /// Peek the OS clipboard once (e.g. on window focus) and populate the smart Omnibar
     /// `Paste <host>` pill if a supported URL is ready, without any background polling.
+    /// Caps scanned clipboard slices to 64 KiB and offloads >4 KiB regex scans to `spawn_blocking`.
     pub fn refresh_clipboard_host_hint(self: &Arc<Self>) {
+        const MAX_CLIP_SCAN_BYTES: usize = 64 * 1024;
+        const BLOCKING_SCAN_THRESHOLD: usize = 4 * 1024;
         let ctrl = Arc::clone(self);
         self.rt.spawn(async move {
             let host = match ctrl.clipboard.get_text().await {
-                Ok(text) => {
-                    let urls = aether_engine::extract_urls(&text);
-                    urls.first().and_then(|u| extract_display_host(u)).unwrap_or_default()
+                Ok(mut text) => {
+                    if text.len() > MAX_CLIP_SCAN_BYTES {
+                        let mut end = MAX_CLIP_SCAN_BYTES;
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        text.truncate(end);
+                    }
+                    if text.len() > BLOCKING_SCAN_THRESHOLD {
+                        tokio::task::spawn_blocking(move || {
+                            aether_engine::extract_urls(&text)
+                                .first()
+                                .and_then(|u| extract_display_host(u))
+                                .unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        aether_engine::extract_urls(&text)
+                            .first()
+                            .and_then(|u| extract_display_host(u))
+                            .unwrap_or_default()
+                    }
                 }
                 Err(_) => String::new(),
             };
@@ -1071,6 +1121,10 @@ impl UiController {
                 }
             });
         });
+    }
+
+    pub(crate) fn is_restoring_geometry(&self) -> bool {
+        window::is_restoring_geometry()
     }
 
     /// Return the cached [`Translator`] without cloning `AppSettings` or querying `sys_locale`.
@@ -1145,10 +1199,13 @@ impl UiController {
             action_hint: action_hint.into(),
             action_route: action_route.into(),
         };
-        let inserted = {
+        let (inserted, err_cnt) = {
             let mut st = self.state.lock();
-            enqueue_toast(&mut st.toasts, toast)
+            let ins = enqueue_toast(&mut st.toasts, toast);
+            let ec = st.toasts.iter().filter(|t| t.kind == "error").count() as i32;
+            (ins, ec)
         };
+        self.cached_err_toast_count.store(err_cnt, Ordering::Relaxed);
 
         let ctrl = Arc::clone(self);
         let _ = slint::invoke_from_event_loop(move || {
@@ -1161,12 +1218,14 @@ impl UiController {
             let ctrl_dismiss = Arc::clone(self);
             self.rt.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(TOAST_AUTO_DISMISS_SECS)).await;
-                let removed = {
+                let (removed, err_cnt) = {
                     let mut st = ctrl_dismiss.state.lock();
                     let before = st.toasts.len();
                     st.toasts.retain(|t| t.id != id);
-                    st.toasts.len() != before
+                    let ec = st.toasts.iter().filter(|t| t.kind == "error").count() as i32;
+                    (st.toasts.len() != before, ec)
                 };
+                ctrl_dismiss.cached_err_toast_count.store(err_cnt, Ordering::Relaxed);
                 if removed {
                     let c = Arc::clone(&ctrl_dismiss);
                     let _ = slint::invoke_from_event_loop(move || {
@@ -1325,13 +1384,14 @@ impl UiController {
                 });
             }
             EngineEvent::GrabberUpdated(grab) => {
-                let wake_for_err = {
+                let (wake_for_err, next_err_i32) = {
                     let mut st = self.state.lock();
                     let prev_err = st.last_grabber.items.iter().filter(|g| g.status == "error").count();
                     let next_err = grab.items.iter().filter(|g| g.status == "error").count();
                     st.last_grabber = grab;
-                    next_err != prev_err || next_err > 0
+                    (next_err != prev_err || next_err > 0, next_err as i32)
                 };
+                self.cached_grab_err_count.store(next_err_i32, Ordering::Relaxed);
                 if wake_for_err {
                     self.motion.lock().wake();
                     self.wake_motion_timer();
@@ -1725,20 +1785,24 @@ impl UiController {
     }
 
     pub(super) fn refresh_toasts(&self, window: &AppWindow) {
-        let rows: Vec<ToastRow> = self
-            .state
-            .lock()
-            .toasts
-            .iter()
-            .map(|t| ToastRow {
-                id: SharedString::from(&t.id),
-                kind: SharedString::from(&t.kind),
-                title: SharedString::from(&t.title),
-                message: SharedString::from(&t.message),
-                persistent: t.persistent,
-                action_hint: SharedString::from(&t.action_hint),
-            })
-            .collect();
+        let (rows, err_cnt): (Vec<ToastRow>, i32) = {
+            let st = self.state.lock();
+            let ec = st.toasts.iter().filter(|t| t.kind == "error").count() as i32;
+            let r = st
+                .toasts
+                .iter()
+                .map(|t| ToastRow {
+                    id: SharedString::from(&t.id),
+                    kind: SharedString::from(&t.kind),
+                    title: SharedString::from(&t.title),
+                    message: SharedString::from(&t.message),
+                    persistent: t.persistent,
+                    action_hint: SharedString::from(&t.action_hint),
+                })
+                .collect();
+            (r, ec)
+        };
+        self.cached_err_toast_count.store(err_cnt, Ordering::Relaxed);
         window
             .global::<OverlayStore>()
             .set_toasts(ModelRc::new(VecModel::from(rows)));
@@ -1844,17 +1908,70 @@ impl UiController {
         window.set_quota_cooldown_count(proj.cooling_count);
     }
 
-    /// Lightweight tray tooltip update used when the main window is hidden in the system tray.
+    /// Lightweight tray tooltip (and Linux Unity dock progress) update used when the main
+    /// window is hidden in the system tray.
     pub(super) fn refresh_tray_tooltip_only(&self) {
         let tr = self.translator();
-        let (active_count, total_speed_bps) = {
+        let (active_count, total_speed_bps, dock_state, dock_progress) = {
             let st = self.state.lock();
-            (
-                st.last_snapshot.active_count,
-                st.last_snapshot.total_speed_bps,
-            )
+            let snap = &st.last_snapshot;
+            let mut sum_tot = 0u64;
+            let mut sum_done = 0u64;
+            let mut inactive_tot = 0u64;
+            let mut inactive_done = 0u64;
+            let mut has_active = false;
+            let mut any_error = false;
+            let mut any_paused = false;
+            let mut any_queued = false;
+            for d in &snap.downloads {
+                match d.status {
+                    DownloadStatus::Downloading | DownloadStatus::Seeding | DownloadStatus::Extracting => {
+                        has_active = true;
+                        sum_tot = sum_tot.saturating_add(d.total_bytes);
+                        sum_done = sum_done.saturating_add(d.downloaded_bytes.min(d.total_bytes));
+                    }
+                    DownloadStatus::Failed => {
+                        any_error = true;
+                        inactive_tot = inactive_tot.saturating_add(d.total_bytes);
+                        inactive_done = inactive_done.saturating_add(d.downloaded_bytes.min(d.total_bytes));
+                    }
+                    DownloadStatus::Paused => {
+                        any_paused = true;
+                        inactive_tot = inactive_tot.saturating_add(d.total_bytes);
+                        inactive_done = inactive_done.saturating_add(d.downloaded_bytes.min(d.total_bytes));
+                    }
+                    DownloadStatus::Queued => {
+                        any_queued = true;
+                    }
+                    DownloadStatus::Completed => {}
+                }
+            }
+            let agg = if sum_tot > 0 {
+                (sum_done as f64 / sum_tot as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let inactive_agg = if inactive_tot > 0 {
+                (inactive_done as f64 / inactive_tot as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let (d_state, d_prog) = if has_active {
+                (TaskbarState::Active, agg)
+            } else if any_error {
+                (TaskbarState::Error, inactive_agg)
+            } else if any_paused && !any_queued {
+                (TaskbarState::Paused, inactive_agg)
+            } else {
+                (TaskbarState::Idle, 0.0)
+            };
+            (snap.active_count, snap.total_speed_bps, d_state, d_prog)
         };
         self.update_tray_tooltip(active_count, total_speed_bps, tr);
+        #[cfg(target_os = "linux")]
+        update_dock_progress(&self.rt, None, dock_state, dock_progress, active_count as u32);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (dock_state, dock_progress);
     }
 
     pub(super) fn update_tray_tooltip(
@@ -1894,9 +2011,25 @@ impl UiController {
     }
 
     /// Recompute Universe Star Map spotlight/dim state immediately (e.g. while typing in
-    /// Universe search, hovering/unhovering a history card, or pressing Escape to clear search).
+    /// Universe search, switching category filter, hovering/unhovering a history card, or
+    /// pressing Escape to clear search).
     pub(super) fn refresh_universe_stars(&self, window: &AppWindow) {
-        let stars = self.state.lock().compute_universe_stars();
+        let stars = {
+            let mut st = self.state.lock();
+            let comp_cnt = st
+                .last_snapshot
+                .downloads
+                .iter()
+                .filter(|d| d.status == DownloadStatus::Completed)
+                .count();
+            st.last_stars_cache_key = Some((
+                comp_cnt,
+                st.hist_search.clone(),
+                st.active_category.clone(),
+                st.hovered_history_star_id.clone(),
+            ));
+            st.compute_universe_stars()
+        };
         {
             let mut m = self.motion.lock();
             m.scene.stars = stars.clone();
@@ -2038,16 +2171,16 @@ impl UiController {
             any_error,
             all_paused,
             satellites,
-            stars,
+            stars_opt,
             biggest_bytes,
             total_done_bytes,
             completed_total_count,
-            newest_completed_rgb,
+            newest_completed_info,
             queue_eta_secs,
             capture_act,
             speed_samples_f32,
         ) = {
-            let st = self.state.lock();
+            let mut st = self.state.lock();
             let snap = &st.last_snapshot;
             let mut sum_done: u64 = 0;
             let mut sum_tot: u64 = 0;
@@ -2056,7 +2189,10 @@ impl UiController {
             let mut any_err = false;
             let mut paused_cnt = 0usize;
             let mut sats = Vec::new();
-            let mut newest_comp: Option<(f64, [f32; 3])> = None;
+            let mut newest_comp: Option<(f64, String, [f32; 3])> = None;
+            let mut biggest: u64 = 0;
+            let mut completed_vol: u64 = 0;
+            let mut comp_cnt: usize = 0;
 
             for (idx, d) in snap.downloads.iter().enumerate() {
                 match d.status {
@@ -2101,18 +2237,38 @@ impl UiController {
                             inactive_tot.saturating_add(d.total_bytes.max(d.downloaded_bytes));
                     }
                     DownloadStatus::Completed => {
+                        comp_cnt += 1;
+                        let sz = d.total_bytes.max(d.downloaded_bytes);
+                        completed_vol = completed_vol.saturating_add(sz);
+                        biggest = biggest.max(sz);
                         let ts = d.completed_at.unwrap_or(d.created_at);
-                        if newest_comp.is_none_or(|(prev_ts, _)| ts > prev_ts) {
-                            newest_comp = Some((ts, category_rgb(&d.category)));
+                        if newest_comp.as_ref().is_none_or(|(prev_ts, _, _)| ts > *prev_ts) {
+                            newest_comp = Some((ts, d.id.clone(), category_rgb(&d.category)));
                         }
                     }
                 }
             }
-            let (st_stars, _, biggest, completed_vol, comp_cnt) = build_universe_stars(
-                &snap.downloads,
-                &st.hist_search,
-                &st.hovered_history_star_id,
+            let samples_f32 = pack_speed_samples_f64(&snap.speed_history);
+            let stars_key = (
+                comp_cnt,
+                st.hist_search.clone(),
+                st.active_category.clone(),
+                st.hovered_history_star_id.clone(),
             );
+            let need_stars = (st.active_view == "history" || st.last_stars_cache_key.is_none())
+                && st.last_stars_cache_key.as_ref() != Some(&stars_key);
+            let stars_opt = if need_stars {
+                let (st_stars, _, _, _, _) = build_universe_stars(
+                    &snap.downloads,
+                    &st.hist_search,
+                    &st.active_category,
+                    &st.hovered_history_star_id,
+                );
+                st.last_stars_cache_key = Some(stars_key);
+                Some(Arc::<[UniverseStar]>::from(st_stars))
+            } else {
+                None
+            };
 
             let agg = if sum_tot > 0 {
                 (sum_done as f64 / sum_tot as f64).clamp(0.0, 1.0)
@@ -2130,18 +2286,17 @@ impl UiController {
             } else {
                 0
             };
-            let samples_f32: Vec<f32> = snap.speed_history.iter().map(|&v| v as f32).collect();
             (
                 agg,
                 inactive_agg,
                 any_err,
                 active_count == 0 && paused_cnt > 0,
-                sats,
-                st_stars,
+                Arc::<[CoreSatellite]>::from(sats),
+                stars_opt,
                 biggest,
                 completed_vol,
                 comp_cnt,
-                newest_comp.map(|(_, rgb)| rgb),
+                newest_comp.map(|(_, id, rgb)| (id, rgb)),
                 eta_s,
                 st.capture_activity.clone(),
                 samples_f32,
@@ -2153,12 +2308,13 @@ impl UiController {
             let mut rec = self.celebrated_record_bps.lock();
             check_speed_record_milestone(&mut rec, peak_speed_bps)
         };
-        // Trigger supernova orb arc whenever a new transfer finishes — seeded on first snapshot
-        // so a brand-new user's very first completed download (0 -> 1) fires Supernova!
+        // Trigger supernova orb arc whenever a new transfer finishes — tracks monotonic
+        // `lifetime_completed_count` so Clear History never suppresses the next completion's arc!
+        let monotonic_completed = lifetime_completed_count.max(completed_total_count as u64);
         let just_completed = {
-            let mut prev_c = self.last_completed_count.lock();
-            let fired = prev_c.is_some_and(|prev| completed_total_count > prev);
-            *prev_c = Some(completed_total_count);
+            let mut prev_c = self.last_lifetime_completed_count.lock();
+            let fired = prev_c.is_some_and(|prev| monotonic_completed > prev);
+            *prev_c = Some(monotonic_completed);
             fired
         };
 
@@ -2170,9 +2326,12 @@ impl UiController {
             let next_active = active_count as u32;
             let next_peak = peak_speed_bps as f32;
             let next_cap_prog = capture_activity_to_pill(&capture_act, tr).progress;
+            let stars_changed = stars_opt
+                .as_ref()
+                .is_some_and(|next_stars| m.scene.stars != *next_stars);
             if m.scene.active_downloads != next_active
                 || m.scene.satellites != satellites
-                || m.scene.stars != stars
+                || stars_changed
                 || m.scene.speed_samples != speed_samples_f32
                 || (m.scene.peak_speed_bps - next_peak).abs() > 1e-2
                 || m.scene.capture_active != capture_act.active
@@ -2183,7 +2342,9 @@ impl UiController {
             }
             m.scene.active_downloads = next_active;
             m.scene.satellites = satellites;
-            m.scene.stars = stars;
+            if let Some(next_stars) = stars_opt {
+                m.scene.stars = next_stars;
+            }
             m.scene.speed_samples = speed_samples_f32;
             m.scene.peak_speed_bps = next_peak;
             m.scene.capture_active = capture_act.active;
@@ -2194,9 +2355,25 @@ impl UiController {
                 m.trigger_speed_record(orb_center);
             }
             if just_completed {
-                let sup_rgb =
-                    newest_completed_rgb.unwrap_or(crate::motion::tokens::PRISM_CYAN_DARK);
-                m.trigger_supernova([0.55, 0.44], rail_universe, sup_rgb);
+                let (sup_id_opt, sup_rgb) = match newest_completed_info {
+                    Some((id, rgb)) => (Some(id), rgb),
+                    None => (None, crate::motion::tokens::PRISM_CYAN_DARK),
+                };
+                // Compute row-origin Y from visible DOWNLOADS_MODEL position when present
+                let row_y = sup_id_opt
+                    .as_deref()
+                    .and_then(|target_id| {
+                        DOWNLOADS_MODEL.with(|cell| {
+                            let model = cell.borrow();
+                            let m_ref = model.as_ref()?;
+                            let idx = (0..m_ref.row_count()).find(|&i| {
+                                m_ref.row_data(i).is_some_and(|r| r.id.as_str() == target_id)
+                            })?;
+                            Some((0.38 + (idx.min(5) as f32) * 0.105).clamp(0.36, 0.88))
+                        })
+                    })
+                    .unwrap_or(0.46);
+                m.trigger_supernova([0.52, row_y], rail_universe, sup_rgb);
             }
         }
         self.wake_motion_timer();
@@ -2258,16 +2435,27 @@ impl UiController {
         window.set_route_shield_label(SharedString::from(shield_label));
         window.set_route_shield_tone(SharedString::from(shield_tone));
 
-        // Live Window Title Progress & OS Dock/Taskbar Progress
+        // Live Window Title Progress (deduplicated so OS titlebar isn't churned every 500ms)
         let live_title = if has_active {
             format!("{}% · {} — AetherDL", (agg_progress * 100.0).round() as u32, speed_txt)
         } else {
             "AetherDL".to_string()
         };
+        let title_changed = {
+            let mut st = self.state.lock();
+            if st.last_window_title != live_title {
+                st.last_window_title = live_title.clone();
+                true
+            } else {
+                false
+            }
+        };
         let win_hwnd: Option<isize> = window
             .window()
             .with_winit_window(|ww| {
-                ww.set_title(&live_title);
+                if title_changed {
+                    ww.set_title(&live_title);
+                }
                 #[cfg(windows)]
                 {
                     use slint::winit_030::winit::raw_window_handle::{
@@ -2422,6 +2610,9 @@ impl UiController {
         os.set_telemetry_popover(SharedString::from("none"));
         if view == "downloads" || view == "history" {
             self.refresh_downloads_and_history(window);
+            if view == "history" {
+                self.refresh_universe_stars(window);
+            }
         } else if view == "grabber" {
             self.refresh_grabber_view(window);
         } else if view == "quotas" {
@@ -2519,10 +2710,17 @@ impl UiController {
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_select_category(move |cat| {
-            ctrl.state.lock().active_category = cat.to_string();
+            let in_history = {
+                let mut st = ctrl.state.lock();
+                st.active_category = cat.to_string();
+                st.active_view == "history"
+            };
             if let Some(w) = weak.upgrade() {
                 w.set_active_category(cat);
                 ctrl.refresh_downloads_and_history(&w);
+                if in_history {
+                    ctrl.refresh_universe_stars(&w);
+                }
                 w.invoke_restore_key_focus();
             }
         });
@@ -3185,6 +3383,7 @@ pub(super) fn accent_index_from_str(variant: &str) -> u32 {
 pub(super) fn build_universe_stars(
     downloads: &[DownloadItem],
     hist_search: &str,
+    active_category: &str,
     hovered_id: &str,
 ) -> (Vec<UniverseStar>, Vec<String>, u64, u64, usize) {
     let mut biggest: u64 = 0;
@@ -3210,6 +3409,11 @@ pub(super) fn build_universe_stars(
         None
     };
     let q = hist_search.trim().to_ascii_lowercase();
+    let cat_filter = if active_category.is_empty() || active_category == "all" {
+        None
+    } else {
+        Some(active_category)
+    };
     let mut stars = Vec::new();
     let mut star_ids = Vec::new();
 
@@ -3228,7 +3432,12 @@ pub(super) fn build_universe_stars(
         let nx = 0.08 + ((h % 840) as f32 / 1000.0);
         let ny = 0.14 + (((h / 13) % 620) as f32 / 1000.0);
         let log_sz = ((sz.max(1024) as f64).log10() as f32 - 3.0) / 7.5;
-        let matches = q.is_empty() || d.filename.to_ascii_lowercase().contains(&q);
+        let query_matches = q.is_empty()
+            || d.filename.to_ascii_lowercase().contains(&q)
+            || d.package_name.to_ascii_lowercase().contains(&q);
+        let cat_matches = cat_filter.is_none_or(|c| d.category == c);
+        let matches = query_matches && cat_matches;
+        let filter_active = !q.is_empty() || cat_filter.is_some();
         let is_hovered = !hovered_id.is_empty() && hovered_id == d.id;
         stars.push(UniverseStar {
             x: nx,
@@ -3236,8 +3445,8 @@ pub(super) fn build_universe_stars(
             size: log_sz.clamp(0.18, 1.0),
             rgb: category_rgb(&d.category),
             cluster: (idx / 5) as u32,
-            highlighted: is_hovered || (!q.is_empty() && matches),
-            dimmed: !q.is_empty() && !matches,
+            highlighted: is_hovered || (filter_active && matches),
+            dimmed: filter_active && !matches,
             is_record: record_id == Some(d.id.as_str()),
         });
         star_ids.push(d.id.clone());

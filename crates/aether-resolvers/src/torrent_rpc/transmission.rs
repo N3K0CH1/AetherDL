@@ -171,6 +171,7 @@ pub(super) struct TrState {
     pub(super) tmp_dir: Option<PathBuf>,
     pub(super) client: Option<wreq::Client>,
     pub(super) require_encryption: bool,
+    pub(super) allow_dht: bool,
 }
 
 impl TrState {
@@ -184,6 +185,7 @@ impl TrState {
             tmp_dir: None,
             client: None,
             require_encryption: false,
+            allow_dht: false,
         }
     }
 
@@ -194,6 +196,7 @@ impl TrState {
         self.pass.clear();
         self.client = None;
         self.require_encryption = false;
+        self.allow_dht = false;
     }
 }
 
@@ -204,6 +207,7 @@ pub struct TransmissionRpc {
     pub(super) private_state: AsyncMutex<TrState>,
     pub(super) gid_is_private: SyncMutex<HashMap<String, bool>>,
     inflight_slots: SyncMutex<HashMap<String, (bool, usize)>>,
+    pub(super) evicted_gids: SyncMutex<Vec<String>>,
 }
 
 struct TrSlotGuard<'a> {
@@ -249,7 +253,12 @@ impl TransmissionRpc {
             private_state: AsyncMutex::new(TrState::empty()),
             gid_is_private: SyncMutex::new(HashMap::new()),
             inflight_slots: SyncMutex::new(HashMap::new()),
+            evicted_gids: SyncMutex::new(Vec::new()),
         }
+    }
+
+    pub(super) fn take_evicted_gids(&self) -> Vec<String> {
+        std::mem::take(&mut *self.evicted_gids.lock())
     }
 
     fn slot_for(&self, is_private: bool) -> &AsyncMutex<TrState> {
@@ -345,6 +354,32 @@ impl TransmissionRpc {
         self.ensure_running_for(cfg, cfg.private_mode).await
     }
 
+    async fn sync_dht_locked(st: &mut TrState, want_dht: bool) -> Result<(), String> {
+        match Self::rpc_call_locked(
+            st,
+            "session-set",
+            Some(json!({
+                "dht-enabled": want_dht,
+                "pex-enabled": want_dht,
+                "lpd-enabled": want_dht,
+            })),
+        )
+        .await
+        {
+            Ok(_) => {
+                st.allow_dht = want_dht;
+                Ok(())
+            }
+            Err(e) => {
+                if st.allow_dht && !want_dht {
+                    Err(format!("Failed to disable Transmission DHT/PEX/LPD live: {e}"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
     pub(super) async fn ensure_running_for(
         &self,
         cfg: &NativeTorrentConfig,
@@ -352,10 +387,14 @@ impl TransmissionRpc {
     ) -> Result<(), String> {
         let effective_private = is_private || cfg.private_mode;
         let eff_cfg = daemon_config_for_slot(cfg, effective_private, 1);
+        let want_dht = eff_cfg.enable_dht && !effective_private;
         let mut st = self.slot_for(effective_private).lock().await;
         if child_is_alive(&mut st.proc) {
             if eff_cfg.require_encryption && !st.require_encryption {
                 Self::upgrade_encryption_locked(&mut st).await?;
+            }
+            if !effective_private && st.allow_dht != want_dht {
+                Self::sync_dht_locked(&mut st, want_dht).await?;
             }
             return Ok(());
         }
@@ -364,13 +403,26 @@ impl TransmissionRpc {
             if eff_cfg.require_encryption && !st.require_encryption {
                 Self::upgrade_encryption_locked(&mut st).await?;
             }
+            if !effective_private && st.allow_dht != want_dht {
+                Self::sync_dht_locked(&mut st, want_dht).await?;
+            }
             return Ok(());
         }
         stop_child_async(&mut st.proc).await;
         st.reset_state_locked();
-        self.gid_is_private
-            .lock()
-            .retain(|_, &mut priv_flag| priv_flag != effective_private);
+        let dead_gids: Vec<String> = {
+            let mut map = self.gid_is_private.lock();
+            let dead: Vec<String> = map
+                .iter()
+                .filter(|&(_, &priv_flag)| priv_flag == effective_private)
+                .map(|(k, _)| k.to_ascii_lowercase())
+                .collect();
+            map.retain(|_, &mut priv_flag| priv_flag != effective_private);
+            dead
+        };
+        if !dead_gids.is_empty() {
+            self.evicted_gids.lock().extend(dead_gids);
+        }
         if let Some(old_dir) = st.tmp_dir.take() {
             remove_dir_async(old_dir).await;
         }
@@ -429,6 +481,7 @@ impl TransmissionRpc {
         st.tmp_dir = Some(tmp_dir);
         st.client = Some(client);
         st.require_encryption = eff_require_encryption;
+        st.allow_dht = want_dht;
 
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
@@ -717,7 +770,20 @@ impl TransmissionRpc {
                 remove_dir_async(dir).await;
             }
             drop(st);
-            self.gid_is_private.lock().remove(&key);
+            let dead_siblings: Vec<String> = {
+                let mut map = self.gid_is_private.lock();
+                let dead: Vec<String> = map
+                    .iter()
+                    .filter(|&(k, &priv_flag)| priv_flag == is_priv && k != &key)
+                    .map(|(k, _)| k.to_ascii_lowercase())
+                    .collect();
+                map.retain(|_, &mut priv_flag| priv_flag != is_priv);
+                map.remove(&key);
+                dead
+            };
+            if !dead_siblings.is_empty() {
+                self.evicted_gids.lock().extend(dead_siblings);
+            }
             return Ok(());
         }
         match Self::rpc_call_locked(

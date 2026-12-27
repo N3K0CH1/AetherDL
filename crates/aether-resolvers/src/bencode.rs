@@ -254,19 +254,31 @@ fn bdecode_next(
     }
 }
 
-/// Decode a bencoded byte slice into a `BencodeValue` (enforcing `MAX_BENCODE_DEPTH = 64`).
+/// Decode a bencoded byte slice into a `BencodeValue` (enforcing `MAX_BENCODE_DEPTH = 64`
+/// and rejecting trailing garbage/polyglot bytes).
 pub fn bdecode(buf: &[u8]) -> Result<BencodeValue, ResolverError> {
     let mut span = None;
-    let (val, _) = bdecode_next(buf, 0, &mut span, false, 0)?;
+    let (val, next_idx) = bdecode_next(buf, 0, &mut span, false, 0)?;
+    if next_idx != buf.len() {
+        return Err(ResolverError::Other(
+            "Invalid bencode: unexpected trailing bytes after root value".into(),
+        ));
+    }
     Ok(val)
 }
 
-/// Decode a bencoded byte slice while capturing the exact byte span of the root `"info"` dict.
+/// Decode a bencoded byte slice while capturing the exact byte span of the root `"info"` dict
+/// and rejecting trailing garbage/polyglot bytes.
 pub fn bdecode_with_info_span(
     buf: &[u8],
 ) -> Result<(BencodeValue, Option<(usize, usize)>), ResolverError> {
     let mut span = None;
-    let (val, _) = bdecode_next(buf, 0, &mut span, true, 0)?;
+    let (val, next_idx) = bdecode_next(buf, 0, &mut span, true, 0)?;
+    if next_idx != buf.len() {
+        return Err(ResolverError::Other(
+            "Invalid bencode: unexpected trailing bytes after root value".into(),
+        ));
+    }
     Ok((val, span))
 }
 
@@ -375,6 +387,13 @@ fn validate_torrent_name(raw_bytes: &[u8]) -> Result<(), ResolverError> {
     let has_drive_prefix = raw_bytes.len() >= 2
         && raw_bytes[0].is_ascii_alphabetic()
         && raw_bytes[1] == b':';
+    // Reject NTFS Alternate Data Stream suffixes (`file:$DATA`, `file:Zone.Identifier`,
+    // `file:stream`, leading `:`, trailing `:`) while still permitting benign display titles
+    // with a colon separator like `"Movie: Part 1"`.
+    let has_ntfs_ads = raw_bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b':' && (i == 0 || i + 1 >= raw_bytes.len() || raw_bytes[i + 1] != b' '));
     if raw_bytes.is_empty()
         || name == "."
         || name == ".."
@@ -384,6 +403,7 @@ fn validate_torrent_name(raw_bytes: &[u8]) -> Result<(), ResolverError> {
         || raw_bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
         || name.chars().any(char::is_control)
         || has_drive_prefix
+        || has_ntfs_ads
     {
         return Err(ResolverError::Other(
             "Invalid .torrent file (unsafe torrent name)".into(),
@@ -487,8 +507,8 @@ fn walk_v2_file_tree(
                     .get(b"attr".as_slice())
                     .and_then(BencodeValue::as_bytes)
                     .is_some_and(|attr| attr.contains(&b'l'));
-            match sub.get(b"length".as_slice()) {
-                Some(len_val) => {
+            if is_symlink {
+                if let Some(len_val) = sub.get(b"length".as_slice()) {
                     let Some(len) = len_val.as_int() else {
                         return Err(ResolverError::Other(
                             "Invalid .torrent file (non-integer v2 file length)".into(),
@@ -499,21 +519,38 @@ fn walk_v2_file_tree(
                             "Invalid .torrent file (negative file length)".into(),
                         ));
                     }
-                    let sz = len as u64;
-                    let cur_raw = *raw_idx;
-                    *raw_idx += 1;
-                    out.push(TorrentFileEntry {
-                        path: joined,
-                        size: sz,
-                        raw_index: cur_raw,
-                    });
-                    total = total.saturating_add(sz);
                 }
-                None if is_symlink => {}
-                None => {
-                    return Err(ResolverError::Other(
-                        "Invalid .torrent file (v2 file entry missing length)".into(),
-                    ));
+                // Match v1 raw_idx parity & libtorrent 2.x file_storage indexing where symlink entries
+                // occupy a file index slot in the torrent's file table.
+                *raw_idx += 1;
+            } else {
+                match sub.get(b"length".as_slice()) {
+                    Some(len_val) => {
+                        let Some(len) = len_val.as_int() else {
+                            return Err(ResolverError::Other(
+                                "Invalid .torrent file (non-integer v2 file length)".into(),
+                            ));
+                        };
+                        if len < 0 {
+                            return Err(ResolverError::Other(
+                                "Invalid .torrent file (negative file length)".into(),
+                            ));
+                        }
+                        let sz = len as u64;
+                        let cur_raw = *raw_idx;
+                        *raw_idx += 1;
+                        out.push(TorrentFileEntry {
+                            path: joined,
+                            size: sz,
+                            raw_index: cur_raw,
+                        });
+                        total = total.saturating_add(sz);
+                    }
+                    None => {
+                        return Err(ResolverError::Other(
+                            "Invalid .torrent file (v2 file entry missing length)".into(),
+                        ));
+                    }
                 }
             }
         } else {
@@ -1020,23 +1057,39 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMetadataInfo, ResolverEr
                     "Invalid .torrent file (missing file path list)".into(),
                 ));
             };
-            // Validate `length` BEFORE skipping BEP 47 pad entries so malformed/negative
-            // pad lengths cannot smuggle through to clients that ignore BEP 47 padding.
-            let Some(raw_sz) = fd.get(b"length".as_slice()).and_then(BencodeValue::as_int) else {
-                return Err(ResolverError::Other(
-                    "Invalid .torrent file (missing or non-integer file length)".into(),
-                ));
+            let is_symlink = fd.contains_key(b"symlink path".as_slice())
+                || fd
+                    .get(b"attr".as_slice())
+                    .and_then(BencodeValue::as_bytes)
+                    .is_some_and(|attr| attr.contains(&b'l'));
+            // Validate `length` BEFORE skipping BEP 47 pad/symlink entries so malformed/negative
+            // lengths cannot smuggle through; BEP 47 symlinks legitimately omit `length`.
+            let raw_sz = match fd.get(b"length".as_slice()) {
+                Some(v) => {
+                    let Some(n) = v.as_int() else {
+                        return Err(ResolverError::Other(
+                            "Invalid .torrent file (missing or non-integer file length)".into(),
+                        ));
+                    };
+                    if n < 0 {
+                        return Err(ResolverError::Other(
+                            "Invalid .torrent file (negative file length)".into(),
+                        ));
+                    }
+                    n
+                }
+                None if is_symlink => 0,
+                None => {
+                    return Err(ResolverError::Other(
+                        "Invalid .torrent file (missing or non-integer file length)".into(),
+                    ));
+                }
             };
-            if raw_sz < 0 {
-                return Err(ResolverError::Other(
-                    "Invalid .torrent file (negative file length)".into(),
-                ));
-            }
             let is_pad_attr = fd
                 .get(b"attr".as_slice())
                 .and_then(BencodeValue::as_bytes)
                 .is_some_and(|attr| attr.contains(&b'p'));
-            if is_pad_attr || parts.first().map(String::as_str) == Some(".pad") {
+            if is_pad_attr || is_symlink || parts.first().map(String::as_str) == Some(".pad") {
                 continue;
             }
             let sz = raw_sz as u64;
@@ -1736,9 +1789,12 @@ pub async fn fetch_magnet_torrent_bytes_with_ctx(
     if local_path.is_file()
         && let Ok(raw) = read_bounded_torrent_bytes(&local_path)
             && let Ok(meta) = parse_torrent_bytes(&raw)
-                && meta.info_hash.eq_ignore_ascii_case(&hex_hash) {
-                    return Some(raw);
-                }
+                && (meta.info_hash.eq_ignore_ascii_case(&hex_hash)
+                    || (!meta.info_hash_v2.is_empty()
+                        && meta.info_hash_v2.eq_ignore_ascii_case(&hex_hash)))
+    {
+        return Some(raw);
+    }
 
     if !allow_network_cache || hex_hash.len() != 40 {
         return None;
@@ -2116,10 +2172,14 @@ async fn scrape_torrent_trackers_inner(
     }
 
     let norm_hex = normalize_infohash_hex(info_hash_hex)?;
-    if norm_hex.len() != 40 {
-        return None;
-    }
-    let ih_vec = hex::decode(&norm_hex).ok()?;
+    // BEP 52 specifies truncating 64-hex SHA-256 v2 infohashes to their first 20 bytes (40 hex)
+    // for HTTP and UDP tracker announces/scrapes.
+    let scrape_hex = match norm_hex.len() {
+        40 => norm_hex.as_str(),
+        64 => &norm_hex[..40],
+        _ => return None,
+    };
+    let ih_vec = hex::decode(scrape_hex).ok()?;
     let ih_raw: [u8; 20] = ih_vec.try_into().ok()?;
 
     let is_proxied = eff_proxy.is_some();
@@ -2232,7 +2292,7 @@ async fn apply_best_effort_tracker_scrape(
 ) {
     if is_private
         || looks_like_private_magnet(trackers)
-        || info_hash.len() != 40
+        || !(info_hash.len() == 40 || info_hash.len() == 64)
         || trackers.is_empty()
     {
         return;
@@ -4447,5 +4507,28 @@ mod tests {
             );
             assert!(parse_torrent_bytes(&make_v1_with_pad(pad)).is_err());
         }
+    }
+
+    #[test]
+    fn bencode_rejects_trailing_bytes_and_ads_while_allowing_colon_space_titles() {
+        // Strict bdecode must reject trailing garbage bytes
+        assert!(bdecode(b"i42eEXTRA").is_err());
+
+        // Single-file torrent with ": " movie title is legitimate
+        let make_single = |name: &[u8]| {
+            let mut info = BTreeMap::new();
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(name.to_vec()));
+            info.insert(b"length".to_vec(), BencodeValue::Int(1024));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+            info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x11; 20]));
+            let mut root = BTreeMap::new();
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            bencode(&BencodeValue::Dict(root))
+        };
+        assert!(parse_torrent_bytes(&make_single(b"Movie: Part 1.mkv")).is_ok());
+        assert!(
+            parse_torrent_bytes(&make_single(b"payload.exe:Zone.Identifier")).is_err(),
+            "NTFS ADS colon segment must be rejected"
+        );
     }
 }

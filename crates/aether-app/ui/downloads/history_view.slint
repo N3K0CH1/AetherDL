@@ -7,8 +7,8 @@ import { Tr } from "../i18n.slint";
 import { DownloadRow } from "../types.slint";
 import {
     GlassSurface, GlassButton, GlowButton, DangerButton, IconButton,
-    GlassTextInput, GlassChip, CategoryIcon,
-    DropdownCycleButton, GlassScrollView
+    GlassTextInput, GlassChip, CategoryIcon, VectorIcon,
+    DropdownCycleButton, GlassScrollView, TooltipState
 } from "../widgets.slint";
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -41,6 +41,8 @@ export component HistoryView inherits VerticalLayout {
     in property <int> cat-other-count: 0;
     in-out property <bool> show-starmap: true;
     out property <bool> search-has-focus: hist-search.has-focus;
+    out property <length> sky-abs-x: sky-img.absolute-position.x;
+    out property <length> sky-abs-y: sky-img.absolute-position.y;
     out property <length> sky-width: sky-img.width;
     out property <length> sky-height: sky-img.height;
     out property <float> sky-aspect: clamp(sky-img.width / max(1px, sky-img.height), 1.5, 10.0);
@@ -74,6 +76,9 @@ export component HistoryView inherits VerticalLayout {
         + (root.clear-history-armed ? 60px : 0px)
     );
 
+    changed narrow-toolbar => { TooltipState.hide(); }
+    changed items => { TooltipState.hide(); }
+
     spacing: 10px;
 
     // ── Header Toolbar (with Category Spotlight + clean narrow wrap row) ──
@@ -96,7 +101,7 @@ export component HistoryView inherits VerticalLayout {
                 horizontal-stretch: 0;
             }
 
-            VerticalLayout {
+            if root.record-files-text != "": VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 0;
                 GlassChip {
@@ -296,7 +301,7 @@ export component HistoryView inherits VerticalLayout {
             alignment: stretch;
 
             Text {
-                text: root.multi-selected-label != "" ? root.multi-selected-label : (root.multi-selected-count + " selected");
+                text: root.multi-selected-label != "" ? root.multi-selected-label : ("" + root.multi-selected-count);
                 font-size: 12px;
                 font-weight: 700;
                 font-family: Theme.font-mono;
@@ -361,23 +366,31 @@ export component HistoryView inherits VerticalLayout {
                 accessible-role: none;
             }
 
-            // Top-left Constellation caption
+            // Top-left Constellation caption (beveled glass pill with elided legend)
             Rectangle {
                 x: 14px;
                 y: 12px;
-                width: cap-row.preferred-width;
+                width: min(cap-row.preferred-width, max(120px, parent.width - 28px));
                 height: 26px;
                 border-radius: 13px;
                 background: Theme.floating-pill-bg;
                 border-width: 1px;
                 border-color: Theme.border-card;
                 backdrop-blur: Theme.high-contrast ? 0px : 14px;
+                inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                inner-shadow-color: Theme.specular-top;
+                drop-shadow-blur: (Theme.dark-mode || Theme.high-contrast) ? 0px : 10px;
+                drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 2px;
+                drop-shadow-color: rgba(20, 22, 34, 0.08);
+                clip: true;
 
                 cap-row := HorizontalLayout {
+                    width: parent.width;
                     padding-left: 9px;
                     padding-right: 9px;
                     spacing: 6px;
-                    alignment: center;
+                    alignment: start;
                     Text {
                         text: "✦ " + Tr.universe-heading;
                         font-size: 9.5px;
@@ -385,12 +398,16 @@ export component HistoryView inherits VerticalLayout {
                         letter-spacing: 1.2px;
                         color: Theme.accent-cyan;
                         vertical-alignment: center;
+                        horizontal-stretch: 0;
                     }
                     Text {
                         text: "· " + Tr.universe-legend;
                         font-size: 10px;
                         color: Theme.text-muted;
                         vertical-alignment: center;
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        overflow: elide;
                     }
                 }
             }
@@ -414,6 +431,9 @@ export component HistoryView inherits VerticalLayout {
                     inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
                     inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
                     inner-shadow-color: Theme.accent-gold-hi.with-alpha(Theme.dark-mode ? 0.36 : 0.65);
+                    drop-shadow-blur: (Theme.dark-mode || Theme.high-contrast) ? 0px : 12px;
+                    drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 3px;
+                    drop-shadow-color: rgba(20, 22, 34, 0.08);
                     clip: true;
 
                     if !Theme.high-contrast: Rectangle {
@@ -441,6 +461,7 @@ export component HistoryView inherits VerticalLayout {
                             font-weight: 800;
                             letter-spacing: 1.1px;
                             color: Theme.accent-gold;
+                            overflow: elide;
                         }
                         Text {
                             text: root.record-fastest-text;
@@ -448,11 +469,12 @@ export component HistoryView inherits VerticalLayout {
                             font-size: 18px;
                             font-weight: 700;
                             color: Theme.high-contrast ? Theme.accent-gold : Theme.gold-record-grad;
+                            overflow: elide;
                         }
                     }
                 }
 
-                // Trophy 2: Biggest File (with crisp 1px top specular catch)
+                // Trophy 2: Biggest File (with crisp 1px top specular catch + cyan sheen)
                 Rectangle {
                     horizontal-stretch: 1;
                     border-radius: 12px;
@@ -463,7 +485,16 @@ export component HistoryView inherits VerticalLayout {
                     inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
                     inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
                     inner-shadow-color: Theme.specular-top;
+                    drop-shadow-blur: (Theme.dark-mode || Theme.high-contrast) ? 0px : 12px;
+                    drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 3px;
+                    drop-shadow-color: rgba(20, 22, 34, 0.08);
                     clip: true;
+
+                    if !Theme.high-contrast: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: @linear-gradient(180deg, Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.10 : 0.07) 0%, transparent 62%);
+                    }
 
                     if !Theme.high-contrast: Rectangle {
                         x: 8px;
@@ -484,6 +515,7 @@ export component HistoryView inherits VerticalLayout {
                             font-weight: 800;
                             letter-spacing: 1.1px;
                             color: Theme.accent-cyan;
+                            overflow: elide;
                         }
                         Text {
                             text: root.record-biggest-text;
@@ -491,11 +523,12 @@ export component HistoryView inherits VerticalLayout {
                             font-size: 18px;
                             font-weight: 700;
                             color: Theme.text-primary;
+                            overflow: elide;
                         }
                     }
                 }
 
-                // Trophy 3: Lifetime Volume (with crisp 1px top specular catch)
+                // Trophy 3: Lifetime Volume (with crisp 1px top specular catch + indigo sheen)
                 Rectangle {
                     horizontal-stretch: 1;
                     border-radius: 12px;
@@ -506,7 +539,16 @@ export component HistoryView inherits VerticalLayout {
                     inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
                     inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
                     inner-shadow-color: Theme.specular-top;
+                    drop-shadow-blur: (Theme.dark-mode || Theme.high-contrast) ? 0px : 12px;
+                    drop-shadow-offset-y: (Theme.dark-mode || Theme.high-contrast) ? 0px : 3px;
+                    drop-shadow-color: rgba(20, 22, 34, 0.08);
                     clip: true;
+
+                    if !Theme.high-contrast: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: @linear-gradient(180deg, Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.10 : 0.07) 0%, transparent 62%);
+                    }
 
                     if !Theme.high-contrast: Rectangle {
                         x: 8px;
@@ -527,6 +569,7 @@ export component HistoryView inherits VerticalLayout {
                             font-weight: 800;
                             letter-spacing: 1.1px;
                             color: Theme.accent-indigo;
+                            overflow: elide;
                         }
                         Text {
                             text: root.record-total-text;
@@ -534,6 +577,7 @@ export component HistoryView inherits VerticalLayout {
                             font-size: 18px;
                             font-weight: 700;
                             color: Theme.text-primary;
+                            overflow: elide;
                         }
                     }
                 }
@@ -549,7 +593,9 @@ export component HistoryView inherits VerticalLayout {
         surface-border: Theme.border-card;
         blur-amount: 0px;
 
-        GlassScrollView {
+        hist-scroll := GlassScrollView {
+            property <string> reset-sig: root.active-category + "|" + root.search-query + "|" + root.sort-mode;
+            changed reset-sig => { self.scroll-y = 0px; }
             x: 4px;
             y: 4px;
             width: parent.width - 8px;
@@ -569,8 +615,9 @@ export component HistoryView inherits VerticalLayout {
                     property <bool> pressed-shift: false;
                     property <bool> is-sel: item.is-selected || item.is-multi-selected;
                     property <color> row-accent: Theme.category-color(item.category);
-                    property <float> grasp: is-sel ? 1.0 : 0.0;
-                    animate grasp { duration: 300ms; easing: cubic-bezier(0.34, 1.38, 0.64, 1.0); }
+                    property <float> raw-grasp: is-sel ? 1.0 : 0.0;
+                    animate raw-grasp { duration: 300ms; easing: cubic-bezier(0.34, 1.38, 0.64, 1.0); }
+                    property <float> grasp: Theme.motion-enabled ? self.raw-grasp : (is-sel ? 1.0 : 0.0);
 
                     border-radius: 11px;
                     accessible-role: list-item;
@@ -578,8 +625,19 @@ export component HistoryView inherits VerticalLayout {
                     accessible-item-selectable: true;
                     accessible-item-selected: is-sel;
                     background: is-sel ? Theme.card-selected : (hta.has-hover ? Theme.card-hover : transparent);
-                    border-width: item.is-kb-focused ? 1.5px : (is-sel ? 1px : 0px);
-                    border-color: item.is-kb-focused ? Theme.accent-cyan : (is-sel ? Theme.aurora-edge : transparent);
+                    border-width: item.is-kb-focused ? 1.5px : ((is-sel || hta.has-hover) ? 1px : 0px);
+                    border-color: item.is-kb-focused ? Theme.accent-cyan : (is-sel ? Theme.aurora-edge : (hta.has-hover ? Theme.border-card : transparent));
+
+                    animate background, border-color { duration: 130ms; easing: ease-out; }
+
+                    if !Theme.high-contrast && (is-sel || hta.has-hover): Rectangle {
+                        x: 1px;
+                        y: 1px;
+                        width: max(0px, parent.width - 2px);
+                        height: max(0px, (parent.height - 2px) * 0.48);
+                        border-radius: 10px;
+                        background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 100%);
+                    }
 
                     if grasp > 0.01: Rectangle {
                         property <length> mask-w: 3px + 44px * max(0.0, grasp);
@@ -677,25 +735,37 @@ export component HistoryView inherits VerticalLayout {
                                 }
                             }
 
-                            HorizontalLayout {
-                                spacing: 6px;
-                                alignment: start;
-                                if item.size-summary != "": Text {
-                                    text: item.size-summary;
-                                    font-size: 11px;
-                                    font-family: Theme.font-mono;
-                                    color: Theme.text-secondary;
-                                }
-                                if item.engine-label != "": Text {
-                                    text: "· " + item.engine-label;
-                                    font-size: 11px;
-                                    color: Theme.text-muted;
-                                    overflow: elide;
-                                }
-                                if item.completed-at-text != "": Text {
-                                    text: "· " + item.completed-at-text;
-                                    font-size: 11px;
-                                    color: Theme.text-muted;
+                            Rectangle {
+                                min-width: 0px;
+                                height: hm-row.preferred-height;
+                                clip: true;
+
+                                hm-row := HorizontalLayout {
+                                    width: parent.width;
+                                    spacing: 6px;
+                                    alignment: start;
+                                    if item.size-summary != "": Text {
+                                        text: item.size-summary;
+                                        font-size: 11px;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.text-secondary;
+                                        min-width: 0px;
+                                        overflow: elide;
+                                    }
+                                    if item.engine-label != "": Text {
+                                        text: "· " + item.engine-label;
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                        min-width: 0px;
+                                        overflow: elide;
+                                    }
+                                    if item.completed-at-text != "": Text {
+                                        text: "· " + item.completed-at-text;
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                        min-width: 0px;
+                                        overflow: elide;
+                                    }
                                 }
                             }
                         }
@@ -727,9 +797,35 @@ export component HistoryView inherits VerticalLayout {
             y: max(4px, (parent.height - self.height) * 0.35);
             surface-bg: Theme.card-bg;
             he-col := VerticalLayout {
-                padding: he-card.compact-empty ? 12px : 20px;
-                spacing: he-card.compact-empty ? 6px : 10px;
+                padding: he-card.compact-empty ? 14px : 22px;
+                spacing: he-card.compact-empty ? 7px : 11px;
                 alignment: center;
+
+                if !he-card.compact-empty: HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 48px;
+                        height: 48px;
+                        border-radius: 14px;
+                        background: Theme.high-contrast
+                            ? Theme.inset-bg
+                            : @linear-gradient(145deg,
+                                Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.24 : 0.15) 0%,
+                                Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.12 : 0.08) 100%);
+                        border-width: 1px;
+                        border-color: Theme.high-contrast ? Theme.accent-indigo : Theme.accent-indigo.with-alpha(0.42);
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
+                        VectorIcon {
+                            width: 22px;
+                            height: 22px;
+                            icon-color: Theme.accent-indigo;
+                            commands: "M12 2l2.6 6.4L21 11l-6.4 2.6L12 20l-2.6-6.4L3 11l6.4-2.6L12 2z";
+                        }
+                    }
+                }
+
                 Text {
                     text: root.total-history-count == 0 ? Tr.history-empty-title : Tr.history-empty-filtered-title;
                     font-family: Theme.font-display;

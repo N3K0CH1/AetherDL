@@ -233,6 +233,11 @@ pub fn is_internal_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
         || segs[0] == 0x2002 // 2002::/16 6to4 (can embed private/loopback IPv4)
         || (segs[0] == 0x2001 && segs[1] == 0x0000) // 2001::/32 Teredo
+        || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000) // 2001:2::/48 benchmarking (RFC 5180)
+        || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0010) // 2001:10::/28 ORCHID (RFC 4843)
+        || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020) // 2001:20::/28 ORCHIDv2 (RFC 7343)
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 documentation (RFC 3849)
+        || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000) // 3fff::/20 documentation (RFC 9637)
         || (segs[0] == 0x0064 && segs[1] == 0xff9b) // NAT64 well-known prefix
         || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 100::/64 discard
 }
@@ -1098,5 +1103,20 @@ mod tests {
             !is_loopback_host("metadata.goog"),
             "metadata.goog is internal cloud metadata, not a loopback alias"
         );
+    }
+
+    #[test]
+    fn ssrf_classifier_blocks_ipv6_benchmark_documentation_and_discard_ranges() {
+        for blocked in [
+            "http://[2001:2::1]/",          // RFC 5180 IPv6 benchmarking
+            "http://[2001:db8::1]/",        // RFC 3849 documentation
+            "http://[100::1]/",             // RFC 6666 discard-only
+            "http://[64:ff9b:1::127.0.0.1]/", // RFC 8215 local-use NAT64
+        ] {
+            assert!(
+                is_internal_url(blocked),
+                "expected reserved IPv6 range to be blocked: {blocked}"
+            );
+        }
     }
 }

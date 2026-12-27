@@ -17,7 +17,7 @@
     'oninvalid', 'ontoggle', 'onbeforetoggle', 'oncommand', 'onclose',
     'onsubmit', 'onformdata', 'onreset'
   ];
-  const _CMP_UNSAFE_JS_RE = /(?:https?|ftp|file|data|blob|vbscript):|(?:^|[^\w$.])(?:eval|Function|atob|fromCharCode|open)\s*\(|(?:window|self|top|parent|globalThis)\s*(?:\??\.\s*open\s*\(|\[\s*['"`]open['"`]\s*\])|['"`]\s*(?:javascript:|\/\/)/i;
+  const _CMP_UNSAFE_JS_RE = /(?:https?|ftp|file|data|blob|vbscript):|(?:^|[^\w$])(?:eval|Function|atob|fromCharCode|fromCodePoint)\s*(?:\)|\??\.\s*(?:call|apply|bind))?\s*\(|(?:^|[^\w$.])open\s*(?:\)|\??\.\s*(?:call|apply|bind))?\s*\(|(?:window|self|top|parent|globalThis)\s*\??\.\s*open\s*(?:\??\.\s*(?:call|apply|bind))?\s*\(|\[\s*['"`](?:eval|Function|atob|fromCharCode|fromCodePoint|open)['"`]\s*\]|['"`]\s*(?:javascript:|\/\/)/i;
 
   const _captureProtoGetter = (ctor, prop) => {
     try {

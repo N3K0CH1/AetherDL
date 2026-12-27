@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
-    ensure_disk_space, fast_preallocate_async, safe_unlink_async, unique_target_filename,
+    ensure_disk_space, fast_preallocate_async, reserve_unique_target_filename, safe_unlink_async,
     win_long_fs_path,
 };
 use aether_core::quotas::parse_retry_after_header;
@@ -659,10 +659,11 @@ pub(super) async fn run_single_stream_http(
             cd_applied = true;
             let mut st = state.lock();
             if st.filename != cd_name {
-                let uniq = unique_target_filename(&opts.save_dir, &cd_name);
+                let (uniq, guard) = reserve_unique_target_filename(&opts.save_dir, &cd_name);
                 let new_part = aether_core::fs_io::part_path(&opts.save_dir.join(&uniq));
                 st.filename = uniq;
                 st.part_path = new_part.clone();
+                st.target_slot_guard = Some(guard);
                 part_path = new_part;
             }
         }
@@ -790,14 +791,21 @@ pub(super) async fn run_single_stream_http(
                 &chunk
             };
 
-            opts.limiter
-                .consume_async(data_slice.len() as u64, should_stop)
-                .await;
-            last_data_at = tokio::time::Instant::now();
-            armed_deadline = last_data_at + SOLO_STALL_TIMEOUT;
-            stall_sleep.as_mut().reset(armed_deadline);
-            if should_stop() {
-                break;
+            if opts.limiter.is_throttled() {
+                opts.limiter
+                    .consume_async(data_slice.len() as u64, should_stop)
+                    .await;
+                last_data_at = tokio::time::Instant::now();
+                let next_dl = last_data_at + SOLO_STALL_TIMEOUT;
+                if next_dl.saturating_duration_since(armed_deadline)
+                    >= Duration::from_millis(250)
+                {
+                    armed_deadline = next_dl;
+                    stall_sleep.as_mut().reset(armed_deadline);
+                }
+                if should_stop() {
+                    break;
+                }
             }
             if !enc_checked && head_buf.len() < 8192 {
                 let need = 8192usize.saturating_sub(head_buf.len());
@@ -828,7 +836,13 @@ pub(super) async fn run_single_stream_http(
                 Duration::from_millis(250)
             };
             if wbuf.len() >= thresh || last_flush.elapsed() >= flush_interval {
-                let committed = writer.submit_and_drain(&mut wbuf).await?;
+                let committed = match writer.submit_and_drain(&mut wbuf).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        state.lock().downloaded_bytes = written;
+                        return Err(e);
+                    }
+                };
                 written = written.saturating_add(committed);
                 last_flush = Instant::now();
                 if is_encoded_stream

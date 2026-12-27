@@ -33,7 +33,15 @@ export component GlassSurface inherits Rectangle {
 
     animate background, border-color { duration: 220ms; easing: ease-out; }
 
-    // Specular 1px top sheen
+    // Subtle overhead top-lit optical glass sheen (light falling from above)
+    if show-specular && !Theme.high-contrast: Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 34%);
+    }
+
+    // Specular 1px top highlight catch
     if show-specular && !Theme.high-contrast: Rectangle {
         x: corner-radius * 0.6;
         y: 0px;
@@ -61,7 +69,7 @@ export component GlassCard inherits Rectangle {
     background: selected ? Theme.card-selected : (hovered ? Theme.card-hover : Theme.card-bg);
     border-width: kb-focused ? 1.5px : 1px;
     border-color: kb-focused
-        ? Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.85 : 0.72)
+        ? (Theme.high-contrast ? Theme.accent-cyan : Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.85 : 0.72))
         : (selected
             ? Theme.aurora-edge
             : (hovered ? Theme.border-strong : Theme.border-card));
@@ -78,7 +86,7 @@ export component GlassCard inherits Rectangle {
     clip: root.clip-content;
 
     animate background, border-color { duration: 140ms; easing: ease-out; }
-    animate drop-shadow-blur, drop-shadow-offset-y { duration: 180ms; easing: ease-out; }
+    animate drop-shadow-blur, drop-shadow-offset-y, drop-shadow-color { duration: 180ms; easing: ease-out; }
 
     // Vertical glass sheen for depth (light from above; rounded so clip-content: false stays clean)
     if !Theme.high-contrast: Rectangle {
@@ -88,8 +96,8 @@ export component GlassCard inherits Rectangle {
         background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 46%);
     }
 
-    // Semantic accent wash bleeding in from the left edge
-    if show-accent && Theme.dark-mode && !Theme.high-contrast: Rectangle {
+    // Semantic accent wash bleeding in from the left edge (both Dark and Porcelain Light!)
+    if show-accent && !Theme.high-contrast: Rectangle {
         x: 0px;
         y: 0px;
         width: parent.width * 0.45;
@@ -124,10 +132,10 @@ export component GlassCard inherits Rectangle {
     @children
 }
 
-// ── Semantic Glass Chip / Pill Badge ──────────────────────────────────────
+// ── Semantic Glass Chip / Pill Badge (Inner-Shell Deduplicated + Optical Sheen) ──
 export component GlassChip inherits Rectangle {
     in property <string> text;
-    in property <string> tone: "neutral"; // cyan|indigo|emerald|amber|rose|purple|pink|neutral
+    in property <string> tone: "neutral"; // cyan|indigo|emerald|amber|rose|purple|pink|gold|neutral
     in property <string> icon-commands: "";
     in property <string> tooltip: "";
     in property <bool> clickable: false;
@@ -141,6 +149,7 @@ export component GlassChip inherits Rectangle {
     callback dismissed;
 
     property <string> last-shown-tooltip: "";
+    property <color> base-bg: Theme.chip-bg(tone);
     property <float> pulse-level: (root.pulse && Theme.motion-enabled)
         ? (0.5 + 0.5 * sin(mod(animation-tick() / 1400ms, 1.0) * 360deg))
         : 1.0;
@@ -157,148 +166,179 @@ export component GlassChip inherits Rectangle {
 
     horizontal-stretch: 0;
     height: 22px;
-    border-radius: Theme.radius-pill;
-    transform-scale: (root.clickable && ta.pressed) ? 0.95 : 1.0;
-    background: clickable && ta.has-hover
-        ? (Theme.dark-mode ? Theme.chip-bg(tone).brighter(0.20) : Theme.chip-bg(tone).darker(0.03))
-        : Theme.chip-bg(tone);
-    border-width: chip-fs.has-focus ? 1.5px : 1px;
-    border-color: chip-fs.has-focus
-        ? Theme.accent-cyan
-        : ((clickable && ta.has-hover) ? (Theme.high-contrast ? Theme.chip-fg(tone) : Theme.chip-fg(tone).with-alpha(0.55)) : Theme.chip-border(tone));
-    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
-    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
-    inner-shadow-color: Theme.dark-mode ? rgba(255, 255, 255, 0.10) : rgba(255, 255, 255, 0.65);
+    preferred-width: chip-row.preferred-width;
 
-    animate background, border-color { duration: 110ms; easing: ease-out; }
-    animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
-
-    if root.clickable && !root.dismissible: Rectangle {
+    Rectangle {
         width: 100%;
         height: 100%;
-        background: transparent;
-        accessible-role: button;
-        accessible-label: root.tooltip != "" ? root.tooltip : root.text;
-        accessible-action-default => { root.clicked(); }
-    }
+        border-radius: Theme.radius-pill;
+        transform-scale: (root.clickable && ta.pressed) ? 0.95 : ((root.clickable && ta.has-hover) ? 1.02 : 1.0);
+        background: Theme.high-contrast
+            ? (root.clickable && ta.has-hover ? Theme.pill-hover : root.base-bg)
+            : (root.clickable && ta.pressed
+                ? @linear-gradient(180deg,
+                    Theme.dark-mode ? root.base-bg.darker(0.10) : root.base-bg.darker(0.05) 0%,
+                    Theme.dark-mode ? root.base-bg.darker(0.02) : root.base-bg.darker(0.02) 100%)
+                : (root.clickable && ta.has-hover
+                    ? @linear-gradient(180deg,
+                        Theme.dark-mode ? root.base-bg.brighter(0.28) : root.base-bg.brighter(0.05) 0%,
+                        Theme.dark-mode ? root.base-bg.brighter(0.06) : root.base-bg.darker(0.03) 100%)
+                    : @linear-gradient(180deg,
+                        Theme.dark-mode ? root.base-bg.brighter(0.14) : root.base-bg.brighter(0.06) 0%,
+                        Theme.dark-mode ? root.base-bg.darker(0.06) : root.base-bg.darker(0.02) 100%)));
+        border-width: chip-fs.has-focus ? 1.5px : 1px;
+        border-color: chip-fs.has-focus
+            ? Theme.accent-cyan
+            : ((root.clickable && ta.has-hover) ? (Theme.high-contrast ? Theme.chip-fg(root.tone) : Theme.chip-fg(root.tone).with-alpha(0.55)) : Theme.chip-border(root.tone));
+        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+        inner-shadow-color: Theme.dark-mode ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.72);
+        drop-shadow-blur: Theme.high-contrast ? 0px
+            : (root.clickable
+                ? (Theme.dark-mode
+                    ? (ta.has-hover ? (9px * Theme.glow-strength) : 0px)
+                    : (ta.pressed ? 2px : (ta.has-hover ? 8px : 4px)))
+                : 0px);
+        drop-shadow-offset-y: (!Theme.high-contrast && root.clickable) ? (ta.pressed ? 1px : 1.5px) : 0px;
+        drop-shadow-color: Theme.high-contrast ? transparent
+            : (root.clickable
+                ? (Theme.dark-mode ? Theme.chip-fg(root.tone).with-alpha(0.32) : rgba(20, 22, 34, 0.08))
+                : transparent);
 
-    chip-fs := FocusScope {
-        enabled: root.clickable && !root.dismissible && !UiFocusState.overlay-active;
-        key-pressed(ev) => {
-            if (ev.text == Key.Return || ev.text == " ") {
-                TooltipState.hide();
-                root.last-shown-tooltip = "";
-                root.clicked();
-                return accept;
-            }
-            return reject;
+        animate background, border-color, drop-shadow-blur, drop-shadow-color { duration: 110ms; easing: ease-out; }
+        animate transform-scale { duration: 140ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+        if root.clickable: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: transparent;
+            accessible-role: button;
+            accessible-label: root.tooltip != "" ? root.tooltip : root.text;
+            accessible-action-default => { root.clicked(); }
         }
-    }
 
-    ta := TouchArea {
-        enabled: (root.clickable && !root.dismissible) || root.tooltip != "";
-        mouse-cursor: root.clickable ? pointer : default;
-        changed has-hover => {
-            if (self.has-hover && root.tooltip != "") {
-                root.last-shown-tooltip = root.tooltip;
-                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
-            } else if (!self.has-hover) {
-                TooltipState.hide-if(root.last-shown-tooltip);
-                root.last-shown-tooltip = "";
+        chip-fs := FocusScope {
+            enabled: root.clickable && !UiFocusState.overlay-active;
+            key-pressed(ev) => {
+                if (ev.text == Key.Return || ev.text == " ") {
+                    TooltipState.hide();
+                    root.last-shown-tooltip = "";
+                    root.clicked();
+                    return accept;
+                }
+                return reject;
             }
         }
-        clicked => {
-            if (root.clickable && !root.dismissible) {
-                TooltipState.hide();
-                root.last-shown-tooltip = "";
-                root.clicked();
+
+        ta := TouchArea {
+            enabled: root.clickable || root.tooltip != "";
+            mouse-cursor: root.clickable ? pointer : default;
+            changed has-hover => {
+                if (self.has-hover && root.tooltip != "") {
+                    root.last-shown-tooltip = root.tooltip;
+                    TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                } else if (!self.has-hover) {
+                    TooltipState.hide-if(root.last-shown-tooltip);
+                    root.last-shown-tooltip = "";
+                }
+            }
+            clicked => {
+                if (root.clickable) {
+                    TooltipState.hide();
+                    root.last-shown-tooltip = "";
+                    root.clicked();
+                }
             }
         }
-    }
 
-    HorizontalLayout {
-        padding-left: dot ? 7px : 8px;
-        padding-right: dismissible ? 4px : 8px;
-        spacing: dot ? 5px : 4px;
-        alignment: center;
-
-        if dot: VerticalLayout {
+        chip-row := HorizontalLayout {
+            padding-left: root.dot ? 7px : 8px;
+            padding-right: root.dismissible ? 4px : 8px;
+            spacing: root.dot ? 5px : 4px;
             alignment: center;
-            horizontal-stretch: 0;
-            Rectangle {
-                width: 6px;
-                height: 6px;
-                border-radius: 3px;
-                background: Theme.chip-fg(root.tone);
-                opacity: 0.45 + 0.55 * root.pulse-level;
-                drop-shadow-blur: root.pulse ? (3px + 5px * root.pulse-level) * Theme.halo-strength : 0px;
-                drop-shadow-color: Theme.chip-fg(root.tone);
+
+            if root.dot: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.chip-fg(root.tone);
+                    opacity: 0.45 + 0.55 * root.pulse-level;
+                    drop-shadow-blur: root.pulse ? (3px + 5px * root.pulse-level) * Theme.halo-strength : 0px;
+                    drop-shadow-color: Theme.chip-fg(root.tone);
+                }
             }
-        }
 
-        if icon-commands != "": VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 0;
-            VectorIcon {
-                width: 11px;
-                height: 11px;
-                icon-stroke: 2.0px;
-                icon-color: Theme.chip-fg(tone);
-                commands: root.icon-commands;
+            if root.icon-commands != "": VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                VectorIcon {
+                    width: 11px;
+                    height: 11px;
+                    icon-stroke: 2.0px;
+                    icon-color: Theme.chip-fg(root.tone);
+                    commands: root.icon-commands;
+                }
             }
-        }
 
-        Text {
-            text: root.text;
-            font-size: 11px;
-            font-weight: 600;
-            font-family: root.monospace ? Theme.font-mono : "";
-            color: Theme.chip-fg(tone);
-            vertical-alignment: center;
-            overflow: root.elide-text ? elide : clip;
-        }
+            Text {
+                text: root.text;
+                font-size: 11px;
+                font-weight: 600;
+                font-family: root.monospace ? Theme.font-mono : "";
+                color: Theme.chip-fg(root.tone);
+                vertical-alignment: center;
+                overflow: root.elide-text ? elide : clip;
+            }
 
-        if dismissible: VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 0;
-            Rectangle {
-                width: 15px;
-                height: 15px;
-                border-radius: 8px;
-                background: (dta.has-hover || dfs.has-focus) ? Theme.chip-fg(tone).with-alpha(0.22) : transparent;
-                border-width: dfs.has-focus ? 1.5px : 0px;
-                border-color: Theme.accent-cyan;
-                accessible-role: button;
-                accessible-label: root.text;
-                accessible-action-default => { root.dismissed(); }
+            if root.dismissible: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    width: 15px;
+                    height: 15px;
+                    border-radius: 8px;
+                    transform-scale: dta.pressed ? 0.88 : 1.0;
+                    background: (dta.has-hover || dfs.has-focus) ? Theme.chip-fg(root.tone).with-alpha(0.24) : transparent;
+                    border-width: dfs.has-focus ? 1.5px : (dta.has-hover ? 1px : 0px);
+                    border-color: dfs.has-focus ? Theme.accent-cyan : Theme.chip-fg(root.tone).with-alpha(0.45);
+                    accessible-role: button;
+                    accessible-label: root.text;
+                    accessible-action-default => { root.dismissed(); }
 
-                dfs := FocusScope {
-                    enabled: !UiFocusState.overlay-active;
-                    key-pressed(ev) => {
-                        if (ev.text == Key.Return || ev.text == " ") {
+                    animate background { duration: 90ms; easing: ease-out; }
+                    animate transform-scale { duration: 120ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+
+                    dfs := FocusScope {
+                        enabled: !UiFocusState.overlay-active;
+                        key-pressed(ev) => {
+                            if (ev.text == Key.Return || ev.text == " ") {
+                                TooltipState.hide();
+                                root.last-shown-tooltip = "";
+                                root.dismissed();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+
+                    Text {
+                        text: "×";
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: Theme.chip-fg(root.tone);
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    dta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
                             TooltipState.hide();
                             root.last-shown-tooltip = "";
                             root.dismissed();
-                            return accept;
                         }
-                        return reject;
-                    }
-                }
-
-                Text {
-                    text: "×";
-                    font-size: 12px;
-                    font-weight: 700;
-                    color: Theme.chip-fg(tone);
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-                dta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => {
-                        TooltipState.hide();
-                        root.last-shown-tooltip = "";
-                        root.dismissed();
                     }
                 }
             }
@@ -306,34 +346,41 @@ export component GlassChip inherits Rectangle {
     }
 }
 
-// ── Keyboard Shortcut KeyCap (Physical 3D Bevel) ──────────────────────────
+// ── Keyboard Shortcut KeyCap (Physical 3D Bevel — Inner-Shell Deduplicated) ──
 export component KeyCap inherits Rectangle {
     in property <string> text;
 
+    horizontal-stretch: 0;
     height: 20px;
     min-width: 24px;
-    border-radius: 6px;
-    background: Theme.high-contrast ? Theme.pill-bg : Theme.btn-glass-grad;
-    border-width: 1px;
-    border-color: Theme.border-strong;
-    inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
-    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
-    inner-shadow-color: Theme.specular-top;
-    drop-shadow-blur: Theme.high-contrast ? 0px : 2px;
-    drop-shadow-offset-y: Theme.high-contrast ? 0px : 1.5px;
-    drop-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.55) : rgba(20, 22, 34, 0.14);
+    preferred-width: max(24px, cap-row.preferred-width);
 
-    HorizontalLayout {
-        padding-left: 6px;
-        padding-right: 6px;
-        alignment: center;
-        Text {
-            text: root.text;
-            font-size: 10.5px;
-            font-weight: 600;
-            font-family: Theme.font-mono;
-            color: Theme.text-secondary;
-            vertical-alignment: center;
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 6px;
+        background: Theme.high-contrast ? Theme.pill-bg : Theme.btn-glass-grad;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+        inner-shadow-color: Theme.specular-top;
+        drop-shadow-blur: Theme.high-contrast ? 0px : 2px;
+        drop-shadow-offset-y: Theme.high-contrast ? 0px : 1.5px;
+        drop-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.55) : rgba(20, 22, 34, 0.14);
+
+        cap-row := HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 6px;
+            alignment: center;
+            Text {
+                text: root.text;
+                font-size: 10.5px;
+                font-weight: 600;
+                font-family: Theme.font-mono;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+            }
         }
     }
 }

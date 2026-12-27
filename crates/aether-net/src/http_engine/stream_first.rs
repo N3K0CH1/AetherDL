@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
-    ensure_disk_space, fast_preallocate_async, is_enospc, safe_unlink_async,
-    unique_target_filename, win_long_fs_path,
+    ensure_disk_space, fast_preallocate_async, is_enospc, reserve_unique_target_filename,
+    safe_unlink_async, win_long_fs_path,
 };
 use aether_core::models::ChunkState;
 use aether_core::quotas::parse_retry_after_header;
@@ -418,11 +418,14 @@ pub(super) async fn run_stream_first_http(
             if !resp_lm.is_empty() {
                 st.last_modified = resp_lm;
             }
-            if let Some(cd_name) = parse_content_disposition(&raw_cdisp) {
-                let uniq = unique_target_filename(&opts.save_dir, &cd_name);
+            if let Some(cd_name) = parse_content_disposition(&raw_cdisp)
+                && st.filename != cd_name
+            {
+                let (uniq, guard) = reserve_unique_target_filename(&opts.save_dir, &cd_name);
                 let new_part = aether_core::fs_io::part_path(&opts.save_dir.join(&uniq));
                 st.filename = uniq;
                 st.part_path = new_part.clone();
+                st.target_slot_guard = Some(guard);
                 part_path = new_part;
             }
         }
@@ -1008,13 +1011,20 @@ pub(super) async fn run_stream_first_http(
                                 if take == 0 {
                                     break;
                                 }
-                                limiter.consume_async(take as u64, w_stop).await;
-                                last_data_w = tokio::time::Instant::now();
-                                armed_dl_w = last_data_w
-                                    + dynamic_stall_timeout(coord.alive_worker_count());
-                                stall_sleep_w.as_mut().reset(armed_dl_w);
-                                if w_stop() {
-                                    break;
+                                if limiter.is_throttled() {
+                                    limiter.consume_async(take as u64, w_stop).await;
+                                    last_data_w = tokio::time::Instant::now();
+                                    let next_dl = last_data_w
+                                        + dynamic_stall_timeout(coord.alive_worker_count());
+                                    if next_dl.saturating_duration_since(armed_dl_w)
+                                        >= Duration::from_millis(250)
+                                    {
+                                        armed_dl_w = next_dl;
+                                        stall_sleep_w.as_mut().reset(armed_dl_w);
+                                    }
+                                    if w_stop() {
+                                        break;
+                                    }
                                 }
                                 wbuf.extend_from_slice(&chunk[..take]);
                                 let thresh = limiter.effective_flush_bytes(
@@ -1091,6 +1101,29 @@ pub(super) async fn run_stream_first_http(
                                 {
                                     yielded = true;
                                     break;
+                                }
+                                // Retry transient stream errors locally (just like Mode A) before
+                                // yielding to healthy peers instead of aborting the whole transfer!
+                                if !e.is_permanent() && !e.is_proxy_transport() && !w_stop() {
+                                    attempt_w += 1;
+                                    if attempt_w <= MAX_CHUNK_RETRIES {
+                                        sleep_interruptible_notify(
+                                            Duration::from_millis(
+                                                (300u64 << (attempt_w - 1).min(3)).min(2500),
+                                            ),
+                                            &pause_tok,
+                                            &cancel_tok,
+                                            pause_notify.as_ref(),
+                                            cancel_notify.as_ref(),
+                                            Some(&abort_ev),
+                                        )
+                                        .await;
+                                        continue;
+                                    }
+                                    if coord.yield_chunk_to_peer(wid, chunk_idx, true) {
+                                        yielded = true;
+                                        break;
+                                    }
                                 }
                                 worker_errors.lock().push(e);
                                 abort_ev.store(true, Ordering::Release);
@@ -1541,12 +1574,20 @@ pub(super) async fn run_stream_first_http(
                     if take == 0 {
                         break;
                     }
-                    limiter.consume_async(take as u64, p_stop).await;
-                    last_data_p = tokio::time::Instant::now();
-                    armed_dl_p = last_data_p + dynamic_stall_timeout(coord.alive_worker_count());
-                    stall_sleep_p.as_mut().reset(armed_dl_p);
-                    if p_stop() {
-                        break;
+                    if limiter.is_throttled() {
+                        limiter.consume_async(take as u64, p_stop).await;
+                        last_data_p = tokio::time::Instant::now();
+                        let next_dl =
+                            last_data_p + dynamic_stall_timeout(coord.alive_worker_count());
+                        if next_dl.saturating_duration_since(armed_dl_p)
+                            >= Duration::from_millis(250)
+                        {
+                            armed_dl_p = next_dl;
+                            stall_sleep_p.as_mut().reset(armed_dl_p);
+                        }
+                        if p_stop() {
+                            break;
+                        }
                     }
                     wbuf_p.extend_from_slice(&chunk[..take]);
                     let thresh = limiter.effective_flush_bytes(
@@ -1774,12 +1815,17 @@ pub(super) async fn run_stream_first_http(
                 break;
             }
 
-            opts.limiter.consume_async(take as u64, worker_stop).await;
-            last_data0 = tokio::time::Instant::now();
-            armed_dl0 = last_data0 + dynamic_stall_timeout(coord.alive_worker_count());
-            stall_sleep0.as_mut().reset(armed_dl0);
-            if worker_stop() {
-                break;
+            if opts.limiter.is_throttled() {
+                opts.limiter.consume_async(take as u64, worker_stop).await;
+                last_data0 = tokio::time::Instant::now();
+                let next_dl = last_data0 + dynamic_stall_timeout(coord.alive_worker_count());
+                if next_dl.saturating_duration_since(armed_dl0) >= Duration::from_millis(250) {
+                    armed_dl0 = next_dl;
+                    stall_sleep0.as_mut().reset(armed_dl0);
+                }
+                if worker_stop() {
+                    break;
+                }
             }
 
             wbuf0.extend_from_slice(&data_slice[..take]);

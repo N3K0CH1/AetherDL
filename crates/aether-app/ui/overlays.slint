@@ -69,6 +69,8 @@ export component CommandPaletteOverlay inherits Rectangle {
     }
 
     GlassSurface {
+        accessible-role: groupbox;
+        accessible-label: Tr.cmd-trigger-title;
         width: min(610px, parent.width - 40px);
         height: min(500px, parent.height - 96px);
         x: (parent.width - self.width) / 2;
@@ -78,11 +80,9 @@ export component CommandPaletteOverlay inherits Rectangle {
         surface-bg: Theme.dropdown-bg;
         surface-border: Theme.border-strong;
         blur-amount: Theme.blur-overlay;
-        drop-shadow-blur: 36px;
-        drop-shadow-offset-y: 12px;
+        drop-shadow-blur: Theme.high-contrast ? 0px : 36px;
+        drop-shadow-offset-y: Theme.high-contrast ? 0px : 12px;
         drop-shadow-color: Theme.shadow-deep;
-
-        animate width, height { duration: 200ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         // Absorb clicks inside modal
         TouchArea {}
@@ -127,7 +127,9 @@ export component CommandPaletteOverlay inherits Rectangle {
                         x: 0px;
                         width: parent.width;
                         height: parent.height;
+                        enabled: root.open;
                         text <=> root.query;
+                        accessible-placeholder-text: Tr.cmd-placeholder;
                         font-size: 13.5px;
                         color: Theme.text-primary;
                         selection-background-color: Theme.accent-cyan.with-alpha(0.35);
@@ -177,24 +179,41 @@ export component CommandPaletteOverlay inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     Rectangle {
-                        height: 22px;
-                        border-radius: 6px;
-                        background: esc-ta.has-hover ? Theme.pill-hover : Theme.pill-bg;
+                        height: 24px;
+                        width: esc-row.preferred-width;
+                        border-radius: 7px;
+                        transform-scale: esc-ta.pressed ? 0.94 : 1.0;
+                        background: esc-ta.pressed
+                            ? Theme.btn-glass-pressed-grad
+                            : (esc-ta.has-hover ? Theme.btn-glass-hover-grad : Theme.btn-glass-grad);
                         border-width: 1px;
-                        border-color: Theme.border-card;
-                        HorizontalLayout {
-                            padding-left: 7px;
-                            padding-right: 7px;
+                        border-color: esc-ta.has-hover ? Theme.border-strong : Theme.border-card;
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
+                        drop-shadow-blur: Theme.high-contrast ? 0px : (Theme.dark-mode ? 0px : 5px);
+                        drop-shadow-offset-y: Theme.high-contrast ? 0px : 2px;
+                        drop-shadow-color: rgba(20, 22, 34, 0.08);
+                        animate background, border-color { duration: 100ms; }
+                        animate transform-scale { duration: 130ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                        accessible-role: button;
+                        accessible-label: Tr.common-close;
+                        accessible-action-default => { root.dismiss(); }
+
+                        esc-row := HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
                             Text {
                                 text: "Esc";
                                 font-size: 10.5px;
-                                font-weight: 600;
+                                font-weight: 700;
                                 font-family: Theme.font-mono;
-                                color: Theme.text-muted;
+                                color: esc-ta.has-hover ? Theme.text-primary : Theme.text-muted;
                                 vertical-alignment: center;
                             }
                         }
                         esc-ta := TouchArea {
+                            enabled: root.open;
                             mouse-cursor: pointer;
                             clicked => { root.dismiss(); }
                         }
@@ -210,7 +229,7 @@ export component CommandPaletteOverlay inherits Rectangle {
                 content-height: cmd-list.preferred-height + 10px;
 
                 cmd-list := VerticalLayout {
-                    width: parent.width - 14px;
+                    width: parent.width - (cmd-scroll.needs-scroll ? 14px : 0px);
                     padding: 8px;
                     spacing: 3px;
 
@@ -243,12 +262,34 @@ export component CommandPaletteOverlay inherits Rectangle {
                             accessible-label: item.title;
                             accessible-item-selected: idx == root.selected-index;
                             background: idx == root.selected-index
-                                ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.17 : 0.12)
+                                ? (Theme.high-contrast ? Theme.card-selected : Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.17 : 0.12))
                                 : (row-ta.has-hover ? Theme.pill-bg : transparent);
-                            border-width: 1px;
+                            border-width: (Theme.high-contrast && idx == root.selected-index) ? 2px : 1px;
                             border-color: idx == root.selected-index
-                                ? Theme.accent-cyan.with-alpha(0.45)
+                                ? (Theme.high-contrast ? Theme.accent-cyan : Theme.accent-cyan.with-alpha(0.45))
                                 : transparent;
+                            clip: true;
+
+                            animate background, border-color { duration: 100ms; easing: ease-out; }
+
+                            // Left 3px neon laser indicator on selected command
+                            if idx == root.selected-index: Rectangle {
+                                x: 0px;
+                                y: 6px;
+                                width: 3px;
+                                height: parent.height - 12px;
+                                border-radius: 2px;
+                                background: item.active ? Theme.accent-emerald : Theme.accent-cyan;
+                                drop-shadow-blur: Theme.high-contrast ? 0px : (6px * Theme.halo-strength);
+                                drop-shadow-color: item.active ? Theme.accent-emerald : Theme.accent-cyan;
+                            }
+
+                            if !Theme.high-contrast && idx == root.selected-index: Rectangle {
+                                width: 100%;
+                                height: 48%;
+                                y: 0px;
+                                background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 100%);
+                            }
 
                             HorizontalLayout {
                                 padding-left: 11px;
@@ -281,9 +322,9 @@ export component CommandPaletteOverlay inherits Rectangle {
                                         width: 18px;
                                         height: 18px;
                                         border-radius: 9px;
-                                        background: Theme.accent-emerald.with-alpha(0.18);
+                                        background: Theme.high-contrast ? Theme.inset-bg : Theme.accent-emerald.with-alpha(0.18);
                                         border-width: 1px;
-                                        border-color: Theme.accent-emerald.with-alpha(0.55);
+                                        border-color: Theme.high-contrast ? Theme.accent-emerald : Theme.accent-emerald.with-alpha(0.55);
                                         VectorIcon {
                                             width: 11px;
                                             height: 11px;
@@ -306,7 +347,13 @@ export component CommandPaletteOverlay inherits Rectangle {
                             }
 
                             row-ta := TouchArea {
+                                enabled: root.open;
                                 mouse-cursor: pointer;
+                                changed has-hover => {
+                                    if (self.has-hover) {
+                                        root.selected-index = idx;
+                                    }
+                                }
                                 clicked => { root.run-command(item.id); }
                             }
                         }
@@ -336,7 +383,7 @@ export component CommandPaletteOverlay inherits Rectangle {
 
 component AutoFocusTextInput inherits GlassTextInput {
     in property <bool> modal-open: true;
-    in-overlay: true;
+    in-overlay: self.modal-open;
     init => { if (self.modal-open) { self.focus-input(); } }
     changed modal-open => { if (self.modal-open) { self.focus-input(); } }
 }
@@ -346,7 +393,7 @@ component AutoFocusTextInput inherits GlassTextInput {
 // ═══════════════════════════════════════════════════════════════════════════
 export component ModalOverlay inherits Rectangle {
     in property <string> active-modal: "none"; // shortcuts|batch|capture|updater|engines|archive-password|about
-    in property <string> app-version: "3.1.0";
+    in property <string> app-version: "3.2.0";
 
     // 1. Shortcuts
     in property <[ShortcutRow]> shortcuts: [];
@@ -420,10 +467,12 @@ export component ModalOverlay inherits Rectangle {
     pure function shortcut-group(keys: string) -> string {
         if (keys == "Ctrl+K" || keys == "Ctrl+N" || keys == "Ctrl+Shift+V"
             || keys == "Ctrl+Shift+Enter" || keys == "Ctrl+B" || keys == "Ctrl+I"
-            || keys == "Ctrl+F" || keys == "/") {
+            || keys == "Ctrl+F / /" || keys == "Ctrl+F" || keys == "/" || keys == "Ctrl+O" || keys == "Ctrl+,"
+            || keys == "Ctrl+1..5" || keys == "F" || keys == "H") {
             return Tr.cmd-group-nav;
         }
-        if (keys == "F5" || keys == "F6" || keys == "Ctrl+Enter" || keys == "Ctrl+M") {
+        if (keys == "F5" || keys == "F6" || keys == "Ctrl+Enter" || keys == "Ctrl+M"
+            || keys == "↑ / ↓ / Enter" || keys == "Space / Delete" || keys == "Ctrl+A") {
             return Tr.cmd-group-transfers;
         }
         return Tr.cmd-group-appearance;
@@ -439,17 +488,33 @@ export component ModalOverlay inherits Rectangle {
     }
 
     GlassSurface {
-        width: rendered-modal == "about" && legal-doc-mode != ""
+        accessible-role: groupbox;
+        accessible-label:
+            rendered-modal == "shortcuts"        ? Tr.modal-shortcuts-title :
+            rendered-modal == "batch"            ? Tr.modal-batch-title :
+            rendered-modal == "capture"          ? Tr.modal-capture-title :
+            rendered-modal == "updater"          ? Tr.modal-updater-title :
+            rendered-modal == "engines"          ? Tr.modal-engines-title :
+            rendered-modal == "archive-password" ? Tr.modal-pw-title :
+            rendered-modal == "about" && legal-doc-mode != "" ? root.legal-doc-title :
+                                                 Tr.about-title;
+        property <length> target-w: rendered-modal == "about" && legal-doc-mode != ""
             ? min(720px, parent.width - 48px)
             : (rendered-modal == "engines" || rendered-modal == "updater" || rendered-modal == "shortcuts"
                 ? min(620px, parent.width - 48px)
                 : min(520px, parent.width - 48px));
-        height: min(
+        property <length> target-h: min(
             max(180px, parent.height - 48px),
             rendered-modal == "about" && legal-doc-mode != ""
                 ? 580px
                 : min(560px, modal-col.preferred-height + 2px)
         );
+        property <length> raw-w: self.target-w;
+        property <length> raw-h: self.target-h;
+        animate raw-w, raw-h { duration: 200ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        width: Theme.motion-enabled ? self.raw-w : self.target-w;
+        height: Theme.motion-enabled ? self.raw-h : self.target-h;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2 + (1.0 - root.anim-t) * 10px;
         transform-scale: 0.965 + 0.035 * root.anim-t;
@@ -460,8 +525,6 @@ export component ModalOverlay inherits Rectangle {
         drop-shadow-blur: Theme.high-contrast ? 0px : 36px;
         drop-shadow-offset-y: Theme.high-contrast ? 0px : 12px;
         drop-shadow-color: Theme.shadow-deep;
-
-        animate width, height { duration: 200ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         TouchArea {}
 
@@ -495,7 +558,7 @@ export component ModalOverlay inherits Rectangle {
                 }
 
                 IconButton {
-                    in-overlay: true;
+                    in-overlay: root.is-open;
                     btn-size: 28px;
                     tooltip: Tr.win-close;
                     icon-commands: "M18 6L6 18 M6 6l12 12";
@@ -506,7 +569,7 @@ export component ModalOverlay inherits Rectangle {
             Rectangle { height: 1px; background: Theme.divider; }
 
             // ── 1. KEYBOARD SHORTCUTS (Categorized Groups) ────────────────
-            if rendered-modal == "shortcuts": GlassScrollView {
+            if rendered-modal == "shortcuts": sc-scroll := GlassScrollView {
                 height: min(390px, max(160px, root.height - 150px));
                 content-height: sc-list.preferred-height + 8px;
 
@@ -546,25 +609,42 @@ export component ModalOverlay inherits Rectangle {
                         }
 
                         Rectangle {
-                            height: 32px;
+                            min-height: 32px;
                             border-radius: 8px;
-                            background: Theme.card-bg;
+                            background: sc-row-ta.has-hover ? Theme.card-hover : Theme.card-bg;
                             border-width: 1px;
-                            border-color: Theme.border-card;
+                            border-color: sc-row-ta.has-hover ? Theme.border-strong : Theme.border-card;
+                            clip: true;
+
+                            animate background, border-color { duration: 110ms; easing: ease-out; }
+
+                            if !Theme.high-contrast: Rectangle {
+                                width: 100%;
+                                height: 48%;
+                                y: 0px;
+                                background: @linear-gradient(180deg, Theme.sheen-hi 0%, transparent 100%);
+                            }
+
+                            sc-row-ta := TouchArea {}
 
                             HorizontalLayout {
                                 padding-left: 11px;
                                 padding-right: 11px;
+                                padding-top: 5px;
+                                padding-bottom: 5px;
                                 spacing: 10px;
                                 Text {
                                     text: row.description;
                                     font-size: 12.5px;
                                     color: Theme.text-primary;
                                     vertical-alignment: center;
+                                    min-width: 0px;
                                     horizontal-stretch: 1;
+                                    wrap: word-wrap;
                                 }
                                 VerticalLayout {
                                     alignment: center;
+                                    horizontal-stretch: 0;
                                     KeyCap { text: row.keys; }
                                 }
                             }
@@ -606,9 +686,12 @@ export component ModalOverlay inherits Rectangle {
 
                 if root.batch-preview.length > 0: Rectangle {
                     border-radius: 10px;
-                    background: Theme.input-bg;
+                    background: Theme.input-glass-grad;
                     border-width: 1px;
                     border-color: Theme.border-card;
+                    inner-shadow-blur: Theme.high-contrast ? 0px : 3px;
+                    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                    inner-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.45) : rgba(20, 22, 34, 0.10);
 
                     VerticalLayout {
                         padding: 10px;
@@ -634,18 +717,18 @@ export component ModalOverlay inherits Rectangle {
                     spacing-vertical: 8px;
                     alignment: end;
                     GlassButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         text: Tr.common-cancel;
                         clicked => { root.dismiss(); }
                     }
                     GlassButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         text: Tr.modal-batch-send;
                         enabled: root.batch-total-count > 0;
                         clicked => { root.batch-send-grabber(root.batch-pattern); }
                     }
                     GlowButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         text: Tr.modal-batch-dl-now;
                         icon-commands: "M13 2L3 14h9l-1 8 10-12h-9l1-8z";
                         enabled: root.batch-total-count > 0;
@@ -692,9 +775,9 @@ export component ModalOverlay inherits Rectangle {
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;
-                    GlassButton { in-overlay: true; text: Tr.common-cancel; clicked => { root.dismiss(); } }
+                    GlassButton { in-overlay: root.is-open; text: Tr.common-cancel; clicked => { root.dismiss(); } }
                     GlowButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         text: Tr.modal-capture-open;
                         clicked => { root.capture-submit(root.capture-url); }
                     }
@@ -717,7 +800,7 @@ export component ModalOverlay inherits Rectangle {
                         wrap: word-wrap;
                     }
                     GlassButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         compact: true;
                         text: root.updater-checking ? Tr.modal-updater-checking : Tr.modal-updater-check-again;
                         enabled: !root.updater-checking && !root.updater-busy;
@@ -725,7 +808,7 @@ export component ModalOverlay inherits Rectangle {
                     }
                 }
 
-                GlassScrollView {
+                upd-scroll := GlassScrollView {
                     height: min(290px, max(130px, root.height - 220px));
                     content-height: upd-list.preferred-height + 8px;
 
@@ -773,7 +856,7 @@ export component ModalOverlay inherits Rectangle {
                                         alignment: center;
                                         horizontal-stretch: 0;
                                         GlowButton {
-                                            in-overlay: true;
+                                            in-overlay: root.is-open;
                                             compact: true;
                                             enabled: !root.updater-busy;
                                             text: u.action-label != "" ? u.action-label : Tr.modal-updater-update-btn;
@@ -790,12 +873,12 @@ export component ModalOverlay inherits Rectangle {
                     spacing: 8px;
                     alignment: space-between;
                     GlassButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         text: Tr.modal-updater-releases;
                         tone: "cyan";
                         clicked => { root.updater-open-releases(); }
                     }
-                    GlassButton { in-overlay: true; text: Tr.common-close; clicked => { root.dismiss(); } }
+                    GlassButton { in-overlay: root.is-open; text: Tr.common-close; clicked => { root.dismiss(); } }
                 }
             }
 
@@ -803,7 +886,7 @@ export component ModalOverlay inherits Rectangle {
             if rendered-modal == "engines": VerticalLayout {
                 spacing: 10px;
 
-                GlassScrollView {
+                eng-scroll := GlassScrollView {
                     height: min(330px, max(140px, root.height - 190px));
                     content-height: eng-list.preferred-height + 8px;
 
@@ -853,11 +936,11 @@ export component ModalOverlay inherits Rectangle {
                     spacing: 8px;
                     alignment: space-between;
                     GlowButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         text: Tr.settings-updater-check;
                         clicked => { root.engines-open-updater(); }
                     }
-                    GlassButton { in-overlay: true; text: Tr.common-close; clicked => { root.dismiss(); } }
+                    GlassButton { in-overlay: root.is-open; text: Tr.common-close; clicked => { root.dismiss(); } }
                 }
             }
 
@@ -892,7 +975,7 @@ export component ModalOverlay inherits Rectangle {
                         alignment: center;
                         horizontal-stretch: 0;
                         GlassButton {
-                            in-overlay: true;
+                            in-overlay: root.is-open;
                             text: root.pw-modal-reveal ? Tr.common-hide : Tr.common-show;
                             clicked => { root.pw-modal-reveal = !root.pw-modal-reveal; }
                         }
@@ -910,7 +993,7 @@ export component ModalOverlay inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         GlassSwitch {
-                            in-overlay: true;
+                            in-overlay: root.is-open;
                             checked: root.pw-modal-save-to-list;
                             a11y-label: Tr.modal-pw-save-title;
                             toggled(v) => { root.pw-modal-save-to-list = v; }
@@ -923,17 +1006,17 @@ export component ModalOverlay inherits Rectangle {
                     spacing-vertical: 8px;
                     alignment: end;
                     GlassButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         text: Tr.modal-pw-skip;
                         clicked => { root.dismiss(); }
                     }
                     if root.pw-modal-can-pause: DangerButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         text: Tr.modal-pw-pause-dl;
                         clicked => { root.pw-modal-pause(root.pw-modal-download-id); }
                     }
                     GlowButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         text: root.pw-modal-is-completed ? Tr.modal-pw-extract-now : Tr.modal-pw-save-auto;
                         enabled: root.pw-modal-input != "";
                         clicked => {
@@ -947,7 +1030,7 @@ export component ModalOverlay inherits Rectangle {
             if rendered-modal == "about" && legal-doc-mode == "": VerticalLayout {
                 spacing: 12px;
 
-                GlassScrollView {
+                about-scroll := GlassScrollView {
                     height: min(about-body.preferred-height + 4px, min(410px, max(120px, root.height - 190px)));
                     content-height: about-body.preferred-height + 4px;
 
@@ -963,10 +1046,17 @@ export component ModalOverlay inherits Rectangle {
                                 width: 72px;
                                 height: 72px;
                                 border-radius: 18px;
-                                background: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.16 : 0.10);
+                                background: Theme.high-contrast
+                                    ? Theme.inset-bg
+                                    : @linear-gradient(145deg,
+                                        Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.24 : 0.16) 0%,
+                                        Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.12 : 0.08) 100%);
                                 border-width: 1px;
-                                border-color: Theme.accent-cyan.with-alpha(0.38);
-                                drop-shadow-blur: 18px * Theme.glow-strength;
+                                border-color: Theme.high-contrast ? Theme.accent-cyan : Theme.accent-cyan.with-alpha(0.45);
+                                inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                                inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                                inner-shadow-color: Theme.specular-top;
+                                drop-shadow-blur: Theme.high-contrast ? 0px : (18px * Theme.glow-strength);
                                 drop-shadow-color: Theme.glow-cyan;
 
                                 Image {
@@ -1041,9 +1131,12 @@ export component ModalOverlay inherits Rectangle {
 
                         Rectangle {
                             border-radius: 10px;
-                            background: Theme.input-bg;
+                            background: Theme.input-glass-grad;
                             border-width: 1px;
                             border-color: Theme.border-card;
+                            inner-shadow-blur: Theme.high-contrast ? 0px : 3px;
+                            inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                            inner-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.45) : rgba(20, 22, 34, 0.10);
 
                             VerticalLayout {
                                 padding: 11px;
@@ -1072,14 +1165,14 @@ export component ModalOverlay inherits Rectangle {
                     HorizontalLayout {
                         spacing: 7px;
                         GlassButton {
-                            in-overlay: true;
+                            in-overlay: root.is-open;
                             text: Tr.about-view-license;
                             tone: "cyan";
                             compact: true;
                             clicked => { root.about-open-legal("license"); }
                         }
                         GlassButton {
-                            in-overlay: true;
+                            in-overlay: root.is-open;
                             text: Tr.about-view-notice;
                             tone: "indigo";
                             compact: true;
@@ -1088,7 +1181,7 @@ export component ModalOverlay inherits Rectangle {
                     }
 
                     GlowButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         text: Tr.common-close;
                         compact: true;
                         clicked => { root.dismiss(); }
@@ -1104,12 +1197,15 @@ export component ModalOverlay inherits Rectangle {
                 Rectangle {
                     vertical-stretch: 1;
                     border-radius: 10px;
-                    background: Theme.input-bg;
+                    background: Theme.input-glass-grad;
                     border-width: 1px;
                     border-color: Theme.border-card;
+                    inner-shadow-blur: Theme.high-contrast ? 0px : 3px;
+                    inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                    inner-shadow-color: Theme.dark-mode ? rgba(0, 0, 0, 0.45) : rgba(20, 22, 34, 0.10);
                     clip: true;
 
-                    GlassScrollView {
+                    legal-scroll := GlassScrollView {
                         x: 6px;
                         y: 6px;
                         width: parent.width - 12px;
@@ -1134,7 +1230,7 @@ export component ModalOverlay inherits Rectangle {
                 HorizontalLayout {
                     alignment: space-between;
                     GlassButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         text: Tr.legal-back-about;
                         clicked => {
                             root.legal-doc-mode = "";
@@ -1142,7 +1238,7 @@ export component ModalOverlay inherits Rectangle {
                         }
                     }
                     GlowButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         text: Tr.common-close;
                         clicked => { root.dismiss(); }
                     }
@@ -1162,6 +1258,20 @@ export component TelemetryPopoverOverlay inherits Rectangle {
     in property <int> current-max-slots: 4;
     in-out property <string> custom-speed-input: "";
 
+    property <bool> is-open: root.active-popover != "none";
+    property <string> rendered-popover: "none";
+    changed active-popover => {
+        root.custom-speed-input = "";
+        if (root.active-popover != "none") {
+            root.rendered-popover = root.active-popover;
+            tpop-fs.focus();
+        }
+    }
+
+    property <float> raw-t: root.is-open ? 1.0 : 0.0;
+    animate raw-t { duration: 155ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    property <float> anim-t: Theme.motion-enabled ? self.raw-t : (root.is-open ? 1.0 : 0.0);
+
     property <bool> custom-speed-valid:
         root.custom-speed-input.is-float()
         && root.custom-speed-input.to-float() >= 0.0
@@ -1172,24 +1282,41 @@ export component TelemetryPopoverOverlay inherits Rectangle {
     callback open-speed-settings;
     callback dismiss;
 
+    visible: root.is-open || self.anim-t > 0.005;
+    opacity: self.anim-t;
     background: transparent;
 
+    tpop-fs := FocusScope {
+        enabled: root.is-open;
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
     TouchArea {
+        enabled: root.is-open;
         clicked => { root.dismiss(); }
     }
 
     // Speed Limit Popover (anchored dynamically to clicked telemetry pill & clamped to window bounds)
-    if active-popover == "speed": GlassSurface {
+    if rendered-popover == "speed": GlassSurface {
+        accessible-role: groupbox;
+        accessible-label: Tr.tpop-speed-title;
         width: min(312px, parent.width - 32px);
         height: spd-pop-col.preferred-height + 2px;
         x: clamp(root.anchor-x, 16px, max(16px, parent.width - self.width - 16px));
-        y: max(56px, parent.height - self.height - 46px);
+        y: max(56px, parent.height - self.height - 46px) + (1.0 - root.anim-t) * 8px;
+        transform-scale: 0.96 + 0.04 * root.anim-t;
         corner-radius: 14px;
         surface-bg: Theme.dropdown-bg;
         surface-border: Theme.border-strong;
         blur-amount: Theme.blur-overlay;
-        drop-shadow-blur: 24px;
-        drop-shadow-offset-y: 8px;
+        drop-shadow-blur: Theme.high-contrast ? 0px : 24px;
+        drop-shadow-offset-y: Theme.high-contrast ? 0px : 8px;
         drop-shadow-color: Theme.shadow-deep;
 
         TouchArea {}
@@ -1208,20 +1335,20 @@ export component TelemetryPopoverOverlay inherits Rectangle {
 
             FlexboxLayout {
                 spacing: 6px;
-                GlassButton { in-overlay: true; compact: true; text: Tr.common-unlimited; active: root.current-speed-limit-kbps == 0;     clicked => { root.set-speed-limit(0); } }
-                GlassButton { in-overlay: true; compact: true; text: "500 KB/s";         active: root.current-speed-limit-kbps == 500;   clicked => { root.set-speed-limit(500); } }
-                GlassButton { in-overlay: true; compact: true; text: "1 MB/s";           active: root.current-speed-limit-kbps == 1024;  clicked => { root.set-speed-limit(1024); } }
-                GlassButton { in-overlay: true; compact: true; text: "2 MB/s";           active: root.current-speed-limit-kbps == 2048;  clicked => { root.set-speed-limit(2048); } }
-                GlassButton { in-overlay: true; compact: true; text: "5 MB/s";           active: root.current-speed-limit-kbps == 5120;  clicked => { root.set-speed-limit(5120); } }
-                GlassButton { in-overlay: true; compact: true; text: "10 MB/s";          active: root.current-speed-limit-kbps == 10240; clicked => { root.set-speed-limit(10240); } }
-                GlassButton { in-overlay: true; compact: true; text: "25 MB/s";          active: root.current-speed-limit-kbps == 25600; clicked => { root.set-speed-limit(25600); } }
-                GlassButton { in-overlay: true; compact: true; text: "50 MB/s";          active: root.current-speed-limit-kbps == 51200; clicked => { root.set-speed-limit(51200); } }
+                GlassButton { in-overlay: root.is-open; compact: true; text: Tr.common-unlimited; active: root.current-speed-limit-kbps == 0;     clicked => { root.set-speed-limit(0); } }
+                GlassButton { in-overlay: root.is-open; compact: true; text: "500 KB/s";         active: root.current-speed-limit-kbps == 500;   clicked => { root.set-speed-limit(500); } }
+                GlassButton { in-overlay: root.is-open; compact: true; text: "1 MB/s";           active: root.current-speed-limit-kbps == 1024;  clicked => { root.set-speed-limit(1024); } }
+                GlassButton { in-overlay: root.is-open; compact: true; text: "2 MB/s";           active: root.current-speed-limit-kbps == 2048;  clicked => { root.set-speed-limit(2048); } }
+                GlassButton { in-overlay: root.is-open; compact: true; text: "5 MB/s";           active: root.current-speed-limit-kbps == 5120;  clicked => { root.set-speed-limit(5120); } }
+                GlassButton { in-overlay: root.is-open; compact: true; text: "10 MB/s";          active: root.current-speed-limit-kbps == 10240; clicked => { root.set-speed-limit(10240); } }
+                GlassButton { in-overlay: root.is-open; compact: true; text: "25 MB/s";          active: root.current-speed-limit-kbps == 25600; clicked => { root.set-speed-limit(25600); } }
+                GlassButton { in-overlay: root.is-open; compact: true; text: "50 MB/s";          active: root.current-speed-limit-kbps == 51200; clicked => { root.set-speed-limit(51200); } }
             }
 
             HorizontalLayout {
                 spacing: 6px;
                 GlassTextInput {
-                    in-overlay: true;
+                    in-overlay: root.is-open;
                     horizontal-stretch: 1;
                     compact: true;
                     monospace: true;
@@ -1238,7 +1365,7 @@ export component TelemetryPopoverOverlay inherits Rectangle {
                     alignment: center;
                     horizontal-stretch: 0;
                     GlowButton {
-                        in-overlay: true;
+                        in-overlay: root.is-open;
                         compact: true;
                         text: Tr.common-apply;
                         enabled: root.custom-speed-valid;
@@ -1252,7 +1379,7 @@ export component TelemetryPopoverOverlay inherits Rectangle {
             }
 
             GlassButton {
-                in-overlay: true;
+                in-overlay: root.is-open;
                 compact: true;
                 text: Tr.tpop-all-speed;
                 clicked => { root.open-speed-settings(); }
@@ -1261,17 +1388,20 @@ export component TelemetryPopoverOverlay inherits Rectangle {
     }
 
     // Max Concurrent Slots Popover (1..10, dynamically anchored)
-    if active-popover == "slots": GlassSurface {
+    if rendered-popover == "slots": GlassSurface {
+        accessible-role: groupbox;
+        accessible-label: Tr.tpop-slots-title;
         width: min(286px, parent.width - 32px);
         height: slt-pop-col.preferred-height + 2px;
         x: clamp(root.anchor-x, 16px, max(16px, parent.width - self.width - 16px));
-        y: max(56px, parent.height - self.height - 46px);
+        y: max(56px, parent.height - self.height - 46px) + (1.0 - root.anim-t) * 8px;
+        transform-scale: 0.96 + 0.04 * root.anim-t;
         corner-radius: 14px;
         surface-bg: Theme.dropdown-bg;
         surface-border: Theme.border-strong;
         blur-amount: Theme.blur-overlay;
-        drop-shadow-blur: 24px;
-        drop-shadow-offset-y: 8px;
+        drop-shadow-blur: Theme.high-contrast ? 0px : 24px;
+        drop-shadow-offset-y: Theme.high-contrast ? 0px : 8px;
         drop-shadow-color: Theme.shadow-deep;
 
         TouchArea {}
@@ -1291,7 +1421,7 @@ export component TelemetryPopoverOverlay inherits Rectangle {
             FlexboxLayout {
                 spacing: 6px;
                 for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]: GlassButton {
-                    in-overlay: true;
+                    in-overlay: root.is-open;
                     width: 46px;
                     compact: true;
                     text: n;
@@ -1301,7 +1431,7 @@ export component TelemetryPopoverOverlay inherits Rectangle {
             }
 
             GlassButton {
-                in-overlay: true;
+                in-overlay: root.is-open;
                 compact: true;
                 text: Tr.tpop-all-slots;
                 clicked => { root.open-speed-settings(); }
@@ -1314,6 +1444,7 @@ export component TelemetryPopoverOverlay inherits Rectangle {
 // 4. RIGHT-CLICK CONTEXT MENU OVERLAY
 // ═══════════════════════════════════════════════════════════════════════════
 export component ContextMenuOverlay inherits Rectangle {
+    in property <bool> open: false;
     in property <[ContextMenuItem]> items: [];
     in property <length> anchor-x: 0px;
     in property <length> anchor-y: 0px;
@@ -1321,9 +1452,60 @@ export component ContextMenuOverlay inherits Rectangle {
     callback item-clicked(string);
     callback dismiss;
 
+    property <int> focused-idx: -1;
+    property <float> raw-t: root.open ? 1.0 : 0.0;
+    animate raw-t { duration: 140ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    property <float> anim-t: Theme.motion-enabled ? self.raw-t : (root.open ? 1.0 : 0.0);
+
+    function step-focus(delta: int) {
+        if (root.items.length <= 0) { return; }
+        if (root.focused-idx < 0 || root.focused-idx >= root.items.length) {
+            root.focused-idx = delta > 0 ? 0 : root.items.length - 1;
+        } else {
+            root.focused-idx = mod(root.focused-idx + delta + root.items.length, root.items.length);
+        }
+        // Skip separator rows cleanly
+        if (root.items[root.focused-idx].is-separator) {
+            root.focused-idx = mod(root.focused-idx + delta + root.items.length, root.items.length);
+        }
+    }
+
+    changed open => {
+        if (root.open) {
+            root.focused-idx = -1;
+            ctx-nav.focus();
+        }
+    }
+
+    visible: root.open || self.anim-t > 0.005;
+    opacity: self.anim-t;
     background: transparent;
 
+    ctx-nav := FocusScope {
+        enabled: root.open;
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            if (ev.text == Key.DownArrow) {
+                root.step-focus(1);
+                return accept;
+            }
+            if (ev.text == Key.UpArrow) {
+                root.step-focus(-1);
+                return accept;
+            }
+            if ((ev.text == Key.Return || ev.text == " ") && root.focused-idx >= 0 && root.focused-idx < root.items.length && !root.items[root.focused-idx].is-separator) {
+                root.item-clicked(root.items[root.focused-idx].id);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
     TouchArea {
+        enabled: root.open;
         clicked => { root.dismiss(); }
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
@@ -1336,13 +1518,14 @@ export component ContextMenuOverlay inherits Rectangle {
         width: clamp(ctx-col.preferred-width + 2px, 236px, max(236px, min(368px, parent.width - 16px)));
         height: ctx-col.preferred-height + 2px;
         x: clamp(root.anchor-x, 8px, max(8px, parent.width - self.width - 8px));
-        y: clamp(root.anchor-y, 8px, max(8px, parent.height - self.height - 8px));
+        y: clamp(root.anchor-y, 8px, max(8px, parent.height - self.height - 8px)) + (1.0 - root.anim-t) * 6px;
+        transform-scale: 0.96 + 0.04 * root.anim-t;
         corner-radius: 12px;
         surface-bg: Theme.dropdown-bg;
         surface-border: Theme.border-strong;
         blur-amount: Theme.blur-overlay;
-        drop-shadow-blur: 24px;
-        drop-shadow-offset-y: 8px;
+        drop-shadow-blur: Theme.high-contrast ? 0px : 24px;
+        drop-shadow-offset-y: Theme.high-contrast ? 0px : 8px;
         drop-shadow-color: Theme.shadow-deep;
 
         TouchArea {}
@@ -1351,33 +1534,25 @@ export component ContextMenuOverlay inherits Rectangle {
             padding: 6px;
             spacing: 2px;
 
-            for item in root.items: Rectangle {
+            for item[idx] in root.items: Rectangle {
+                property <bool> is-hi: !item.is-separator && (cta.has-hover || idx == root.focused-idx);
                 height: item.is-separator ? 9px : 30px;
                 border-radius: 7px;
-                border-width: (!item.is-separator && cfs.has-focus) ? 1.5px : 0px;
-                border-color: Theme.accent-cyan;
+                border-width: (!item.is-separator && idx == root.focused-idx) ? 1.5px : (is-hi ? 1px : 0px);
+                border-color: idx == root.focused-idx
+                    ? Theme.accent-cyan
+                    : (is-hi ? (item.is-danger ? Theme.accent-rose.with-alpha(0.38) : Theme.border-card) : transparent);
                 background: !item.is-separator && cta.pressed
                     ? (item.is-danger
                         ? (Theme.high-contrast ? Theme.card-selected : Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.24 : 0.16))
-                        : Theme.pill-hover.darker(0.10))
-                    : (!item.is-separator && (cta.has-hover || cfs.has-focus)
+                        : Theme.btn-glass-pressed-grad)
+                    : (is-hi
                         ? (item.is-danger
                             ? (Theme.high-contrast ? Theme.pill-hover : Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.16 : 0.10))
-                            : Theme.pill-hover)
+                            : Theme.btn-glass-hover-grad)
                         : transparent);
 
-                animate background { duration: 90ms; easing: ease-out; }
-
-                cfs := FocusScope {
-                    enabled: !item.is-separator;
-                    key-pressed(ev) => {
-                        if (ev.text == Key.Return || ev.text == " ") {
-                            root.item-clicked(item.id);
-                            return accept;
-                        }
-                        return reject;
-                    }
-                }
+                animate background, border-color { duration: 90ms; easing: ease-out; }
 
                 if item.is-separator: Rectangle {
                     x: 6px;
@@ -1391,13 +1566,18 @@ export component ContextMenuOverlay inherits Rectangle {
                     accessible-role: button;
                     accessible-label: item.label;
                     accessible-action-default => { root.item-clicked(item.id); }
-                    padding-left: 10px;
+                    padding-left: 8px;
                     padding-right: 10px;
-                    spacing: 8px;
+                    spacing: 7px;
 
-                    if item.checked: VerticalLayout {
-                        alignment: center;
-                        VectorIcon {
+                    // Consistent 14px left checkmark gutter aligns all labels cleanly
+                    Rectangle {
+                        width: 14px;
+                        height: parent.height;
+                        background: transparent;
+                        if item.checked: VectorIcon {
+                            x: 1px;
+                            y: (parent.height - 12px) / 2;
                             width: 12px;
                             height: 12px;
                             icon-color: Theme.accent-emerald;
@@ -1409,7 +1589,7 @@ export component ContextMenuOverlay inherits Rectangle {
                     Text {
                         text: item.label;
                         font-size: 12px;
-                        font-weight: 520;
+                        font-weight: is-hi ? 600 : 520;
                         color: item.is-danger ? Theme.accent-rose : Theme.text-primary;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
@@ -1423,8 +1603,13 @@ export component ContextMenuOverlay inherits Rectangle {
                 }
 
                 cta := TouchArea {
-                    enabled: !item.is-separator;
+                    enabled: !item.is-separator && root.open;
                     mouse-cursor: pointer;
+                    changed has-hover => {
+                        if (self.has-hover) {
+                            root.focused-idx = idx;
+                        }
+                    }
                     clicked => { root.item-clicked(item.id); }
                 }
             }
@@ -1437,6 +1622,7 @@ export component ContextMenuOverlay inherits Rectangle {
 // ═══════════════════════════════════════════════════════════════════════════
 export component ToastStackOverlay inherits Rectangle {
     in property <[ToastRow]> toasts: [];
+    in property <bool> covered-by-modal: false;
 
     callback toast-clicked(string);
     callback toast-dismissed(string);
@@ -1448,6 +1634,7 @@ export component ToastStackOverlay inherits Rectangle {
         spacing: 8px;
 
         for t in root.toasts: GlassCard {
+            hovered: t.action-hint != "" && toast-ta.has-hover;
             show-accent: true;
             accent-color:
                 t.kind == "success" ? Theme.accent-emerald :
@@ -1455,12 +1642,23 @@ export component ToastStackOverlay inherits Rectangle {
                 t.kind == "error"   ? Theme.accent-rose :
                                       Theme.accent-cyan;
             background: Theme.dropdown-bg;
-            border-color: Theme.border-strong;
-            drop-shadow-blur: 20px;
-            drop-shadow-offset-y: 6px;
+            border-color: toast-fs.has-focus ? Theme.accent-cyan : Theme.border-strong;
+            drop-shadow-blur: Theme.high-contrast ? 0px : 20px;
+            drop-shadow-offset-y: Theme.high-contrast ? 0px : 6px;
             drop-shadow-color: Theme.shadow-deep;
 
-            TouchArea {
+            toast-fs := FocusScope {
+                enabled: t.action-hint != "" && !root.covered-by-modal;
+                key-pressed(ev) => {
+                    if (ev.text == Key.Return || ev.text == " ") {
+                        root.toast-clicked(t.id);
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+
+            toast-ta := TouchArea {
                 enabled: t.action-hint != "";
                 mouse-cursor: t.action-hint != "" ? pointer : default;
                 clicked => { root.toast-clicked(t.id); }
@@ -1504,15 +1702,32 @@ export component ToastStackOverlay inherits Rectangle {
                         width: 22px;
                         height: 22px;
                         border-radius: 11px;
-                        background: dta.has-hover ? Theme.pill-hover : transparent;
+                        transform-scale: dta.pressed ? 0.90 : 1.0;
+                        background: dta.pressed
+                            ? Theme.btn-glass-pressed-grad
+                            : ((dta.has-hover || dfs.has-focus) ? Theme.btn-glass-hover-grad : transparent);
+                        border-width: dfs.has-focus ? 1.5px : (dta.has-hover ? 1px : 0px);
+                        border-color: dfs.has-focus ? Theme.accent-cyan : (dta.has-hover ? Theme.border-strong : transparent);
+                        animate background, border-color { duration: 100ms; }
+                        animate transform-scale { duration: 130ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                         accessible-role: button;
                         accessible-label: Tr.toast-dismiss;
                         accessible-action-default => { root.toast-dismissed(t.id); }
+                        dfs := FocusScope {
+                            enabled: !root.covered-by-modal;
+                            key-pressed(ev) => {
+                                if (ev.text == Key.Return || ev.text == " ") {
+                                    root.toast-dismissed(t.id);
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
                         Text {
                             text: "×";
                             font-size: 14px;
                             font-weight: 700;
-                            color: Theme.text-muted;
+                            color: (dta.has-hover || dfs.has-focus) ? Theme.text-primary : Theme.text-muted;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -1531,21 +1746,34 @@ export component ToastStackOverlay inherits Rectangle {
 // 6. FULL-WINDOW DRAG-AND-DROP OVERLAY
 // ═══════════════════════════════════════════════════════════════════════════
 export component DragDropOverlay inherits Rectangle {
+    in property <bool> open: false;
     callback dismiss;
 
+    property <float> raw-t: root.open ? 1.0 : 0.0;
+    animate raw-t { duration: 170ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    property <float> anim-t: Theme.motion-enabled ? self.raw-t : (root.open ? 1.0 : 0.0);
+    property <float> sonar-phase: (root.open && Theme.motion-enabled && !Theme.high-contrast)
+        ? mod(animation-tick() / 1600ms, 1.0) : 0.0;
+
+    visible: root.open || self.anim-t > 0.005;
+    opacity: self.anim-t;
     background: Theme.scrim-bg;
     backdrop-blur: Theme.blur-overlay;
 
     // Block pass-through pointer events while active and let clicking the scrim clear a stuck overlay
     TouchArea {
+        enabled: root.open;
         clicked => { root.dismiss(); }
     }
 
     GlassSurface {
+        accessible-role: groupbox;
+        accessible-label: Tr.drop-title;
         width: min(480px, parent.width - 64px);
         height: max(210px, dd-col.preferred-height + 2px);
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - self.height) / 2 + (1.0 - root.anim-t) * 10px;
+        transform-scale: 0.95 + 0.05 * root.anim-t;
         corner-radius: 20px;
         surface-bg: Theme.dropdown-bg;
         surface-border: Theme.accent-cyan;
@@ -1561,17 +1789,45 @@ export component DragDropOverlay inherits Rectangle {
             HorizontalLayout {
                 alignment: center;
                 Rectangle {
-                    width: 54px;
-                    height: 54px;
-                    border-radius: 16px;
-                    background: Theme.accent-cyan.with-alpha(0.16);
-                    border-width: 1px;
-                    border-color: Theme.accent-cyan.with-alpha(0.50);
-                    VectorIcon {
-                        width: 26px;
-                        height: 26px;
-                        icon-color: Theme.accent-cyan;
-                        commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12";
+                    width: 68px;
+                    height: 68px;
+                    background: transparent;
+
+                    // Kinetic sonar pulse ring radiating from the drop target
+                    if root.open && Theme.motion-enabled && !Theme.high-contrast: Rectangle {
+                        property <length> ring-s: 54px + 18px * root.sonar-phase;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: ring-s;
+                        height: ring-s;
+                        border-radius: 16px + 4px * root.sonar-phase;
+                        background: transparent;
+                        border-width: 1.5px;
+                        border-color: Theme.accent-cyan.with-alpha((1.0 - root.sonar-phase) * 0.55);
+                    }
+
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 54px;
+                        height: 54px;
+                        border-radius: 16px;
+                        background: Theme.high-contrast
+                            ? Theme.inset-bg
+                            : @linear-gradient(145deg,
+                                Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.26 : 0.18) 0%,
+                                Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.14 : 0.08) 100%);
+                        border-width: 1px;
+                        border-color: Theme.high-contrast ? Theme.accent-cyan : Theme.accent-cyan.with-alpha(0.55);
+                        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
+                        inner-shadow-color: Theme.specular-top;
+                        VectorIcon {
+                            width: 26px;
+                            height: 26px;
+                            icon-color: Theme.accent-cyan;
+                            commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12";
+                        }
                     }
                 }
             }

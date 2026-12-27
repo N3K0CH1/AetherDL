@@ -568,84 +568,88 @@ impl UiController {
             window.set_history_multi_selected_label(SharedString::default());
         }
 
-        let focus_rows: Vec<_> = downloads_all
-            .iter()
-            .filter(|d| {
-                d.status == DownloadStatus::Downloading || d.status == DownloadStatus::Seeding
-            })
-            .take(4)
-            .map(|d| {
-                download_item_to_row(
-                    d,
-                    None,
-                    false,
-                    false,
-                    None,
-                    queue_ranks.get(d.id.as_str()).copied(),
-                    now,
-                    tr,
-                )
-            })
-            .collect();
-        let focus_model = FOCUS_DOWNLOADS_MODEL.with(|cell| cell.borrow().clone());
-        if let Some(model) = focus_model {
-            sync_download_rows_in_place(&model, focus_rows);
-        } else {
-            let model = Rc::new(VecModel::from(focus_rows));
-            window.set_focus_active_downloads(ModelRc::from(model.clone()));
-            FOCUS_DOWNLOADS_MODEL.with(|cell| {
-                *cell.borrow_mut() = Some(model);
-            });
-        }
-
-        let dl_rows: Vec<_> = dl_filtered
-            .iter()
-            .map(|d| {
-                download_item_to_row(
-                    d,
-                    inspected_id.as_deref(),
-                    active_view != "history" && multi_selected.contains(&d.id),
-                    active_view != "history" && kb_focus_id.as_deref() == Some(d.id.as_str()),
-                    confirm_cancel_id.as_deref(),
-                    queue_ranks.get(d.id.as_str()).copied(),
-                    now,
-                    tr,
-                )
-            })
-            .collect();
-
-        let f_id = window.get_focused_card_error_id();
-        let mut old_idx: Option<usize> = None;
-        let mut reordered = false;
-        let dl_model = DOWNLOADS_MODEL.with(|cell| cell.borrow().clone());
-        if let Some(model) = dl_model {
-            if !f_id.is_empty() {
-                old_idx = (0..model.row_count()).find(|&i| {
-                    model
-                        .row_data(i)
-                        .is_some_and(|r| r.id.as_str() == f_id.as_str())
+        if window.get_focus_mode() {
+            let focus_rows: Vec<_> = downloads_all
+                .iter()
+                .filter(|d| {
+                    d.status == DownloadStatus::Downloading || d.status == DownloadStatus::Seeding
+                })
+                .take(4)
+                .map(|d| {
+                    download_item_to_row(
+                        d,
+                        None,
+                        false,
+                        false,
+                        None,
+                        queue_ranks.get(d.id.as_str()).copied(),
+                        now,
+                        tr,
+                    )
+                })
+                .collect();
+            let focus_model = FOCUS_DOWNLOADS_MODEL.with(|cell| cell.borrow().clone());
+            if let Some(model) = focus_model {
+                sync_download_rows_in_place(&model, focus_rows);
+            } else {
+                let model = Rc::new(VecModel::from(focus_rows));
+                window.set_focus_active_downloads(ModelRc::from(model.clone()));
+                FOCUS_DOWNLOADS_MODEL.with(|cell| {
+                    *cell.borrow_mut() = Some(model);
                 });
             }
-            reordered = sync_download_rows_in_place(&model, dl_rows);
-        } else {
-            let model = Rc::new(VecModel::from(dl_rows));
-            window.set_downloads(ModelRc::from(model.clone()));
-            DOWNLOADS_MODEL.with(|cell| {
-                *cell.borrow_mut() = Some(model);
-            });
         }
 
-        if !f_id.is_empty() {
-            let error_still_visible = dl_filtered
+        if active_view == "downloads" {
+            let dl_rows: Vec<_> = dl_filtered
                 .iter()
-                .any(|d| d.id == f_id.as_str() && !d.error.is_empty());
-            let moved_by_reorder = reordered
-                && old_idx.is_some_and(|i| {
-                    dl_filtered.get(i).map(|d| d.id.as_str()) != Some(f_id.as_str())
+                .map(|d| {
+                    download_item_to_row(
+                        d,
+                        inspected_id.as_deref(),
+                        multi_selected.contains(&d.id),
+                        kb_focus_id.as_deref() == Some(d.id.as_str()),
+                        confirm_cancel_id.as_deref(),
+                        queue_ranks.get(d.id.as_str()).copied(),
+                        now,
+                        tr,
+                    )
+                })
+                .collect();
+
+            let f_id = window.get_focused_card_error_id();
+            let mut old_idx: Option<usize> = None;
+            let mut reordered = false;
+            let dl_model = DOWNLOADS_MODEL.with(|cell| cell.borrow().clone());
+            if let Some(model) = dl_model {
+                if !f_id.is_empty() {
+                    old_idx = (0..model.row_count()).find(|&i| {
+                        model
+                            .row_data(i)
+                            .is_some_and(|r| r.id.as_str() == f_id.as_str())
+                    });
+                }
+                reordered = sync_download_rows_in_place(&model, dl_rows);
+            } else {
+                let model = Rc::new(VecModel::from(dl_rows));
+                window.set_downloads(ModelRc::from(model.clone()));
+                DOWNLOADS_MODEL.with(|cell| {
+                    *cell.borrow_mut() = Some(model);
                 });
-            if !error_still_visible || moved_by_reorder {
-                window.set_focused_card_error_id(SharedString::from(""));
-                window.invoke_restore_key_focus_from_card_error();
+            }
+
+            if !f_id.is_empty() {
+                let error_still_visible = dl_filtered
+                    .iter()
+                    .any(|d| d.id == f_id.as_str() && !d.error.is_empty());
+                let moved_by_reorder = reordered
+                    && old_idx.is_some_and(|i| {
+                        dl_filtered.get(i).map(|d| d.id.as_str()) != Some(f_id.as_str())
+                    });
+                if !error_still_visible || moved_by_reorder {
+                    window.set_focused_card_error_id(SharedString::from(""));
+                    window.invoke_restore_key_focus_from_card_error();
+                }
             }
         }
 
@@ -773,9 +777,7 @@ impl UiController {
             }
             if !ids.is_empty() {
                 ctrl.run_bg_db(move |eng| {
-                    for id in ids {
-                        eng.retry_download(&id);
-                    }
+                    eng.resume_downloads(&ids);
                 });
             }
         });
@@ -928,8 +930,43 @@ impl UiController {
             let visible: HashSet<String> = Self::visible_download_ids_for_view(&active_view)
                 .into_iter()
                 .collect();
+            let (has_active_selected, already_armed, sel_count) = {
+                let st = ctrl.state.lock();
+                let candidate_ids: Vec<&str> = st
+                    .multi_selected_dl_ids
+                    .iter()
+                    .filter(|id| visible.contains(*id))
+                    .map(String::as_str)
+                    .collect();
+                let has_act = st.last_snapshot.downloads.iter().any(|d| {
+                    d.status.is_active() && candidate_ids.contains(&d.id.as_str())
+                });
+                (
+                    has_act,
+                    st.is_armed(ConfirmKey::BatchRemove, None),
+                    candidate_ids.len(),
+                )
+            };
+            if has_active_selected && !already_armed {
+                ctrl.arm_confirmation(ConfirmKey::BatchRemove, None);
+                let tr = ctrl.translator();
+                ctrl.push_toast(
+                    "warning",
+                    tr.t_or("dl.batch_remove", "Remove Selected"),
+                    tr.fmt_or(
+                        "dl.confirm_batch_remove_active",
+                        "Selection includes active transfers — click Remove again within 4s to confirm ({count} items).",
+                        &[("count", &sel_count.to_string())],
+                    ),
+                    false,
+                    "",
+                    "",
+                );
+                return;
+            }
             let (ids, close_insp) = {
                 let mut st = ctrl.state.lock();
+                st.disarm(ConfirmKey::BatchRemove);
                 let ids: Vec<String> = st
                     .multi_selected_dl_ids
                     .drain()
@@ -1602,20 +1639,43 @@ impl UiController {
                     gs.invoke_toggle_select_all();
                 }
                 "up" | "down" => {
-                    let next = {
+                    let (prev_focus, next, anchor_after) = {
                         let mut st = self.state.lock();
-                        let mut kb = st.grabber_kb_focus_id.clone();
+                        let prev = st.grabber_kb_focus_id.clone();
+                        let mut kb = prev.clone();
                         let mut anc = st.grabber_anchor_id.clone();
                         let nxt =
                             step_grabber_keyboard_nav(&ordered, &mut kb, &mut anc, action, shift);
                         st.grabber_kb_focus_id = kb;
-                        st.grabber_anchor_id = anc;
-                        nxt
+                        st.grabber_anchor_id = anc.clone();
+                        (prev, nxt, anc)
                     };
                     if let Some(id) = next
                         && shift
                     {
-                        gs.invoke_toggle_item_select(SharedString::from(id), true, true);
+                        let new_range =
+                            compute_shift_range(&ordered, anchor_after.as_deref(), &id);
+                        if let Some(prev_id) = prev_focus.as_deref() {
+                            let prev_range = compute_shift_range(
+                                &ordered,
+                                anchor_after.as_deref(),
+                                prev_id,
+                            );
+                            let new_set: HashSet<&str> =
+                                new_range.iter().map(String::as_str).collect();
+                            let shrink: Vec<String> = prev_range
+                                .into_iter()
+                                .filter(|p| !new_set.contains(p.as_str()))
+                                .collect();
+                            if !shrink.is_empty() {
+                                self.engine.grabber_toggle_select_ids(&shrink, false);
+                            }
+                        }
+                        if new_range.is_empty() {
+                            self.engine.grabber_toggle_select(&id, true);
+                        } else {
+                            self.engine.grabber_toggle_select_ids(&new_range, true);
+                        }
                     }
                     self.refresh_grabber_view(window);
                 }

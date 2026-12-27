@@ -5303,6 +5303,108 @@ test('Deep QC M-6: attacker-writable data-aether-popup-blocked-at DOM attribute 
   assert.strictEqual(env.clicks.length, 0);
 });
 
+test('Pass 2B: inline JS obfuscation blocks member/optional-chain/bracket eval/atob/Function/fromCharCode/fromCodePoint across all 3 scripts', () => {
+  const payloads = [
+    "window.eval('location.href=\"https://evil.example\"')",
+    "globalThis?.Function('return 1')()",
+    "window.atob('aHR0cHM6Ly9ldmlsLmV4YW1wbGU=')",
+    "String.fromCharCode(104,116,116,112)",
+    "String.fromCodePoint(104,116,116,112)",
+    "window['eval']('1')",
+    "String['fromCharCode'](65)",
+    "(0, eval)('1')",
+    "window.eval.call(window, '1')",
+  ];
+
+  for (const payload of payloads) {
+    // 1. flow_assistant_probe.js
+    {
+      const { result, clicks } = runProbe(SCRIPTS.flow, ({ body, h }) => {
+        body.appendChild(h('button', { type: 'button', class: 'download-btn', onclick: payload }, 'Free Download'));
+      });
+      assert.strictEqual(clicks.length, 0, `flow_assistant_probe must block inline obfuscation: ${payload} (got ${JSON.stringify(result)})`);
+      assert.notStrictEqual(result.state, 'clicked');
+    }
+    // 2. hidden_probe.js
+    {
+      const { result, clicks } = runProbe(SCRIPTS.hidden, ({ body, h }) => {
+        body.appendChild(h('button', { id: 'download-btn', type: 'button', onclick: payload }, 'Download'));
+      });
+      assert.strictEqual(clicks.length, 0, `hidden_probe must block inline obfuscation: ${payload}`);
+      assert.strictEqual(result.state, 'no_button');
+    }
+    // 3. cmp_auto_reject.js
+    {
+      const { clicks } = runProbe(SCRIPTS.cmp, ({ body, h }) => {
+        body.appendChild(h('button', { type: 'button', onclick: payload }, 'Reject All'));
+      });
+      assert.strictEqual(clicks.length, 0, `cmp_auto_reject must block inline obfuscation: ${payload}`);
+    }
+  }
+
+  // Positive control: benign non-obfuscated handler names containing substrings like `myEval()` remain allowed
+  {
+    const { result, clicks } = runProbe(SCRIPTS.flow, ({ body, h }) => {
+      body.appendChild(h('button', { type: 'button', class: 'download-btn', onclick: 'myEval(); startDownload()' }, 'Free Download'));
+    });
+    assert.strictEqual(result.state, 'clicked');
+    assert.strictEqual(clicks.length, 1);
+  }
+});
+
+test('Pass 2B: domain_gate_prelude pinned single-TLD filehosts reject cross-TLD impostors', () => {
+  const pinnedCases = [
+    ['https://mediafire.com/file/abc', 'https://mediafire.org/landing/step2'],
+    ['https://fileq.net/abc', 'https://fileq.com/landing/step2'],
+    ['https://pixeldrain.com/u/abc', 'https://pixeldrain.org/landing/step2'],
+    ['https://gofile.io/d/abc', 'https://gofile.com/landing/step2'],
+    ['https://1fichier.com/?abc', 'https://1fichier.net/landing/step2'],
+    ['https://qiwi.gg/file/abc', 'https://qiwi.com/landing/step2'],
+  ];
+
+  for (const [pageUrl, evilHref] of pinnedCases) {
+    const { result, clicks } = runProbe(
+      SCRIPTS.flow,
+      ({ body, h }) => {
+        body.appendChild(h('a', { href: evilHref, class: 'download-btn' }, 'Free Download'));
+      },
+      pageUrl
+    );
+    assert.strictEqual(
+      clicks.length,
+      0,
+      `pinned single-TLD host ${pageUrl} must NOT allow cross-TLD link ${evilHref} (res=${JSON.stringify(result)})`
+    );
+    assert.notStrictEqual(result.state, 'clicked');
+
+    const cmpRun = runProbe(
+      SCRIPTS.cmp,
+      ({ body, h }) => {
+        body.appendChild(h('a', { href: evilHref }, 'Reject All'));
+      },
+      pageUrl
+    );
+    assert.strictEqual(
+      cmpRun.clicks.length,
+      0,
+      `cmp_auto_reject on ${pageUrl} must NOT allow cross-TLD link ${evilHref}`
+    );
+  }
+
+  // Same-host subdomain remains allowed
+  {
+    const { result, clicks } = runProbe(
+      SCRIPTS.flow,
+      ({ body, h }) => {
+        body.appendChild(h('a', { href: 'https://download2264.mediafire.com/file.zip', class: 'download-btn' }, 'Free Download'));
+      },
+      'https://www.mediafire.com/file/abc'
+    );
+    assert.strictEqual(result.state, 'clicked');
+    assert.strictEqual(clicks.length, 1);
+  }
+});
+
 if (process.exitCode) {
   process.exit(process.exitCode);
 }

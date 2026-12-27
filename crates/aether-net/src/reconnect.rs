@@ -694,43 +694,62 @@ impl ReconnectCoordinator {
         );
         let deadline = Instant::now() + cmd_timeout;
 
-        let exit_status = loop {
-            if is_always_proxy_now() {
-                if let Some(ref mut g) = pending_guard.active_child_guard {
-                    g.terminate_async().await;
+        let exit_status = {
+            let sleep_dl = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            tokio::pin!(sleep_dl);
+            let mut poll_tick = tokio::time::interval(Duration::from_millis(100));
+            poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                if is_always_proxy_now() {
+                    if let Some(ref mut g) = pending_guard.active_child_guard {
+                        g.terminate_async().await;
+                    }
+                    pending_guard.active_child_guard = None;
+                    let _ = child.wait().await;
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    return ReconnectResult {
+                        ok: false,
+                        old_ip,
+                        new_ip: String::new(),
+                        message: "Reconnect aborted (switched to Always Proxy mode)".into(),
+                    };
                 }
-                pending_guard.active_child_guard = None;
-                let _ = child.wait().await;
-                stdout_task.abort();
-                stderr_task.abort();
-                return ReconnectResult {
-                    ok: false,
-                    old_ip,
-                    new_ip: String::new(),
-                    message: "Reconnect aborted (switched to Always Proxy mode)".into(),
-                };
-            }
-            if is_stopped() {
-                if let Some(ref mut g) = pending_guard.active_child_guard {
-                    g.terminate_async().await;
+                if is_stopped() {
+                    if let Some(ref mut g) = pending_guard.active_child_guard {
+                        g.terminate_async().await;
+                    }
+                    pending_guard.active_child_guard = None;
+                    let _ = child.wait().await;
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    return ReconnectResult {
+                        ok: false,
+                        old_ip,
+                        new_ip: String::new(),
+                        message: "Reconnect cancelled".into(),
+                    };
                 }
-                pending_guard.active_child_guard = None;
-                let _ = child.wait().await;
-                stdout_task.abort();
-                stderr_task.abort();
-                return ReconnectResult {
-                    ok: false,
-                    old_ip,
-                    new_ip: String::new(),
-                    message: "Reconnect cancelled".into(),
-                };
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    break status;
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
+                tokio::select! {
+                    biased;
+                    res = child.wait() => match res {
+                        Ok(status) => break status,
+                        Err(e) => {
+                            if let Some(ref mut g) = pending_guard.active_child_guard {
+                                g.terminate_async().await;
+                            }
+                            pending_guard.active_child_guard = None;
+                            stdout_task.abort();
+                            stderr_task.abort();
+                            return ReconnectResult {
+                                ok: false,
+                                old_ip,
+                                new_ip: String::new(),
+                                message: format!("Reconnect wait failed: {e}"),
+                            };
+                        }
+                    },
+                    _ = &mut sleep_dl => {
                         if let Some(ref mut g) = pending_guard.active_child_guard {
                             g.terminate_async().await;
                         }
@@ -747,23 +766,8 @@ impl ReconnectCoordinator {
                                 cmd_timeout.as_secs()
                             ),
                         };
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(e) => {
-                    if let Some(ref mut g) = pending_guard.active_child_guard {
-                        g.terminate_async().await;
-                    }
-                    pending_guard.active_child_guard = None;
-                    let _ = child.wait().await;
-                    stdout_task.abort();
-                    stderr_task.abort();
-                    return ReconnectResult {
-                        ok: false,
-                        old_ip,
-                        new_ip: String::new(),
-                        message: format!("Reconnect wait failed: {e}"),
-                    };
+                    },
+                    _ = poll_tick.tick() => {}
                 }
             }
         };

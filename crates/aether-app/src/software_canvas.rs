@@ -13,7 +13,7 @@ use tiny_skia::{
     RadialGradient, SpreadMode, Stroke, Transform,
 };
 
-use crate::motion::VisualSceneState;
+use crate::motion::{adapt_rgb_for_light_mode, VisualSceneState};
 
 fn f32_rgb(rgb: [f32; 3], alpha: f32) -> Color {
     Color::from_rgba(
@@ -244,6 +244,19 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
         pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 
+    // 3b. Failure Alert expanding crimson sonar pulse ring (mirrors GPU CORE_FS)
+    if err > 0.05 && scene.error_agitation > 0.005 && !hc {
+        let ef = (scene.time_secs * 1.25).fract();
+        let sonar_r = r * (1.14 + ef * 0.72);
+        if let Some(sonar) = PathBuilder::from_circle(bez_cx, bez_cy, sonar_r) {
+            let mut paint = Paint { anti_alias: true, ..Paint::default() };
+            let sonar_a = ((1.0 - ef) * err * scene.error_agitation.clamp(0.0, 1.0) * 185.0) as u8;
+            paint.set_color(Color::from_rgba8(252, 72, 99, sonar_a));
+            let stroke = Stroke { width: 2.2, ..Stroke::default() };
+            pm.stroke_path(&sonar, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+
     // 4. Core glass-plasma sphere
     if let Some(orb) = PathBuilder::from_circle(orb_cx, orb_cy, r) {
         let (c0, c1, c2) = if gold > 0.25 {
@@ -296,7 +309,8 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
         pm.stroke_path(&orb, &rim_paint, &rim_stroke, Transform::identity(), None);
     }
 
-    // 5. Orbiting satellites
+    // 5. Orbiting satellites with luminous filaments and status colors (GPU parity)
+    let dark_f = if dark { 1.0 } else { 0.0 };
     for (idx, sat) in scene.satellites.iter().take(6).enumerate() {
         let ang = scene.time_secs * (0.9 + idx as f32 * 0.22) + sat.phase_offset;
         let orbit_rx = r * (1.42 + (idx % 2) as f32 * 0.20);
@@ -307,9 +321,39 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
         let sx = cx + lx * tilt.cos() - ly * tilt.sin();
         let sy = cy + lx * tilt.sin() + ly * tilt.cos();
         let sr = (4.0 + sat.share * 6.5) * (s as f32 / 256.0);
+        let sat_rgb = if sat.error {
+            [0.984, 0.443, 0.522]
+        } else if sat.seeding {
+            [0.204, 0.827, 0.600]
+        } else if sat.extracting {
+            [0.663, 0.333, 0.969]
+        } else {
+            adapt_rgb_for_light_mode(sat.category_rgb, dark_f)
+        };
+        // Curved filament streak connecting satellite to core
+        if !hc {
+            let mx = (sx + orb_cx) * 0.5 + (orb_cy - sy) * 0.14;
+            let my = (sy + orb_cy) * 0.5 + (sx - orb_cx) * 0.14;
+            let mut fpb = PathBuilder::new();
+            fpb.move_to(sx, sy);
+            fpb.quad_to(mx, my, orb_cx, orb_cy);
+            if let Some(fp) = fpb.finish() {
+                let mut fp_paint = Paint { anti_alias: true, ..Paint::default() };
+                fp_paint.set_color(f32_rgb(sat_rgb, if dark { 0.48 } else { 0.36 }));
+                let fstroke = Stroke { width: 1.4, line_cap: LineCap::Round, ..Stroke::default() };
+                pm.stroke_path(&fp, &fp_paint, &fstroke, Transform::identity(), None);
+            }
+        }
+        // Extracting unfolding violet-emerald halo ring
+        if sat.extracting && let Some(ring) = PathBuilder::from_circle(sx, sy, sr * 1.85) {
+            let mut rpaint = Paint { anti_alias: true, ..Paint::default() };
+            rpaint.set_color(f32_rgb([0.204, 0.827, 0.600], 0.80));
+            let rstroke = Stroke { width: 1.5, ..Stroke::default() };
+            pm.stroke_path(&ring, &rpaint, &rstroke, Transform::identity(), None);
+        }
         if let Some(dot) = PathBuilder::from_circle(sx, sy, sr) {
             let mut paint = Paint { anti_alias: true, ..Paint::default() };
-            paint.set_color(f32_rgb(sat.category_rgb, 0.95));
+            paint.set_color(f32_rgb(sat_rgb, 0.96));
             pm.fill_path(&dot, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
         }
     }
@@ -325,11 +369,20 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
         return Image::default();
     };
     let dark = scene.dark_mode;
+    let hc = scene.high_contrast;
 
-    // Background sky / celestial chart
+    // Background sky / celestial chart (flat AAA surface in High Contrast)
     if let Some(rect) = tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32) {
         let bg_rect = PathBuilder::from_rect(rect);
-        if let Some(grad) = LinearGradient::new(
+        if hc {
+            let mut paint = Paint { anti_alias: false, ..Paint::default() };
+            paint.set_color(if dark {
+                Color::from_rgba8(0, 0, 0, 255)
+            } else {
+                Color::from_rgba8(255, 255, 255, 255)
+            });
+            pm.fill_path(&bg_rect, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        } else if let Some(grad) = LinearGradient::new(
             Point::from_xy(0.0, 0.0),
             Point::from_xy(w as f32, h as f32),
             if dark {
@@ -370,13 +423,19 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
                 pb.line_to(bx, by);
                 if let Some(p) = pb.finish() {
                     let mut paint = Paint { anti_alias: true, ..Paint::default() };
-                    paint.set_color(if dark {
+                    paint.set_color(if hc {
+                        if dark {
+                            Color::from_rgba8(255, 255, 255, 145)
+                        } else {
+                            Color::from_rgba8(0, 0, 0, 155)
+                        }
+                    } else if dark {
                         Color::from_rgba8(148, 163, 184, 38)
                     } else {
                         Color::from_rgba8(71, 85, 105, 42)
                     });
                     let stroke = Stroke {
-                        width: 1.1,
+                        width: if hc { 1.4 } else { 1.1 },
                         line_join: LineJoin::Round,
                         ..Stroke::default()
                     };
@@ -387,17 +446,29 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
     }
 
     // Stars with crisp 4-point diffraction needles (software fallback)
-    for star in &scene.stars {
+    for star in scene.stars.iter() {
         let sx = star.x * w as f32;
         let sy = star.y * h as f32;
         let base_r = (1.6 + star.size * 3.0) * (h as f32 / 256.0);
-        let alpha = if star.dimmed { 0.22 } else { 0.98 };
-        let rgb = if star.is_record {
-            crate::motion::tokens::GOLD_DARK
+        let alpha = if star.dimmed { if hc { 0.35 } else { 0.22 } } else { 1.0 };
+        let rgb = if hc {
+            if star.is_record {
+                if dark { [1.0, 0.88, 0.25] } else { [0.58, 0.34, 0.0] }
+            } else if dark {
+                [0.220, 0.741, 0.973]
+            } else {
+                [0.012, 0.412, 0.631]
+            }
+        } else if star.is_record {
+            if dark {
+                crate::motion::tokens::GOLD_DARK
+            } else {
+                crate::motion::tokens::GOLD_LIGHT
+            }
         } else {
-            star.rgb
+            adapt_rgb_for_light_mode(star.rgb, if dark { 1.0 } else { 0.0 })
         };
-        if let Some(halo) = PathBuilder::from_circle(sx, sy, base_r * 2.1) {
+        if !hc && let Some(halo) = PathBuilder::from_circle(sx, sy, base_r * 2.1) {
             let mut paint = Paint { anti_alias: true, ..Paint::default() };
             paint.set_color(f32_rgb(rgb, alpha * if star.highlighted { 0.36 } else { 0.16 }));
             pm.fill_path(&halo, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
@@ -411,13 +482,19 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
         spb.line_to(sx, sy + spike_len);
         if let Some(sp) = spb.finish() {
             let mut paint = Paint { anti_alias: true, ..Paint::default() };
-            paint.set_color(f32_rgb(rgb, alpha * 0.65));
-            let stroke = Stroke { width: 1.0, line_cap: LineCap::Round, ..Stroke::default() };
+            paint.set_color(f32_rgb(rgb, alpha * if hc { 0.95 } else { 0.65 }));
+            let stroke = Stroke { width: if hc { 1.3 } else { 1.0 }, line_cap: LineCap::Round, ..Stroke::default() };
             pm.stroke_path(&sp, &paint, &stroke, Transform::identity(), None);
         }
-        if let Some(core) = PathBuilder::from_circle(sx, sy, base_r * 0.85) {
+        if let Some(core) = PathBuilder::from_circle(sx, sy, base_r * if hc { 1.05 } else { 0.85 }) {
             let mut paint = Paint { anti_alias: true, ..Paint::default() };
-            paint.set_color(if dark {
+            paint.set_color(if hc {
+                if dark {
+                    Color::from_rgba(1.0, 1.0, 1.0, alpha).unwrap_or(Color::WHITE)
+                } else {
+                    Color::from_rgba(0.0, 0.0, 0.0, alpha).unwrap_or(Color::BLACK)
+                }
+            } else if dark {
                 Color::from_rgba(
                     (rgb[0] * 0.35 + 0.65).min(1.0),
                     (rgb[1] * 0.35 + 0.65).min(1.0),
@@ -433,4 +510,109 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
     }
 
     pixmap_to_image(pm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use crate::motion::{CoreSatellite, UniverseStar};
+
+    #[test]
+    fn render_core_software_renders_dark_light_hc_error_and_satellites() {
+        let mut scene = VisualSceneState {
+            speed_norm: 0.75,
+            satellites: Arc::from(vec![
+                CoreSatellite {
+                    category_rgb: crate::motion::tokens::CAT_VIDEO_DARK,
+                    share: 0.5,
+                    progress: 0.4,
+                    seeding: false,
+                    extracting: false,
+                    error: false,
+                    phase_offset: 0.0,
+                },
+                CoreSatellite {
+                    category_rgb: crate::motion::tokens::CAT_ARCHIVE_DARK,
+                    share: 0.3,
+                    progress: 0.9,
+                    seeding: false,
+                    extracting: true,
+                    error: false,
+                    phase_offset: 1.5,
+                },
+                CoreSatellite {
+                    category_rgb: crate::motion::tokens::CAT_SOFTWARE_DARK,
+                    share: 0.2,
+                    progress: 1.0,
+                    seeding: true,
+                    extracting: false,
+                    error: false,
+                    phase_offset: 3.1,
+                },
+            ]),
+            ..Default::default()
+        };
+        for (dark, hc, err) in [(true, false, 0.0), (false, false, 0.0), (true, true, 0.0), (true, false, 1.0)] {
+            scene.dark_mode = dark;
+            scene.high_contrast = hc;
+            scene.error_blend = err;
+            scene.error_agitation = err;
+            let img = render_core_software(&scene, 128);
+            assert_eq!(img.size().width, 128);
+            assert_eq!(img.size().height, 128);
+            let buf = img.to_rgba8_premultiplied().expect("premultiplied RGBA8");
+            let lit = buf.as_slice().iter().filter(|p| p.a > 10).count();
+            assert!(lit > 1000, "core must draw visible pixels (dark={dark}, hc={hc}, err={err})");
+        }
+    }
+
+    #[test]
+    fn render_starmap_software_renders_dark_and_porcelain_light_stars() {
+        let mut scene = VisualSceneState {
+            stars: Arc::from(vec![
+                UniverseStar {
+                    x: 0.25,
+                    y: 0.40,
+                    size: 0.85,
+                    rgb: crate::motion::tokens::CAT_VIDEO_DARK,
+                    cluster: 0,
+                    highlighted: true,
+                    dimmed: false,
+                    is_record: true,
+                },
+                UniverseStar {
+                    x: 0.42,
+                    y: 0.55,
+                    size: 0.50,
+                    rgb: crate::motion::tokens::CAT_ARCHIVE_DARK,
+                    cluster: 0,
+                    highlighted: false,
+                    dimmed: false,
+                    is_record: false,
+                },
+            ]),
+            ..Default::default()
+        };
+        for dark in [true, false] {
+            scene.dark_mode = dark;
+            let img = render_starmap_software(&scene, 320, 128);
+            assert_eq!(img.size().width, 320);
+            assert_eq!(img.size().height, 128);
+            let buf = img.to_rgba8_premultiplied().expect("premultiplied RGBA8");
+            assert_eq!(buf.as_slice().len(), 320 * 128);
+            // Verify sky luminance matches dark vs porcelain light
+            let avg_luma: f64 = buf
+                .as_slice()
+                .iter()
+                .map(|p| (p.r as f64 + p.g as f64 + p.b as f64) / 3.0)
+                .sum::<f64>()
+                / (320.0 * 128.0);
+            if dark {
+                assert!(avg_luma < 60.0, "dark sky too bright: {avg_luma}");
+            } else {
+                assert!(avg_luma > 200.0, "light sky too dark: {avg_luma}");
+            }
+        }
+    }
 }

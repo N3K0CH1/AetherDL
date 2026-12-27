@@ -16,7 +16,7 @@ mono = "JetBrains Mono"
 cyan_dark = "#22d3ee"
 indigo_dark = "#818cf8"
 orchid_dark = "#e879f9"
-cyan_light = "#0e7490"
+cyan_light = "#0c637a"
 indigo_light = "#4f46e5"
 orchid_light = "#a21caf"
 
@@ -29,13 +29,13 @@ highlight_light = "#b45309"
 
 [palette.semantic]
 emerald_dark = "#34d399"
-emerald_light = "#047857"
+emerald_light = "#046c4e"
 amber_dark = "#f59e0b"
 amber_light = "#92400e"
 rose_dark = "#fb7185"
 rose_light = "#be123c"
 purple_dark = "#a78bfa"
-purple_light = "#7c3aed"
+purple_light = "#6d28d9"
 
 [palette.categories]
 # Colorblind-safe category hues paired with shapes (● ▲ ■ ◆ ⬟ ✚ ○)

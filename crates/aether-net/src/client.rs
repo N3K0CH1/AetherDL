@@ -1740,9 +1740,10 @@ impl StreamDecoderInner {
                 initial_buf,
                 seen_output,
             } => {
-                let can_fallback = !*seen_output
+                let first_chunk_direct = !*seen_output && initial_buf.is_empty();
+                let can_buffer_fallback = !*seen_output
                     && initial_buf.len().saturating_add(input.len()) <= MAX_DEFLATE_PROBE_BUF;
-                if can_fallback {
+                if can_buffer_fallback {
                     initial_buf.extend_from_slice(input);
                 } else if !*seen_output {
                     initial_buf.clear();
@@ -1764,11 +1765,16 @@ impl StreamDecoderInner {
                             dec.get_mut().clear_buf();
                             return Err(NetError::DecompressionBomb(bomb_msg));
                         }
-                        if can_fallback {
+                        if can_buffer_fallback || first_chunk_direct {
+                            let fallback_slice: &[u8] = if can_buffer_fallback {
+                                initial_buf.as_slice()
+                            } else {
+                                input
+                            };
                             let mut raw_sink = BoundedDecompressSink::new();
                             raw_sink.prepare_call(max_total_out, max_call_out);
                             let mut raw = Box::new(flate2::write::DeflateDecoder::new(raw_sink));
-                            if let Err(re) = raw.write_all(initial_buf) {
+                            if let Err(re) = raw.write_all(fallback_slice) {
                                 return Err(map_codec_io_err(
                                     re,
                                     raw.get_mut(),
@@ -2412,7 +2418,7 @@ pub(crate) fn normalized_origin_tuple(url: &str) -> Option<(String, String, u16)
     Some((scheme, host, port))
 }
 
-pub(crate) fn same_normalized_origin(a: &str, b: &str) -> bool {
+pub fn same_normalized_origin(a: &str, b: &str) -> bool {
     match (normalized_origin_tuple(a), normalized_origin_tuple(b)) {
         (Some(oa), Some(ob)) => oa == ob,
         _ => false,
@@ -2779,6 +2785,14 @@ pub fn prepare_request_headers(
             "accept-encoding".into(),
             ("Accept-Encoding".into(), "identity".into()),
         );
+    }
+
+    // RFC 9110 §10.1.3: never send an https:// Referer on a plaintext http:// request.
+    if Url::parse(url).is_ok_and(|u| u.scheme().eq_ignore_ascii_case("http"))
+        && let Some((_, ref_val)) = map.get("referer")
+        && ref_val.trim_start().to_ascii_lowercase().starts_with("https://")
+    {
+        map.remove("referer");
     }
 
     if let Some((_, ref_val)) = map.get("referer").cloned()
@@ -5603,5 +5617,72 @@ mod tests {
             .await
             .expect_err("link-local metadata IP must remain SSRF-blocked");
         assert_eq!(err_meta.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn raw_deflate_first_chunk_larger_than_probe_cap_falls_back_cleanly() {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        // Build raw-deflate payload whose compressed size strictly exceeds MAX_DEFLATE_PROBE_BUF (64 KiB)
+        // by compressing 96 KiB of pseudo-random incompressible bytes.
+        let mut plain = Vec::with_capacity(96 * 1024);
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..(96 * 1024) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            plain.push((x & 0xff) as u8);
+        }
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&plain).unwrap();
+        let raw_deflate = enc.finish().unwrap();
+        assert!(
+            raw_deflate.len() > MAX_DEFLATE_PROBE_BUF,
+            "compressed raw-deflate chunk must exceed MAX_DEFLATE_PROBE_BUF (got {})",
+            raw_deflate.len()
+        );
+
+        let mut dec = StreamDecompressor::new(ContentEncodingKind::Deflate).unwrap();
+        let mut out = Vec::new();
+        dec.push(&raw_deflate, &mut out).unwrap();
+        dec.finish(&mut out).unwrap();
+        assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn prepare_request_headers_strips_https_referer_on_http_target() {
+        let mut hdrs = HashMap::new();
+        hdrs.insert(
+            "Referer".to_string(),
+            "https://vault.example/private/file?tok=1".to_string(),
+        );
+        let jar = ManagedCookieJar::new();
+        let built_http = prepare_request_headers(
+            &Method::GET,
+            "http://cdn.example/dl.bin",
+            &hdrs,
+            false,
+            &jar,
+        );
+        assert!(
+            !built_http.contains_key(http::header::REFERER),
+            "HTTPS Referer must be stripped on plaintext HTTP target"
+        );
+
+        let built_https = prepare_request_headers(
+            &Method::GET,
+            "https://cdn.example/dl.bin",
+            &hdrs,
+            false,
+            &jar,
+        );
+        assert_eq!(
+            built_https
+                .get(http::header::REFERER)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://vault.example/private/file?tok=1")
+        );
     }
 }

@@ -1341,6 +1341,15 @@ pub async fn download_http(opts: HttpDownloadOptions) -> NetResult<HttpDownloadO
             st.chunks.clear();
             st.downloaded_bytes = keep_prefix;
         }
+        if let Some(ref cb) = opts.on_progress {
+            cb(ProgressUpdate {
+                downloaded_bytes: keep_prefix,
+                total_bytes: opts.total_bytes,
+                speed_bps: 0.0,
+                eta_seconds: 0,
+                chunks: Vec::new(),
+            });
+        }
         resuming = keep_prefix > 0 && win_long_fs_path(&initial_part_path).exists();
     }
 

@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, Notify};
 use url::Url;
 
 use aether_core::fs_io::{safe_replace, safe_rmtree, safe_unlink, win_long_fs_path};
-use aether_core::platform::{attach_child_to_kill_on_close_job, kill_process_tree};
+use aether_core::platform::{kill_process_tree, ChildProcessTreeGuard};
 use aether_core::proxy::LocalSocksHttpRelay;
 use aether_core::security::is_loopback_url;
 
@@ -726,12 +726,37 @@ impl CaptureSessionManager {
         }
         self.emit_activity(true, initial_state, &nav_url, 0, 0, Some(!eff_hidden));
 
-        // Check SingletonLock / Windows lockfile; normalize Preferences if clean or use ephemeral fallback
-        let profile_is_live = if browser_spec.kind == CaptureBrowserKind::Flatpak {
-            self.shared.inner.lock().pid.is_some()
+        // Check SingletonLock / Windows lockfile; for Flatpak (whose PID namespace collides
+        // with host PID 2 in SingletonLock), combine an AetherDL-owned advisory flock on
+        // `.aether-profile.lock` with a live `DevToolsActivePort` probe before unlinking locks.
+        let lock_file_path = profile_dir.join(".aether-profile.lock");
+        let mut profile_lock: Option<fs::File> = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_file_path)
+            .ok()
+            .and_then(|f| match f.try_lock() {
+                Ok(()) => Some(f),
+                Err(_) => None,
+            });
+        let profile_is_live = if profile_lock.is_none() && lock_file_path.exists() {
+            true
+        } else if browser_spec.kind == CaptureBrowserKind::Flatpak {
+            if let Some((dt_port, _)) = read_devtools_active_port(&profile_dir) {
+                fetch_cdp_json_version(dt_port, Duration::from_millis(250))
+                    .await
+                    .is_ok_and(|v| !v.web_socket_debugger_url.is_empty())
+            } else {
+                false
+            }
         } else {
             is_chromium_profile_live(&profile_dir)
         };
+        if profile_is_live {
+            profile_lock = None;
+        }
         if !profile_is_live {
             normalize_profile_exit_state(&profile_dir);
             for lock_name in ["SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"] {
@@ -799,17 +824,19 @@ impl CaptureSessionManager {
             (bin, a)
         };
 
-        let (pid, mut child_handle) = match spawn_chromium_process(&program, &full_args, eff_hidden)
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                if let Some(ep) = ephemeral_dir {
-                    let _ = safe_rmtree(&ep);
+        let (pid, mut child_handle, mut proc_guard) =
+            match spawn_chromium_process(&program, &full_args, eff_hidden) {
+                Ok(triple) => triple,
+                Err(err) => {
+                    drop(profile_lock);
+                    if let Some(ep) = ephemeral_dir {
+                        let _ = safe_rmtree(&ep);
+                    }
+                    self.emit_idle_if_still_active_session(cur_seq, my_cancel_gen);
+                    return Err(err);
                 }
-                self.emit_idle_if_still_active_session(cur_seq, my_cancel_gen);
-                return Err(err);
-            }
-        };
+            };
+        let mut tracked_pid: Option<u32> = Some(pid);
 
         // Install `inner.relay` only after fallible pre-launch setup has succeeded.
         if pending_relay.is_some() {
@@ -873,9 +900,13 @@ impl CaptureSessionManager {
                     }
                     if exited_zero {
                         // Clean exit 0 (e.g. Windows Opera `launcher.exe` wrapper detaching
-                        // `opera.exe`): stop checking child exit and keep polling for a bounded
-                        // 3s grace window so the spawned browser can write `DevToolsActivePort`.
+                        // `opera.exe`): drop the reaped wrapper handle and clear the raw PID so
+                        // teardown never kills a recycled PID (while keeping our per-session
+                        // Win32 Job Object alive to terminate `opera.exe`), and keep polling for
+                        // a bounded 3s grace window so the browser can write `DevToolsActivePort`.
                         child_handle = None;
+                        tracked_pid = None;
+                        proc_guard.clear_pid_keep_job();
                         deadline = deadline.min(Instant::now() + Duration::from_secs(3));
                     } else {
                         return Err(CaptureError::Other(format!(
@@ -921,14 +952,15 @@ impl CaptureSessionManager {
                     inner.active_upstream_proxy_sig = None;
                 }
                 let child = child_handle.take();
-                tokio::task::spawn_blocking(move || {
-                    kill_process_tree(pid);
-                    if let Some(mut ch) = child {
+                proc_guard.terminate_async().await;
+                if let Some(mut ch) = child {
+                    tokio::task::spawn_blocking(move || {
                         ch.wait();
-                    }
-                })
-                .await
-                .ok();
+                    })
+                    .await
+                    .ok();
+                }
+                drop(profile_lock);
                 if let Some(ep) = ephemeral_dir {
                     let _ = safe_rmtree(&ep);
                 }
@@ -939,8 +971,10 @@ impl CaptureSessionManager {
 
         let cancelled_after_connect = {
             let mut inner = self.shared.inner.lock();
-            inner.pid = Some(pid);
+            inner.pid = tracked_pid;
             inner.child = child_handle;
+            inner.proc_guard = Some(proc_guard);
+            inner.profile_lock = profile_lock;
             inner.cdp = Some(cdp.clone());
             inner.ephemeral_profile_dir = ephemeral_dir;
             inner.user_agent = clean_ua;
@@ -1078,6 +1112,8 @@ impl CaptureSessionManager {
             let inner = self.shared.inner.lock();
             inner.pid.is_some()
                 || inner.child.is_some()
+                || inner.proc_guard.is_some()
+                || inner.profile_lock.is_some()
                 || inner.cdp.is_some()
                 || inner.ephemeral_profile_dir.is_some()
                 || inner.relay.is_some()
@@ -1984,7 +2020,7 @@ impl CaptureSessionManager {
     }
 
     pub(super) async fn terminate_proc(&self, expected_cdp: Option<&CdpClient>) {
-        let (cdp, pid, child, ephemeral, promoting, drained, stage_root) = {
+        let (cdp, pid, child, proc_guard, ephemeral, profile_lock, promoting, drained, stage_root) = {
             let mut inner = self.shared.inner.lock();
             if let Some(exp) = expected_cdp
                 && !inner.cdp.as_ref().is_some_and(|c| c.same_connection(exp))
@@ -1995,7 +2031,9 @@ impl CaptureSessionManager {
             let cdp = inner.cdp.take();
             let pid = inner.pid.take();
             let child = inner.child.take();
+            let proc_guard = inner.proc_guard.take();
             let ep = inner.ephemeral_profile_dir.take();
+            let plock = inner.profile_lock.take();
             inner.relay = None;
             inner.targets.clear_all();
             inner.unwrap_flag_script_ids.clear();
@@ -2039,7 +2077,17 @@ impl CaptureSessionManager {
                     .collect()
             };
             let stage_root = inner.staging_dir.clone();
-            (cdp, pid, child, ep, promoting, drained, stage_root)
+            (
+                cdp,
+                pid,
+                child,
+                proc_guard,
+                ep,
+                plock,
+                promoting,
+                drained,
+                stage_root,
+            )
         };
 
         if let Some(c) = cdp {
@@ -2048,7 +2096,16 @@ impl CaptureSessionManager {
         for d in drained {
             unlink_safe_staging_file(&d.part_path, &[stage_root.as_path()]);
         }
-        if let Some(p) = pid {
+        if let Some(mut guard) = proc_guard {
+            guard.terminate_async().await;
+            if let Some(mut ch) = child {
+                tokio::task::spawn_blocking(move || {
+                    ch.wait();
+                })
+                .await
+                .ok();
+            }
+        } else if let Some(p) = pid {
             tokio::task::spawn_blocking(move || {
                 kill_process_tree(p);
                 if let Some(mut ch) = child {
@@ -2064,6 +2121,7 @@ impl CaptureSessionManager {
             .await
             .ok();
         }
+        drop(profile_lock);
         if let Some(ep) = ephemeral {
             let _ = safe_rmtree(&ep);
         }
@@ -2164,7 +2222,7 @@ fn spawn_chromium_process(
     program: &str,
     args: &[String],
     hidden: bool,
-) -> Result<(u32, Option<SpawnedChild>), CaptureError> {
+) -> Result<(u32, Option<SpawnedChild>, ChildProcessTreeGuard), CaptureError> {
     if program.contains(['\0', '\r', '\n']) {
         return Err(CaptureError::Launch(
             "Chromium executable path contains disallowed NUL/CR/LF character".into(),
@@ -2174,8 +2232,8 @@ fn spawn_chromium_process(
 
     #[cfg(windows)]
     {
-        if hidden && let Ok(pair) = spawn_windows_noactivate(program, args) {
-            return Ok(pair);
+        if hidden && let Ok(triple) = spawn_windows_noactivate(program, args) {
+            return Ok(triple);
         }
         let mut cmd = std::process::Command::new(program);
         cmd.args(args)
@@ -2189,8 +2247,8 @@ fn spawn_chromium_process(
         );
         let child = cmd.spawn()?;
         let pid = child.id();
-        let _ = attach_child_to_kill_on_close_job(pid);
-        Ok((pid, Some(SpawnedChild::Std(child))))
+        let guard = ChildProcessTreeGuard::attach(pid);
+        Ok((pid, Some(SpawnedChild::Std(child)), guard))
     }
 
     #[cfg(unix)]
@@ -2207,8 +2265,8 @@ fn spawn_chromium_process(
             .process_group(0);
         let child = cmd.spawn()?;
         let pid = child.id();
-        let _ = attach_child_to_kill_on_close_job(pid);
-        Ok((pid, Some(SpawnedChild::Std(child))))
+        let guard = ChildProcessTreeGuard::attach(pid);
+        Ok((pid, Some(SpawnedChild::Std(child)), guard))
     }
 }
 
@@ -2216,13 +2274,13 @@ fn spawn_chromium_process(
 fn spawn_windows_noactivate(
     program: &str,
     args: &[String],
-) -> Result<(u32, Option<SpawnedChild>), CaptureError> {
+) -> Result<(u32, Option<SpawnedChild>, ChildProcessTreeGuard), CaptureError> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, CREATE_NEW_PROCESS_GROUP, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
-        STARTUPINFOW,
+        CreateProcessW, ResumeThread, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
+        PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
     };
 
     const SW_SHOWNOACTIVATE: u16 = 4;
@@ -2282,7 +2340,7 @@ fn spawn_windows_noactivate(
             std::ptr::null(),
             std::ptr::null(),
             0,
-            CREATE_NEW_PROCESS_GROUP,
+            CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED,
             std::ptr::null(),
             std::ptr::null(),
             &si,
@@ -2293,12 +2351,15 @@ fn spawn_windows_noactivate(
         return Err(CaptureError::Io(std::io::Error::last_os_error()));
     }
     let pid = pi.dwProcessId;
-    let _ = attach_child_to_kill_on_close_job(pid);
+    // Attach to a dedicated per-session Win32 Job Object BEFORE resuming the primary thread
+    // so even launcher stubs (like Opera `launcher.exe`) propagate job membership to `opera.exe`.
+    let guard = ChildProcessTreeGuard::attach(pid);
     unsafe {
+        let _ = ResumeThread(pi.hThread);
         let _ = CloseHandle(pi.hThread);
     }
     let handle = OwnedProcessHandle::new(pi.hProcess).map(SpawnedChild::WinHandle);
-    Ok((pid, handle))
+    Ok((pid, handle, guard))
 }
 
 #[cfg(test)]

@@ -215,6 +215,11 @@ impl AetherEngine {
             .await
         };
 
+        let mut deferred_negative_verdict: Option<(
+            tokio::sync::oneshot::Sender<CapturePreInterceptVerdict>,
+            CapturePreInterceptVerdict,
+        )> = None;
+
         if let Err(err) = result {
             // Load `cancel_token` BEFORE `shutting_down` so `shutdown()`'s
             // `shutting_down=true -> cancel_token=true` ordering never misclassifies shutdown as cancel.
@@ -232,14 +237,19 @@ impl AetherEngine {
             };
             match eff_err {
                 NetError::Cancelled if !self.shutting_down.load(Ordering::Acquire) => {
-                    // Reject any pending pre-intercept channel cleanly if still current or removed
-                    if (self.is_current_worker(&download_id, run_id)
-                        || !self.downloads.read().contains_key(&download_id))
-                        && let Some(tx) = self.preintercept_txs.lock().remove(&download_id)
+                    // Reject any pending pre-intercept channel AFTER task_guard drops cleanly.
+                    if self.is_current_worker(&download_id, run_id)
+                        || !self.downloads.read().contains_key(&download_id)
                     {
-                        let _ = tx.send(CapturePreInterceptVerdict::Rejected {
-                            reason: "Download cancelled".into(),
-                        });
+                        let pending_tx = self.preintercept_txs.lock().remove(&download_id);
+                        if let Some(tx) = pending_tx {
+                            deferred_negative_verdict = Some((
+                                tx,
+                                CapturePreInterceptVerdict::Rejected {
+                                    reason: "Download cancelled".into(),
+                                },
+                            ));
+                        }
                     }
                     debug!(id = %download_id, "Worker exited cleanly on cancel");
                 }
@@ -247,9 +257,12 @@ impl AetherEngine {
                     if self.is_current_worker(&download_id, run_id) {
                         let pending_tx = self.preintercept_txs.lock().remove(&download_id);
                         if let Some(tx) = pending_tx {
-                            let _ = tx.send(CapturePreInterceptVerdict::Rejected {
-                                reason: "Download paused".into(),
-                            });
+                            deferred_negative_verdict = Some((
+                                tx,
+                                CapturePreInterceptVerdict::Rejected {
+                                    reason: "Download paused".into(),
+                                },
+                            ));
                         }
                         let torrent_gid_to_pause = {
                             let map = self.downloads.read();
@@ -273,19 +286,21 @@ impl AetherEngine {
                     let msg = self.redact_error(&other.to_string(), None);
                     if self.is_current_worker(&download_id, run_id) {
                         let pending_tx = self.preintercept_txs.lock().remove(&download_id);
+                        let handing_off_to_browser = pending_tx.is_some();
+                        self.mark_item_failed_if_current_ex(
+                            &download_id,
+                            run_id,
+                            &msg,
+                            handing_off_to_browser,
+                        );
                         if let Some(tx) = pending_tx {
                             let verdict = if is_slot_contention_reason(&msg) {
-                                CapturePreInterceptVerdict::SlotContention {
-                                    reason: msg.clone(),
-                                }
+                                CapturePreInterceptVerdict::SlotContention { reason: msg }
                             } else {
-                                CapturePreInterceptVerdict::Rejected {
-                                    reason: msg.clone(),
-                                }
+                                CapturePreInterceptVerdict::Rejected { reason: msg }
                             };
-                            let _ = tx.send(verdict);
+                            deferred_negative_verdict = Some((tx, verdict));
                         }
-                        self.mark_item_failed_if_current(&download_id, run_id, &msg);
                     }
                 }
             }
@@ -293,8 +308,11 @@ impl AetherEngine {
 
         // Mark normal completion BEFORE dropping guard so Drop only treats panics/aborts as abnormal.
         task_guard.mark_finished();
-        // Release worker maps & exit barrier BEFORE notifying the scheduler
+        // Release worker maps & exit barrier BEFORE signaling Chromium or notifying the scheduler
         drop(task_guard);
+        if let Some((tx, verdict)) = deferred_negative_verdict {
+            let _ = tx.send(verdict);
+        }
         self.refresh_sleep_inhibitor();
         self.scheduler_notify.notify_one();
     }

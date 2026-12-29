@@ -43,20 +43,20 @@ export component CategoryIcon inherits Rectangle {
     property <color> tone: Theme.category-color(category);
     property <string> shape-glyph: Theme.category-shape(category);
     property <color> vivid-a:
-        category == "video"    ? #e11d48 :
+        category == "video"    ? #be185d :
         category == "audio"    ? #7c3aed :
-        category == "archive"  ? #2563eb :
-        category == "software" ? #0891b2 :
-        category == "document" ? #d97706 :
-        category == "image"    ? #059669 :
-                                 #475569;
-    property <color> vivid-b:
-        category == "video"    ? #9d174d :
-        category == "audio"    ? #5b21b6 :
         category == "archive"  ? #1d4ed8 :
         category == "software" ? #0e7490 :
         category == "document" ? #b45309 :
         category == "image"    ? #047857 :
+                                 #475569;
+    property <color> vivid-b:
+        category == "video"    ? #831843 :
+        category == "audio"    ? #5b21b6 :
+        category == "archive"  ? #1e40af :
+        category == "software" ? #155e75 :
+        category == "document" ? #92400e :
+        category == "image"    ? #065f46 :
                                  #334155;
     property <color> glyph-color: Theme.high-contrast
         ? (Theme.dark-mode ? #ffffff : #000000)
@@ -99,7 +99,7 @@ export component CategoryIcon inherits Rectangle {
             width: 100%;
             height: 50%;
             border-radius: parent.border-radius;
-            background: @linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.0) 100%);
+            background: @linear-gradient(180deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0.0) 100%);
         }
 
         // Subtle colorblind geometric corner shape stamp (crisp in Dark, Porcelain Light & AAA)

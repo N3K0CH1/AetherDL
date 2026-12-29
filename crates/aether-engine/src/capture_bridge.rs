@@ -484,7 +484,7 @@ impl AetherEngine {
             unwrap_mode,
             skip_preintercept,
         };
-        *self.capture_meta.lock() = Some(meta.clone());
+        let prev_meta = self.capture_meta.lock().replace(meta.clone());
 
         let mut req = CaptureSessionRequest::new(cap_url.clone());
         req.preferred_browser = settings.capture_browser.clone();
@@ -520,6 +520,11 @@ impl AetherEngine {
             }
             Err(e) => {
                 let shutting_down = self.shutting_down.load(Ordering::Acquire);
+                if self.capture.session_seq() == seq_before {
+                    // `start_capture` failed before replacing an already-running session:
+                    // restore its metadata so `Browser.downloadWillBegin` handoff stays intact.
+                    *self.capture_meta.lock() = prev_meta;
+                }
                 if shutting_down
                     || (self.capture.session_seq() != seq_before
                         && !self.capture.has_active_stream())

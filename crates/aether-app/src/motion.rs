@@ -217,6 +217,7 @@ pub struct VisualSceneState {
     pub starmap_active: bool,      // true while Universe Star Map sky is open (keeps 60fps cosmos alive)
     pub starmap_aspect: f32,       // logical display aspect ratio (width / height) of the Universe sky panel
     pub starmap_logical_h: f32,    // live logical height (px) for exact corner radius SDF matching
+    pub waveform_aspect: f32,      // live logical aspect ratio (width / height) of the active waveform viewport
     pub starmap_cursor_uv: [f32; 2], // widget-local [0..1] cursor inside Star Map sky, or [-1, -1] when outside
     pub cursor_parallax: [f32; 2], // -1..1 spring-damped cursor offset
 
@@ -256,6 +257,7 @@ impl Default for VisualSceneState {
             starmap_active: false,
             starmap_aspect: 4.96,
             starmap_logical_h: 236.0,
+            waveform_aspect: 5.82,
             starmap_cursor_uv: [-1.0, -1.0],
             cursor_parallax: [0.0, 0.0],
             satellites: Arc::from([]),
@@ -666,6 +668,12 @@ impl MotionEngine {
     /// springs are still settling or active transfer telemetry is changing.
     pub fn is_idle_frozen(&self) -> bool {
         let springs_settled = !self.has_unsettled_springs();
+        if self.scene.high_contrast {
+            // High Contrast / Reduced Motion freezes shader clocks and transient FX completely:
+            // park at 0 Hz as soon as springs settle (telemetry/UI changes still repaint on demand
+            // via `scene_dirty`, `vis_changed`, and `wake_motion_timer()`).
+            return springs_settled;
+        }
         if self.scene.effects_tier == 0 {
             return springs_settled
                 && self.scene.active_downloads == 0
@@ -1119,5 +1127,28 @@ mod tests {
             eng.is_idle_frozen(),
             "starmap_active under high_contrast must settle into idle_frozen"
         );
+    }
+
+    #[test]
+    fn high_contrast_parks_at_zero_hz_even_during_active_downloads_capture_and_focus_mode() {
+        let mut eng = MotionEngine::new();
+        eng.scene.high_contrast = true;
+        eng.scene.effects_tier = 2;
+        eng.scene.active_downloads = 4;
+        eng.scene.capture_active = true;
+        eng.scene.focus_mode = true;
+        eng.snap_dark_mode(true);
+        assert!(
+            eng.is_idle_frozen(),
+            "High Contrast with settled springs must park at 0 Hz even during active downloads/capture/focus"
+        );
+
+        // Unsettled spring temporarily wakes until settled, then immediately re-parks at 0 Hz.
+        eng.set_dark_mode(false);
+        assert!(!eng.is_idle_frozen());
+        for _ in 0..180 {
+            eng.tick(1.0 / 60.0);
+        }
+        assert!(eng.is_idle_frozen());
     }
 }

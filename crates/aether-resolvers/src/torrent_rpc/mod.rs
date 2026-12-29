@@ -816,6 +816,10 @@ impl TorrentBackend for NativeTorrentManager {
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(NativeTorrentManager::shutdown(self))
     }
+
+    fn take_evicted_gids(&self) -> Vec<String> {
+        NativeTorrentManager::take_evicted_gids(self)
+    }
 }
 
 impl TorrentBackend for QBittorrentRpc {

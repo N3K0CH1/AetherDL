@@ -201,6 +201,7 @@ pub(super) async fn execute_multi_chunk_with_stepdown(
                             st.etag.clear();
                             st.last_modified.clear();
                             st.final_url = new_u.clone();
+                            super::emit_http_metadata(opts, &st);
                         }
                         mc_url = new_u;
                         mc_headers = new_h;
@@ -614,6 +615,7 @@ async fn run_multi_chunk_once(
         let tail_done = tail_done.clone();
         let last_report_ms = last_report_ms.clone();
         let on_progress = opts.on_progress.clone();
+        let on_metadata = opts.on_metadata.clone();
         let on_verdict = opts.on_preintercept.clone();
         let on_enc = opts.on_encryption_detected.clone();
         let redirect_hop_guard = opts.redirect_hop_guard.clone();
@@ -1097,7 +1099,7 @@ async fn run_multi_chunk_once(
                         }
                         // Capture first strong ETag / Last-Modified and abort with clean restart
                         // if workers ever receive different strong ETags or Last-Modified values on HTTP 206!
-                        let validator_mismatch = {
+                        let (validator_mismatch, meta_update_val) = {
                             let mut st = state.lock();
                             let etag_diff = !st.etag.is_empty()
                                 && !resp_etag.is_empty()
@@ -1107,17 +1109,37 @@ async fn run_multi_chunk_once(
                                 && !resp_lm.is_empty()
                                 && http_last_modified_mismatch(&st.last_modified, &resp_lm);
                             if etag_diff || lm_diff {
-                                true
+                                (true, None)
                             } else {
+                                let mut changed = false;
                                 if st.etag.is_empty() && !resp_etag.is_empty() {
                                     st.etag = resp_etag.clone();
+                                    changed = true;
                                 }
                                 if st.last_modified.is_empty() && !resp_lm.is_empty() {
                                     st.last_modified = resp_lm.clone();
+                                    changed = true;
                                 }
-                                false
+                                let upd = if changed && on_metadata.is_some() {
+                                    Some(super::MetadataUpdate {
+                                        filename: (!st.filename.is_empty())
+                                            .then(|| st.filename.clone()),
+                                        final_url: (!st.final_url.is_empty())
+                                            .then(|| st.final_url.clone()),
+                                        total_bytes: (st.total_bytes > 0).then_some(st.total_bytes),
+                                        supports_range: Some(st.supports_range),
+                                        etag: Some(st.etag.clone()),
+                                        last_modified: Some(st.last_modified.clone()),
+                                    })
+                                } else {
+                                    None
+                                };
+                                (false, upd)
                             }
                         };
+                        if let (Some(cb), Some(upd)) = (&on_metadata, meta_update_val) {
+                            cb(upd);
+                        }
                         if validator_mismatch {
                             if !downshift_ev.swap(true, Ordering::AcqRel) {
                                 let mut dm = downshift_meta.lock();
@@ -1148,12 +1170,32 @@ async fn run_multi_chunk_once(
                         ever_healthy.lock().insert(worker_id);
                         let is_first = !first_206_flag.swap(true, Ordering::AcqRel);
                         first_206_notify.notify_waiters();
-                        {
+                        let first_206_meta = {
                             let mut st = state.lock();
+                            let mut changed = !st.supports_range;
                             st.supports_range = true;
-                            if is_first && !rr.final_url.is_empty() {
+                            if is_first && !rr.final_url.is_empty() && st.final_url != rr.final_url
+                            {
                                 st.final_url = rr.final_url.clone();
+                                changed = true;
                             }
+                            if changed && on_metadata.is_some() {
+                                Some(super::MetadataUpdate {
+                                    filename: (!st.filename.is_empty())
+                                        .then(|| st.filename.clone()),
+                                    final_url: (!st.final_url.is_empty())
+                                        .then(|| st.final_url.clone()),
+                                    total_bytes: (st.total_bytes > 0).then_some(st.total_bytes),
+                                    supports_range: Some(st.supports_range),
+                                    etag: Some(st.etag.clone()),
+                                    last_modified: Some(st.last_modified.clone()),
+                                })
+                            } else {
+                                None
+                            }
+                        };
+                        if let (Some(cb), Some(upd)) = (&on_metadata, first_206_meta) {
+                            cb(upd);
                         }
                         marked_healthy = true;
                     }

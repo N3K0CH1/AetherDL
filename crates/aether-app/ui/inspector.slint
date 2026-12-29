@@ -177,6 +177,10 @@ export component TransferInspector inherits GlassSurface {
         }
 
         // ── Scrollable Body Blocks ────────────────────────────────────────
+        property <string> inspected-id: item.id;
+        changed inspected-id => {
+            insp-scroll.scroll-y = 0px;
+        }
         insp-scroll := GlassScrollView {
             vertical-stretch: 1;
             content-height: insp-body.preferred-height + 16px;

@@ -333,6 +333,7 @@ pub struct NativeTorrentManager {
     private_session: AsyncMutex<Option<Arc<Session>>>,
     handles: RwLock<HashMap<String, ManagedHandle>>,
     inflight_infohashes: SyncMutex<HashMap<String, (bool, usize)>>,
+    evicted_gids: SyncMutex<Vec<String>>,
     persistence_root: PathBuf,
 }
 
@@ -356,6 +357,7 @@ impl NativeTorrentManager {
             private_session: AsyncMutex::new(None),
             handles: RwLock::new(HashMap::new()),
             inflight_infohashes: SyncMutex::new(HashMap::new()),
+            evicted_gids: SyncMutex::new(Vec::new()),
             persistence_root,
         }
     }
@@ -737,6 +739,11 @@ impl NativeTorrentManager {
             .ok()
     }
 
+    /// Drain any GIDs invalidated when the public `librqbit` session was stopped (e.g. for DHT sync).
+    pub fn take_evicted_gids(&self) -> Vec<String> {
+        std::mem::take(&mut *self.evicted_gids.lock())
+    }
+
     async fn register_response(
         &self,
         resp: AddTorrentResponse,
@@ -751,6 +758,32 @@ impl NativeTorrentManager {
             AddTorrentResponse::ListOnly(_) => {
                 return Err("Torrent added in list-only mode unexpectedly".into());
             }
+        };
+
+        let gid = handle.info_hash().as_string().to_ascii_lowercase();
+        let key = if gid.is_empty() {
+            id.to_string()
+        } else {
+            gid
+        };
+
+        // Serialize `AlreadyManaged` mutations with any concurrent `pause`/`resume`/`remove`
+        // on the existing handle so an in-flight pause loop cannot re-pause the re-added torrent.
+        let existing_sync = self
+            .handles
+            .read()
+            .get(&key)
+            .map(|e| (Arc::clone(&e.op_epoch), Arc::clone(&e.op_lock)));
+        let reused_op_lock = existing_sync
+            .as_ref()
+            .map(|(_, lock)| Arc::clone(lock))
+            .unwrap_or_else(|| Arc::new(AsyncMutex::new(())));
+        let _op_guard = if let Some((ref prev_epoch, ref prev_lock)) = existing_sync {
+            let g = prev_lock.lock().await;
+            prev_epoch.fetch_add(1, Ordering::AcqRel);
+            Some(g)
+        } else {
+            None
         };
 
         if already_managed {
@@ -816,12 +849,23 @@ impl NativeTorrentManager {
             }
         }
 
-        let gid = handle.info_hash().as_string().to_ascii_lowercase();
-        let key = if gid.is_empty() {
-            id.to_string()
-        } else {
-            gid
+        // Verify the owning session was not stopped/replaced concurrently (e.g. shutdown or DHT sync)
+        // before inserting the handle into `self.handles`.
+        let session_still_current = {
+            let slot = if is_private {
+                &self.private_session
+            } else {
+                &self.public_session
+            };
+            let guard = slot.lock().await;
+            guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &session))
         };
+        if !session_still_current {
+            return Err("BitTorrent session restarted while adding torrent; retry to re-add".into());
+        }
+
         let mut handles = self.handles.write();
         if let Some(prev) = handles.get(&key) {
             prev.op_epoch.fetch_add(1, Ordering::AcqRel);
@@ -834,7 +878,7 @@ impl NativeTorrentManager {
                 session,
                 is_private,
                 op_epoch: Arc::new(AtomicU64::new(0)),
-                op_lock: Arc::new(AsyncMutex::new(())),
+                op_lock: reused_op_lock,
             },
         );
         Ok(key)
@@ -1129,7 +1173,7 @@ impl NativeTorrentManager {
             )
         });
         let Some((h, sess, op_epoch, op_lock)) = entry else {
-            return Ok(());
+            return Err(format!("Native torrent handle not found for GID {key}"));
         };
         let _op = op_lock.lock().await;
         op_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1179,6 +1223,16 @@ impl NativeTorrentManager {
         };
         if let Some((matched_key, id, session, op_epoch, op_lock)) = existing {
             let _op = op_lock.lock().await;
+            // Re-verify under `op_lock` that this exact handle was not already removed by a
+            // concurrent `remove()` call (keeping concurrent removals strictly idempotent).
+            let still_present = self
+                .handles
+                .read()
+                .get(&matched_key)
+                .is_some_and(|e| e.id == id && Arc::ptr_eq(&e.session, &session));
+            if !still_present {
+                return Ok(());
+            }
             op_epoch.fetch_add(1, Ordering::AcqRel);
             session
                 .delete(TorrentIdOrHash::Id(id), delete_files)
@@ -1327,15 +1381,37 @@ impl NativeTorrentManager {
                         })
                         .count()
                 });
-                if active_count == 0 {
+                let has_inflight_public = self
+                    .inflight_infohashes
+                    .lock()
+                    .values()
+                    .any(|(is_priv, count)| !*is_priv && *count > 0);
+                if active_count == 0 && !has_inflight_public {
                     if let Some(old_sess) = guard.take() {
-                        self.handles.write().retain(|_, h| h.is_private);
+                        let evicted: Vec<String> = {
+                            let mut handles = self.handles.write();
+                            let keys: Vec<String> = handles
+                                .iter()
+                                .filter(|(_, h)| !h.is_private)
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            handles.retain(|_, h| h.is_private);
+                            keys
+                        };
+                        if !evicted.is_empty() {
+                            self.evicted_gids.lock().extend(evicted);
+                        }
                         *self.public_session_dht_enabled.lock() = None;
                         old_sess.stop().await;
                     }
                 } else if prev && !enable_dht {
                     return Err(
                         "Cannot disable DHT/LSD while active public native torrents are running; pause or stop them first."
+                            .into(),
+                    );
+                } else if !prev && enable_dht {
+                    return Err(
+                        "DHT/LSD will take effect once active public native torrents are paused or finished."
                             .into(),
                     );
                 }

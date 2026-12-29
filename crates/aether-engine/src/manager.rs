@@ -201,6 +201,8 @@ impl Drop for ActiveTaskGuard {
         let abnormal_worker_exit = self.cleanup_worker_maps && !self.completed_normally;
         let mut updated_failed = false;
         let mut torrent_gid_to_pause: Option<String> = None;
+        let mut deferred_pending_tx: Option<oneshot::Sender<aether_capture::PreInterceptVerdict>> =
+            None;
 
         if abnormal_worker_exit {
             // Acquire `downloads.write()` FIRST and re-verify `is_current_worker` +
@@ -243,23 +245,24 @@ impl Drop for ActiveTaskGuard {
                     (None, false, None)
                 }
             };
-            if let Some(tx) = pending_tx {
-                let _ = tx.send(aether_capture::PreInterceptVerdict::Rejected {
-                    reason: "Download worker terminated unexpectedly".into(),
-                });
-            }
+            deferred_pending_tx = pending_tx;
             updated_failed = updated;
             torrent_gid_to_pause = tg_pause;
         }
 
-        // Release worker maps, active task registration, and `exit_guard` BEFORE emitting
-        // callbacks or spawning best-effort torrent pause so listeners/waiters observe clean state.
+        // Release worker maps, active task registration, and `exit_guard` BEFORE signaling
+        // Chromium or emitting callbacks so listeners/waiters observe clean teardown state.
         self.engine.release_io_owner(&self.id, self.run_id);
         if self.cleanup_worker_maps {
             self.engine.cleanup_worker_tokens(&self.id, self.run_id);
         }
         self.engine.unregister_active_task(&self.id, self.run_id);
         self.exit_guard.take();
+        if let Some(tx) = deferred_pending_tx {
+            let _ = tx.send(aether_capture::PreInterceptVerdict::Rejected {
+                reason: "Download worker terminated unexpectedly".into(),
+            });
+        }
 
         if updated_failed {
             tracing::error!(
@@ -359,6 +362,9 @@ pub struct AetherEngine {
     pub(crate) capture_meta: Arc<Mutex<Option<CaptureSessionMeta>>>,
     pub(crate) last_emitted_sig: Arc<Mutex<Option<u64>>>,
     pub(crate) settings_persist_lock: Arc<Mutex<()>>,
+    /// Serializes live BitTorrent limit & DHT propagation so rapid settings edits always
+    /// apply the latest committed snapshot in order.
+    pub(crate) torrent_sync_lock: Arc<tokio::sync::Mutex<()>>,
     /// Cached `(download_dir, free_bytes, total_bytes, refreshed_at)` refreshed async on a 5s TTL.
     pub(crate) disk_usage_cache: Arc<Mutex<Option<DiskUsageCacheEntry>>>,
     pub(crate) disk_usage_refreshing: Arc<AtomicBool>,
@@ -483,6 +489,7 @@ impl AetherEngine {
             capture_meta: Arc::new(Mutex::new(None)),
             last_emitted_sig: Arc::new(Mutex::new(None)),
             settings_persist_lock: Arc::new(Mutex::new(())),
+            torrent_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             disk_usage_cache: Arc::new(Mutex::new(init_disk_cache)),
             disk_usage_refreshing: Arc::new(AtomicBool::new(false)),
             sleep_inhibitor: Arc::new(Mutex::new(None)),
@@ -2852,22 +2859,27 @@ impl AetherEngine {
         {
             if let Some(rt) = self.runtime_handle() {
                 let torrents = Arc::clone(&self.torrents);
-                let dl_k = new_s.speed_limit_kbps;
-                let ul_k = new_s.torrent_upload_limit_kbps;
-                let max_peers = Some(new_s.torrent_max_peers);
-                let sequential = Some(new_s.torrent_sequential);
+                let sync_lock = Arc::clone(&self.torrent_sync_lock);
                 let dht_changed = old_s.torrent_enable_dht != new_s.torrent_enable_dht;
-                let enable_dht = new_s.torrent_enable_dht;
-                let eng_toast = Arc::clone(self);
+                let eng_sync = Arc::clone(self);
                 rt.spawn(async move {
+                    // Serialize live propagation and re-read the latest committed `AppSettings`
+                    // under `sync_lock` so rapid keystroke edits never settle on stale caps/DHT.
+                    let _guard = sync_lock.lock().await;
+                    let latest = eng_sync.settings.read().clone();
                     torrents
-                        .update_limits(dl_k, ul_k, max_peers, sequential)
+                        .update_limits(
+                            latest.speed_limit_kbps,
+                            latest.torrent_upload_limit_kbps,
+                            Some(latest.torrent_max_peers),
+                            Some(latest.torrent_sequential),
+                        )
                         .await;
                     if dht_changed
-                        && let Err(err) = torrents.sync_dht(enable_dht).await
+                        && let Err(err) = torrents.sync_dht(latest.torrent_enable_dht).await
                     {
                         warn!("Live torrent DHT/PEX sync failed: {err}");
-                        eng_toast.emit(EngineEvent::Toast {
+                        eng_sync.emit(EngineEvent::Toast {
                             kind: "warning".into(),
                             title: "BitTorrent DHT/PEX".into(),
                             message: err,
@@ -3444,16 +3456,15 @@ impl AetherEngine {
             if ext_low != "exe" {
                 return Err("Windows updater must be a verified .exe installer".into());
             }
-            if open_path(&clean) {
-                Ok(())
-            } else {
-                let mut cmd = Command::new(&clean);
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                cmd.spawn()
-                    .map(|_| ())
-                    .map_err(|e| format!("Failed launching verified installer: {e}"))
+            let mut cmd = Command::new(&clean);
+            cmd.arg("/AETHER_SELFUPDATE")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            match cmd.spawn() {
+                Ok(_) => Ok(()),
+                Err(_) if open_path(&clean) => Ok(()),
+                Err(e) => Err(format!("Failed launching verified installer: {e}")),
             }
         }
         #[cfg(not(windows))]

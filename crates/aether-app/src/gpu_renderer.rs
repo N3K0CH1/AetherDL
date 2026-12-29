@@ -2250,7 +2250,11 @@ unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, r
         gl.uniform_1_f32(uw.u_hc.as_ref(), if scene.high_contrast { 1.0 } else { 0.0 });
         gl.uniform_1_f32(
             uw.u_aspect.as_ref(),
-            res.waveform_target.width as f32 / res.waveform_target.height.max(1) as f32,
+            if scene.waveform_aspect.is_finite() && scene.waveform_aspect >= 1.2 {
+                scene.waveform_aspect.clamp(1.2, 28.0)
+            } else {
+                res.waveform_target.width as f32 / res.waveform_target.height.max(1) as f32
+            },
         );
         gl.uniform_1_f32(uw.u_record.as_ref(), scene.record_flare);
         gl.uniform_1_f32(uw.u_error.as_ref(), scene.error_blend);

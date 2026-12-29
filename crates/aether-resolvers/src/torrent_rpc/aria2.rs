@@ -434,6 +434,14 @@ impl Aria2Rpc {
         st: &Aria2State,
         effective_private: bool,
     ) -> bool {
+        if self
+            .infohash_slot
+            .lock()
+            .values()
+            .any(|e| e.is_private == effective_private && e.inflight > 0)
+        {
+            return true;
+        }
         let tracked_any = self
             .gid_is_private
             .lock()
@@ -518,7 +526,10 @@ impl Aria2Rpc {
                     .into(),
             )
         } else {
-            Ok(())
+            Err(
+                "DHT/PEX will take effect on aria2c once unfinished public torrents complete or are removed."
+                    .into(),
+            )
         }
     }
 

@@ -227,7 +227,9 @@ export component GlowButton inherits Rectangle {
     callback clicked;
 
     property <string> last-shown-tooltip: "";
-    property <color> fg-color: (root.warning-mode && !Theme.high-contrast) ? #090b10 : #ffffff;
+    property <color> fg-color: !root.enabled
+        ? Theme.text-muted
+        : ((root.warning-mode && !Theme.high-contrast) ? #090b10 : #ffffff);
 
     changed tooltip => {
         if (ta.has-hover && root.last-shown-tooltip != "" && TooltipState.visible && TooltipState.text == root.last-shown-tooltip && root.tooltip != "") {
@@ -262,37 +264,41 @@ export component GlowButton inherits Rectangle {
         height: 100%;
         border-radius: 9px;
         transform-scale: (!root.enabled || !Theme.motion-enabled) ? 1.0 : (ta.pressed ? 0.955 : (ta.has-hover ? 1.015 : 1.0));
-        opacity: root.enabled ? (ta.pressed ? 0.94 : 1.0) : 0.48;
-        background: root.warning-mode
-            ? (Theme.high-contrast
-                ? (ta.pressed ? #631717 : (ta.has-hover ? #7f1d1d : #991b1b))
+        opacity: root.enabled ? (ta.pressed ? 0.94 : 1.0) : (Theme.high-contrast ? 0.65 : 0.88);
+        background: !root.enabled
+            ? (Theme.high-contrast ? Theme.pill-bg : (Theme.dark-mode ? Theme.pill-bg : rgba(20, 24, 38, 0.08)))
+            : (root.warning-mode
+                ? (Theme.high-contrast
+                    ? (ta.pressed ? #631717 : (ta.has-hover ? #7f1d1d : #991b1b))
+                    : (ta.pressed
+                        ? @linear-gradient(122deg, #f59e0b 0%, #d97706 54%, #d97706 100%)
+                        : (ta.has-hover
+                            ? @linear-gradient(122deg, #fde047 0%, #fbbf24 54%, #f59e0b 100%)
+                            : @linear-gradient(122deg, #fbbf24 0%, #f59e0b 54%, #f59e0b 100%))))
                 : (ta.pressed
-                    ? @linear-gradient(122deg, #f59e0b 0%, #d97706 54%, #d97706 100%)
-                    : (ta.has-hover
-                        ? @linear-gradient(122deg, #fde047 0%, #fbbf24 54%, #f59e0b 100%)
-                        : @linear-gradient(122deg, #fbbf24 0%, #f59e0b 54%, #f59e0b 100%))))
-            : (ta.pressed
-                ? Theme.cta-pressed-grad
-                : (ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient));
+                    ? Theme.cta-pressed-grad
+                    : (ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient)));
         border-width: fs.has-focus ? 2px : 1px;
         border-color: fs.has-focus
             ? Theme.focus-ring-on-fill
-            : (Theme.high-contrast
-                ? Theme.border-strong
-                : (root.warning-mode
-                    ? (ta.has-hover ? rgba(254, 243, 199, 0.85) : Theme.accent-amber.with-alpha(0.75))
-                    : (ta.has-hover
-                        ? (Theme.dark-mode ? rgba(255, 255, 255, 0.44) : rgba(255, 255, 255, 0.65))
-                        : rgba(255, 255, 255, 0.26))));
-        inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
-        inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
-        inner-shadow-color: Theme.high-contrast ? transparent : rgba(255, 255, 255, 0.34);
-        drop-shadow-blur: Theme.high-contrast ? 0px
+            : (!root.enabled
+                ? Theme.border-card
+                : (Theme.high-contrast
+                    ? Theme.border-strong
+                    : (root.warning-mode
+                        ? (ta.has-hover ? rgba(254, 243, 199, 0.85) : Theme.accent-amber.with-alpha(0.75))
+                        : (ta.has-hover
+                            ? (Theme.dark-mode ? rgba(255, 255, 255, 0.44) : rgba(255, 255, 255, 0.65))
+                            : rgba(255, 255, 255, 0.26)))));
+        inner-shadow-blur: (!root.enabled || Theme.high-contrast) ? 0px : 1px;
+        inner-shadow-offset-y: (!root.enabled || Theme.high-contrast) ? 0px : 1px;
+        inner-shadow-color: (!root.enabled || Theme.high-contrast) ? transparent : rgba(255, 255, 255, 0.34);
+        drop-shadow-blur: (!root.enabled || Theme.high-contrast) ? 0px
             : (Theme.dark-mode
                 ? ((ta.pressed ? 6px : (ta.has-hover ? 18px : 12px)) * Theme.glow-strength)
                 : (ta.pressed ? 4px : (ta.has-hover ? 16px : 10px)));
-        drop-shadow-offset-y: Theme.high-contrast ? 0px : (ta.pressed ? 1px : (ta.has-hover ? 3px : 2px));
-        drop-shadow-color: Theme.high-contrast ? transparent
+        drop-shadow-offset-y: (!root.enabled || Theme.high-contrast) ? 0px : (ta.pressed ? 1px : (ta.has-hover ? 3px : 2px));
+        drop-shadow-color: (!root.enabled || Theme.high-contrast) ? transparent
             : (root.warning-mode
                 ? Theme.accent-amber.with-alpha(Theme.dark-mode ? 0.42 : 0.28)
                 : (Theme.dark-mode ? Theme.glow-cyan : rgba(20, 22, 34, 0.16)));
@@ -300,7 +306,7 @@ export component GlowButton inherits Rectangle {
         animate border-color, drop-shadow-blur, drop-shadow-color { duration: 120ms; easing: ease-out; }
         animate transform-scale { duration: 160ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
 
-        if !Theme.high-contrast: Rectangle {
+        if root.enabled && !Theme.high-contrast: Rectangle {
             width: 100%;
             height: 38%;
             y: 0px;

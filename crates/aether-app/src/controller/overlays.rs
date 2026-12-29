@@ -669,23 +669,28 @@ impl UiController {
                 }
                 return;
             }
+            let loading_txt = tr.t_or("legal.loading", "Loading…");
             if let Some(w) = weak.upgrade() {
                 let os = w.global::<OverlayStore>();
                 os.set_legal_doc_title(SharedString::from(&title));
-                os.set_legal_doc_text(SharedString::from("Loading…"));
+                os.set_legal_doc_text(SharedString::from(loading_txt));
             }
             let eng = Arc::clone(&ctrl.engine);
             let w_weak = weak.clone();
             ctrl.rt.spawn(async move {
                 let text = tokio::task::spawn_blocking(move || eng.get_legal_doc(doc_name))
                     .await
-                    .unwrap_or_else(|e| Err(format!("Failed to load {doc_name}: {e}")));
+                    .unwrap_or_else(|e| Err(e.to_string()));
                 let display = match text {
                     Ok(body) => {
                         let _ = cache.set(body.clone());
                         body
                     }
-                    Err(e) => format!("Unable to load {doc_name}: {e}"),
+                    Err(e) => tr.fmt_or(
+                        "legal.load_failed",
+                        "Unable to load {doc}: {err}",
+                        &[("doc", doc_name), ("err", &e)],
+                    ),
                 };
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = w_weak.upgrade() {
@@ -748,6 +753,7 @@ impl UiController {
             ctrl.state.lock().toasts.retain(|t| t.id != id.as_str());
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_toasts(&w);
+                w.invoke_restore_key_focus();
             }
         });
     }

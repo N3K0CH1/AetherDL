@@ -1101,6 +1101,7 @@ impl UiController {
                 ctrl.arm_confirmation(ConfirmKey::ActiveCancel, Some(id_str));
                 if let Some(w) = weak.upgrade() {
                     ctrl.refresh_downloads_and_history(&w);
+                    w.invoke_restore_key_focus();
                 }
                 return;
             }

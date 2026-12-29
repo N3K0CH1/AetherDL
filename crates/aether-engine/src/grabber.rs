@@ -251,6 +251,7 @@ fn merge_staged_items(
             if force_download_now && g.status == "error" && g.can_open_browser {
                 ex.status = g.status;
                 ex.error = g.error;
+                ex.selected = false;
                 ex.can_open_browser = true;
                 if auto_capture_candidate.is_none() {
                     auto_capture_candidate = Some((ex.url.clone(), ex.id.clone()));
@@ -985,7 +986,7 @@ impl AetherEngine {
             let mut list = self.grabbed.write();
             let mut urls = Vec::new();
             list.retain(|g| {
-                if g.status == "error" {
+                if g.status == "error" && !extract_urls(&g.url).is_empty() {
                     urls.push(g.url.clone());
                     false
                 } else {

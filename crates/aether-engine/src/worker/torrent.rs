@@ -119,6 +119,19 @@ impl AetherEngine {
 
         // Resume existing GID ONLY if still alive AND compatible with `effective_kind`
         // (never resume an unencrypted `Native` GID after `torrent_require_encryption` was enabled).
+        // Sync live DHT/PEX BEFORE `poll_stats(&gid)` so if `sync_dht` tore down an idle/paused
+        // public session (evicting `gid`), we cleanly fall through to re-add under the new setting
+        // instead of trying to resume an evicted GID.
+        let already_stopping_pre = cancel_token.load(Ordering::Acquire)
+            || pause_token.load(Ordering::Acquire)
+            || self.shutting_down.load(Ordering::Acquire);
+        if !already_stopping_pre {
+            self.torrents
+                .sync_dht(settings.torrent_enable_dht)
+                .await
+                .map_err(NetError::Other)?;
+        }
+
         let mut gid = item.torrent_gid.clone();
         let mut resumed_existing = false;
         if !gid.is_empty() {
@@ -137,21 +150,28 @@ impl AetherEngine {
                         || pause_token.load(Ordering::Acquire)
                         || self.shutting_down.load(Ordering::Acquire);
                     if !already_stopping {
-                        self.torrents
-                            .sync_dht(settings.torrent_enable_dht)
-                            .await
-                            .map_err(NetError::Other)?;
-                        let _ = self.torrents.resume(&gid).await;
-                        self.torrents
-                            .update_limits(
-                                settings.speed_limit_kbps,
-                                settings.torrent_upload_limit_kbps,
-                                Some(settings.torrent_max_peers),
-                                Some(settings.torrent_sequential),
-                            )
-                            .await;
+                        if let Err(err) = self.torrents.resume(&gid).await {
+                            debug!(
+                                id = %download_id,
+                                gid = %gid,
+                                "Existing torrent GID could not be resumed ({err}); re-adding cleanly"
+                            );
+                            self.coord.lock().torrent_gid_engines.remove(&gid);
+                            gid.clear();
+                        } else {
+                            self.torrents
+                                .update_limits(
+                                    settings.speed_limit_kbps,
+                                    settings.torrent_upload_limit_kbps,
+                                    Some(settings.torrent_max_peers),
+                                    Some(settings.torrent_sequential),
+                                )
+                                .await;
+                            resumed_existing = true;
+                        }
+                    } else {
+                        resumed_existing = true;
                     }
-                    resumed_existing = true;
                 } else {
                     self.coord.lock().torrent_gid_engines.remove(&gid);
                     gid.clear();

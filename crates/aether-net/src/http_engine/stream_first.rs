@@ -287,6 +287,7 @@ pub(super) async fn run_stream_first_http(
                     st.etag.clear();
                     st.last_modified.clear();
                     st.final_url = url.clone();
+                    super::emit_http_metadata(opts, &st);
                 }
                 if is_loopback_url(&prev_url) != is_loopback_url(&url) {
                     let use_chrome_next = opts.prefer_chrome_tls
@@ -2057,7 +2058,7 @@ pub(super) async fn run_stream_first_http(
         if had_etag_mismatch || had_compressed_206 {
             drop(file);
             let _ = safe_unlink_async(&part_path).await;
-            {
+            let reset_total = {
                 let mut st = state.lock();
                 st.chunks.clear();
                 st.downloaded_bytes = 0;
@@ -2066,6 +2067,17 @@ pub(super) async fn run_stream_first_http(
                 if had_compressed_206 {
                     st.supports_range = false;
                 }
+                super::emit_http_metadata(opts, &st);
+                st.total_bytes
+            };
+            if let Some(ref cb) = opts.on_progress {
+                cb(ProgressUpdate {
+                    downloaded_bytes: 0,
+                    total_bytes: reset_total,
+                    speed_bps: 0.0,
+                    eta_seconds: 0,
+                    chunks: Vec::new(),
+                });
             }
             return Ok(StreamFirstHandoff::SingleStream {
                 url: stream_url,

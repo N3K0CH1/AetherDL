@@ -103,12 +103,14 @@ export component AetherCoreHorizon inherits GlassSurface {
                 ? Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.34 : 0.16)
                 : (Theme.dark-mode ? rgba(0, 0, 0, 0.45) : rgba(20, 22, 34, 0.08))));
 
-    // GPU Living Velocity Waveform emerging seamlessly from behind the Core telemetry
-    if root.show-graph && !root.compact: Image {
-        x: parent.width * (root.roomy ? 0.34 : 0.42);
+    // GPU Living Velocity Waveform emerging seamlessly to the right of the Core telemetry
+    out property <float> waveform-aspect: max(1.5, (wave-img.width / 1px) / max(1.0, wave-img.height / 1px));
+    wave-img := Image {
+        visible: root.show-graph && !root.compact;
+        x: clamp(max(parent.width * (root.roomy ? 0.34 : 0.42), 368px), 260px, max(260px, parent.width - 140px));
         y: 12px;
-        width: parent.width - self.x - 8px;
-        height: parent.height - 16px;
+        width: max(0px, parent.width - self.x - 8px);
+        height: max(0px, parent.height - 16px);
         source: root.sparkline;
         image-fit: fill;
         accessible-role: none;

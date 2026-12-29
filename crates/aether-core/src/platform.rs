@@ -215,6 +215,14 @@ impl ChildProcessTreeGuard {
         self.pid
     }
 
+    /// Clear the tracked raw PID after the direct child process has already been reaped
+    /// (e.g. a launcher stub like Windows Opera `launcher.exe` exiting 0), while keeping
+    /// the per-child Win32 Job Object active so descendants are still terminated safely
+    /// without ever risking `kill_process_tree` on a recycled OS PID.
+    pub fn clear_pid_keep_job(&mut self) {
+        self.pid = 0;
+    }
+
     /// Synchronously terminate the child and all of its descendants.
     /// Strictly idempotent: safe to call multiple times without ever re-signaling a freed PID.
     pub fn terminate(&mut self) {

@@ -216,7 +216,7 @@ pub(super) struct UiState {
     pub(super) last_tray_tooltip: String,
     pub(super) last_window_title: String,
     pub(super) last_history_completed_count: Option<usize>,
-    pub(super) last_stars_cache_key: Option<(usize, String, String, String)>,
+    pub(super) last_stars_cache_key: Option<(usize, u64, String, String, String)>,
     pub(super) latest_app_update_tag: Option<String>,
     pub(super) pending_geometry: Option<PendingWindowGeometry>,
     pub(super) has_tray: bool,
@@ -782,14 +782,19 @@ impl UiController {
         let last_tick = Rc::new(RefCell::new(Instant::now()));
         let gpu_cache = Rc::new(RefCell::new(MotionGpuTexCache::default()));
         let sw_counter = Rc::new(RefCell::new(0u32));
-        let last_visual_key = Rc::new(RefCell::new((true, false, 0u32, 2u32, false, (0u32, 0u32))));
+        let last_visual_key = Rc::new(RefCell::new((true, false, 0u32, 2u32, false, (0u32, 0u32), 0u32)));
         let last_failure_count = Rc::new(RefCell::new(0i32));
 
         // Seed initial software Core & StarMap immediately so frame 0 is never blank
         {
             let scene_init = ctrl.motion.lock().scene.clone();
+            let scale_init = window.window().scale_factor().max(0.5);
+            let (sw_w, sw_h) = software_starmap_dims(
+                (window.get_starmap_logical_w() * scale_init).round() as u32,
+                (window.get_starmap_logical_h() * scale_init).round() as u32,
+            );
             window.set_core_image(render_core_software(&scene_init, 256));
-            window.set_starmap_image(render_starmap_software(&scene_init, 1280, 256));
+            window.set_starmap_image(render_starmap_software(&scene_init, sw_w, sw_h));
         }
 
         ACTIVE_MOTION_TIMER.with(|cell| {
@@ -841,6 +846,7 @@ impl UiController {
                 let starmap_open = view_is_history && w.get_starmap_visible();
                 // Live exact logical aspect ratio & 1:1 physical pixel dimensions of the Universe Star Map sky box
                 let starmap_aspect = w.get_starmap_aspect().clamp(1.5, 10.0);
+                let waveform_aspect = w.get_waveform_aspect().clamp(1.2, 28.0);
                 let scale = w.window().scale_factor().max(0.5);
                 let sm_phys_w = (w.get_starmap_logical_w() * scale)
                     .round()
@@ -857,6 +863,7 @@ impl UiController {
                     tier,
                     starmap_open,
                     if starmap_open { (sm_phys_w, sm_phys_h) } else { (0, 0) },
+                    (waveform_aspect * 10.0).round() as u32,
                 );
                 let vis_changed = {
                     let mut prev = last_visual_key.borrow_mut();
@@ -904,6 +911,7 @@ impl UiController {
                     m.scene.accent_index = accent_idx;
                     m.scene.effects_tier = if hc { 0 } else { tier };
                     m.scene.glow_scale = if hc { 0.0 } else { glow_scale };
+                    m.scene.waveform_aspect = waveform_aspect;
                     // Software Star Map is static between scene/resize/theme updates, so only keep
                     // the 60 Hz sky-drift animation active when the live GPU shader is running.
                     m.set_starmap_view_with_height(
@@ -1026,8 +1034,9 @@ impl UiController {
                     if had_bound || gl_epoch_changed {
                         ctrl.gpu_shared.lock().bound_starmap_tex_id = 0;
                         ctrl.state.lock().last_sparkline_key = None;
+                        let (sw_w, sw_h) = software_starmap_dims(sm_phys_w, sm_phys_h);
                         w.set_core_image(render_core_software(&scene_snap, 256));
-                        w.set_starmap_image(render_starmap_software(&scene_snap, 1280, 256));
+                        w.set_starmap_image(render_starmap_software(&scene_snap, sw_w, sw_h));
                         let samples_f64: Vec<f64> =
                             scene_snap.speed_samples.iter().map(|&v| v as f64).collect();
                         w.set_sparkline_image(render_sparkline_styled(
@@ -1046,7 +1055,8 @@ impl UiController {
                         if needs_frame || *cnt % 3 == 0 {
                             w.set_core_image(render_core_software(&scene_snap, 256));
                             if starmap_open {
-                                w.set_starmap_image(render_starmap_software(&scene_snap, 1280, 256));
+                                let (sw_w, sw_h) = software_starmap_dims(sm_phys_w, sm_phys_h);
+                                w.set_starmap_image(render_starmap_software(&scene_snap, sw_w, sw_h));
                             }
                         }
                     }
@@ -1086,7 +1096,7 @@ impl UiController {
         const BLOCKING_SCAN_THRESHOLD: usize = 4 * 1024;
         let ctrl = Arc::clone(self);
         self.rt.spawn(async move {
-            let host = match ctrl.clipboard.get_text().await {
+            let raw_host = match ctrl.clipboard.get_text().await {
                 Ok(mut text) => {
                     if text.len() > MAX_CLIP_SCAN_BYTES {
                         let mut end = MAX_CLIP_SCAN_BYTES;
@@ -1112,6 +1122,11 @@ impl UiController {
                     }
                 }
                 Err(_) => String::new(),
+            };
+            let host = if raw_host == "Magnet Link" {
+                ctrl.translator().t_or("omnibar.magnet_link", "Magnet Link")
+            } else {
+                raw_host
             };
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = ctrl.window_weak.upgrade()
@@ -1574,8 +1589,10 @@ impl UiController {
         } else {
             tr.t_or("status.proxy_auto", "Proxy: Auto")
         };
-        let summary = format!(
-            "AetherDL v{APP_VERSION} • {mode_lbl} • Rust Core + yt-dlp / FFmpeg"
+        let summary = tr.fmt_or(
+            "updater.summary_line",
+            "AetherDL v{ver} • {mode} • Rust Core + yt-dlp / FFmpeg",
+            &[("ver", APP_VERSION), ("mode", &mode_lbl)],
         );
         ss.set_updater_summary_text(SharedString::from(summary));
     }
@@ -2024,8 +2041,10 @@ impl UiController {
                 .iter()
                 .filter(|d| d.status == DownloadStatus::Completed)
                 .count();
+            let comp_fp = completed_ids_fingerprint(&st.last_snapshot.downloads);
             st.last_stars_cache_key = Some((
                 comp_cnt,
+                comp_fp,
                 st.hist_search.clone(),
                 st.active_category.clone(),
                 st.hovered_history_star_id.clone(),
@@ -2251,8 +2270,10 @@ impl UiController {
                 }
             }
             let samples_f32 = pack_speed_samples_f64(&snap.speed_history);
+            let comp_fp = completed_ids_fingerprint(&snap.downloads);
             let stars_key = (
                 comp_cnt,
+                comp_fp,
                 st.hist_search.clone(),
                 st.active_category.clone(),
                 st.hovered_history_star_id.clone(),
@@ -2731,10 +2752,10 @@ impl UiController {
         let weak = window.as_weak();
         window.on_toggle_theme(move || {
             if let Some(w) = weak.upgrade() {
-                let next = if ctrl.engine.get_settings().theme == "light" {
-                    "dark"
-                } else {
+                let next = if w.global::<Theme>().get_dark_mode() {
                     "light"
+                } else {
+                    "dark"
                 };
                 ctrl.apply_theme_change(&w, next);
             }
@@ -3178,11 +3199,15 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
         qs.on_clear_host_cooldown(move |host| {
             let h = host.to_string();
             ctrl.run_bg_db(move |eng| {
                 eng.clear_host_cooldown(&h, None);
             });
+            if let Some(w) = weak.upgrade() {
+                w.invoke_restore_key_focus();
+            }
         });
     }
 
@@ -3419,13 +3444,14 @@ pub(super) fn build_universe_stars(
     let mut stars = Vec::new();
     let mut star_ids = Vec::new();
 
-    for (idx, d) in downloads.iter().enumerate() {
+    for d in downloads {
         if d.status != DownloadStatus::Completed {
             continue;
         }
         if stars.len() >= 48 {
             break;
         }
+        let cluster_idx = (stars.len() / 5) as u32;
         let sz = d.total_bytes.max(d.downloaded_bytes);
         let h = d
             .id
@@ -3446,7 +3472,7 @@ pub(super) fn build_universe_stars(
             y: ny,
             size: log_sz.clamp(0.18, 1.0),
             rgb: category_rgb(&d.category),
-            cluster: (idx / 5) as u32,
+            cluster: cluster_idx,
             highlighted: is_hovered || (filter_active && matches),
             dimmed: filter_active && !matches,
             is_record: record_id == Some(d.id.as_str()),
@@ -3455,6 +3481,40 @@ pub(super) fn build_universe_stars(
     }
 
     (stars, star_ids, biggest, completed_vol, comp_cnt)
+}
+
+/// Compute aspect-matched software Star Map raster dimensions (capped at 1280px wide / 512px tall)
+/// so rounded corners and circular star sprites match the live viewport aspect ratio without
+/// squishing or bleeding outside `GlassSurface`.
+pub(super) fn software_starmap_dims(phys_w: u32, phys_h: u32) -> (u32, u32) {
+    if phys_w < 64 || phys_h < 64 {
+        return (1280, 256);
+    }
+    let aspect = (phys_w as f32 / phys_h as f32).clamp(1.5, 10.0);
+    let mut w = phys_w.clamp(320, 1280);
+    let mut h = ((w as f32) / aspect).round() as u32;
+    if h > 512 {
+        h = 512;
+        w = ((h as f32) * aspect).round().clamp(320.0, 1280.0) as u32;
+    }
+    (w.max(320), h.max(120))
+}
+
+fn completed_ids_fingerprint(downloads: &[DownloadItem]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for d in downloads
+        .iter()
+        .filter(|d| d.status == DownloadStatus::Completed)
+        .take(48)
+    {
+        for b in d.id.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// Send a fence job onto a serialized FIFO `db_tx` channel and await its completion.

@@ -150,7 +150,11 @@ export component Omnibar inherits GlassSurface {
                 inner-shadow-color: (!Theme.high-contrast && clr-ta.has-hover) ? Theme.specular-top : transparent;
                 accessible-role: button;
                 accessible-label: Tr.omnibar-clear-title;
-                accessible-action-default => { root.text = ""; }
+                accessible-action-default => {
+                    TooltipState.hide();
+                    omni-input.focus();
+                    root.text = "";
+                }
 
                 animate background, border-color { duration: 100ms; easing: ease-out; }
                 animate transform-scale { duration: 130ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
@@ -160,6 +164,7 @@ export component Omnibar inherits GlassSurface {
                     key-pressed(ev) => {
                         if (ev.text == Key.Return || ev.text == " ") {
                             TooltipState.hide();
+                            omni-input.focus();
                             root.text = "";
                             return accept;
                         }
@@ -176,7 +181,11 @@ export component Omnibar inherits GlassSurface {
                 }
                 clr-ta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { TooltipState.hide(); root.text = ""; }
+                    clicked => {
+                        TooltipState.hide();
+                        omni-input.focus();
+                        root.text = "";
+                    }
                 }
             }
         }

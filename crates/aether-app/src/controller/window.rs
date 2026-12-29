@@ -16,8 +16,8 @@ use slint::{CloseRequestResponse, ComponentHandle, Image, LogicalSize, PhysicalP
 use super::{PendingWindowGeometry, UiController, ACTIVE_TRAY};
 use crate::{AppTray, AppWindow, Theme};
 
-const MIN_WINDOW_WIDTH: u32 = 760;
-const MIN_WINDOW_HEIGHT: u32 = 520;
+const MIN_WINDOW_WIDTH: u32 = 860;
+const MIN_WINDOW_HEIGHT: u32 = 580;
 const MAX_WINDOW_WIDTH: u32 = 7680;
 const MAX_WINDOW_HEIGHT: u32 = 4320;
 const MAX_WINDOW_COORD: i32 = 16384;
@@ -396,11 +396,16 @@ impl UiController {
                         }
                     } else {
                         let scene_now = ctrl.motion.lock().scene.clone();
+                        let scale = w.window().scale_factor().max(0.5);
+                        let (sw_w, sw_h) = super::software_starmap_dims(
+                            (w.get_starmap_logical_w() * scale).round() as u32,
+                            (w.get_starmap_logical_h() * scale).round() as u32,
+                        );
                         w.set_core_image(crate::software_canvas::render_core_software(
                             &scene_now, 256,
                         ));
                         w.set_starmap_image(crate::software_canvas::render_starmap_software(
-                            &scene_now, 1280, 256,
+                            &scene_now, sw_w, sw_h,
                         ));
                     }
                 } else if realized.is_some() {

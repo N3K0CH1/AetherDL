@@ -18,38 +18,47 @@ export global TooltipState {
     in-out property <length> anchor-y: 0px;
     in-out property <length> anchor-height: 28px;
     in-out property <bool> align-right: false;
+    in-out property <bool> handoff-eligible: false;
     in-out property <int> request-seq: 0;
 
     public function show(txt: string, ax: length, ay: length, ah: length) {
         if (txt != "") {
+            if (!visible || anchor-x != ax || anchor-y != ay || anchor-height != ah || align-right) {
+                request-seq += 1;
+            }
             text = txt;
             anchor-x = ax;
             anchor-y = ay;
             anchor-height = ah;
             align-right = false;
+            handoff-eligible = false;
             visible = true;
-            request-seq += 1;
         }
     }
 
     public function show-right(txt: string, ax: length, ay: length, ah: length) {
         if (txt != "") {
+            if (!visible || anchor-x != ax || anchor-y != ay || anchor-height != ah || !align-right) {
+                request-seq += 1;
+            }
             text = txt;
             anchor-x = ax;
             anchor-y = ay;
             anchor-height = ah;
             align-right = true;
+            handoff-eligible = false;
             visible = true;
-            request-seq += 1;
         }
     }
 
     public function hide() {
+        handoff-eligible = false;
         visible = false;
     }
 
     public function hide-if(owner: string) {
         if (text == owner) {
+            handoff-eligible = true;
             visible = false;
         }
     }
@@ -96,12 +105,14 @@ export component GlassTooltipOverlay inherits Rectangle {
                 }
             }
         } else {
-            if (root.display-visible) {
+            if (root.display-visible && TooltipState.handoff-eligible) {
                 if (handoff-timer.running) {
                     handoff-timer.restart();
                 } else {
                     handoff-timer.running = true;
                 }
+            } else {
+                handoff-timer.running = false;
             }
             open-timer.running = false;
             root.display-visible = false;

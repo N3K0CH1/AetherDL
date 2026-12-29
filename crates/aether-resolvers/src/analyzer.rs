@@ -2791,8 +2791,15 @@ pub async fn scrape_download_links(url: &str, ctx: &ResolverContext) -> Vec<Grab
         item.formats = vec!["best".into()];
         item.selected_format = "best".into();
         if !is_mega {
-            item.extra_headers.insert("Referer".into(), base_url.clone());
-            crate::strip_https_referer_on_http_target(&mut item.extra_headers, &link);
+            let ref_val = if aether_net::client::same_normalized_origin(&base_url, &link) {
+                base_url.clone()
+            } else {
+                aether_net::client::origin_referer(&base_url)
+            };
+            if !ref_val.is_empty() {
+                item.extra_headers.insert("Referer".into(), ref_val);
+                crate::strip_https_referer_on_http_target(&mut item.extra_headers, &link);
+            }
         }
         item.host_key = host_key_from_url(&link);
         item.speed_tier = tier.into();

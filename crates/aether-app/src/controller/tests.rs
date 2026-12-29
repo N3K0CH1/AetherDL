@@ -709,13 +709,22 @@ fn clamp_restored_geometry_enforces_bounds_and_handles_unset_defaults() {
         })
     );
 
-    // Undersized / oversized values clamp to [760..=7680] x [520..=4320] and [-16384..=16384]
+    // Undersized / oversized values clamp to [860..=7680] x [580..=4320] and [-16384..=16384]
     assert_eq!(
         clamp_restored_geometry(300, 99999, 50_000, -50_000, false),
         Some(RestoredGeometry {
-            width: 760,
+            width: 860,
             height: 4320,
             position: Some((16384, -16384)),
+            maximized: false,
+        })
+    );
+    assert_eq!(
+        clamp_restored_geometry(760, 520, 100, 100, false),
+        Some(RestoredGeometry {
+            width: 860,
+            height: 580,
+            position: Some((100, 100)),
             maximized: false,
         })
     );

@@ -87,7 +87,7 @@ export component SettingsLeftColumn inherits VerticalLayout {
         root.speed-limit-input != ""
         && (!root.speed-limit-input.is-float()
             || root.speed-limit-input.to-float() < 0.0
-            || root.speed-limit-input.to-float() != round(root.speed-limit-input.to-float()));
+            || root.speed-limit-input != ("" + round(root.speed-limit-input.to-float())));
 
     callback set-language(string);
     callback set-theme(string);

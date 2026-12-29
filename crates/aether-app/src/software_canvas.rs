@@ -139,9 +139,16 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
         acc_a = mix_rgb(acc_a, [186, 230, 253], frost * 0.75);
         acc_b = mix_rgb(acc_b, [125, 211, 252], frost * 0.70);
     }
-    if err > 0.005 && !hc {
-        acc_a = mix_rgb(acc_a, [252, 72, 99], err * 0.88);
-        acc_b = mix_rgb(acc_b, [225, 29, 72], err * 0.90);
+    if err > 0.005 {
+        if hc {
+            if err > 0.5 {
+                acc_a = if dark { [255, 86, 110] } else { [159, 18, 57] };
+                acc_b = if dark { [225, 29, 72] } else { [136, 19, 55] };
+            }
+        } else {
+            acc_a = mix_rgb(acc_a, [252, 72, 99], err * 0.88);
+            acc_b = mix_rgb(acc_b, [225, 29, 72], err * 0.90);
+        }
     }
 
     // 1. Soft optical caustic aura behind orb (skipped in AAA High Contrast)
@@ -227,10 +234,24 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
     }
     if let Some(path) = arc_pb.finish() {
         let mut paint = Paint { anti_alias: true, ..Paint::default() };
-        paint.set_color(if gold > 0.15 {
+        paint.set_color(if !hc && gold > 0.15 {
             Color::from_rgba8(245, 185, 66, 240)
+        } else if hc && err > 0.5 {
+            if dark {
+                Color::from_rgba8(255, 86, 110, 255)
+            } else {
+                Color::from_rgba8(159, 18, 57, 255)
+            }
         } else if scene.capture_active {
-            Color::from_rgba8(16, 185, 129, 235)
+            if hc {
+                if dark {
+                    Color::from_rgba8(251, 191, 36, 255)
+                } else {
+                    Color::from_rgba8(146, 64, 14, 255)
+                }
+            } else {
+                Color::from_rgba8(16, 185, 129, 235)
+            }
         } else if dark {
             Color::from_rgba8(acc_a[0], acc_a[1], acc_a[2], 225)
         } else {
@@ -259,12 +280,26 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
 
     // 4. Core glass-plasma sphere
     if let Some(orb) = PathBuilder::from_circle(orb_cx, orb_cy, r) {
-        let (c0, c1, c2) = if gold > 0.25 {
+        let (c0, c1, c2) = if !hc && gold > 0.25 {
             (
                 Color::from_rgba8(255, 245, 200, 255),
                 Color::from_rgba8(245, 185, 66, 245),
                 Color::from_rgba8(146, 64, 14, 235),
             )
+        } else if hc && scene.capture_active && err <= 0.5 {
+            if dark {
+                (
+                    Color::from_rgba8(254, 243, 199, 255),
+                    Color::from_rgba8(251, 191, 36, 255),
+                    Color::from_rgba8(120, 53, 15, 255),
+                )
+            } else {
+                (
+                    Color::from_rgba8(255, 255, 255, 255),
+                    Color::from_rgba8(180, 83, 9, 245),
+                    Color::from_rgba8(120, 53, 15, 255),
+                )
+            }
         } else if dark {
             let hi = mix_rgb(acc_a, [255, 255, 255], 0.72);
             let deep = mix_rgb(acc_b, [12, 16, 30], 0.80);

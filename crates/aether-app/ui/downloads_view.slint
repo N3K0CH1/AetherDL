@@ -57,6 +57,7 @@ export component DownloadsView inherits VerticalLayout {
     in property <image> core-image;
     in property <image> live-sparkline;
     in property <CapturePillState> capture-pill;
+    out property <float> waveform-aspect: horizon.waveform-aspect;
 
     property <bool> capture-active: root.capture-pill.active;
     property <string> toolbar-tip-sig:
@@ -135,8 +136,8 @@ export component DownloadsView inherits VerticalLayout {
     }
 
     property <bool> narrow-toolbar: root.failed-count > 0
-        ? (root.pane-width < (root.clear-done-armed ? 1040px : 980px))
-        : (root.pane-width < (root.clear-done-armed ? 930px : 880px));
+        ? (root.pane-width < (root.clear-done-armed ? 1080px : 980px))
+        : (root.pane-width < (root.clear-done-armed ? 970px : 880px));
     property <bool> show-sanctuary: downloads.length == 0 && total-downloads-count == 0;
     property <bool> auto-compact-hero: root.compact-hero || root.window-height < 700px;
     property <bool> has-queue-actions: root.failed-count > 0 || root.paused-count > 0 || root.queued-count > 0 || root.active-count > 0 || root.completed-count > 0;

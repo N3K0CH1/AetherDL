@@ -28,6 +28,7 @@ export component FocusModeOverlay inherits Rectangle {
     // Live geometric center of the Focus Mode Aether Core (DPI- & layout-exact)
     out property <length> orb-abs-x: orb-focus.absolute-position.x + orb-focus.width / 2;
     out property <length> orb-abs-y: orb-focus.absolute-position.y + orb-focus.height / 2;
+    out property <float> waveform-aspect: max(1.5, (focus-wave-img.width / 1px) / max(1.0, focus-wave-img.height / 1px));
 
     callback close-focus;
     callback pause-all;
@@ -541,7 +542,7 @@ export component FocusModeOverlay inherits Rectangle {
                         background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
                     }
 
-                    Image {
+                    focus-wave-img := Image {
                         x: 4px;
                         y: 3px;
                         width: max(0px, parent.width - 8px);

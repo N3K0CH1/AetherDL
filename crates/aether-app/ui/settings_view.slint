@@ -20,7 +20,7 @@ export component SettingsView inherits VerticalLayout {
     in property <image> core-image;
     in-out property <string> active-category: "all"; // all|interface|downloads|network|media|integrations
     in-out property <string> search-query: "";
-    in property <string> app-version: "3.2.2";
+    in property <string> app-version: "3.2.3";
     in property <length> pane-width: 1000px;
     in property <length> window-height: 0px;
     in property <bool> is-active-view: false;
@@ -207,7 +207,7 @@ export component SettingsView inherits VerticalLayout {
     property <bool> has-left-cards:  show-appearance || show-speed || show-proxies || show-media || show-debrid;
     property <bool> has-right-cards: show-storage || show-passwords || show-browser || show-routing-rules || show-torrent || show-updater;
     property <bool> any-card-visible: has-left-cards || has-right-cards;
-    property <bool> use-two-cols: root.pane-width >= 820px && has-left-cards && has-right-cards;
+    property <bool> use-two-cols: root.pane-width >= 960px && has-left-cards && has-right-cards;
     property <bool> narrow-header: root.pane-width < 1000px;
 
     changed narrow-header => {
@@ -517,6 +517,7 @@ export component SettingsView inherits VerticalLayout {
                                 root.search-changed("");
                                 root.active-category = "all";
                                 root.category-changed("all");
+                                root.restore-key-focus();
                             }
                         }
                     }

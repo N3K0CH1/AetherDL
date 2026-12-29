@@ -2,6 +2,42 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.2.3] — 2026-12-29
+
+### Full-Codebase + Visual Audit Polish Pass (36 Fixes · 771 Rust Tests + 303 JS Security Assertions · 9,684 i18n Strings)
+
+#### Core Networking, Metadata Checkpoints & Self-Update Installers (`aether-net`, `scripts/*`, `aether-engine`)
+- **Complete Resume & Metadata Checkpoint Coverage (`http_engine/{mod,multi_chunk,single_stream,stream_first}.rs`):**
+  - Emitted `on_metadata` on first `ETag`/`Last-Modified`/`supports_range`/`final_url` discovery in multi-chunk HTTP and inside `on_refresh_url` across all 3 HTTP engines, plus reset `on_metadata` + `on_progress(0, ..., [])` across every `.aetherpart` truncation/reset branch so interrupted or truncated transfers never leave stale metadata or phantom progress in SQLite.
+- **Networking Hardening (`client.rs`, `adapters.rs`):**
+  - Enabled direct first-chunk raw-deflate fallback in `StreamDecompressor` even when the first compressed chunk exceeds `64 KiB` (`MAX_DEFLATE_PROBE_BUF`), centrally stripped `https://` `Referer` headers on plaintext `http://` requests in `prepare_request_headers`, classified `yt-dlp` proxy/tunnel/SOCKS/407 failures as `NetError::ProxyTransport` (short-circuiting futile non-proxy retries), and expanded `build_ytdlp_format_arg` codec filters for `av01`, `avc1`, `vp09.*`, and `hvc1.*`.
+- **Clean Self-Update & Uninstall Locking on Linux & Windows (`scripts/installer.iss`, `scripts/build-release.sh`, `manager.rs`):**
+  - Gated Inno Setup's 10-second `InitializeSetup()` mutex wait loop strictly on `/AETHER_SELFUPDATE` (passed directly via `Command::new` from the in-app updater) so manual double-clicks never stall for 10 seconds, and added `PrepareToInstall()` + `InitializeUninstall()` mutex guards.
+  - Guarded Linux `uninstall.sh` removal of `instance.json` against active PIDs and added a 10-second `flock -n instance.lock` wait loop in the `.run` self-updater when `FORCE_RESTART=1` races a shutting-down instance.
+
+#### Browser Capture, JS Probe Hardening & BitTorrent Concurrency (`aether-core`, `aether-capture`, `aether-resolvers`, `aether-engine`)
+- **Windows Opera Process-Tree Guard & Flatpak Profile Liveness (`platform.rs`, `chromium/{mod,launcher}.rs`):**
+  - Spawned Windows no-activate capture browsers with `CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED` and attached per-session Win32 Job Objects before `ResumeThread`, clearing `tracked_pid` while keeping the Job Object active on Opera `launcher.exe` exit-0 handoff to eliminate PID-reuse kill hazards and orphaned browsers.
+  - Replaced dead Flatpak `profile_is_live` heuristics with `File::try_lock()` on `.aether-profile.lock` + live `DevToolsActivePort` `/json/version` probing.
+- **Capture JS Probe Security (`assets/js/{flow_assistant_probe,hidden_probe,cmp_auto_reject}.js`):**
+  - Hardened inline obfuscation and popup regexes against optional-chaining calls (`eval?.()`, `open?.()`, `window['open']?.()`), parenthesized receivers (`(window)['open']`), `frames.open` / `document.defaultView.open`, and `(0, window.open)(u)` (**303/303 JS security assertions passing**).
+- **BitTorrent Privacy, Concurrency & Resolver Referer Hygiene (`torrent_native.rs`, `torrent_rpc/{mod,aria2}.rs`, `worker/torrent.rs`, `manager.rs`, `analyzer.rs`, `filehosters.rs`):**
+  - Serialized `librqbit` `AlreadyManaged` re-add with `op_lock` + session pointer equality, made concurrent `remove` idempotent, propagated evicted GIDs cleanly, returned `Err` from `NativeTorrentManager::resume` on missing handles so workers fall through to re-add, moved `sync_dht` before `poll_stats`, checked in-flight infohash additions in both `librqbit` and `aria2c`, surfaced a clear toast when enabling DHT is deferred by active public torrents, and serialized live Settings BitTorrent propagation with `torrent_sync_lock`.
+  - Downgraded cross-origin scraped `Referer` headers to origin-only and stripped `https://` `Referer` on `http://` targets across direct-response filehoster paths.
+
+#### Engine Pre-Intercept Flow, GPU/Software Rendering & Localization (`aether-engine`, `aether-app/src/*`, `aether-i18n`)
+- **Deferred Pre-Intercept Negative Verdicts & Grabber Consistency (`worker/{http,mod,routing}.rs`, `capture_bridge.rs`, `grabber.rs`):**
+  - Deferred all negative pre-intercept verdicts (`Rejected`/`SlotContention` on failure, pause, or cancel) until after route hops exhaust, status updates commit (suppressing duplicate error toasts on browser handoff), and `ActiveTaskGuard` releases the slot; restored prior capture metadata on early `start_capture` errors; cleared `selected` on LinkGrabber `ready -> error` transitions and guarded `grabber_retry_failed` on valid URLs.
+- **GPU/Software Parity, True `0 Hz` High-Contrast Parking & 12-Locale Completion (`gpu_renderer.rs`, `software_canvas.rs`, `motion.rs`, `controller/*`, `models_bridge.rs`, `aether-i18n`):**
+  - Uploaded live `waveform_aspect` to `WAVEFORM_FS`, added aspect-matched `software_starmap_dims` and HC crimson/amber parity in `software_canvas.rs`, parked High Contrast at true `0 Hz` as soon as springs settle, fixed Universe star clustering & cache invalidation on ID turnover, switched `on_toggle_theme` to read live `Theme.dark-mode`, raised minimum window geometry to `860×580`, exempted actively renamed LinkGrabber rows from search filtering, eliminated leading/consecutive context-menu separators, and added 5 localized keys across all 12 languages (**807 keys × 12 = 9,684 verified strings**).
+
+#### Visual Polish, Porcelain Light Contrast, Focus Restoration & Tooltip Craft (`aether-app/ui/*`)
+- **Horizon Sparkline, LinkGrabber Pencil & Unclipped Glass Halos (`ui/downloads/horizon.slint`, `ui/grabber_view.slint`, `ui/app.slint`):**
+  - Clamped the Horizon velocity sparkline cleanly to the right of the speed readout (`x >= 368px`) so it never collides with `129.4 MB/s` or `Peak:` when the Transfer Inspector is docked; anchored non-focused LinkGrabber edit pencils directly beside each filename; gated container `clip` on active transitions (`t < 0.995`) so Omnibar, Horizon, Inspector, and Star Map elevation halos render completely unclipped.
+- **Porcelain Light Legibility, Tooltip Stability & Keyboard Focus (`ui/widgets/*`, `ui/theme.slint`, `ui/overlays.slint`, `ui/settings/*`, `ui/inspector.slint`):**
+  - Upgraded Porcelain Light unchecked `GlassSwitch` tracks/thumbs, disabled `PrimaryButton` surfaces, WCAG-calibrated `CategoryIcon` gradients, and HC Light `focus-ring-on-fill` (`#0c4a6e`, `9.7:1`).
+  - Prevented live tooltip text updates (e.g. `ChunkStrip`) from resetting `FocusTooltip` open timers, separated pointer-leave handoff from explicit dismiss, ordered `ToastStackOverlay` beneath `TelemetryPopoverOverlay` & `ContextMenuOverlay`, reset Inspector scroll position on item switch, tightened Settings integer validation, widened responsive toolbar/titlebar/2-column breakpoints, and restored keyboard focus across all transient clear/dismiss/action controls.
+
 ## [3.2.2] — 2026-12-27
 
 ### Full-Codebase Reliability, Resume Checkpoints, Live BitTorrent Privacy, Capture & Slint UI/UX Audit (25 Fixes · 765 Rust Tests + 302 JS Security Assertions)

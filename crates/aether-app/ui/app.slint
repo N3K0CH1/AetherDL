@@ -54,7 +54,7 @@ export component AppWindow inherits Window {
     in-out property <string> active-view: "downloads"; // downloads|grabber|history|quotas|settings
     in-out property <string> active-category: "all";
     in property <string> active-category-label: "";
-    in property <string> app-version: "3.2.2";
+    in property <string> app-version: "3.2.3";
 
     // ── Titlebar & Live Throughput State ──────────────────────────────────
     in property <string> speed-text: "0 B/s";
@@ -95,6 +95,7 @@ export component AppWindow inherits Window {
     out property <float> omnibar-center-x: clamp(omnibar.center-abs-x / max(1px, root.width), 0.10, 0.90);
     out property <float> omnibar-center-y: clamp(omnibar.center-abs-y / max(1px, root.height), 0.06, 0.94);
     out property <float> starmap-aspect: hist-view.sky-aspect;
+    out property <float> waveform-aspect: root.focus-mode ? focus-overlay.waveform-aspect : dl-view.waveform-aspect;
     out property <float> starmap-abs-x: hist-view.sky-abs-x / 1px;
     out property <float> starmap-abs-y: hist-view.sky-abs-y / 1px;
     out property <float> starmap-logical-w: hist-view.sky-width / 1px;
@@ -733,8 +734,8 @@ export component AppWindow inherits Window {
 
             // ── Top 44px Custom Frameless Titlebar ────────────────────────
             titlebar := TitleBar {
-                compact-brand: root.width < 1130px;
-                compact-layout: root.width < (root.capture-pill.active && root.active-view != "downloads" ? 1360px : 1050px);
+                compact-brand: root.width < (root.capture-pill.active && root.active-view != "downloads" ? 1290px : 1220px);
+                compact-layout: root.width < (root.capture-pill.active && root.active-view != "downloads" ? 1380px : 1140px);
                 speed-text: root.speed-text;
                 active-status-text: root.active-status-text;
                 has-active-downloads: root.has-active-downloads;
@@ -855,7 +856,7 @@ export component AppWindow inherits Window {
                         visible: self.want-omni || self.omni-t > 0.005;
                         height: 56px * self.omni-t;
                         opacity: self.omni-t;
-                        clip: true;
+                        clip: self.omni-t < 0.995;
 
                         omnibar := Omnibar {
                             x: 0px;
@@ -884,10 +885,14 @@ export component AppWindow inherits Window {
                     // Active Main View Surface (Directional Vertical Spatial Glide + Crossfade)
                     Rectangle {
                         vertical-stretch: 1;
-                        clip: true;
+                        clip: (dl-slot.vis-t > 0.005 && dl-slot.vis-t < 0.995)
+                            || (grab-slot.vis-t > 0.005 && grab-slot.vis-t < 0.995)
+                            || (hist-slot.vis-t > 0.005 && hist-slot.vis-t < 0.995)
+                            || (quota-slot.vis-t > 0.005 && quota-slot.vis-t < 0.995)
+                            || (set-slot.vis-t > 0.005 && set-slot.vis-t < 0.995);
 
                         // 1. Downloads Queue View (slot 0)
-                        Rectangle {
+                        dl-slot := Rectangle {
                             property <bool> is-cur: root.active-view == "downloads";
                             property <float> raw-t: is-cur ? 1.0 : 0.0;
                             property <length> raw-y: is-cur ? 0px : -20px;
@@ -998,7 +1003,7 @@ export component AppWindow inherits Window {
                         }
 
                         // 2. LinkGrabber Staging View (slot 1)
-                        Rectangle {
+                        grab-slot := Rectangle {
                             property <bool> is-cur: root.active-view == "grabber";
                             property <float> raw-t: is-cur ? 1.0 : 0.0;
                             property <length> raw-y: is-cur ? 0px : (1 < root.active-view-idx ? -20px : 20px);
@@ -1088,7 +1093,7 @@ export component AppWindow inherits Window {
                         }
 
                         // 3. Universe / History View (slot 2)
-                        Rectangle {
+                        hist-slot := Rectangle {
                             property <bool> is-cur: root.active-view == "history";
                             property <float> raw-t: is-cur ? 1.0 : 0.0;
                             property <length> raw-y: is-cur ? 0px : (2 < root.active-view-idx ? -20px : 20px);
@@ -1137,7 +1142,7 @@ export component AppWindow inherits Window {
                             set-sort-mode(m)           => { root.set-history-sort-mode(m); }
                             open-download-dir          => { root.open-download-dir(); }
                             clear-history              => { root.clear-history(); }
-                            reset-filters              => { root.select-category("all"); root.history-search-query = ""; root.history-search-changed(""); }
+                            reset-filters              => { root.select-category("all"); root.history-search-query = ""; root.history-search-changed(""); root.restore-key-focus(); }
                             batch-remove-selected      => { root.batch-remove-selected(); }
                             clear-multi-selection      => { root.clear-multi-selection(); }
                             select-item(id, c, s)      => { root.select-download-modified(id, c, s); }
@@ -1152,7 +1157,7 @@ export component AppWindow inherits Window {
                         }
 
                         // 4. Host Quotas View (slot 3)
-                        Rectangle {
+                        quota-slot := Rectangle {
                             property <bool> is-cur: root.active-view == "quotas";
                             property <float> raw-t: is-cur ? 1.0 : 0.0;
                             property <length> raw-y: is-cur ? 0px : (3 < root.active-view-idx ? -20px : 20px);
@@ -1187,12 +1192,12 @@ export component AppWindow inherits Window {
                             refresh-quotas         => { QuotasStore.refresh(); }
                             reset-host-counter(h)  => { QuotasStore.reset-host-counter(h); }
                             clear-host-cooldown(h) => { QuotasStore.clear-host-cooldown(h); }
-                            reset-filter           => { QuotasStore.set-filter("all"); QuotasStore.search-query = ""; QuotasStore.search-changed(""); }
+                            reset-filter           => { QuotasStore.set-filter("all"); QuotasStore.search-query = ""; QuotasStore.search-changed(""); root.restore-key-focus(); }
                             }
                         }
 
                         // 5. Settings View (slot 4 — All 10 Cards)
-                        Rectangle {
+                        set-slot := Rectangle {
                             property <bool> is-cur: root.active-view == "settings";
                             property <float> raw-t: is-cur ? 1.0 : 0.0;
                             property <length> raw-y: is-cur ? 0px : 20px;
@@ -1817,7 +1822,7 @@ export component AppWindow inherits Window {
                     horizontal-stretch: 0;
                     visible: root.insp-dock-t > 0.005;
                     width: (root.inspector-w + 10px) * root.insp-dock-t;
-                    clip: true;
+                    clip: root.insp-dock-t < 0.995;
 
                     TransferInspector {
                         x: 10px + (1.0 - root.insp-dock-t) * 28px;
@@ -1967,7 +1972,23 @@ export component AppWindow inherits Window {
             close-window      => { root.close-window(); }
         }
 
-        // 2. Telemetry Quick Popovers (Speed Limit & Max Slots — smooth scale-fade entry)
+        // 2. Toast Notification Stack (stays underneath active popovers, context menus, and modals)
+        if OverlayStore.toasts.length > 0: ToastStackOverlay {
+            width: min(370px, parent.width - 28px);
+            x: parent.width - self.width - 16px;
+            y: parent.height - self.height - (root.focus-mode ? 78px : 50px);
+            covered-by-modal: OverlayStore.active-modal != "none"
+                || OverlayStore.command-palette-open
+                || OverlayStore.context-menu-open
+                || OverlayStore.telemetry-popover != "none"
+                || (root.inspector-open && root.is-narrow)
+                || root.is-dragging-files;
+            toasts: OverlayStore.toasts;
+            toast-clicked(id)   => { OverlayStore.toast-clicked(id); }
+            toast-dismissed(id) => { OverlayStore.toast-dismissed(id); }
+        }
+
+        // 3. Telemetry Quick Popovers (Speed Limit & Max Slots — smooth scale-fade entry)
         TelemetryPopoverOverlay {
             width: 100%;
             height: 100%;
@@ -1987,7 +2008,7 @@ export component AppWindow inherits Window {
             dismiss => { OverlayStore.telemetry-popover = "none"; root.restore-key-focus(); }
         }
 
-        // 3. Right-Click Context Menu (smooth scale-fade entry + Arrow/Esc nav)
+        // 4. Right-Click Context Menu (smooth scale-fade entry + Arrow/Esc nav)
         ContextMenuOverlay {
             width: 100%;
             height: 100%;
@@ -2002,17 +2023,6 @@ export component AppWindow inherits Window {
                 OverlayStore.context-menu-action(id);
             }
             dismiss => { OverlayStore.context-menu-open = false; key-scope.focus(); }
-        }
-
-        // 4. Toast Notification Stack (lifts above Focus Mode playback dock on narrow screens)
-        if OverlayStore.toasts.length > 0: ToastStackOverlay {
-            width: min(370px, parent.width - 28px);
-            x: parent.width - self.width - 16px;
-            y: parent.height - self.height - (root.focus-mode ? 78px : 50px);
-            covered-by-modal: OverlayStore.active-modal != "none" || OverlayStore.command-palette-open || root.is-dragging-files;
-            toasts: OverlayStore.toasts;
-            toast-clicked(id)   => { OverlayStore.toast-clicked(id); }
-            toast-dismissed(id) => { OverlayStore.toast-dismissed(id); }
         }
 
         // 5. Command Palette Spotlight (Ctrl+K — smooth scale-fade entry)

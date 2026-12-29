@@ -419,7 +419,18 @@ impl AetherEngine {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn mark_item_failed_if_current(&self, download_id: &str, run_id: u64, err_msg: &str) {
+        self.mark_item_failed_if_current_ex(download_id, run_id, err_msg, false);
+    }
+
+    pub(super) fn mark_item_failed_if_current_ex(
+        &self,
+        download_id: &str,
+        run_id: u64,
+        err_msg: &str,
+        suppress_notification: bool,
+    ) {
         let (updated, shutting_down, failed_filename) = {
             let mut map = self.downloads.write();
             let shutting_down = self.shutting_down.load(Ordering::Acquire);
@@ -456,12 +467,14 @@ impl AetherEngine {
         };
         if updated && !shutting_down {
             self.emit_downloads_updated(true);
-            let body = if err_msg.is_empty() {
-                failed_filename
-            } else {
-                format!("{failed_filename}: {err_msg}")
-            };
-            self.emit_notification("Download Failed", body);
+            if !suppress_notification {
+                let body = if err_msg.is_empty() {
+                    failed_filename
+                } else {
+                    format!("{failed_filename}: {err_msg}")
+                };
+                self.emit_notification("Download Failed", body);
+            }
         }
     }
 

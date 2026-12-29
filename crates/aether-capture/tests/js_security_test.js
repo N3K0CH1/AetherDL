@@ -5453,6 +5453,78 @@ test('v3.2.2: openObfuscatedRe blocks indirect open.call/apply/bind, (0,open), a
   }
 });
 
+test('v3.2.3: optional-chaining calls, parenthesized receiver, frames/defaultView.open, and (0, window.open) are blocked across all 3 scripts', () => {
+  const obfPayloads = [
+    "eval?.('1')",
+    "atob?.('aHR0cHM6Ly9ldmlsLmV4YW1wbGU=')",
+    "String.fromCharCode?.(65)",
+    "eval.call?.(null, '1')",
+  ];
+  for (const payload of obfPayloads) {
+    {
+      const { result, clicks } = runProbe(SCRIPTS.flow, ({ body, h }) => {
+        body.appendChild(h('button', { type: 'button', class: 'download-btn', onclick: payload }, 'Free Download'));
+      });
+      assert.strictEqual(clicks.length, 0, `flow_assistant_probe must block optional-chain obfuscation: ${payload} (res=${JSON.stringify(result)})`);
+      assert.notStrictEqual(result.state, 'clicked');
+    }
+    {
+      const { result, clicks } = runProbe(SCRIPTS.hidden, ({ body, h }) => {
+        body.appendChild(h('button', { id: 'download-btn', type: 'button', onclick: payload }, 'Download'));
+      });
+      assert.strictEqual(clicks.length, 0, `hidden_probe must block optional-chain obfuscation: ${payload}`);
+      assert.strictEqual(result.state, 'no_button');
+    }
+    {
+      const { clicks } = runProbe(SCRIPTS.cmp, ({ body, h }) => {
+        body.appendChild(h('button', { type: 'button', onclick: payload }, 'Reject All'));
+      });
+      assert.strictEqual(clicks.length, 0, `cmp_auto_reject must block optional-chain obfuscation: ${payload}`);
+    }
+  }
+
+  const openPayloads = [
+    "open?.('https://evil.example/ad')",
+    "window.open?.('https://evil.example/ad')",
+    "window['open']?.('https://evil.example/ad')",
+    "(window)['open']('https://evil.example/ad')",
+    "frames.open('https://evil.example/ad')",
+    "document.defaultView.open('https://evil.example/ad')",
+    "(0, window.open)('https://evil.example/ad')",
+  ];
+  for (const payload of openPayloads) {
+    {
+      const { result, clicks } = runProbe(SCRIPTS.flow, ({ body, h }) => {
+        body.appendChild(h('button', { type: 'button', class: 'download-btn', onclick: payload }, 'Free Download'));
+      });
+      assert.strictEqual(clicks.length, 0, `flow_assistant_probe must block open variant: ${payload} (res=${JSON.stringify(result)})`);
+      assert.notStrictEqual(result.state, 'clicked');
+    }
+    {
+      const { result, clicks } = runProbe(SCRIPTS.hidden, ({ body, h }) => {
+        body.appendChild(h('button', { id: 'download-btn', type: 'button', onclick: payload }, 'Download'));
+      });
+      assert.strictEqual(clicks.length, 0, `hidden_probe must block open variant: ${payload} (res=${JSON.stringify(result)})`);
+      assert.strictEqual(result.state, 'no_button');
+    }
+    {
+      const { clicks } = runProbe(SCRIPTS.cmp, ({ body, h }) => {
+        body.appendChild(h('button', { type: 'button', onclick: payload }, 'Reject All'));
+      });
+      assert.strictEqual(clicks.length, 0, `cmp_auto_reject must block open variant: ${payload}`);
+    }
+  }
+
+  // Positive control: benign same-origin direct window.open remains allowed
+  {
+    const { result, clicks } = runProbe(SCRIPTS.flow, ({ body, h }) => {
+      body.appendChild(h('button', { type: 'button', class: 'download-btn', onclick: "window.open('https://example.com/ok.zip')" }, 'Free Download'));
+    });
+    assert.strictEqual(result.state, 'clicked');
+    assert.strictEqual(clicks.length, 1);
+  }
+});
+
 if (process.exitCode) {
   process.exit(process.exitCode);
 }

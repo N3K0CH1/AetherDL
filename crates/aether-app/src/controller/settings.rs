@@ -287,6 +287,7 @@ impl UiController {
 
         // ── Archive Passwords ─────────────────────────────────────────────
         let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
         ss.on_add_archive_password(move |pw| {
             if pw.trim().is_empty() {
                 return;
@@ -298,15 +299,22 @@ impl UiController {
                 },
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
             );
+            if let Some(w) = weak.upgrade() {
+                w.invoke_restore_key_focus();
+            }
         });
 
         let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
         ss.on_remove_archive_password(move |pw| {
             let target = pw.to_string();
             ctrl.update_settings_async(
                 move |s| s.archive_passwords.retain(|x| x != &target),
                 |c, w, ns| c.sync_settings_to_window(w, &ns, false),
             );
+            if let Some(w) = weak.upgrade() {
+                w.invoke_restore_key_focus();
+            }
         });
 
         let ctrl = Arc::clone(self);
@@ -326,6 +334,9 @@ impl UiController {
                         c.sync_settings_to_window(w, &ns, false);
                     },
                 );
+                if let Some(w) = weak.upgrade() {
+                    w.invoke_restore_key_focus();
+                }
             }
         });
 
@@ -450,6 +461,7 @@ impl UiController {
         ss.on_scan_local_proxies(move || {
             if let Some(w) = weak.upgrade() {
                 w.global::<SettingsStore>().set_proxy_scanning(true);
+                w.invoke_restore_key_focus();
             }
             let c = Arc::clone(&ctrl);
             ctrl.rt.spawn(async move {
@@ -503,6 +515,7 @@ impl UiController {
             if let Some(w) = weak.upgrade() {
                 w.global::<SettingsStore>().set_proxy_testing_all(true);
                 ctrl.refresh_proxies_view(&w);
+                w.invoke_restore_key_focus();
             }
             let c = Arc::clone(&ctrl);
             ctrl.rt.spawn(async move {
@@ -548,6 +561,7 @@ impl UiController {
                 });
                 if let Some(w) = weak.upgrade() {
                     ctrl.sync_armed_flags(&w);
+                    w.invoke_restore_key_focus();
                 }
             }
         });
@@ -606,11 +620,15 @@ impl UiController {
         });
 
         let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
         ss.on_remove_proxy(move |id| {
             let pid = id.to_string();
             ctrl.run_bg_db(move |eng| {
                 let _ = eng.remove_proxy(&pid);
             });
+            if let Some(w) = weak.upgrade() {
+                w.invoke_restore_key_focus();
+            }
         });
 
         let ctrl = Arc::clone(self);
@@ -830,6 +848,7 @@ impl UiController {
         ss.on_test_cookies(move || {
             if let Some(w) = weak.upgrade() {
                 w.global::<SettingsStore>().set_cookies_testing(true);
+                w.invoke_restore_key_focus();
             }
             let c = Arc::clone(&ctrl);
             ctrl.rt.spawn(async move {
@@ -1073,6 +1092,7 @@ impl UiController {
         ss.on_test_debrid_key(move || {
             if let Some(w) = weak.upgrade() {
                 w.global::<SettingsStore>().set_debrid_testing(true);
+                w.invoke_restore_key_focus();
             }
             let c = Arc::clone(&ctrl);
             ctrl.rt.spawn(async move {

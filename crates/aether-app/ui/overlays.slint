@@ -393,7 +393,7 @@ component AutoFocusTextInput inherits GlassTextInput {
 // ═══════════════════════════════════════════════════════════════════════════
 export component ModalOverlay inherits Rectangle {
     in property <string> active-modal: "none"; // shortcuts|batch|capture|updater|engines|archive-password|about
-    in property <string> app-version: "3.2.2";
+    in property <string> app-version: "3.2.3";
 
     // 1. Shortcuts
     in property <[ShortcutRow]> shortcuts: [];
@@ -1169,14 +1169,20 @@ export component ModalOverlay inherits Rectangle {
                             text: Tr.about-view-license;
                             tone: "cyan";
                             compact: true;
-                            clicked => { root.about-open-legal("license"); }
+                            clicked => {
+                                root.about-open-legal("license");
+                                root.restore-key-focus();
+                            }
                         }
                         GlassButton {
                             in-overlay: root.is-open;
                             text: Tr.about-view-notice;
                             tone: "indigo";
                             compact: true;
-                            clicked => { root.about-open-legal("notice"); }
+                            clicked => {
+                                root.about-open-legal("notice");
+                                root.restore-key-focus();
+                            }
                         }
                     }
 
@@ -1464,7 +1470,16 @@ export component ContextMenuOverlay inherits Rectangle {
         } else {
             root.focused-idx = mod(root.focused-idx + delta + root.items.length, root.items.length);
         }
-        // Skip separator rows cleanly
+        // Skip up to 4 consecutive separators cleanly (bounded because Slint has no `while` loop)
+        if (root.items[root.focused-idx].is-separator) {
+            root.focused-idx = mod(root.focused-idx + delta + root.items.length, root.items.length);
+        }
+        if (root.items[root.focused-idx].is-separator) {
+            root.focused-idx = mod(root.focused-idx + delta + root.items.length, root.items.length);
+        }
+        if (root.items[root.focused-idx].is-separator) {
+            root.focused-idx = mod(root.focused-idx + delta + root.items.length, root.items.length);
+        }
         if (root.items[root.focused-idx].is-separator) {
             root.focused-idx = mod(root.focused-idx + delta + root.items.length, root.items.length);
         }

@@ -57,13 +57,21 @@ export component GlassSwitch inherits Rectangle {
         opacity: root.enabled ? 1.0 : 0.48;
         background: root.checked
             ? Theme.switch-checked-grad
-            : (sw-ta.has-hover ? Theme.pill-hover : Theme.track-bg);
+            : (Theme.high-contrast
+                ? (sw-ta.has-hover ? Theme.pill-hover : Theme.track-bg)
+                : (Theme.dark-mode
+                    ? (sw-ta.has-hover ? Theme.pill-hover : Theme.track-bg)
+                    : (sw-ta.has-hover ? rgba(24, 24, 32, 0.26) : rgba(24, 24, 32, 0.20))));
         border-width: fs.has-focus ? (root.checked ? 2px : 1.5px) : 1px;
         border-color: fs.has-focus
             ? (root.checked ? Theme.focus-ring-on-fill : Theme.accent-cyan)
             : (root.checked
                 ? Theme.accent-cyan.with-alpha(sw-ta.has-hover ? 0.80 : 0.55)
-                : (sw-ta.has-hover ? Theme.border-strong : Theme.border-card));
+                : (Theme.high-contrast
+                    ? (sw-ta.has-hover ? Theme.border-strong : Theme.border-card)
+                    : (Theme.dark-mode
+                        ? (sw-ta.has-hover ? Theme.border-strong : Theme.border-card)
+                        : (sw-ta.has-hover ? rgba(24, 24, 32, 0.36) : rgba(24, 24, 32, 0.28)))));
         inner-shadow-blur: Theme.high-contrast ? 0px : (root.checked ? 1px : 3px);
         inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
         inner-shadow-color: Theme.high-contrast ? transparent
@@ -117,8 +125,8 @@ export component GlassSwitch inherits Rectangle {
             background: Theme.high-contrast
                 ? ((!Theme.dark-mode && !root.checked) ? #1e293b : #ffffff)
                 : @linear-gradient(180deg, #ffffff 0%, #e6ecf5 100%);
-            border-width: Theme.high-contrast ? 1px : 0px;
-            border-color: Theme.border-strong;
+            border-width: (Theme.high-contrast || (!Theme.dark-mode && !root.checked)) ? 1px : 0px;
+            border-color: Theme.high-contrast ? Theme.border-strong : rgba(24, 24, 32, 0.24);
             inner-shadow-blur: Theme.high-contrast ? 0px : 1px;
             inner-shadow-offset-y: Theme.high-contrast ? 0px : 1px;
             inner-shadow-color: rgba(255, 255, 255, 0.90);
@@ -509,6 +517,7 @@ export component GlassTextInput inherits Rectangle {
                 accessible-role: button;
                 accessible-label: Tr.omnibar-clear-title;
                 accessible-action-default => {
+                    inp.focus();
                     root.text = "";
                     root.edited("");
                     root.cleared();
@@ -521,6 +530,7 @@ export component GlassTextInput inherits Rectangle {
                     enabled: root.visible && (!UiFocusState.overlay-active || root.in-overlay);
                     key-pressed(ev) => {
                         if (ev.text == Key.Return || ev.text == " ") {
+                            inp.focus();
                             root.text = "";
                             root.edited("");
                             root.cleared();
@@ -541,6 +551,7 @@ export component GlassTextInput inherits Rectangle {
                 cta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => {
+                        inp.focus();
                         root.text = "";
                         root.edited("");
                         root.cleared();

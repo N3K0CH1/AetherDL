@@ -533,6 +533,7 @@ pub fn download_item_to_row(
 /// - Packages containing `>= 2` items render under a collapsible `is_pkg_header = true` row
 ///   with tri-state selected counts and summed size.
 /// - Single-item packages render flat without a header row.
+#[cfg(test)]
 pub fn grabbed_items_to_rows(
     items: &[GrabbedItem],
     collapsed_pkgs: &HashSet<String>,
@@ -542,11 +543,34 @@ pub fn grabbed_items_to_rows(
     kb_focused_id: Option<&str>,
     tr: Translator,
 ) -> Vec<GrabbedRow> {
+    grabbed_items_to_rows_with_edit(
+        items,
+        collapsed_pkgs,
+        search_query,
+        default_download_dir,
+        thumbnails,
+        kb_focused_id,
+        None,
+        tr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn grabbed_items_to_rows_with_edit(
+    items: &[GrabbedItem],
+    collapsed_pkgs: &HashSet<String>,
+    search_query: &str,
+    default_download_dir: &str,
+    thumbnails: &HashMap<String, slint::Image>,
+    kb_focused_id: Option<&str>,
+    editing_item_id: Option<&str>,
+    tr: Translator,
+) -> Vec<GrabbedRow> {
     let q = search_query.trim().to_ascii_lowercase();
     let filtered: Vec<&GrabbedItem> = items
         .iter()
         .filter(|g| {
-            if q.is_empty() {
+            if q.is_empty() || editing_item_id.is_some_and(|eid| !eid.is_empty() && eid == g.id) {
                 return true;
             }
             g.filename.to_ascii_lowercase().contains(&q)
@@ -611,10 +635,15 @@ pub fn grabbed_items_to_rows(
                 format!("{pkg_files} • {pkg_size_str}")
             };
 
+            let display_pkg = if pkg == "Grabbed Links" {
+                tr.t_or("grabber.default_package", "Grabbed Links")
+            } else {
+                pkg.clone()
+            };
             out.push(GrabbedRow {
                 id: SharedString::from(format!("pkg::{pkg}")),
                 url: SharedString::default(),
-                filename: SharedString::default(),
+                filename: SharedString::from(display_pkg),
                 package_name: SharedString::from(&pkg),
                 size_text: SharedString::default(),
                 engine: SharedString::default(),
@@ -1612,7 +1641,7 @@ pub fn build_context_menu_for_download(
         ));
     }
 
-    items.push(ctx_sep());
+    push_ctx_sep(&mut items);
     items.push(ctx_item(
         "inspect",
         if item.status == DownloadStatus::Completed {
@@ -1629,7 +1658,7 @@ pub fn build_context_menu_for_download(
     items.push(ctx_item("copy_path", tr.t_or("inspector.copy_path", "Copy Path"), "", false, false));
     items.push(ctx_item("redownload", tr.t_or("ctx.redownload_copy", "Re-download Copy"), "", false, false));
 
-    items.push(ctx_sep());
+    push_ctx_sep(&mut items);
     items.push(ctx_item(
         "remove",
         if is_history {
@@ -1708,7 +1737,7 @@ pub fn build_context_menu_for_grabber_item(
         items.push(ctx_item("grab_start", tr.t_or("omnibar.download_now", "Download Now"), "", false, false));
         items.push(ctx_item("grab_set_folder", tr.t_or("ctx.set_save_folder", "Set Save Folder…"), "", false, false));
     }
-    items.push(ctx_sep());
+    push_ctx_sep(&mut items);
     items.push(ctx_item("grab_copy_url", tr.t_or("ctx.copy_url", "Copy URL"), "", false, false));
     items.push(ctx_item("grab_remove", tr.t_or("ctx.remove_grabber", "Remove from LinkGrabber"), "", true, false));
     items
@@ -1739,16 +1768,24 @@ pub fn build_context_menu_for_package(
     let mut menu = Vec::new();
     menu.push(ctx_item("pkg_start", tr.t_or("ctx.pkg_download_now", "Download Package Now"), "", false, false));
     menu.push(ctx_item("pkg_set_folder", tr.t_or("ctx.pkg_set_folder", "Set Package Folder…"), "", false, false));
-    menu.push(ctx_sep());
-    if selected_count < ready_count {
-        menu.push(ctx_item("pkg_select_all", tr.t_or("ctx.pkg_select_all", "Select All in Package"), "", false, false));
+    if selected_count < ready_count || selected_count > 0 {
+        push_ctx_sep(&mut menu);
+        if selected_count < ready_count {
+            menu.push(ctx_item("pkg_select_all", tr.t_or("ctx.pkg_select_all", "Select All in Package"), "", false, false));
+        }
+        if selected_count > 0 {
+            menu.push(ctx_item("pkg_deselect_all", tr.t_or("ctx.pkg_deselect_all", "Deselect All in Package"), "", false, false));
+        }
     }
-    if selected_count > 0 {
-        menu.push(ctx_item("pkg_deselect_all", tr.t_or("ctx.pkg_deselect_all", "Deselect All in Package"), "", false, false));
-    }
-    menu.push(ctx_sep());
+    push_ctx_sep(&mut menu);
     menu.push(ctx_item("pkg_remove", tr.t_or("ctx.pkg_remove", "Remove Package"), "", true, false));
     menu
+}
+
+fn push_ctx_sep(items: &mut Vec<ContextMenuItem>) {
+    if !items.is_empty() && !items.last().is_some_and(|i| i.is_separator) {
+        items.push(ctx_sep());
+    }
 }
 
 /// Visibility match flags for all 10 Settings cards during live search filtering.
@@ -2640,6 +2677,72 @@ mod tests {
             h_row.description.as_str().to_lowercase().contains("horizon"),
             "H shortcut must describe Aether Core Horizon, got: {}",
             h_row.description
+        );
+    }
+
+    #[test]
+    fn grabbed_items_to_rows_with_edit_keeps_focused_row_during_search_and_localizes_default_pkg() {
+        let tr_de = Translator::new("de");
+        let empty_thumbs = HashMap::new();
+
+        let mut g1 = GrabbedItem::ready("https://a.test/1.zip".into(), "renamed_clip.zip".into());
+        g1.id = "edit-id".into();
+        g1.package_name = "Grabbed Links".into();
+
+        let mut g2 = GrabbedItem::ready("https://a.test/2.zip".into(), "alpha_other.zip".into());
+        g2.id = "other-id".into();
+        g2.package_name = "Grabbed Links".into();
+
+        // While renaming g1 so its filename no longer matches active search "alpha", passing
+        // editing_item_id keeps g1 visible, AND the default package header localizes filename
+        // while preserving internal package_name = "Grabbed Links".
+        let rows = grabbed_items_to_rows_with_edit(
+            &[g1, g2],
+            &HashSet::new(),
+            "alpha",
+            "/dl",
+            &empty_thumbs,
+            None,
+            Some("edit-id"),
+            tr_de,
+        );
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].is_pkg_header);
+        assert_eq!(rows[0].package_name.as_str(), "Grabbed Links");
+        assert_eq!(
+            rows[0].filename.as_str(),
+            tr_de.t_or("grabber.default_package", "Grabbed Links")
+        );
+        assert_ne!(rows[0].filename.as_str(), "Grabbed Links");
+        assert!(rows.iter().any(|r| r.id.as_str() == "edit-id"));
+        assert!(rows.iter().any(|r| r.id.as_str() == "other-id"));
+    }
+
+    #[test]
+    fn context_menus_never_emit_leading_or_consecutive_separators() {
+        let tr = Translator::new("en");
+
+        // 1. Extracting download (no primary status actions) must not start with a separator
+        let mut dl = DownloadItem::new("https://a.test/arch.zip".into(), "arch.zip".into(), "/dl".into());
+        dl.status = DownloadStatus::Extracting;
+        let dl_menu = build_context_menu_for_download(&dl, false, tr);
+        assert!(!dl_menu.is_empty());
+        assert!(!dl_menu[0].is_separator, "Extracting context menu must not start with separator");
+        assert!(
+            !dl_menu.windows(2).any(|w| w[0].is_separator && w[1].is_separator),
+            "Download context menu must never contain consecutive separators"
+        );
+
+        // 2. Error-only LinkGrabber package must not start with a separator
+        let mut err_g = GrabbedItem::ready("https://a.test/fail.bin".into(), "fail.bin".into());
+        err_g.status = "error".into();
+        err_g.package_name = "BrokenPkg".into();
+        let pkg_menu = build_context_menu_for_package("BrokenPkg", &[err_g], tr);
+        assert!(!pkg_menu.is_empty());
+        assert!(!pkg_menu[0].is_separator, "Error-only package context menu must not start with separator");
+        assert!(
+            !pkg_menu.windows(2).any(|w| w[0].is_separator && w[1].is_separator),
+            "Package context menu must never contain consecutive separators"
         );
     }
 }

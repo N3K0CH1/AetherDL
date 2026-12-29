@@ -279,11 +279,24 @@ pub(super) async fn run_single_stream_http(
                 if safe_unlink_async(&part_path).await.is_err() {
                     force_no_range = true;
                 }
-                let mut st = state.lock();
-                st.downloaded_bytes = 0;
-                st.total_bytes = tot416;
-                st.etag.clear();
-                st.last_modified.clear();
+                {
+                    let mut st = state.lock();
+                    st.downloaded_bytes = 0;
+                    st.total_bytes = tot416;
+                    st.chunks.clear();
+                    st.etag.clear();
+                    st.last_modified.clear();
+                    super::emit_http_metadata(opts, &st);
+                }
+                if let Some(ref cb) = opts.on_progress {
+                    cb(ProgressUpdate {
+                        downloaded_bytes: 0,
+                        total_bytes: tot416,
+                        speed_bps: 0.0,
+                        eta_seconds: 0,
+                        chunks: Vec::new(),
+                    });
+                }
                 continue;
             }
         }
@@ -369,6 +382,7 @@ pub(super) async fn run_single_stream_http(
                     st.etag.clear();
                     st.last_modified.clear();
                     st.final_url = url.clone();
+                    super::emit_http_metadata(opts, &st);
                     if !same_normalized_origin(&prev_url, &url) {
                         cookie_jar = ManagedCookieJar::new();
                     }
@@ -506,11 +520,24 @@ pub(super) async fn run_single_stream_http(
                 if safe_unlink_async(&part_path).await.is_err() {
                     force_no_range = true;
                 }
-                let mut st = state.lock();
-                st.downloaded_bytes = 0;
-                st.total_bytes = cr_mismatch_total;
-                st.etag.clear();
-                st.last_modified.clear();
+                {
+                    let mut st = state.lock();
+                    st.downloaded_bytes = 0;
+                    st.total_bytes = cr_mismatch_total;
+                    st.chunks.clear();
+                    st.etag.clear();
+                    st.last_modified.clear();
+                    super::emit_http_metadata(opts, &st);
+                }
+                if let Some(ref cb) = opts.on_progress {
+                    cb(ProgressUpdate {
+                        downloaded_bytes: 0,
+                        total_bytes: cr_mismatch_total,
+                        speed_bps: 0.0,
+                        eta_seconds: 0,
+                        chunks: Vec::new(),
+                    });
+                }
                 continue;
             }
         }
@@ -548,11 +575,25 @@ pub(super) async fn run_single_stream_http(
             if safe_unlink_async(&part_path).await.is_err() {
                 force_no_range = true;
             }
-            let mut st = state.lock();
-            st.downloaded_bytes = 0;
-            st.total_bytes = cr_total_opt.unwrap_or(0);
-            st.etag = resp_etag_early;
-            st.last_modified = resp_lm_early;
+            let reset_tot = cr_total_opt.unwrap_or(0);
+            {
+                let mut st = state.lock();
+                st.downloaded_bytes = 0;
+                st.total_bytes = reset_tot;
+                st.chunks.clear();
+                st.etag = resp_etag_early;
+                st.last_modified = resp_lm_early;
+                super::emit_http_metadata(opts, &st);
+            }
+            if let Some(ref cb) = opts.on_progress {
+                cb(ProgressUpdate {
+                    downloaded_bytes: 0,
+                    total_bytes: reset_tot,
+                    speed_bps: 0.0,
+                    eta_seconds: 0,
+                    chunks: Vec::new(),
+                });
+            }
             continue;
         }
 
@@ -571,12 +612,25 @@ pub(super) async fn run_single_stream_http(
             let _ = safe_unlink_async(&part_path).await;
             force_no_range = true;
             supports_range = false;
-            let mut st = state.lock();
-            st.downloaded_bytes = 0;
-            st.total_bytes = 0;
-            st.supports_range = false;
-            st.etag.clear();
-            st.last_modified.clear();
+            {
+                let mut st = state.lock();
+                st.downloaded_bytes = 0;
+                st.total_bytes = 0;
+                st.chunks.clear();
+                st.supports_range = false;
+                st.etag.clear();
+                st.last_modified.clear();
+                super::emit_http_metadata(opts, &st);
+            }
+            if let Some(ref cb) = opts.on_progress {
+                cb(ProgressUpdate {
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    speed_bps: 0.0,
+                    eta_seconds: 0,
+                    chunks: Vec::new(),
+                });
+            }
             continue;
         }
         let mut decompressor = StreamDecompressor::from_chain(&resp_enc_chain)?;

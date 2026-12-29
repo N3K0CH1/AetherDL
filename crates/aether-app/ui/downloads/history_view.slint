@@ -341,7 +341,7 @@ export component HistoryView inherits VerticalLayout {
         visible: root.show-starmap || self.sky-t > 0.005;
         height: self.sky-h * self.sky-t;
         opacity: self.sky-t;
-        clip: true;
+        clip: self.sky-t < 0.995;
 
         sky-box := GlassSurface {
             x: 0px;

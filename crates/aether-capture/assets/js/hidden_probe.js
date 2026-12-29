@@ -320,7 +320,7 @@
   ];
   const DISALLOWED_PATH_RE = /^\/(?:report|report_file|abuse|dmca|login|signin|sign-in|register|signup|sign-up|premium|pricing|plans|upgrade|upload|faq|help|terms|privacy|tos|contact|about|account|user|users|profile|donate|affiliate|reseller|voucher|earn|money|dmca-policy)(?:\/|$|\?)|^\/download\/(?:wait|captcha|index|limit|error|premium|fast)(?:\/|$|\?)/i;
   const HIDDEN_BANNED_TOKEN_RE = /(?:^|[^a-z0-9])(?:premium|fast|high[-_ ]?speed|turbo|vip|pro|upgrade|register|sign[-_ ]?up|sign[-_ ]?in|login|log[-_ ]?in|vpn|pricing|plans|voucher|reseller|purchase|subscribe|dmca|abuse|affiliate|sponsor|extension|idm)(?:$|[^a-z0-9])|(?:fast|turbo|vip|pro|vpn)[-_ ]?(?:download|dl|speed|access|member|account|plan|btn|link)/i;
-  const INLINE_JS_OBFUSCATION_RE = /(?:(?:^|[^\w$])(?:eval|Function|atob|fromCharCode|fromCodePoint)\s*(?:\)|\??\.\s*(?:call|apply|bind))?\s*\(|\[\s*['"`](?:eval|Function|atob|fromCharCode|fromCodePoint)['"`]\s*\])/i;
+  const INLINE_JS_OBFUSCATION_RE = /(?:(?:^|[^\w$])(?:eval|Function|atob|fromCharCode|fromCodePoint)\s*(?:\)|\??\.\s*(?:call|apply|bind))?\s*(?:\?\.\s*)?\(|\[\s*['"`](?:eval|Function|atob|fromCharCode|fromCodePoint)['"`]\s*\])/i;
   const INLINE_JS_NAV_HINT_RE = /\b(?:location|href|open|assign|replace|fetch|url|redirect|goto|navigate|submit|action)\b/i;
 
   const getComposedParent = _safeComposedParent;
@@ -501,10 +501,10 @@
       if (inspectedUrlsOut) inspectedUrlsOut.push(formatUrlForInspect(uStr, baseUrl));
     }
 
-    const openObfuscatedRe = /(?:(?:^|[^\w$])open\s*\??\.\s*(?:call|apply|bind)\s*\(|\(\s*(?:[^()]*,\s*)?(?:(?:window|self|top|parent|globalThis)\s*\??\.\s*)?open\s*\)\s*\(|(?:^|[^\w$])(?:window|self|top|parent|globalThis)\s*\??\.\s*open\s*\??\.\s*(?:call|apply|bind)\s*\(|(?:^|[^\w$])(?!(?:window|self|top|parent|globalThis)\s*\[\s*['"`]open['"`]\s*\]\s*\()[\w$.?]+\s*\[\s*['"`]open['"`]\s*\]\s*(?:\??\.\s*(?:call|apply|bind)\s*)?\(|(?:^|[^\w$])(?:window|self|top|parent|globalThis)\s*\[\s*['"`]open['"`]\s*\]\s*\??\.\s*(?:call|apply|bind)\s*\()/i;
+    const openObfuscatedRe = /(?:(?:^|[^\w$])open\s*\??\.\s*(?:call|apply|bind)\s*(?:\?\.\s*)?\(|(?:^|[^\w$.])open\s*\?\.\s*\(|\(\s*(?:[^()]*,\s*)?(?:[\w$.?\s]+\??\.\s*)?open\s*\)\s*(?:\?\.\s*)?\(|\??\.\s*open\s*\??\.\s*(?:call|apply|bind)\s*(?:\?\.\s*)?\(|\??\.\s*open\s*\?\.\s*\(|(?:^|[^\w$])(?:frames|defaultView)\s*\??\.\s*open\s*(?:\?\.\s*)?\(|\)\s*\[\s*['"`]open['"`]\s*\]|(?:^|[^\w$])(?!(?:window|self|top|parent|globalThis)\s*\[\s*['"`]open['"`]\s*\]\s*\()[\w$.?]+\s*\[\s*['"`]open['"`]\s*\]\s*(?:\??\.\s*(?:call|apply|bind)\s*)?(?:\?\.\s*)?\(|(?:^|[^\w$])(?:window|self|top|parent|globalThis)\s*\[\s*['"`]open['"`]\s*\]\s*(?:\??\.\s*(?:call|apply|bind)\s*)?\?\.\s*\(|(?:^|[^\w$])(?:window|self|top|parent|globalThis)\s*\[\s*['"`]open['"`]\s*\]\s*\??\.\s*(?:call|apply|bind)\s*\()/i;
     if (openObfuscatedRe.test(code)) return false;
 
-    const openCallRe = /(?:^|[^\w$.])open\s*\(|(?:^|[^\w$])(?:window|self|top|parent|globalThis)\s*\??\.\s*open\s*\(|(?:window|self|top|parent|globalThis)\s*\[\s*['"`]open['"`]\s*\]\s*\(/gi;
+    const openCallRe = /(?:^|[^\w$.])open\s*(?:\?\.\s*)?\(|\??\.\s*open\s*(?:\?\.\s*)?\(|(?:window|self|top|parent|globalThis)\s*\[\s*['"`]open['"`]\s*\]\s*(?:\?\.\s*)?\(/gi;
     let om;
     while ((om = openCallRe.exec(code)) !== null) {
       const afterParen = code.slice(om.index + om[0].length);

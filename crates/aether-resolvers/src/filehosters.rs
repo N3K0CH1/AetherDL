@@ -1224,6 +1224,7 @@ pub async fn resolve_buzzheavier(
         if !is_html && (is_attach || (!ctype.is_empty() && !ctype.starts_with("text/"))) {
             let mut extra_s = HashMap::new();
             extra_s.insert("Referer".into(), eff_url.clone());
+            crate::strip_https_referer_on_http_target(&mut extra_s, &dl_endpoint);
             let ck_s = scoped_cookie_header(&jar, &dl_endpoint, &eff_url);
             if !ck_s.is_empty() {
                 extra_s.insert("Cookie".into(), ck_s);
@@ -2070,6 +2071,7 @@ pub async fn resolve_1fichier(
             {
                 let mut extra_p = HashMap::new();
                 extra_p.insert("Referer".into(), eff_url.clone());
+                crate::strip_https_referer_on_http_target(&mut extra_p, &post_final_url);
                 let ck_p = scoped_cookie_header(&jar, &post_final_url, &eff_url);
                 if !ck_p.is_empty() {
                     extra_p.insert("Cookie".into(), ck_p);
@@ -2592,6 +2594,7 @@ pub async fn resolve_sendcm_or_datanodes(
             {
                 let mut extra_p = HashMap::new();
                 extra_p.insert("Referer".into(), res.final_url.clone());
+                crate::strip_https_referer_on_http_target(&mut extra_p, &post_final_url);
                 let ck_p = scoped_cookie_header(&jar, &post_final_url, &res.final_url);
                 if !ck_p.is_empty() {
                     extra_p.insert("Cookie".into(), ck_p);

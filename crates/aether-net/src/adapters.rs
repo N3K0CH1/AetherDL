@@ -1783,10 +1783,10 @@ fn build_ytdlp_format_arg(opts: &YtdlpOptions, ffmpeg_ok: bool) -> NetResult<Str
         return Ok(opts.ydl_format_spec.trim().to_string());
     }
     let vcodec_filter = match opts.codec.trim().to_ascii_lowercase().as_str() {
-        "av1" => "[vcodec^=av01]",
-        "vp9" => "[vcodec^=vp9]",
-        "h264" | "avc" => "[vcodec^=avc1]",
-        "hevc" | "h265" => "[vcodec^=hev1]",
+        "av1" | "av01" => "[vcodec^=av01]",
+        "vp9" | "vp09" => "[vcodec~=^vp0?9]",
+        "h264" | "avc" | "avc1" => "[vcodec^=avc1]",
+        "hevc" | "h265" | "hev1" | "hvc1" => "[vcodec~=^(?:hev1|hvc1|hevc|h265)]",
         _ => "",
     };
     let fmt = match opts.format_id.as_str() {
@@ -2286,6 +2286,18 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                         "Disk became full during yt-dlp download".into(),
                     ));
                 }
+                if !effective_proxy_arg.is_empty()
+                    && (low.contains("proxy")
+                        || low.contains("tunnel")
+                        || low.contains("socks")
+                        || low.contains("407"))
+                {
+                    return Err(NetError::ProxyTransport(if safe_stderr.is_empty() {
+                        format!("yt-dlp proxy transport error (exit {:?})", status.code())
+                    } else {
+                        safe_stderr
+                    }));
+                }
                 return Err(NetError::Other(if safe_stderr.is_empty() {
                     format!("yt-dlp exited with code {:?}", status.code())
                 } else {
@@ -2344,7 +2356,8 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
         Ok(p) => Ok(p),
         Err(e @ NetError::Cancelled)
         | Err(e @ NetError::Paused)
-        | Err(e @ NetError::InsufficientDiskSpace(_)) => Err(e),
+        | Err(e @ NetError::InsufficientDiskSpace(_))
+        | Err(e @ NetError::ProxyTransport(_)) => Err(e),
         Err(first_err) => {
             // 1. DVR fallback: retry live stream from live edge if --live-from-start failed
             if opts.is_live && opts.live_from_start {
@@ -2352,7 +2365,8 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                     Ok(p) => return Ok(p),
                     Err(e @ NetError::Cancelled)
                     | Err(e @ NetError::Paused)
-                    | Err(e @ NetError::InsufficientDiskSpace(_)) => return Err(e),
+                    | Err(e @ NetError::InsufficientDiskSpace(_))
+                    | Err(e @ NetError::ProxyTransport(_)) => return Err(e),
                     Err(_) => {}
                 }
             }
@@ -2366,7 +2380,8 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                     Ok(p) => return Ok(p),
                     Err(e @ NetError::Cancelled)
                     | Err(e @ NetError::Paused)
-                    | Err(e @ NetError::InsufficientDiskSpace(_)) => return Err(e),
+                    | Err(e @ NetError::InsufficientDiskSpace(_))
+                    | Err(e @ NetError::ProxyTransport(_)) => return Err(e),
                     Err(_) => {}
                 }
             }
@@ -4513,5 +4528,43 @@ mod tests {
             err.to_string().contains("unsafe or out-of-directory"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn build_ytdlp_format_arg_maps_short_and_fourcc_codecs() {
+        let mk_opts = |codec: &str| YtdlpOptions {
+            url: "https://example.com/watch?v=1".into(),
+            save_dir: PathBuf::from("/tmp"),
+            filename: "v.mp4".into(),
+            format_id: "1080p".into(),
+            ydl_format_spec: String::new(),
+            container: "auto".into(),
+            codec: codec.into(),
+            is_live: false,
+            live_from_start: false,
+            cookies_browser: "none".into(),
+            cookies_file: String::new(),
+            route: RouteSpec::direct(),
+            chunks_per_download: 1,
+            speed_limit_kbps: 0,
+            known_total_bytes: 0,
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
+            on_progress: None,
+            ytdlp_bin_override: None,
+        };
+
+        assert!(build_ytdlp_format_arg(&mk_opts("av01"), true).unwrap().contains("[vcodec^=av01]"));
+        assert!(build_ytdlp_format_arg(&mk_opts("avc1"), true).unwrap().contains("[vcodec^=avc1]"));
+        assert!(build_ytdlp_format_arg(&mk_opts("vp9"), true).unwrap().contains("[vcodec~=^vp0?9]"));
+        assert!(build_ytdlp_format_arg(&mk_opts("vp09"), true).unwrap().contains("[vcodec~=^vp0?9]"));
+        assert!(build_ytdlp_format_arg(&mk_opts("hevc"), true)
+            .unwrap()
+            .contains("[vcodec~=^(?:hev1|hvc1|hevc|h265)]"));
+        assert!(build_ytdlp_format_arg(&mk_opts("hvc1"), true)
+            .unwrap()
+            .contains("[vcodec~=^(?:hev1|hvc1|hevc|h265)]"));
     }
 }

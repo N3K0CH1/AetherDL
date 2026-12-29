@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 
 use aether_core::fs_io::{enforce_private_permissions, safe_rmtree};
 use aether_core::models::{CaptureActivity, RouteSpec};
-use aether_core::platform::{default_download_dir, kill_process_tree};
+use aether_core::platform::{default_download_dir, kill_process_tree, ChildProcessTreeGuard};
 use aether_core::proxy::LocalSocksHttpRelay;
 
 use crate::cdp::CdpClient;
@@ -352,6 +352,8 @@ pub(super) struct OpenUrlLaunchSpec<'a> {
 pub(super) struct SessionInner {
     pub(super) pid: Option<u32>,
     pub(super) child: Option<launcher::SpawnedChild>,
+    pub(super) proc_guard: Option<ChildProcessTreeGuard>,
+    pub(super) profile_lock: Option<fs::File>,
     pub(super) cdp: Option<CdpClient>,
     pub(super) relay: Option<LocalSocksHttpRelay>,
     pub(super) event_tx: Option<mpsc::UnboundedSender<CaptureEvent>>,
@@ -421,6 +423,8 @@ impl SessionInner {
         Self {
             pid: None,
             child: None,
+            proc_guard: None,
+            profile_lock: None,
             cdp: None,
             relay: None,
             event_tx: None,
@@ -534,22 +538,27 @@ pub(super) struct ManagerShared {
 
 impl Drop for ManagerShared {
     fn drop(&mut self) {
-        let (pid, child, ephemeral) = {
+        let (pid, child, proc_guard, ephemeral, profile_lock) = {
             let mut inner = self.inner.lock();
             inner.shut_down = true;
             inner.flow_stop.notify_waiters();
             (
                 inner.pid.take(),
                 inner.child.take(),
+                inner.proc_guard.take(),
                 inner.ephemeral_profile_dir.take(),
+                inner.profile_lock.take(),
             )
         };
-        if let Some(p) = pid {
+        if let Some(mut guard) = proc_guard {
+            guard.terminate();
+        } else if let Some(p) = pid {
             kill_process_tree(p);
         }
         if let Some(mut ch) = child {
             ch.wait();
         }
+        drop(profile_lock);
         if let Some(ep) = ephemeral {
             let _ = safe_rmtree(&ep);
         }

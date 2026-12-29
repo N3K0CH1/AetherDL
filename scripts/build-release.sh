@@ -375,7 +375,12 @@ for pid in "${UNINST_CANDIDATES[@]}"; do
       ;;
   esac
 done
-rm -f "$APP_HOME/instance.json"
+if [[ -f "$APP_HOME/instance.json" ]]; then
+  inst_pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$APP_HOME/instance.json" | head -n 1 || true)"
+  if [[ -z "$inst_pid" ]] || ! kill -0 "$inst_pid" 2>/dev/null; then
+    rm -f "$APP_HOME/instance.json"
+  fi
+fi
 rm -rf "$APP_DIR"
 rm -f "$BIN_DIR/aether-dl"
 rm -f "$ICON_DIR/${APP_ID}.svg" "$ICON_DIR/aether-dl.svg" "$ICON_ROOT"/*/apps/${APP_ID}.png
@@ -407,6 +412,25 @@ INSTALLED_VER="$("$APP_DIR/aether-dl" --version 2>/dev/null || echo "AetherDL")"
 RESTARTED_MSG=""
 if [[ "${#RUNNING_PIDS[@]}" -gt 0 ]]; then
   stop_running_installed_pids "${RUNNING_PIDS[@]}"
+elif [[ "$FORCE_RESTART" -eq 1 ]]; then
+  # When self-updating from a portable or local build outside $APP_DIR, the exiting process
+  # may still hold $APP_HOME/instance.lock during graceful teardown. Wait up to 10s so the
+  # newly installed binary acquires SingleInstanceGuard cleanly instead of timing out.
+  for _ in $(seq 1 50); do
+    if command -v flock >/dev/null 2>&1 && [[ -f "$APP_HOME/instance.lock" ]]; then
+      if flock -n "$APP_HOME/instance.lock" true 2>/dev/null; then
+        break
+      fi
+    elif [[ -f "$APP_HOME/instance.json" ]]; then
+      inst_pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$APP_HOME/instance.json" | head -n 1 || true)"
+      if [[ -z "$inst_pid" ]] || ! kill -0 "$inst_pid" 2>/dev/null; then
+        break
+      fi
+    else
+      break
+    fi
+    sleep 0.2
+  done
 fi
 if [[ ("${#RUNNING_PIDS[@]}" -gt 0 || "$FORCE_RESTART" -eq 1) ]]; then
   if [[ "$NO_RESTART" -eq 0 && ( -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ) ]]; then

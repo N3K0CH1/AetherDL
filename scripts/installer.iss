@@ -5,7 +5,7 @@
 ; Inno Setup 6 installer script for AetherDL 3.0 (Native Rust + Slint, Windows 10 / 11 x64).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.2.2"
+  #define MyAppVersion "3.2.3"
 #endif
 
 #define MyAppName "AetherDL"
@@ -100,20 +100,37 @@ Type: filesandordirs; Name: "{app}\_internal"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+function IsSelfUpdate(): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/AETHER_SELFUPDATE') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
 function InitializeSetup(): Boolean;
 var
   Waited: Integer;
 begin
   Result := True;
-  // During an in-app self-update, AetherDL launches setup.exe right before calling
-  // request_quit() (which drains active downloads, torrent state, and SQLite WAL before
-  // dropping its SingleInstanceGuard Win32 mutex). Wait up to 10s so graceful shutdown
-  // completes cleanly without flashing a false "AetherDL is currently running" error.
-  Waited := 0;
-  while CheckForMutexes('{#MyAppMutex}') and (Waited < 50) do
+  // Only poll up to 10s during an in-app self-update (/AETHER_SELFUPDATE), where AetherDL
+  // launches setup.exe right before calling request_quit() (draining transfers & SQLite WAL
+  // before releasing its Win32 SingleInstanceGuard mutex). Manual launches prompt immediately.
+  if IsSelfUpdate() then
   begin
-    Sleep(200);
-    Waited := Waited + 1;
+    Waited := 0;
+    while CheckForMutexes('{#MyAppMutex}') and (Waited < 50) do
+    begin
+      Sleep(200);
+      Waited := Waited + 1;
+    end;
   end;
   while CheckForMutexes('{#MyAppMutex}') do
   begin
@@ -124,6 +141,50 @@ begin
     end;
     if MsgBox(
       'AetherDL is currently running. Please close AetherDL and click Retry to continue installation, or Cancel to exit.',
+      mbError,
+      MB_RETRYCANCEL
+    ) = IDCANCEL then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  while CheckForMutexes('{#MyAppMutex}') do
+  begin
+    if WizardSilent then
+    begin
+      Result := 'AetherDL is currently running. Close AetherDL before installing.';
+      Exit;
+    end;
+    if MsgBox(
+      'AetherDL was started while setup was open. Please close AetherDL and click Retry to continue installation, or Cancel to exit.',
+      mbError,
+      MB_RETRYCANCEL
+    ) = IDCANCEL then
+    begin
+      Result := 'Installation cancelled because AetherDL is currently running.';
+      Exit;
+    end;
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  while CheckForMutexes('{#MyAppMutex}') do
+  begin
+    if UninstallSilent then
+    begin
+      Result := False;
+      Exit;
+    end;
+    if MsgBox(
+      'AetherDL is currently running. Please close AetherDL and click Retry to continue uninstalling, or Cancel to exit.',
       mbError,
       MB_RETRYCANCEL
     ) = IDCANCEL then

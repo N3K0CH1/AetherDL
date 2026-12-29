@@ -114,9 +114,9 @@ component PackageHeaderCard inherits GlassSurface {
             }
         }
 
-        // Package Name
+        // Package Name (uses localized display text in `item.filename` when set, preserving internal key in `item.package-name`)
         Text {
-            text: item.package-name;
+            text: item.filename != "" ? item.filename : item.package-name;
             font-size: 13px;
             font-weight: 700;
             color: Theme.text-primary;
@@ -224,10 +224,9 @@ component StagedItemCard inherits GlassCard {
     }
 
     hovered: sta.has-hover;
-    // The checkbox already tells "picked"; un-picked rows gently recede while preserving AA/AAA contrast
+    // The checkbox already tells "picked"; keep full 1.0 opacity so metadata text maintains >= 4.5:1 AA contrast
     selected: false;
-    opacity: Theme.high-contrast ? 1.0 : (item.selected || is-error ? 1.0 : 0.88);
-    animate opacity { duration: 130ms; easing: ease-out; }
+    opacity: 1.0;
     kb-focused: item.is-kb-focused;
     show-accent: is-error;
     accent-color: Theme.accent-rose;
@@ -406,8 +405,17 @@ component StagedItemCard inherits GlassCard {
                             }
                         }
 
+                        name-measure := Text {
+                            visible: false;
+                            text: name-inp.text;
+                            font-size: 13px;
+                            font-weight: 650;
+                        }
+
                         if !is-error: VectorIcon {
-                            x: parent.width - 18px;
+                            x: name-inp.has-focus
+                                ? (parent.width - 18px)
+                                : min(parent.width - 18px, max(18px, name-measure.preferred-width + 12px));
                             y: (parent.height - self.height) / 2;
                             width: 12px;
                             height: 12px;
@@ -753,10 +761,10 @@ export component GrabberView inherits VerticalLayout {
     }
 
     property <bool> narrow-toolbar: (root.error-count > 0 && root.analyzing-count > 0)
-        ? (root.pane-width < 1270px)
+        ? (root.pane-width < 1390px)
         : ((root.error-count > 0 || root.analyzing-count > 0)
-            ? (root.pane-width < 1150px)
-            : (root.pane-width < 940px));
+            ? (root.pane-width < 1220px)
+            : (root.pane-width < 1000px));
 
     changed narrow-toolbar => { TooltipState.hide(); }
     changed items => { TooltipState.hide(); }
@@ -1109,6 +1117,7 @@ export component GrabberView inherits VerticalLayout {
                             clicked => {
                                 root.search-query = "";
                                 root.search-changed("");
+                                root.restore-key-focus();
                             }
                         }
                     }

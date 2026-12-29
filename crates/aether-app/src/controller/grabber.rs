@@ -23,7 +23,7 @@ use super::{
 };
 use crate::models_bridge::{
     build_context_menu_for_grabber_item, build_context_menu_for_package, format_bytes,
-    grabbed_items_to_rows,
+    grabbed_items_to_rows_with_edit,
 };
 use crate::{AppWindow, GrabberStore, OverlayStore};
 
@@ -408,13 +408,15 @@ impl UiController {
             String::new()
         };
 
-        let rows = grabbed_items_to_rows(
+        let f_gid_edit = window.get_focused_grabber_item_id();
+        let rows = grabbed_items_to_rows_with_edit(
             &grab.items,
             &collapsed,
             &search,
             &settings.download_dir,
             &cached_thumbs,
             kb_focus_id.as_deref(),
+            (!f_gid_edit.is_empty()).then_some(f_gid_edit.as_str()),
             tr,
         );
         if kb_focus_id.is_some() {

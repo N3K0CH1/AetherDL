@@ -250,21 +250,14 @@ impl AetherEngine {
         let on_preintercept: Option<PreInterceptVerdict> = if is_captured {
             let eng = Arc::clone(self);
             let did = download_id.to_string();
-            Some(Arc::new(move |ok: bool, reason: &str| {
-                let pending_tx = eng.preintercept_txs.lock().remove(&did);
-                if let Some(tx) = pending_tx {
-                    let verdict = if ok {
-                        CapturePreInterceptVerdict::Claimed
-                    } else if is_slot_contention_reason(reason) {
-                        CapturePreInterceptVerdict::SlotContention {
-                            reason: reason.to_string(),
-                        }
-                    } else {
-                        CapturePreInterceptVerdict::Rejected {
-                            reason: reason.to_string(),
-                        }
-                    };
-                    let _ = tx.send(verdict);
+            Some(Arc::new(move |ok: bool, _reason: &str| {
+                // Only signal positive `Claimed` immediately from inside `download_http`.
+                // Negative verdicts (`Rejected` / `SlotContention`) are deferred until
+                // `run_download_worker` exhausts proxy failover, moves the item out of
+                // `Downloading`, and drops `ActiveTaskGuard`, so `BrowserStreamStarted` /
+                // `PreInterceptRetry` never races live worker state or downloads in parallel.
+                if ok && let Some(tx) = eng.preintercept_txs.lock().remove(&did) {
+                    let _ = tx.send(CapturePreInterceptVerdict::Claimed);
                 }
             }))
         } else {

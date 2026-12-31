@@ -46,7 +46,9 @@ pub(super) fn map_zip_open_err(e: zip::result::ZipError) -> ArchiveError {
 /// - `[2..4]`: properties size (must equal 5)
 /// - `[4]`: LZMA `props` byte (must be `<= LZMA_MAX_PROPS_BYTE`)
 /// - `[5..9]`: little-endian `dict_size` (must fit `DICT_SIZE_MAX` and `SEVENZ_EXTRACT_MEM_LIMIT_KB`)
-pub(super) fn validate_unencrypted_zip_lzma_header<R: Read>(mut raw_entry: R) -> Result<(), ArchiveError> {
+pub(super) fn validate_unencrypted_zip_lzma_header<R: Read>(
+    mut raw_entry: R,
+) -> Result<(), ArchiveError> {
     let mut hdr = [0u8; 9];
     raw_entry
         .read_exact(&mut hdr)
@@ -174,7 +176,9 @@ pub(super) fn safe_extract_zip_reader<R: Read + Seek>(
     if exceeds_comp || eff_budget.exceeds_limit(total_uncompressed, Some(archive_disk_size)) {
         return Err(ArchiveError::ArchiveBomb(format!(
             "ZIP archive exceeded safe decompression ratio limit ({} bytes cumulative / {} layer from {} compressed / {} root bytes, max {}x)",
-            eff_budget.prior_extracted_bytes.saturating_add(total_uncompressed),
+            eff_budget
+                .prior_extracted_bytes
+                .saturating_add(total_uncompressed),
             total_uncompressed,
             total_compressed,
             eff_budget.root_archive_disk_size,
@@ -262,7 +266,9 @@ pub(super) fn safe_extract_zip_reader<R: Read + Seek>(
                 if eff_budget.exceeds_limit(total_written, Some(archive_disk_size)) {
                     return Err(ArchiveError::ArchiveBomb(format!(
                         "ZIP extraction exceeded safe expansion limit ({} cumulative bytes written from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
-                        eff_budget.prior_extracted_bytes.saturating_add(total_written),
+                        eff_budget
+                            .prior_extracted_bytes
+                            .saturating_add(total_written),
                         eff_budget.root_archive_disk_size
                     )));
                 }
@@ -351,7 +357,9 @@ pub(super) fn safe_extract_zip_reader<R: Read + Seek>(
             if eff_budget.exceeds_limit(total_written, Some(archive_disk_size)) {
                 return Err(ArchiveError::ArchiveBomb(format!(
                     "ZIP extraction exceeded safe expansion limit ({} cumulative bytes written from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
-                    eff_budget.prior_extracted_bytes.saturating_add(total_written),
+                    eff_budget
+                        .prior_extracted_bytes
+                        .saturating_add(total_written),
                     eff_budget.root_archive_disk_size
                 )));
             }

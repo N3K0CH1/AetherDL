@@ -17,8 +17,8 @@
 //! strictly in-memory operations and NEVER touch `downloads`, `settings`, `db`, or network I/O.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use aether_net::CancelToken;
@@ -93,7 +93,11 @@ impl CoordinatorState {
     }
 
     fn prune_if_empty(&mut self, id: &str) {
-        if self.downloads.get(id).is_some_and(DownloadRuntime::is_empty) {
+        if self
+            .downloads
+            .get(id)
+            .is_some_and(DownloadRuntime::is_empty)
+        {
             self.downloads.remove(id);
         }
     }
@@ -298,9 +302,7 @@ impl CoordinatorState {
     }
 
     pub(crate) fn has_worker(&self, id: &str) -> bool {
-        self.downloads
-            .get(id)
-            .is_some_and(|e| e.worker.is_some())
+        self.downloads.get(id).is_some_and(|e| e.worker.is_some())
     }
 
     pub(crate) fn active_worker_count(&self) -> usize {
@@ -324,9 +326,7 @@ impl CoordinatorState {
 
     #[cfg(test)]
     pub(crate) fn is_any_active_task_registered(&self) -> bool {
-        self.downloads
-            .values()
-            .any(|e| !e.active_tasks.is_empty())
+        self.downloads.values().any(|e| !e.active_tasks.is_empty())
     }
 
     pub(crate) fn worker_cancel_notify(&self, id: &str) -> Option<Arc<Notify>> {
@@ -380,10 +380,7 @@ impl CoordinatorState {
     }
 
     pub(crate) fn is_io_owner(&self, id: &str, run_id: u64) -> bool {
-        self.downloads
-            .get(id)
-            .and_then(|e| e.io_owner_run_id)
-            == Some(run_id)
+        self.downloads.get(id).and_then(|e| e.io_owner_run_id) == Some(run_id)
     }
 
     pub(crate) fn release_io_owner(&mut self, id: &str, run_id: u64) {
@@ -444,7 +441,9 @@ impl CoordinatorState {
 
     pub(crate) fn bind_browser_stream(&mut self, guid: String, download_id: String) {
         // Evict any prior download previously pointing to `guid`
-        if let Some(prev_dl) = self.stream_to_download.insert(guid.clone(), download_id.clone())
+        if let Some(prev_dl) = self
+            .stream_to_download
+            .insert(guid.clone(), download_id.clone())
             && prev_dl != download_id
         {
             if let Some(prev_entry) = self.downloads.get_mut(&prev_dl)
@@ -531,9 +530,7 @@ impl CoordinatorState {
     }
 
     pub(crate) fn is_downloaded_ready(&self, id: &str) -> bool {
-        self.downloads
-            .get(id)
-            .is_some_and(|e| e.downloaded_ready)
+        self.downloads.get(id).is_some_and(|e| e.downloaded_ready)
     }
 
     pub(crate) fn stop_seed_notify_for(&mut self, id: &str) -> Arc<Notify> {
@@ -594,9 +591,7 @@ impl CoordinatorState {
     }
 
     pub(crate) fn item_password(&self, id: &str) -> Option<String> {
-        self.downloads
-            .get(id)
-            .and_then(|e| e.item_password.clone())
+        self.downloads.get(id).and_then(|e| e.item_password.clone())
     }
 
     pub(crate) fn clear_item_password(&mut self, id: &str) {
@@ -654,9 +649,7 @@ impl CoordinatorState {
 
     #[cfg(test)]
     pub(crate) fn active_task_count(&self, id: &str) -> usize {
-        self.downloads
-            .get(id)
-            .map_or(0, |e| e.active_tasks.len())
+        self.downloads.get(id).map_or(0, |e| e.active_tasks.len())
     }
 
     #[cfg(test)]

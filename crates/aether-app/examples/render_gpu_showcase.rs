@@ -18,16 +18,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use aether_app::{gpu_renderer, i18n_sync, motion, *};
 
 use aether_i18n::Translator;
-use gpu_renderer::{attach_gpu_renderer, borrowed_gl_image, GpuSharedState};
+use gpu_renderer::{GpuSharedState, attach_gpu_renderer, borrowed_gl_image};
 use i18n_sync::apply_translations;
-use motion::{category_rgb, tokens, CoreSatellite, MotionEngine, UniverseStar};
+use motion::{CoreSatellite, MotionEngine, UniverseStar, category_rgb, tokens};
 use parking_lot::Mutex;
 use slint::{
     ComponentHandle, Image, LogicalSize, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -83,13 +83,45 @@ fn sample_video_thumbnail() -> Image {
     Image::from_rgba8(buf)
 }
 
-fn make_downloads(p1: f32, p2: f32, p3: f32, spd1: f32, spd2: f32, spd3: f32, selected_idx: usize) -> Vec<DownloadRow> {
+fn make_downloads(
+    p1: f32,
+    p2: f32,
+    p3: f32,
+    spd1: f32,
+    spd2: f32,
+    spd3: f32,
+    selected_idx: usize,
+) -> Vec<DownloadRow> {
     let mk_chunks = |base: f32| {
         ModelRc::new(VecModel::from(vec![
-            ChunkBarData { id: 0, start_ratio: 0.0, width_ratio: 0.25, fill_ratio: (base + 0.10).min(1.0), percent: ((base + 0.10).min(1.0) * 100.0) as i32 },
-            ChunkBarData { id: 1, start_ratio: 0.25, width_ratio: 0.25, fill_ratio: (base + 0.03).min(1.0), percent: ((base + 0.03).min(1.0) * 100.0) as i32 },
-            ChunkBarData { id: 2, start_ratio: 0.50, width_ratio: 0.25, fill_ratio: (base - 0.04).clamp(0.05, 1.0), percent: ((base - 0.04).clamp(0.05, 1.0) * 100.0) as i32 },
-            ChunkBarData { id: 3, start_ratio: 0.75, width_ratio: 0.25, fill_ratio: (base - 0.11).clamp(0.05, 1.0), percent: ((base - 0.11).clamp(0.05, 1.0) * 100.0) as i32 },
+            ChunkBarData {
+                id: 0,
+                start_ratio: 0.0,
+                width_ratio: 0.25,
+                fill_ratio: (base + 0.10).min(1.0),
+                percent: ((base + 0.10).min(1.0) * 100.0) as i32,
+            },
+            ChunkBarData {
+                id: 1,
+                start_ratio: 0.25,
+                width_ratio: 0.25,
+                fill_ratio: (base + 0.03).min(1.0),
+                percent: ((base + 0.03).min(1.0) * 100.0) as i32,
+            },
+            ChunkBarData {
+                id: 2,
+                start_ratio: 0.50,
+                width_ratio: 0.25,
+                fill_ratio: (base - 0.04).clamp(0.05, 1.0),
+                percent: ((base - 0.04).clamp(0.05, 1.0) * 100.0) as i32,
+            },
+            ChunkBarData {
+                id: 3,
+                start_ratio: 0.75,
+                width_ratio: 0.25,
+                fill_ratio: (base - 0.11).clamp(0.05, 1.0),
+                percent: ((base - 0.11).clamp(0.05, 1.0) * 100.0) as i32,
+            },
         ]))
     };
     let empty_chunks = ModelRc::new(VecModel::from(Vec::<ChunkBarData>::new()));
@@ -209,8 +241,20 @@ fn make_downloads(p1: f32, p2: f32, p3: f32, spd1: f32, spd2: f32, spd3: f32, se
             media_profile: s("3840×2160 AV1"),
             completed_at_text: s(""),
             chunks: ModelRc::new(VecModel::from(vec![
-                ChunkBarData { id: 0, start_ratio: 0.0, width_ratio: 0.50, fill_ratio: (p3 + 0.06).min(1.0), percent: ((p3 + 0.06).min(1.0) * 100.0) as i32 },
-                ChunkBarData { id: 1, start_ratio: 0.50, width_ratio: 0.50, fill_ratio: (p3 - 0.06).clamp(0.05, 1.0), percent: ((p3 - 0.06).clamp(0.05, 1.0) * 100.0) as i32 },
+                ChunkBarData {
+                    id: 0,
+                    start_ratio: 0.0,
+                    width_ratio: 0.50,
+                    fill_ratio: (p3 + 0.06).min(1.0),
+                    percent: ((p3 + 0.06).min(1.0) * 100.0) as i32,
+                },
+                ChunkBarData {
+                    id: 1,
+                    start_ratio: 0.50,
+                    width_ratio: 0.50,
+                    fill_ratio: (p3 - 0.06).clamp(0.05, 1.0),
+                    percent: ((p3 - 0.06).clamp(0.05, 1.0) * 100.0) as i32,
+                },
             ])),
             is_selected: selected_idx == 2,
             is_multi_selected: false,
@@ -343,12 +387,54 @@ fn make_downloads(p1: f32, p2: f32, p3: f32, spd1: f32, spd2: f32, spd3: f32, se
 fn sample_history_and_stars() -> (Vec<DownloadRow>, Vec<UniverseStar>) {
     let empty_chunks = ModelRc::new(VecModel::from(Vec::<ChunkBarData>::new()));
     let entries = [
-        ("Cyberpunk-4K-Texture-Pack.7z", "archive", "18.4 GB", "Multi-Chunk HTTP", "Today 03:42", true),
-        ("Fedora-45-Workstation-Live.iso", "software", "2.4 GB", "Multi-Chunk HTTP", "Today 02:15", false),
-        ("Dune-OST-Master-24bit-FLAC.zip", "audio", "1.9 GB", "MEGA AES-CTR", "Yesterday", false),
-        ("NASA-JWST-DeepField-RAW.tiff", "image", "840 MB", "Direct HTTP", "Yesterday", false),
-        ("Rust-1.101-Design-Notes.pdf", "document", "42 MB", "Direct HTTP", "2 days ago", false),
-        ("Godot-5-Global-Illumination-4K.mkv", "video", "4.7 GB", "yt-dlp AV1", "3 days ago", false),
+        (
+            "Cyberpunk-4K-Texture-Pack.7z",
+            "archive",
+            "18.4 GB",
+            "Multi-Chunk HTTP",
+            "Today 03:42",
+            true,
+        ),
+        (
+            "Fedora-45-Workstation-Live.iso",
+            "software",
+            "2.4 GB",
+            "Multi-Chunk HTTP",
+            "Today 02:15",
+            false,
+        ),
+        (
+            "Dune-OST-Master-24bit-FLAC.zip",
+            "audio",
+            "1.9 GB",
+            "MEGA AES-CTR",
+            "Yesterday",
+            false,
+        ),
+        (
+            "NASA-JWST-DeepField-RAW.tiff",
+            "image",
+            "840 MB",
+            "Direct HTTP",
+            "Yesterday",
+            false,
+        ),
+        (
+            "Rust-1.101-Design-Notes.pdf",
+            "document",
+            "42 MB",
+            "Direct HTTP",
+            "2 days ago",
+            false,
+        ),
+        (
+            "Godot-5-Global-Illumination-4K.mkv",
+            "video",
+            "4.7 GB",
+            "yt-dlp AV1",
+            "3 days ago",
+            false,
+        ),
     ];
     let rows: Vec<DownloadRow> = entries
         .iter()
@@ -384,7 +470,11 @@ fn sample_history_and_stars() -> (Vec<DownloadRow>, Vec<UniverseStar>) {
             active_chunks: 0,
             bitrate_text: s(""),
             torrent_meta: s(""),
-            sha256: if i % 2 == 0 { s("e3b0c44298fc1c149afbf4c8996fb924") } else { s("") },
+            sha256: if i % 2 == 0 {
+                s("e3b0c44298fc1c149afbf4c8996fb924")
+            } else {
+                s("")
+            },
             media_profile: s(""),
             completed_at_text: s(when),
             chunks: empty_chunks.clone(),
@@ -523,7 +613,11 @@ fn sample_quotas() -> Vec<QuotaRow> {
 fn sample_grabbed() -> Vec<GrabbedRow> {
     let thumb = sample_video_thumbnail();
     let empty_img = Image::default();
-    let fmts = ModelRc::new(VecModel::from(vec![s("2160p AV1"), s("1440p VP9"), s("1080p H.264")]));
+    let fmts = ModelRc::new(VecModel::from(vec![
+        s("2160p AV1"),
+        s("1440p VP9"),
+        s("1080p H.264"),
+    ]));
     let conts = ModelRc::new(VecModel::from(vec![s("MKV"), s("MP4")]));
     let codecs = ModelRc::new(VecModel::from(vec![s("AV1"), s("VP9")]));
     let empty_s = ModelRc::new(VecModel::from(Vec::<SharedString>::new()));
@@ -694,7 +788,7 @@ fn main() {
 
     let tr = Translator::new("en");
     apply_translations(&window, tr);
-    window.set_app_version(s("3.2.3"));
+    window.set_app_version(s("3.2.4"));
     window.global::<Theme>().set_dark_mode(true);
     window.global::<Theme>().set_glow_intensity(s("vivid"));
     window.global::<Theme>().set_accent_variant(s("prism"));
@@ -716,7 +810,9 @@ fn main() {
     let (hist_rows, stars) = sample_history_and_stars();
     window.set_history_items(ModelRc::new(VecModel::from(hist_rows)));
     window.set_total_history_count(6);
-    window.global::<QuotasStore>().set_quotas(ModelRc::new(VecModel::from(sample_quotas())));
+    window
+        .global::<QuotasStore>()
+        .set_quotas(ModelRc::new(VecModel::from(sample_quotas())));
     window.set_cooling_count_compat();
     let gs = window.global::<GrabberStore>();
     gs.set_items(ModelRc::new(VecModel::from(sample_grabbed())));

@@ -18,8 +18,8 @@ use aether_core::security::normalize_host_dots;
 use crate::cdp::DEFAULT_ISOLATED_WORLD_NAME;
 use crate::js_assets;
 use crate::policy::{
-    is_ad_or_tracker_url, is_allowed_capture_navigation, sanitize_flow_probe_result,
-    validate_capture_target_url, FlowProbeState, SanitizedFlowProbe, HUMAN_GATE_BANNER_TEXT,
+    FlowProbeState, HUMAN_GATE_BANNER_TEXT, SanitizedFlowProbe, is_ad_or_tracker_url,
+    is_allowed_capture_navigation, sanitize_flow_probe_result, validate_capture_target_url,
 };
 use crate::{CaptureError, CaptureEvent};
 
@@ -70,7 +70,10 @@ pub(super) fn status_host_from_url(url: &str) -> String {
     let Ok(parsed) = Url::parse(url.trim()) else {
         return String::new();
     };
-    let h = parsed.host_str().map(normalize_host_dots).unwrap_or_default();
+    let h = parsed
+        .host_str()
+        .map(normalize_host_dots)
+        .unwrap_or_default();
     if let Some(stripped) = h.strip_prefix("www.")
         && !stripped.is_empty()
     {
@@ -264,7 +267,13 @@ impl CaptureSessionManager {
             }
             if sid.is_empty() && !tid.is_empty() {
                 self.bind_primary_target(&tid).await;
-                sid = self.shared.inner.lock().targets.primary_session().to_string();
+                sid = self
+                    .shared
+                    .inner
+                    .lock()
+                    .targets
+                    .primary_session()
+                    .to_string();
             }
             if sid.is_empty() && extra_sessions.is_empty() {
                 continue;
@@ -328,11 +337,7 @@ impl CaptureSessionManager {
             let primary_state = raw_val
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| {
-                    v.get("state")
-                        .and_then(|s| s.as_str())
-                        .map(str::to_string)
-                })
+                .and_then(|v| v.get("state").and_then(|s| s.as_str()).map(str::to_string))
                 .unwrap_or_default();
 
             if !extra_sessions.is_empty()
@@ -362,14 +367,10 @@ impl CaptureSessionManager {
                             let Ok(sub_obj) = serde_json::from_str::<Value>(sv) else {
                                 continue;
                             };
-                            let sub_state = sub_obj
-                                .get("state")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let sub_reason = sub_obj
-                                .get("reason")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
+                            let sub_state =
+                                sub_obj.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                            let sub_reason =
+                                sub_obj.get("reason").and_then(|v| v.as_str()).unwrap_or("");
                             if sub_reason == "blank_page" {
                                 continue;
                             }
@@ -378,10 +379,7 @@ impl CaptureSessionManager {
                             {
                                 continue;
                             }
-                            let sub_url = sub_obj
-                                .get("url")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
+                            let sub_url = sub_obj.get("url").and_then(|v| v.as_str()).unwrap_or("");
                             if !self.try_promote_sub_target_probe(
                                 expected_seq,
                                 &sub_tid,
@@ -419,8 +417,13 @@ impl CaptureSessionManager {
             }
 
             if let Some(raw_json) = raw_val {
-                self.handle_flow_probe_result(&raw_json, expected_seq, &eval_sid, popup_since_click)
-                    .await;
+                self.handle_flow_probe_result(
+                    &raw_json,
+                    expected_seq,
+                    &eval_sid,
+                    popup_since_click,
+                )
+                .await;
             }
         }
     }
@@ -557,9 +560,7 @@ impl CaptureSessionManager {
                     {
                         let can_activate = {
                             let inner = self.shared.inner.lock();
-                            !inner.window_hidden
-                                && !inner.window_minimized
-                                && !inner.headless_mode
+                            !inner.window_hidden && !inner.window_minimized && !inner.headless_mode
                         };
                         if !tid.is_empty() && can_activate {
                             let _ = client.target_activate_target(&tid);
@@ -589,12 +590,9 @@ impl CaptureSessionManager {
                     inner.countdown_same_ticks = 0;
                     inner.in_progress_ticks = 0;
                     inner.stuck_ticks = 0;
-                    let suppressed = inner
-                        .suppress_human_gate_toast_url
-                        .take()
-                        .is_some_and(|u| {
-                            canonicalize_toast_url(&u) == canonicalize_toast_url(&probe.url)
-                        });
+                    let suppressed = inner.suppress_human_gate_toast_url.take().is_some_and(|u| {
+                        canonicalize_toast_url(&u) == canonicalize_toast_url(&probe.url)
+                    });
                     let notify = if suppressed {
                         inner.human_gate_notified_seq = expected_seq;
                         false
@@ -619,20 +617,21 @@ impl CaptureSessionManager {
                     Some(true),
                 );
                 let mut restored_ok = true;
-                if need_restore
-                    && let Some(ref client) = cdp
-                {
+                if need_restore && let Some(ref client) = cdp {
                     restored_ok = self
                         .restore_and_focus_window(client, &tid, &sid, "human_gate")
                         .await;
                 }
                 if need_notify && restored_ok {
                     let host = status_host_from_url(&probe.url);
-                    self.shared.inner.lock().emit(CaptureEvent::CaptchaRequired {
-                        url: probe.url.clone(),
-                        host,
-                        message: HUMAN_GATE_BANNER_TEXT.into(),
-                    });
+                    self.shared
+                        .inner
+                        .lock()
+                        .emit(CaptureEvent::CaptchaRequired {
+                            url: probe.url.clone(),
+                            host,
+                            message: HUMAN_GATE_BANNER_TEXT.into(),
+                        });
                 }
             }
 

@@ -10,15 +10,15 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use aether_core::models::{unix_now_f64, DownloadItem, DownloadStatus};
+use aether_core::models::{DownloadItem, DownloadStatus, unix_now_f64};
 use aether_core::platform::{open_path, reveal_in_file_manager};
 use aether_core::security::sanitize_filename;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use super::{
-    compute_sha_verify_state, compute_shift_range, resolve_sha256_completion_ui,
-    sync_download_rows_in_place, ConfirmKey, CtxTarget, Sha256JobSnapshot, UiController,
-    DOWNLOADS_MODEL, FOCUS_DOWNLOADS_MODEL, GRABBER_MODEL, HISTORY_MODEL,
+    ConfirmKey, CtxTarget, DOWNLOADS_MODEL, FOCUS_DOWNLOADS_MODEL, GRABBER_MODEL, HISTORY_MODEL,
+    Sha256JobSnapshot, UiController, compute_sha_verify_state, compute_shift_range,
+    resolve_sha256_completion_ui, sync_download_rows_in_place,
 };
 use crate::models_bridge::{
     build_context_menu_for_download, download_item_to_row, format_bytes, format_duration_short,
@@ -197,9 +197,7 @@ pub(super) fn sort_downloads_filtered(items: &mut [&DownloadItem], dl_sort: &str
                 | DownloadStatus::Extracting
                 | DownloadStatus::Seeding => 0u8,
                 DownloadStatus::Queued => 1,
-                DownloadStatus::Paused
-                | DownloadStatus::Failed
-                | DownloadStatus::Completed => 2,
+                DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Completed => 2,
             };
             items.sort_by(|a, b| {
                 b.priority
@@ -282,8 +280,7 @@ impl UiController {
                     .iter()
                     .map(|d| d.id.clone())
                     .collect();
-                st.multi_selected_dl_ids
-                    .retain(|id| valid_ids.contains(id));
+                st.multi_selected_dl_ids.retain(|id| valid_ids.contains(id));
             }
             (
                 st.last_snapshot.downloads.clone(),
@@ -471,8 +468,8 @@ impl UiController {
 
         // Lazy HISTORY_MODEL rebuild: only filter/sort when viewing History or completed count changed!
         let completed_usize = completed_cnt as usize;
-        let should_sync_history = active_view == "history"
-            || last_hist_comp_cnt != Some(completed_usize);
+        let should_sync_history =
+            active_view == "history" || last_hist_comp_cnt != Some(completed_usize);
 
         let hist_filtered_opt: Option<Vec<&DownloadItem>> = if should_sync_history {
             let hist_q = hist_search.trim().to_ascii_lowercase();
@@ -1327,7 +1324,10 @@ impl UiController {
                 let tr = ctrl.translator();
                 ctrl.copy_to_clipboard(
                     path.to_string_lossy().into_owned(),
-                    tr.t_or("inspector.path_copied", "Destination path copied to clipboard"),
+                    tr.t_or(
+                        "inspector.path_copied",
+                        "Destination path copied to clipboard",
+                    ),
                 );
             }
         });
@@ -1427,9 +1427,7 @@ impl UiController {
                         );
                         if let Some(verify) = verify_opt {
                             w.set_inspector_sha_verify_state(SharedString::from(verify));
-                        } else if show_error_toast
-                            && let Err(e) = res
-                        {
+                        } else if show_error_toast && let Err(e) = res {
                             let tr = c2.translator();
                             c2.push_toast(
                                 "error",
@@ -1654,14 +1652,10 @@ impl UiController {
                     if let Some(id) = next
                         && shift
                     {
-                        let new_range =
-                            compute_shift_range(&ordered, anchor_after.as_deref(), &id);
+                        let new_range = compute_shift_range(&ordered, anchor_after.as_deref(), &id);
                         if let Some(prev_id) = prev_focus.as_deref() {
-                            let prev_range = compute_shift_range(
-                                &ordered,
-                                anchor_after.as_deref(),
-                                prev_id,
-                            );
+                            let prev_range =
+                                compute_shift_range(&ordered, anchor_after.as_deref(), prev_id);
                             let new_set: HashSet<&str> =
                                 new_range.iter().map(String::as_str).collect();
                             let shrink: Vec<String> = prev_range

@@ -16,23 +16,23 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use aether_core::models::{infer_category, unix_now_f64, GrabbedItem};
+use aether_core::models::{GrabbedItem, infer_category, unix_now_f64};
 use aether_core::quotas::host_key_from_url;
 use aether_core::security::{
     is_valid_remote_http_url, normalize_host_dots, redact_proxy_secrets, sanitize_filename,
 };
-use aether_net::client::{filename_from_url, get_or_build_http_client, HttpClientConfig};
 use aether_net::DEFAULT_USER_AGENT;
-use http::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use aether_net::client::{HttpClientConfig, filename_from_url, get_or_build_http_client};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use parking_lot::Mutex as SyncMutex;
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 
-use crate::{host_matches_domain, DEBRID_ONLY_DOMAINS};
+use crate::{DEBRID_ONLY_DOMAINS, host_matches_domain};
 
 const DOMAINS_TTL_OK: Duration = Duration::from_secs(3600);
 const DOMAINS_TTL_ERR: Duration = Duration::from_secs(120);
@@ -108,9 +108,10 @@ pub fn redact_debrid_secret(text: &str, api_key: &str, proxy_url: Option<&str>) 
     }
     if let Some(pu) = proxy_url
         && let Ok(parsed) = Url::parse(pu)
-            && let Some(pw) = parsed.password() {
-                extras.push(pw.to_string());
-            }
+        && let Some(pw) = parsed.password()
+    {
+        extras.push(pw.to_string());
+    }
     redact_proxy_secrets(text, &extras)
 }
 
@@ -318,10 +319,11 @@ pub async fn get_provider_domains_with_local_address(
                     .send()
                     .await
                     && r.status().as_u16() == 200
-                        && let Ok(body) = read_debrid_text(r).await
-                        && let Ok(val) = serde_json::from_str::<Value>(&body) {
-                            extract_domain_strings(&val, &mut domains);
-                        }
+                    && let Ok(body) = read_debrid_text(r).await
+                    && let Ok(val) = serde_json::from_str::<Value>(&body)
+                {
+                    extract_domain_strings(&val, &mut domains);
+                }
             }
             "alldebrid" => {
                 if let Ok(r) = client
@@ -331,12 +333,13 @@ pub async fn get_provider_domains_with_local_address(
                     .send()
                     .await
                     && r.status().as_u16() == 200
-                        && let Ok(body) = read_debrid_text(r).await
-                        && let Ok(val) = serde_json::from_str::<Value>(&body)
-                            && val.get("status").and_then(Value::as_str) == Some("success")
-                                && let Some(hosts) = val.pointer("/data/hosts") {
-                                    extract_domain_strings(hosts, &mut domains);
-                                }
+                    && let Ok(body) = read_debrid_text(r).await
+                    && let Ok(val) = serde_json::from_str::<Value>(&body)
+                    && val.get("status").and_then(Value::as_str) == Some("success")
+                    && let Some(hosts) = val.pointer("/data/hosts")
+                {
+                    extract_domain_strings(hosts, &mut domains);
+                }
             }
             "debridlink" => {
                 if let Ok(r) = client
@@ -346,12 +349,13 @@ pub async fn get_provider_domains_with_local_address(
                     .send()
                     .await
                     && r.status().as_u16() == 200
-                        && let Ok(body) = read_debrid_text(r).await
-                        && let Ok(val) = serde_json::from_str::<Value>(&body)
-                            && val.get("success").and_then(Value::as_bool) == Some(true)
-                                && let Some(v) = val.get("value") {
-                                    extract_domain_strings(v, &mut domains);
-                                }
+                    && let Ok(body) = read_debrid_text(r).await
+                    && let Ok(val) = serde_json::from_str::<Value>(&body)
+                    && val.get("success").and_then(Value::as_bool) == Some(true)
+                    && let Some(v) = val.get("value")
+                {
+                    extract_domain_strings(v, &mut domains);
+                }
             }
             "premiumize" if !key.is_empty() => {
                 let url = format!(
@@ -365,11 +369,12 @@ pub async fn get_provider_domains_with_local_address(
                     .send()
                     .await
                     && r.status().as_u16() == 200
-                        && let Ok(body) = read_debrid_text(r).await
-                        && let Ok(val) = serde_json::from_str::<Value>(&body)
-                            && let Some(ddl) = val.get("directdl") {
-                                extract_domain_strings(ddl, &mut domains);
-                            }
+                    && let Ok(body) = read_debrid_text(r).await
+                    && let Ok(val) = serde_json::from_str::<Value>(&body)
+                    && let Some(ddl) = val.get("directdl")
+                {
+                    extract_domain_strings(ddl, &mut domains);
+                }
             }
             "torbox" if !key.is_empty() => {
                 if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
@@ -381,12 +386,13 @@ pub async fn get_provider_domains_with_local_address(
                         .send()
                         .await
                         && r.status().as_u16() == 200
-                            && let Ok(body) = read_debrid_text(r).await
-                            && let Ok(val) = serde_json::from_str::<Value>(&body)
-                                && val.get("success").and_then(Value::as_bool) == Some(true)
-                                    && let Some(data) = val.get("data") {
-                                        extract_domain_strings(data, &mut domains);
-                                    }
+                        && let Ok(body) = read_debrid_text(r).await
+                        && let Ok(val) = serde_json::from_str::<Value>(&body)
+                        && val.get("success").and_then(Value::as_bool) == Some(true)
+                        && let Some(data) = val.get("data")
+                    {
+                        extract_domain_strings(data, &mut domains);
+                    }
                 }
             }
             _ => {}
@@ -398,13 +404,17 @@ pub async fn get_provider_domains_with_local_address(
     let mut guard = domain_cache().lock();
     if arc_doms.is_empty()
         && let Some((prev_ts, prev_doms)) = guard.entries.get(&cache_key)
-            && !prev_doms.is_empty() && prev_ts.elapsed() < DOMAINS_TTL_OK {
-                return Arc::clone(prev_doms);
-            }
+        && !prev_doms.is_empty()
+        && prev_ts.elapsed() < DOMAINS_TTL_OK
+    {
+        return Arc::clone(prev_doms);
+    }
     // Avoid poisoning the global domain cache when a transient proxy failure returns empty
     let has_proxy = proxy_url.map(str::trim).is_some_and(|s| !s.is_empty());
     if !arc_doms.is_empty() || !has_proxy {
-        guard.entries.insert(cache_key, (now, Arc::clone(&arc_doms)));
+        guard
+            .entries
+            .insert(cache_key, (now, Arc::clone(&arc_doms)));
     }
     arc_doms
 }
@@ -429,8 +439,8 @@ pub async fn is_debrid_supported_host_with_local_address(
     proxy_url: Option<&str>,
     local_address: Option<&str>,
 ) -> Option<bool> {
-    let doms = get_provider_domains_with_local_address(provider, api_key, proxy_url, local_address)
-        .await;
+    let doms =
+        get_provider_domains_with_local_address(provider, api_key, proxy_url, local_address).await;
     if !doms.is_empty() {
         let host = Url::parse(raw_url)
             .ok()
@@ -895,9 +905,10 @@ pub async fn unrestrict_link_with_local_address(
                     .unwrap_or("")
                     .to_string();
                 if let Some(raw_fn) = d.get("filename").and_then(Value::as_str)
-                    && !raw_fn.trim().is_empty() {
-                        fname = sanitize_filename(raw_fn);
-                    }
+                    && !raw_fn.trim().is_empty()
+                {
+                    fname = sanitize_filename(raw_fn);
+                }
                 size = json_u64(d.get("filesize"));
             }
 
@@ -932,66 +943,68 @@ pub async fn unrestrict_link_with_local_address(
                     .unwrap_or("")
                     .to_string();
                 if let Some(raw_fn) = info.get("filename").and_then(Value::as_str)
-                    && !raw_fn.trim().is_empty() {
-                        fname = sanitize_filename(raw_fn);
-                    }
+                    && !raw_fn.trim().is_empty()
+                {
+                    fname = sanitize_filename(raw_fn);
+                }
                 size = json_u64(info.get("filesize"));
 
                 if direct.is_empty()
-                    && let Some(delayed_id) = json_str_id(info.get("delayed")) {
-                        let delayed_url = format!(
-                            "https://api.alldebrid.com/v4/link/delayed?agent=AetherDL&id={}",
-                            utf8_percent_encode(&delayed_id, NON_ALPHANUMERIC)
-                        );
-                        for _ in 0..ALLDEBRID_DELAYED_POLL_ATTEMPTS {
-                            tokio::time::sleep(ALLDEBRID_DELAYED_POLL_INTERVAL).await;
-                            let dr = send_with_429_retry(|| {
-                                client
-                                    .get(&delayed_url)
-                                    .headers(hdrs.clone())
-                                    .timeout(req_timeout)
-                                    .send()
-                            })
-                            .await?;
-                            let ds = dr.status().as_u16();
-                            let dd: Value = read_debrid_json_or_null(dr).await?;
-                            if ds != 200 || dd.get("status").and_then(Value::as_str) == Some("error")
-                            {
-                                let err = dd
-                                    .pointer("/error/message")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| format!("HTTP {ds}"));
-                                return Err(format!("AllDebrid: {err}"));
-                            }
-                            let ddata = dd.get("data").unwrap_or(&Value::Null);
-                            let dstat = json_u64(ddata.get("status"));
-                            if dstat == 2
-                                && let Some(lnk) = ddata.get("link").and_then(Value::as_str)
-                                    && !lnk.is_empty() {
-                                        direct = lnk.to_string();
-                                        if fname.is_empty()
-                                            && let Some(rf) =
-                                                ddata.get("filename").and_then(Value::as_str)
-                                                && !rf.trim().is_empty() {
-                                                    fname = sanitize_filename(rf);
-                                                }
-                                        if size == 0 {
-                                            size = json_u64(ddata.get("filesize"));
-                                        }
-                                        break;
-                                    }
-                            if dstat == 3 || dstat == 4 {
-                                return Err("AllDebrid: Delayed link failed on host".into());
-                            }
+                    && let Some(delayed_id) = json_str_id(info.get("delayed"))
+                {
+                    let delayed_url = format!(
+                        "https://api.alldebrid.com/v4/link/delayed?agent=AetherDL&id={}",
+                        utf8_percent_encode(&delayed_id, NON_ALPHANUMERIC)
+                    );
+                    for _ in 0..ALLDEBRID_DELAYED_POLL_ATTEMPTS {
+                        tokio::time::sleep(ALLDEBRID_DELAYED_POLL_INTERVAL).await;
+                        let dr = send_with_429_retry(|| {
+                            client
+                                .get(&delayed_url)
+                                .headers(hdrs.clone())
+                                .timeout(req_timeout)
+                                .send()
+                        })
+                        .await?;
+                        let ds = dr.status().as_u16();
+                        let dd: Value = read_debrid_json_or_null(dr).await?;
+                        if ds != 200 || dd.get("status").and_then(Value::as_str) == Some("error") {
+                            let err = dd
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("HTTP {ds}"));
+                            return Err(format!("AllDebrid: {err}"));
                         }
-                        if direct.is_empty() {
-                            return Err(
-                                "AllDebrid: Link is still preparing on host — retry in a moment."
-                                    .into(),
-                            );
+                        let ddata = dd.get("data").unwrap_or(&Value::Null);
+                        let dstat = json_u64(ddata.get("status"));
+                        if dstat == 2
+                            && let Some(lnk) = ddata.get("link").and_then(Value::as_str)
+                            && !lnk.is_empty()
+                        {
+                            direct = lnk.to_string();
+                            if fname.is_empty()
+                                && let Some(rf) = ddata.get("filename").and_then(Value::as_str)
+                                && !rf.trim().is_empty()
+                            {
+                                fname = sanitize_filename(rf);
+                            }
+                            if size == 0 {
+                                size = json_u64(ddata.get("filesize"));
+                            }
+                            break;
+                        }
+                        if dstat == 3 || dstat == 4 {
+                            return Err("AllDebrid: Delayed link failed on host".into());
                         }
                     }
+                    if direct.is_empty() {
+                        return Err(
+                            "AllDebrid: Link is still preparing on host — retry in a moment."
+                                .into(),
+                        );
+                    }
+                }
             }
 
             "torbox" => {
@@ -1019,9 +1032,7 @@ pub async fn unrestrict_link_with_local_address(
                     return Err(format!("TorBox: {err}"));
                 }
                 let Some(wid) = json_str_id(d.pointer("/data/webdownload_id")) else {
-                    return Err(
-                        "TorBox: API did not return a webdownload_id for this link".into(),
-                    );
+                    return Err("TorBox: API did not return a webdownload_id for this link".into());
                 };
 
                 // Step 2: Poll mylist until ready
@@ -1055,7 +1066,9 @@ pub async fn unrestrict_link_with_local_address(
                             .iter()
                             .find(|c| json_str_id(c.get("id")).as_deref() == Some(wid.as_str()))
                             .or_else(|| {
-                                if arr.len() == 1 && arr[0].is_object() && arr[0].get("id").is_none()
+                                if arr.len() == 1
+                                    && arr[0].is_object()
+                                    && arr[0].get("id").is_none()
                                 {
                                     Some(&arr[0])
                                 } else {
@@ -1071,27 +1084,29 @@ pub async fn unrestrict_link_with_local_address(
                                 .iter()
                                 .filter(|f| f.is_object())
                                 .max_by_key(|f| json_u64(f.get("size")))
-                            {
-                                if let Some(fid) = json_str_id(best_f.get("id")) {
-                                    file_id = Some(fid);
-                                }
-                                if let Some(raw_fn) = best_f
-                                    .get("short_name")
-                                    .or_else(|| best_f.get("name"))
-                                    .and_then(Value::as_str)
-                                    && !raw_fn.trim().is_empty() {
-                                        fname = sanitize_filename(raw_fn);
-                                    }
-                                let fsz = json_u64(best_f.get("size"));
-                                if fsz > 0 {
-                                    size = fsz;
-                                }
+                        {
+                            if let Some(fid) = json_str_id(best_f.get("id")) {
+                                file_id = Some(fid);
                             }
+                            if let Some(raw_fn) = best_f
+                                .get("short_name")
+                                .or_else(|| best_f.get("name"))
+                                .and_then(Value::as_str)
+                                && !raw_fn.trim().is_empty()
+                            {
+                                fname = sanitize_filename(raw_fn);
+                            }
+                            let fsz = json_u64(best_f.get("size"));
+                            if fsz > 0 {
+                                size = fsz;
+                            }
+                        }
                         if fname.is_empty()
                             && let Some(raw_fn) = item.get("name").and_then(Value::as_str)
-                                && !raw_fn.trim().is_empty() {
-                                    fname = sanitize_filename(raw_fn);
-                                }
+                            && !raw_fn.trim().is_empty()
+                        {
+                            fname = sanitize_filename(raw_fn);
+                        }
                         if size == 0 {
                             size = json_u64(item.get("size"));
                         }
@@ -1197,9 +1212,10 @@ pub async fn unrestrict_link_with_local_address(
                     .unwrap_or("")
                     .to_string();
                 if let Some(raw_fn) = val.get("name").and_then(Value::as_str)
-                    && !raw_fn.trim().is_empty() {
-                        fname = sanitize_filename(raw_fn);
-                    }
+                    && !raw_fn.trim().is_empty()
+                {
+                    fname = sanitize_filename(raw_fn);
+                }
                 size = json_u64(val.get("size"));
             }
 
@@ -1236,36 +1252,38 @@ pub async fn unrestrict_link_with_local_address(
                     .unwrap_or("")
                     .to_string();
                 if let Some(raw_fn) = d.get("filename").and_then(Value::as_str)
-                    && !raw_fn.trim().is_empty() {
-                        fname = sanitize_filename(raw_fn);
-                    }
+                    && !raw_fn.trim().is_empty()
+                {
+                    fname = sanitize_filename(raw_fn);
+                }
                 size = json_u64(d.get("filesize"));
                 if direct.is_empty()
                     && let Some(content) = d.get("content").and_then(Value::as_array)
-                        && let Some(best) = content
-                            .iter()
-                            .filter(|c| {
-                                c.is_object()
-                                    && c.get("link")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|s| !s.is_empty())
-                            })
-                            .max_by_key(|c| json_u64(c.get("size")))
-                        {
-                            direct = best
-                                .get("link")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            if fname.is_empty()
-                                && let Some(p) = best.get("path").and_then(Value::as_str)
-                                    && !p.trim().is_empty() {
-                                        fname = sanitize_filename(p);
-                                    }
-                            if size == 0 {
-                                size = json_u64(best.get("size"));
-                            }
-                        }
+                    && let Some(best) = content
+                        .iter()
+                        .filter(|c| {
+                            c.is_object()
+                                && c.get("link")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.is_empty())
+                        })
+                        .max_by_key(|c| json_u64(c.get("size")))
+                {
+                    direct = best
+                        .get("link")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if fname.is_empty()
+                        && let Some(p) = best.get("path").and_then(Value::as_str)
+                        && !p.trim().is_empty()
+                    {
+                        fname = sanitize_filename(p);
+                    }
+                    if size == 0 {
+                        size = json_u64(best.get("size"));
+                    }
+                }
             }
 
             _ => return Err(format!("Unknown Debrid provider: {provider}")),
@@ -1317,7 +1335,9 @@ mod tests {
 
     #[test]
     fn debrid_only_host_matches_exact_and_subdomains() {
-        assert!(is_debrid_only_host("https://rapidgator.net/file/abc/test.rar"));
+        assert!(is_debrid_only_host(
+            "https://rapidgator.net/file/abc/test.rar"
+        ));
         assert!(is_debrid_only_host("https://dl.rg.to/file/123"));
         assert!(is_debrid_only_host("https://katfile.cloud/xyz/archive.7z"));
         assert!(is_debrid_only_host("https://fileq.net/abc/pack.zip"));
@@ -1327,9 +1347,15 @@ mod tests {
 
     #[test]
     fn debrid_ssrf_guard_blocks_internal_and_non_http_urls() {
-        assert!(validate_debrid_direct_url("https://cdn.real-debrid.com/d/ABC/file.zip", "Real-Debrid").is_ok());
+        assert!(
+            validate_debrid_direct_url("https://cdn.real-debrid.com/d/ABC/file.zip", "Real-Debrid")
+                .is_ok()
+        );
         assert!(validate_debrid_direct_url("http://127.0.0.1:8080/secret", "Real-Debrid").is_err());
-        assert!(validate_debrid_direct_url("http://169.254.169.254/latest/meta-data/", "AllDebrid").is_err());
+        assert!(
+            validate_debrid_direct_url("http://169.254.169.254/latest/meta-data/", "AllDebrid")
+                .is_err()
+        );
         assert!(validate_debrid_direct_url("http://[::ffff:127.0.0.1]/a", "TorBox").is_err());
         assert!(validate_debrid_direct_url("file:///etc/passwd", "Premiumize").is_err());
         assert!(validate_debrid_direct_url("", "Debrid-Link").is_err());
@@ -1347,9 +1373,18 @@ mod tests {
     #[test]
     fn retry_after_clamps_to_spec_bounds() {
         assert_eq!(clamp_429_retry_after(None), Duration::from_secs_f64(1.5));
-        assert_eq!(clamp_429_retry_after(Some("0.2")), Duration::from_secs_f64(0.8));
-        assert_eq!(clamp_429_retry_after(Some("2.5")), Duration::from_secs_f64(2.5));
-        assert_eq!(clamp_429_retry_after(Some("30")), Duration::from_secs_f64(4.0));
+        assert_eq!(
+            clamp_429_retry_after(Some("0.2")),
+            Duration::from_secs_f64(0.8)
+        );
+        assert_eq!(
+            clamp_429_retry_after(Some("2.5")),
+            Duration::from_secs_f64(2.5)
+        );
+        assert_eq!(
+            clamp_429_retry_after(Some("30")),
+            Duration::from_secs_f64(4.0)
+        );
     }
 
     #[tokio::test]
@@ -1373,7 +1408,11 @@ mod tests {
             // test_account must fail closed without making any network call
             let status = test_account("realdebrid", "FAKE_KEY_123", Some(bad_proxy)).await;
             assert!(!status.ok);
-            assert!(status.message.contains("Invalid proxy URL configured for Debrid"));
+            assert!(
+                status
+                    .message
+                    .contains("Invalid proxy URL configured for Debrid")
+            );
             assert!(!status.message.contains("FAKE_KEY_123"));
         }
 
@@ -1401,7 +1440,10 @@ mod tests {
 
         let cfg_proxied =
             build_debrid_http_config(Some("  http://127.0.0.1:8080  "), Some("127.0.0.1")).unwrap();
-        assert_eq!(cfg_proxied.proxy_url.as_deref(), Some("http://127.0.0.1:8080/"));
+        assert_eq!(
+            cfg_proxied.proxy_url.as_deref(),
+            Some("http://127.0.0.1:8080/")
+        );
         assert!(
             cfg_proxied.local_address.is_none(),
             "proxied Debrid client must not bind direct local_address"

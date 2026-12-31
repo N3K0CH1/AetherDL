@@ -14,11 +14,11 @@ use aether_core::fs_io::safe_rmtree;
 use aether_core::platform::{
     attach_child_to_kill_on_close_job, configure_background_command, find_binary,
 };
-use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
-use http::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use parking_lot::Mutex as SyncMutex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::bencode::{
@@ -141,11 +141,7 @@ pub fn build_transmission_add_args_with_files(
         args.insert("sequential_download".into(), json!(true));
     }
     if let Some(files) = only_files {
-        let mut wanted: Vec<usize> = files
-            .iter()
-            .copied()
-            .filter(|&i| i < total_files)
-            .collect();
+        let mut wanted: Vec<usize> = files.iter().copied().filter(|&i| i < total_files).collect();
         wanted.sort_unstable();
         wanted.dedup();
         if wanted.is_empty() {
@@ -339,13 +335,9 @@ impl TransmissionRpc {
     }
 
     pub(super) async fn upgrade_encryption_locked(st: &mut TrState) -> Result<(), String> {
-        Self::rpc_call_locked(
-            st,
-            "session-set",
-            Some(json!({ "encryption": "required" })),
-        )
-        .await
-        .map_err(|e| format!("Failed to enforce Transmission peer encryption live: {e}"))?;
+        Self::rpc_call_locked(st, "session-set", Some(json!({ "encryption": "required" })))
+            .await
+            .map_err(|e| format!("Failed to enforce Transmission peer encryption live: {e}"))?;
         st.require_encryption = true;
         Ok(())
     }
@@ -391,7 +383,9 @@ impl TransmissionRpc {
             }
             Err(e) => {
                 if st.allow_dht && !want_dht {
-                    Err(format!("Failed to disable Transmission DHT/PEX/LPD live: {e}"))
+                    Err(format!(
+                        "Failed to disable Transmission DHT/PEX/LPD live: {e}"
+                    ))
                 } else {
                     Ok(())
                 }
@@ -460,37 +454,38 @@ impl TransmissionRpc {
         let user_c = user.clone();
         let pass_c = pass.clone();
         let eff_require_encryption = eff_cfg.require_encryption;
-        let (child, tmp_dir) = tokio::task::spawn_blocking(move || -> Result<(Child, PathBuf), String> {
-            let tmp_dir = make_temp_daemon_dir(prefix)?;
-            let setup_res = (|| -> Result<Child, String> {
-                let settings_json = serde_json::to_string_pretty(&build_transmission_settings(
-                    &eff_cfg, port, &user_c, &pass_c,
-                ))
-                .map_err(|e| e.to_string())?;
-                write_private_file(&tmp_dir.join("settings.json"), settings_json.as_bytes())?;
+        let (child, tmp_dir) =
+            tokio::task::spawn_blocking(move || -> Result<(Child, PathBuf), String> {
+                let tmp_dir = make_temp_daemon_dir(prefix)?;
+                let setup_res = (|| -> Result<Child, String> {
+                    let settings_json = serde_json::to_string_pretty(&build_transmission_settings(
+                        &eff_cfg, port, &user_c, &pass_c,
+                    ))
+                    .map_err(|e| e.to_string())?;
+                    write_private_file(&tmp_dir.join("settings.json"), settings_json.as_bytes())?;
 
-                let args = build_transmission_launch_args(&eff_cfg, port, &tmp_dir);
-                let mut cmd = Command::new(&tr_bin);
-                configure_background_command(&mut cmd);
-                cmd.args(args);
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-                let child = cmd
-                    .spawn()
-                    .map_err(|e| format!("Failed to spawn transmission-daemon: {e}"))?;
-                let _ = attach_child_to_kill_on_close_job(child.id());
-                Ok(child)
-            })();
+                    let args = build_transmission_launch_args(&eff_cfg, port, &tmp_dir);
+                    let mut cmd = Command::new(&tr_bin);
+                    configure_background_command(&mut cmd);
+                    cmd.args(args);
+                    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                    let child = cmd
+                        .spawn()
+                        .map_err(|e| format!("Failed to spawn transmission-daemon: {e}"))?;
+                    let _ = attach_child_to_kill_on_close_job(child.id());
+                    Ok(child)
+                })();
 
-            match setup_res {
-                Ok(c) => Ok((c, tmp_dir)),
-                Err(e) => {
-                    let _ = safe_rmtree(&tmp_dir);
-                    Err(e)
+                match setup_res {
+                    Ok(c) => Ok((c, tmp_dir)),
+                    Err(e) => {
+                        let _ = safe_rmtree(&tmp_dir);
+                        Err(e)
+                    }
                 }
-            }
-        })
-        .await
-        .map_err(|e| format!("Transmission setup worker panicked: {e}"))??;
+            })
+            .await
+            .map_err(|e| format!("Transmission setup worker panicked: {e}"))??;
 
         st.proc = Some(child);
         st.rpc_url = format!("http://127.0.0.1:{port}/transmission/rpc");
@@ -678,7 +673,12 @@ impl TransmissionRpc {
 
     pub async fn poll_stats(&self, gid: &str) -> Result<TorrentLiveStats, String> {
         let key = Self::normalize_gid(gid);
-        let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
+        let is_priv = self
+            .gid_is_private
+            .lock()
+            .get(&key)
+            .copied()
+            .unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
         let res = Self::rpc_call_locked(
             &mut st,
@@ -750,7 +750,10 @@ impl TransmissionRpc {
             uploaded_bytes: t.get("uploadedEver").and_then(Value::as_u64).unwrap_or(0),
             speed_bps: t.get("rateDownload").and_then(Value::as_u64).unwrap_or(0),
             upload_bps: t.get("rateUpload").and_then(Value::as_u64).unwrap_or(0),
-            seeders: t.get("peersSendingToUs").and_then(Value::as_u64).unwrap_or(0) as u32,
+            seeders: t
+                .get("peersSendingToUs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32,
             peers: t.get("peersConnected").and_then(Value::as_u64).unwrap_or(0) as u32,
             is_finished,
             error: String::new(),
@@ -759,7 +762,12 @@ impl TransmissionRpc {
 
     pub async fn pause(&self, gid: &str) -> Result<(), String> {
         let key = Self::normalize_gid(gid);
-        let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
+        let is_priv = self
+            .gid_is_private
+            .lock()
+            .get(&key)
+            .copied()
+            .unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
         Self::rpc_call_locked(&mut st, "torrent-stop", Some(json!({ "ids": [&key] }))).await?;
         Ok(())
@@ -767,7 +775,12 @@ impl TransmissionRpc {
 
     pub async fn resume(&self, gid: &str) -> Result<(), String> {
         let key = Self::normalize_gid(gid);
-        let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
+        let is_priv = self
+            .gid_is_private
+            .lock()
+            .get(&key)
+            .copied()
+            .unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
         Self::rpc_call_locked(&mut st, "torrent-start", Some(json!({ "ids": [&key] }))).await?;
         Ok(())
@@ -775,7 +788,12 @@ impl TransmissionRpc {
 
     pub async fn remove(&self, gid: &str, delete_files: bool) -> Result<(), String> {
         let key = Self::normalize_gid(gid);
-        let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
+        let is_priv = self
+            .gid_is_private
+            .lock()
+            .get(&key)
+            .copied()
+            .unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
         let daemon_alive = if st.proc.is_some() {
             child_is_alive(&mut st.proc)
@@ -852,12 +870,9 @@ impl TransmissionRpc {
         }
         if !torrent_args.is_empty() {
             // Omitting "ids" applies torrent-set to all active torrents in Transmission RPC.
-            let _ = Self::rpc_call_locked(
-                &mut st,
-                "torrent-set",
-                Some(Value::Object(torrent_args)),
-            )
-            .await;
+            let _ =
+                Self::rpc_call_locked(&mut st, "torrent-set", Some(Value::Object(torrent_args)))
+                    .await;
         }
     }
 

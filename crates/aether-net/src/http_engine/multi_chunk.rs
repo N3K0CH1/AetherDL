@@ -10,8 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
@@ -28,23 +28,22 @@ use tokio::sync::Notify;
 use crate::chunk_pool::{ChunkPoolCoordinator, ChunkWritePipeline};
 use crate::client::{
     is_chrome_tls_host, map_wreq_error, mark_chrome_tls_host, parse_content_encoding_chain,
-    parse_content_range, parse_content_range_total, parse_strong_etag,
-    send_with_redirects_guarded,
+    parse_content_range, parse_content_range_total, parse_strong_etag, send_with_redirects_guarded,
 };
 use crate::limiter::SpeedMeter;
 use crate::{
-    NetError, NetResult, CHUNK_THRESHOLD_BYTES, HOST_CAP_TTL_SECONDS, HTTP_SLICE_MAX, MAX_CHUNKS,
-    MAX_CHUNK_RETRIES,
+    CHUNK_THRESHOLD_BYTES, HOST_CAP_TTL_SECONDS, HTTP_SLICE_MAX, MAX_CHUNK_RETRIES, MAX_CHUNKS,
+    NetError, NetResult,
 };
 
 use super::single_stream::run_single_stream_http;
 use super::{
+    HttpDownloadOptions, ProgressUpdate, RuntimeHostCapTable, SharedTransferState, StopOrTimeout,
     build_request_headers, check_archive_encryption_and_notify, check_file_tail_encryption_async,
     chunks_valid_for_file, contiguous_prefix_len, dynamic_stall_timeout, extract_user_agent,
     fire_verdict, http_last_modified_mismatch, make_worker_http1_client, merge_stream_flush_error,
     read_html_snippet, sleep_interruptible_notify, take_highest_priority_http_error, url_host,
-    validate_refreshed_http_url, wait_for_stop_signal, wait_or_cancel, HttpDownloadOptions,
-    ProgressUpdate, RuntimeHostCapTable, SharedTransferState, StopOrTimeout,
+    validate_refreshed_http_url, wait_for_stop_signal, wait_or_cancel,
 };
 
 #[derive(Debug, Clone)]
@@ -239,7 +238,10 @@ pub(super) async fn execute_multi_chunk_with_stepdown(
                 if matches!(ds.status_code, 401 | 403) && (keep_prefix > 0 || has_non_prefix) {
                     return Err(NetError::permanent_http(
                         ds.status_code,
-                        format!("HTTP {} while downloading (link/session expired)", ds.status_code),
+                        format!(
+                            "HTTP {} while downloading (link/session expired)",
+                            ds.status_code
+                        ),
                     ));
                 }
                 let is_server_cap_signal = matches!(ds.status_code, 429 | 503 | 502 | 200);
@@ -923,9 +925,7 @@ async fn run_multi_chunk_once(
                     // HTTP 200 OK instead of 206 Partial Content (If-Range mismatch or Range ignored)
                     if status == 200
                         && num_chunks > 1
-                        && (pos > 0
-                            || end < total_bytes - 1
-                            || !sent_if_range_val.is_empty())
+                        && (pos > 0 || end < total_bytes - 1 || !sent_if_range_val.is_empty())
                     {
                         if !downshift_ev.swap(true, Ordering::AcqRel) {
                             let mut dm = downshift_meta.lock();
@@ -1232,10 +1232,7 @@ async fn run_multi_chunk_once(
                     tokio::pin!(stall_sleep);
 
                     let mut head_inspect_cb = |prev_pos: u64, written: &[u8]| {
-                        if chunk_idx == 0
-                            && !head_done.load(Ordering::Relaxed)
-                            && prev_pos < 8192
-                        {
+                        if chunk_idx == 0 && !head_done.load(Ordering::Relaxed) && prev_pos < 8192 {
                             let mut hb = head_buf.lock();
                             if prev_pos == hb.len() as u64 {
                                 let need = 8192usize.saturating_sub(hb.len());
@@ -1390,7 +1387,9 @@ async fn run_multi_chunk_once(
                             limiter.consume_async(take as u64, chunk_stop).await;
                             last_data_at = tokio::time::Instant::now();
                             let next_dl = last_data_at
-                                + dynamic_stall_timeout(healthy_worker_count.load(Ordering::Relaxed));
+                                + dynamic_stall_timeout(
+                                    healthy_worker_count.load(Ordering::Relaxed),
+                                );
                             if next_dl.saturating_duration_since(armed_deadline)
                                 >= Duration::from_millis(250)
                             {
@@ -1403,7 +1402,8 @@ async fn run_multi_chunk_once(
                         }
 
                         wbuf.extend_from_slice(&slice[..take]);
-                        let transferred = pipe.logical_pos().saturating_sub(c_start) + wbuf.len() as u64;
+                        let transferred =
+                            pipe.logical_pos().saturating_sub(c_start) + wbuf.len() as u64;
                         let flush_thresh = limiter.effective_flush_bytes(transferred);
                         let flush_interval = if limiter.is_throttled() {
                             Duration::from_millis(100)
@@ -1496,8 +1496,7 @@ async fn run_multi_chunk_once(
                                     )
                                     .is_ok()
                             {
-                                let (snap, committed_done) =
-                                    coord.snapshot_chunks_and_downloaded();
+                                let (snap, committed_done) = coord.snapshot_chunks_and_downloaded();
                                 let ui_done = committed_done
                                     .saturating_add(wbuf.len() as u64)
                                     .min(total_bytes);
@@ -1680,8 +1679,10 @@ async fn run_multi_chunk_once(
                 if let Some(snap) = bisect_snap {
                     state.lock().chunks = snap.clone();
                     if let Some(ref cb) = on_progress {
-                        last_report_ms
-                            .store(transfer_started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        last_report_ms.store(
+                            transfer_started.elapsed().as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
                         let bps = meter.lock().sample();
                         let eta = if total_bytes > bisect_done && bps > 1.0 {
                             ((total_bytes - bisect_done) as f64 / bps) as u64

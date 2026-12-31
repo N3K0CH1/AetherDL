@@ -12,8 +12,8 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
@@ -30,23 +30,24 @@ use tokio::sync::Notify;
 
 use crate::chunk_pool::{ChunkPoolCoordinator, ChunkWritePipeline, DynamicSplitPlan};
 use crate::client::{
-    is_chrome_tls_host, map_wreq_error, parse_content_disposition, parse_content_encoding_chain,
-    parse_content_range, parse_strong_etag, send_with_redirects_guarded, StreamDecompressor,
+    StreamDecompressor, is_chrome_tls_host, map_wreq_error, parse_content_disposition,
+    parse_content_encoding_chain, parse_content_range, parse_strong_etag,
+    send_with_redirects_guarded,
 };
 use crate::limiter::SpeedMeter;
 use crate::{
-    NetError, NetResult, CHUNK_THRESHOLD_BYTES, HOST_CAP_TTL_SECONDS, HTTP_SLICE_MAX, MAX_CHUNKS,
-    MAX_CHUNK_RETRIES,
+    CHUNK_THRESHOLD_BYTES, HOST_CAP_TTL_SECONDS, HTTP_SLICE_MAX, MAX_CHUNK_RETRIES, MAX_CHUNKS,
+    NetError, NetResult,
 };
 
 use super::{
+    HttpDownloadOptions, ProgressUpdate, RuntimeHostCapTable, SharedTransferState, StopOrTimeout,
     build_post_redirect_headers, build_request_headers, check_archive_encryption_and_notify,
     check_file_tail_encryption_async, collect_stream_first_errors, dynamic_stall_timeout,
     extract_user_agent, fire_verdict, http_last_modified_mismatch, is_strict_single_conn_host,
     make_worker_http1_client, merge_stream_flush_error, read_html_snippet,
     resolve_stream_first_fatal_or_stop, sleep_interruptible_notify, url_host,
-    validate_refreshed_http_url, wait_for_stop_signal, wait_or_cancel, HttpDownloadOptions,
-    ProgressUpdate, RuntimeHostCapTable, SharedTransferState, StopOrTimeout,
+    validate_refreshed_http_url, wait_for_stop_signal, wait_or_cancel,
 };
 
 pub(super) enum StreamFirstHandoff {
@@ -114,9 +115,8 @@ pub(super) async fn run_stream_first_http(
     let mut client0 =
         make_worker_http1_client(&url, &opts.route, conn_timeout, use_chrome, ua_hint.clone())?;
 
-    let should_stop = || {
-        opts.pause_token.load(Ordering::Relaxed) || opts.cancel_token.load(Ordering::Relaxed)
-    };
+    let should_stop =
+        || opts.pause_token.load(Ordering::Relaxed) || opts.cancel_token.load(Ordering::Relaxed);
 
     let mut attempt = 0u32;
     let mut burst_429 = 0u32;
@@ -383,8 +383,7 @@ pub(super) async fn run_stream_first_http(
         let content_range = hdrs
             .get(http::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok());
-        let total_bytes =
-            resolve_stream_first_total_bytes(status, content_length, content_range)?;
+        let total_bytes = resolve_stream_first_total_bytes(status, content_length, content_range)?;
 
         // Virgin 200/206 file stream confirmed! Fire pre-intercept verdict immediately!
         fire_verdict(state, &opts.on_preintercept, true, "ok");
@@ -723,9 +722,8 @@ pub(super) async fn run_stream_first_http(
                                     && (hdrs_w.contains_key(http::header::RETRY_AFTER)
                                         || hdrs_w.contains_key("x-mega-time-left")))
                             {
-                                let mtl = hdrs_w
-                                    .get("x-mega-time-left")
-                                    .and_then(|v| v.to_str().ok());
+                                let mtl =
+                                    hdrs_w.get("x-mega-time-left").and_then(|v| v.to_str().ok());
                                 let ra = hdrs_w
                                     .get(http::header::RETRY_AFTER)
                                     .and_then(|v| v.to_str().ok());
@@ -943,8 +941,7 @@ pub(super) async fn run_stream_first_http(
 
                             while !w_stop() {
                                 let next_item = loop {
-                                    let cur_t_w =
-                                        dynamic_stall_timeout(coord.alive_worker_count());
+                                    let cur_t_w = dynamic_stall_timeout(coord.alive_worker_count());
                                     let desired_dl = last_data_w + cur_t_w;
                                     if desired_dl < armed_dl_w {
                                         armed_dl_w = desired_dl;
@@ -1098,8 +1095,7 @@ pub(super) async fn run_stream_first_http(
                             }
                             spare_buf = pipe_w.into_spare_buf();
                             if let Some(e) = s_err {
-                                if e.is_stalled()
-                                    && coord.yield_chunk_to_peer(wid, chunk_idx, true)
+                                if e.is_stalled() && coord.yield_chunk_to_peer(wid, chunk_idx, true)
                                 {
                                     yielded = true;
                                     break;
@@ -1359,8 +1355,9 @@ pub(super) async fn run_stream_first_http(
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("")
                             .to_ascii_lowercase();
-                        let is_html_p =
-                            expect_file && ct_p.contains("text/html") && !cd_p.contains("attachment");
+                        let is_html_p = expect_file
+                            && ct_p.contains("text/html")
+                            && !cd_p.contains("attachment");
                         let resp_etag_p = hdrs_resp_p
                             .get(http::header::ETAG)
                             .and_then(|v| v.to_str().ok())
@@ -1618,11 +1615,7 @@ pub(super) async fn run_stream_first_http(
                         || pipe_p.logical_pos() + wbuf_p.len() as u64 > end_p
                     {
                         match pipe_p
-                            .submit_and_drain::<fn(u64, &[u8])>(
-                                &mut wbuf_p,
-                                Some(&meter),
-                                None,
-                            )
+                            .submit_and_drain::<fn(u64, &[u8])>(&mut wbuf_p, Some(&meter), None)
                             .await
                         {
                             Ok((np, ne, fin)) => {
@@ -1858,10 +1851,8 @@ pub(super) async fn run_stream_first_http(
                     break;
                 }
             }
-            let need_probe_wait = can_probe
-                && !waited_probe
-                && total_bytes < 8 * 1024 * 1024
-                && live_pos0 >= 65536;
+            let need_probe_wait =
+                can_probe && !waited_probe && total_bytes < 8 * 1024 * 1024 && live_pos0 >= 65536;
             let thresh = opts.limiter.effective_flush_bytes(live_pos0);
             let flush_iv0 = if opts.limiter.is_throttled() {
                 Duration::from_millis(100)
@@ -2040,8 +2031,7 @@ pub(super) async fn run_stream_first_http(
             });
         }
 
-        let mut errs =
-            collect_stream_first_errors(&worker_errors, conn0_flush_err, &mut conn0_err);
+        let mut errs = collect_stream_first_errors(&worker_errors, conn0_flush_err, &mut conn0_err);
         if let Some(err) = resolve_stream_first_fatal_or_stop(
             &mut errs,
             opts.cancel_token.load(Ordering::Relaxed),

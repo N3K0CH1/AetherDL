@@ -11,16 +11,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
-use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, Notify};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use aether_core::models::RouteSpec;
 use aether_core::platform::default_download_dir;
 
 use crate::cdp::CdpClient;
 use crate::policy::{
-    build_chromium_launch_args, is_preintercept_bypassed, CaptureBrowserKind, CaptureBrowserSpec,
-    CdpResponseClassification, DEFAULT_CAPTURE_USER_AGENT,
+    CaptureBrowserKind, CaptureBrowserSpec, CdpResponseClassification, DEFAULT_CAPTURE_USER_AGENT,
+    build_chromium_launch_args, is_preintercept_bypassed,
 };
 use crate::{CaptureError, CaptureEvent, CaptureResult, PreInterceptVerdict};
 
@@ -126,7 +126,9 @@ mod core_tests {
                     "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
                     _ => json!({ "id": id, "result": {} }),
                 };
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -256,7 +258,11 @@ mod core_tests {
         }
         assert!(saw_activity);
         assert!(saw_captcha);
-        assert_eq!(mgr.shared.inner.lock().flow_step_count, 0, "0-click policy violated");
+        assert_eq!(
+            mgr.shared.inner.lock().flow_step_count,
+            0,
+            "0-click policy violated"
+        );
     }
 
     #[tokio::test]
@@ -299,7 +305,9 @@ mod extra_chromium_tests {
                     "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
                     _ => json!({ "id": id, "result": {} }),
                 };
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -394,7 +402,9 @@ mod extra_chromium_tests {
                     }
                     _ => json!({ "id": id, "result": {} }),
                 };
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -416,8 +426,12 @@ mod extra_chromium_tests {
             inner.current_url = "https://host.example/file".into();
         }
 
-        let tick_15 = json!({"state": "countdown", "seconds": 15, "url": "https://host.example/file"}).to_string();
-        let tick_12 = json!({"state": "countdown", "seconds": 12, "url": "https://host.example/file"}).to_string();
+        let tick_15 =
+            json!({"state": "countdown", "seconds": 15, "url": "https://host.example/file"})
+                .to_string();
+        let tick_12 =
+            json!({"state": "countdown", "seconds": 12, "url": "https://host.example/file"})
+                .to_string();
 
         mgr.handle_flow_probe_result(&tick_15, 9, "S1", false).await;
         // Three identical ticks at 12s -> triggers stall reveal!
@@ -428,14 +442,18 @@ mod extra_chromium_tests {
         let mut last_cd = None;
         while let Ok(ev) = rx.try_recv() {
             if let CaptureEvent::Activity(a) = ev
-                && a.state == "countdown" {
-                    last_cd = Some(a);
-                }
+                && a.state == "countdown"
+            {
+                last_cd = Some(a);
+            }
         }
         let cd = last_cd.unwrap();
         assert_eq!(cd.countdown_seconds, 12);
         assert_eq!(cd.countdown_total, 15);
-        assert!(cd.browser_visible, "stall after 3 identical ticks must reveal window");
+        assert!(
+            cd.browser_visible,
+            "stall after 3 identical ticks must reveal window"
+        );
         assert!(set_bounds_seen.load(std::sync::atomic::Ordering::SeqCst));
         cdp.close().await;
     }
@@ -459,7 +477,10 @@ mod extra_chromium_tests {
             mgr.handle_flow_probe_result(&click_probe, 11, "S1", true)
                 .await;
         }
-        assert_eq!(mgr.shared.inner.lock().flow_step_count, MAX_POPUP_RETRY_CLICKS);
+        assert_eq!(
+            mgr.shared.inner.lock().flow_step_count,
+            MAX_POPUP_RETRY_CLICKS
+        );
 
         // Fresh session: 15 normal clicks -> capped strictly at 12
         {
@@ -472,7 +493,10 @@ mod extra_chromium_tests {
             mgr.handle_flow_probe_result(&click_probe, 12, "S1", false)
                 .await;
         }
-        assert_eq!(mgr.shared.inner.lock().flow_step_count, MAX_FLOW_CLICK_STEPS);
+        assert_eq!(
+            mgr.shared.inner.lock().flow_step_count,
+            MAX_FLOW_CLICK_STEPS
+        );
     }
 
     #[test]
@@ -513,7 +537,9 @@ mod extra_chromium_tests {
             &[],
         )
         .unwrap();
-        assert!(loopback_args.contains(&"--proxy-bypass-list=localhost;127.0.0.1;[::1]".to_string()));
+        assert!(
+            loopback_args.contains(&"--proxy-bypass-list=localhost;127.0.0.1;[::1]".to_string())
+        );
 
         let win_hidden_args = build_chromium_launch_args(
             prof,
@@ -539,9 +565,7 @@ mod extra_chromium_tests {
             for _ in 0..2 {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let mut ws = accept_async(tcp).await.unwrap();
-                tokio::spawn(async move {
-                    while let Some(Ok(_)) = ws.next().await {}
-                });
+                tokio::spawn(async move { while let Some(Ok(_)) = ws.next().await {} });
             }
         });
 
@@ -574,7 +598,10 @@ mod extra_chromium_tests {
         mgr.terminate_proc(Some(&cdp_clone)).await;
         assert!(mgr.shared.inner.lock().cdp.is_none());
         assert!(cdp_active.is_closed());
-        assert!(!ep.exists(), "ephemeral profile must be deleted on terminate_proc");
+        assert!(
+            !ep.exists(),
+            "ephemeral profile must be deleted on terminate_proc"
+        );
         cdp_other.close().await;
     }
 
@@ -594,7 +621,9 @@ mod extra_chromium_tests {
                 let method = req["method"].as_str().unwrap().to_string();
                 methods_srv.lock().push(method);
                 let resp = json!({ "id": id, "result": {} });
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -634,8 +663,16 @@ mod extra_chromium_tests {
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!mgr.shared.inner.lock().preintercept_claimed);
-        assert!(rx.try_recv().is_err(), "third-party subframe must not trigger pre-intercept");
-        assert!(methods_seen.lock().iter().any(|m| m == "Fetch.continueRequest"));
+        assert!(
+            rx.try_recv().is_err(),
+            "third-party subframe must not trigger pre-intercept"
+        );
+        assert!(
+            methods_seen
+                .lock()
+                .iter()
+                .any(|m| m == "Fetch.continueRequest")
+        );
         cdp.close().await;
     }
 
@@ -662,7 +699,9 @@ mod extra_chromium_tests {
                     "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
                     _ => json!({ "id": id, "result": {} }),
                 };
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -691,7 +730,13 @@ mod extra_chromium_tests {
         }))
         .await;
         assert!(canceled_guids.lock().contains(&"G-EVIL".to_string()));
-        assert!(!mgr.shared.inner.lock().live_downloads.contains_key("G-EVIL"));
+        assert!(
+            !mgr.shared
+                .inner
+                .lock()
+                .live_downloads
+                .contains_key("G-EVIL")
+        );
         assert!(rx.try_recv().is_err());
 
         // Main-frame download is accepted
@@ -703,7 +748,13 @@ mod extra_chromium_tests {
         }))
         .await;
         assert!(!canceled_guids.lock().contains(&"G-MAIN".to_string()));
-        assert!(mgr.shared.inner.lock().live_downloads.contains_key("G-MAIN"));
+        assert!(
+            mgr.shared
+                .inner
+                .lock()
+                .live_downloads
+                .contains_key("G-MAIN")
+        );
         let ev = rx.try_recv().unwrap();
         assert!(matches!(ev, CaptureEvent::BrowserStreamStarted { guid, .. } if guid == "G-MAIN"));
         cdp.close().await;
@@ -731,7 +782,9 @@ mod extra_chromium_tests {
                     ce_srv.notify_one();
                     rc_srv.notified().await;
                     let resp = json!({ "id": id, "result": { "cookies": [] } });
-                    ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                    ws.send(Message::Text(resp.to_string().into()))
+                        .await
+                        .unwrap();
                 } else {
                     if method == "Fetch.failRequest"
                         && let Some(rid) = req["params"]["requestId"].as_str()
@@ -739,7 +792,9 @@ mod extra_chromium_tests {
                         fr_srv.lock().push(rid.to_string());
                     }
                     let resp = json!({ "id": id, "result": {} });
-                    ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                    ws.send(Message::Text(resp.to_string().into()))
+                        .await
+                        .unwrap();
                 }
             }
         });
@@ -830,11 +885,8 @@ mod extra_chromium_tests {
 
     #[tokio::test]
     async fn proxy_url_credentials_split_strips_userinfo_and_supplies_fetch_auth() {
-        let (srv, user, pass) = split_proxy_url_credentials(
-            "http://aether:tok%3A123%21@127.0.0.1:45678",
-            "",
-            "",
-        );
+        let (srv, user, pass) =
+            split_proxy_url_credentials("http://aether:tok%3A123%21@127.0.0.1:45678", "", "");
         assert_eq!(srv, "http://127.0.0.1:45678");
         assert_eq!(user, "aether");
         assert_eq!(pass, "tok:123!");
@@ -860,7 +912,9 @@ mod extra_chromium_tests {
                     *ap_srv.lock() = Some(req["params"]["authChallengeResponse"].clone());
                 }
                 let resp = json!({ "id": id, "result": {} });
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -884,7 +938,10 @@ mod extra_chromium_tests {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let sent = auth_payload.lock().clone().expect("expected Fetch.continueWithAuth");
+        let sent = auth_payload
+            .lock()
+            .clone()
+            .expect("expected Fetch.continueWithAuth");
         assert_eq!(sent["response"], "ProvideCredentials");
         assert_eq!(sent["username"], "aether");
         assert_eq!(sent["password"], "tok:123!");
@@ -948,13 +1005,20 @@ mod extra_chromium_tests {
                 saw_unwrapped = true;
             }
         }
-        assert!(saw_unwrapped, "unwrap_mode must emit magnet: links without SSRF rejection");
+        assert!(
+            saw_unwrapped,
+            "unwrap_mode must emit magnet: links without SSRF rejection"
+        );
 
         #[cfg(unix)]
         {
-            assert!(is_proc_stat_zombie("4242 (chrome (main)) Z 1 4242 4242 0 -1"));
+            assert!(is_proc_stat_zombie(
+                "4242 (chrome (main)) Z 1 4242 4242 0 -1"
+            ));
             assert!(is_proc_stat_zombie("4242 (chromium) X 1 4242"));
-            assert!(!is_proc_stat_zombie("4242 (chrome (main)) S 1 4242 4242 0 -1"));
+            assert!(!is_proc_stat_zombie(
+                "4242 (chrome (main)) S 1 4242 4242 0 -1"
+            ));
             assert!(!is_proc_stat_zombie("4242 (chromium) R 1 4242"));
         }
 
@@ -999,7 +1063,10 @@ mod extra_chromium_tests {
                 saw_failed = true;
             }
         }
-        assert!(saw_failed, "missing staging file must emit BrowserStreamFailed");
+        assert!(
+            saw_failed,
+            "missing staging file must emit BrowserStreamFailed"
+        );
     }
 
     #[tokio::test]
@@ -1045,7 +1112,10 @@ mod extra_chromium_tests {
 
         // Second request with identical upstream proxy MUST reuse existing relay without spawning a new one
         let (sig2, relay2, up2) = mgr.resolve_proxy_endpoint(&req).await.unwrap();
-        assert!(relay2.is_none(), "matching upstream proxy must reuse existing relay");
+        assert!(
+            relay2.is_none(),
+            "matching upstream proxy must reuse existing relay"
+        );
         assert_eq!(sig2, sig1);
         assert_eq!(up2, up1);
 
@@ -1053,7 +1123,10 @@ mod extra_chromium_tests {
         let mut req_diff = req.clone();
         req_diff.route.password = "other".into();
         let (sig3, relay3, up3) = mgr.resolve_proxy_endpoint(&req_diff).await.unwrap();
-        assert!(relay3.is_some(), "different upstream proxy must spawn a new relay");
+        assert!(
+            relay3.is_some(),
+            "different upstream proxy must spawn a new relay"
+        );
         assert_ne!(sig3, sig1);
         assert_ne!(up3, up1);
 
@@ -1096,11 +1169,15 @@ mod extra_chromium_tests {
         assert!(inner.pid.is_none());
         assert!(inner.child.is_none());
         assert!(inner.ephemeral_profile_dir.is_none());
-        assert!(!ep.exists(), "stale ephemeral profile dir must be removed before relaunch");
+        assert!(
+            !ep.exists(),
+            "stale ephemeral profile dir must be removed before relaunch"
+        );
     }
 
     #[tokio::test]
-    async fn download_will_begin_cancels_when_session_changes_during_cookie_export_and_dedups_completed() {
+    async fn download_will_begin_cancels_when_session_changes_during_cookie_export_and_dedups_completed()
+     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let canceled_guids = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1121,7 +1198,9 @@ mod extra_chromium_tests {
                     ce_srv.notify_one();
                     rc_srv.notified().await;
                     let resp = json!({ "id": id, "result": { "cookies": [] } });
-                    ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                    ws.send(Message::Text(resp.to_string().into()))
+                        .await
+                        .unwrap();
                 } else {
                     if method == "Browser.cancelDownload"
                         && let Some(g) = req["params"]["guid"].as_str()
@@ -1129,7 +1208,9 @@ mod extra_chromium_tests {
                         cg_srv.lock().push(g.to_string());
                     }
                     let resp = json!({ "id": id, "result": {} });
-                    ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                    ws.send(Message::Text(resp.to_string().into()))
+                        .await
+                        .unwrap();
                 }
             }
         });
@@ -1173,7 +1254,13 @@ mod extra_chromium_tests {
             canceled_guids.lock().contains(&"G-STALE".to_string()),
             "stale download must be cancelled via Browser.cancelDownload"
         );
-        assert!(!mgr.shared.inner.lock().live_downloads.contains_key("G-STALE"));
+        assert!(
+            !mgr.shared
+                .inner
+                .lock()
+                .live_downloads
+                .contains_key("G-STALE")
+        );
         while let Ok(ev) = rx.try_recv() {
             assert!(
                 !matches!(ev, CaptureEvent::BrowserStreamStarted { .. }),
@@ -1236,8 +1323,14 @@ mod extra_chromium_tests {
                 _ => {}
             }
         }
-        assert_eq!(finished_count, 1, "duplicate completed must emit BrowserStreamFinished once");
-        assert_eq!(completed_count, 1, "duplicate completed must emit Completed once");
+        assert_eq!(
+            finished_count, 1,
+            "duplicate completed must emit BrowserStreamFinished once"
+        );
+        assert_eq!(
+            completed_count, 1,
+            "duplicate completed must emit Completed once"
+        );
         cdp.close().await;
     }
 
@@ -1264,7 +1357,9 @@ mod extra_chromium_tests {
                     "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
                     _ => json!({ "id": id, "result": {} }),
                 };
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -1347,7 +1442,9 @@ mod extra_chromium_tests {
                     _ => {}
                 }
                 let resp = json!({ "id": id, "result": {} });
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -1446,7 +1543,12 @@ mod extra_chromium_tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
 
         let closed = closed_targets.lock().clone();
-        for safe_tid in ["TAB-BLANK", "TAB-BLANK-UPPER", "TAB-SRCDOC", "TAB-SRCDOC-FRAG"] {
+        for safe_tid in [
+            "TAB-BLANK",
+            "TAB-BLANK-UPPER",
+            "TAB-SRCDOC",
+            "TAB-SRCDOC-FRAG",
+        ] {
             assert!(
                 !closed.contains(&safe_tid.to_string()),
                 "safe blank tab {safe_tid} must NEVER be closed; closed={closed:?}"
@@ -1508,7 +1610,9 @@ mod extra_chromium_tests {
             inner.event_tx = Some(tx);
             inner.staging_dir = staging.clone();
             inner.session_seq = 11;
-            inner.live_downloads.insert(dl_ok.guid.clone(), dl_ok.clone());
+            inner
+                .live_downloads
+                .insert(dl_ok.guid.clone(), dl_ok.clone());
             inner
                 .live_downloads
                 .insert(dl_miss.guid.clone(), dl_miss.clone());
@@ -1556,7 +1660,8 @@ mod extra_chromium_tests {
     }
 
     #[tokio::test]
-    async fn finish_unwrap_preserves_unwrap_mode_on_blocked_url_and_rechecks_session_after_cookie_export() {
+    async fn finish_unwrap_preserves_unwrap_mode_on_blocked_url_and_rechecks_session_after_cookie_export()
+     {
         let mgr = CaptureSessionManager::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
         {
@@ -1610,10 +1715,14 @@ mod extra_chromium_tests {
                     ce_srv.notify_one();
                     rc_srv.notified().await;
                     let resp = json!({ "id": id, "result": { "cookies": [] } });
-                    ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                    ws.send(Message::Text(resp.to_string().into()))
+                        .await
+                        .unwrap();
                 } else {
                     let resp = json!({ "id": id, "result": {} });
-                    ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                    ws.send(Message::Text(resp.to_string().into()))
+                        .await
+                        .unwrap();
                 }
             }
         });
@@ -1706,7 +1815,9 @@ mod extra_chromium_tests {
             inner.event_tx = Some(tx);
             inner.staging_dir = staging.clone();
             inner.session_seq = 20;
-            inner.live_downloads.insert(dl_done.guid.clone(), dl_done.clone());
+            inner
+                .live_downloads
+                .insert(dl_done.guid.clone(), dl_done.clone());
         }
 
         // Completed download still awaiting finalization MUST count as an active stream
@@ -1717,8 +1828,17 @@ mod extra_chromium_tests {
 
         // Non-forced close(false) must NOT tear down or unlink the finalizing download
         mgr.close(false).await;
-        assert!(mgr.shared.inner.lock().live_downloads.contains_key("G-FINALIZING"));
-        assert!(done_path.is_file(), "close(false) must not delete finalizing file");
+        assert!(
+            mgr.shared
+                .inner
+                .lock()
+                .live_downloads
+                .contains_key("G-FINALIZING")
+        );
+        assert!(
+            done_path.is_file(),
+            "close(false) must not delete finalizing file"
+        );
 
         // terminate_proc() when !shut_down must drain/unlink incomplete entries while preserving completed ones
         mgr.shared
@@ -1728,18 +1848,33 @@ mod extra_chromium_tests {
             .insert(dl_partial.guid.clone(), dl_partial);
         mgr.terminate_proc(None).await;
         assert!(
-            mgr.shared.inner.lock().live_downloads.contains_key("G-FINALIZING"),
+            mgr.shared
+                .inner
+                .lock()
+                .live_downloads
+                .contains_key("G-FINALIZING"),
             "terminate_proc(!shut_down) must preserve completed download awaiting finalization"
         );
         assert!(
-            !mgr.shared.inner.lock().live_downloads.contains_key("G-PARTIAL"),
+            !mgr.shared
+                .inner
+                .lock()
+                .live_downloads
+                .contains_key("G-PARTIAL"),
             "terminate_proc(!shut_down) must drain incomplete downloads"
         );
-        assert!(done_path.is_file(), "completed staging file must remain intact on disk");
-        assert!(!partial_path.exists(), "incomplete staging file must be unlinked");
+        assert!(
+            done_path.is_file(),
+            "completed staging file must remain intact on disk"
+        );
+        assert!(
+            !partial_path.exists(),
+            "incomplete staging file must be unlinked"
+        );
 
         // Finalizer completes cleanly, emits both events, and clears has_active_stream()
-        mgr.finalize_completed_browser_stream(dl_done, staging).await;
+        mgr.finalize_completed_browser_stream(dl_done, staging)
+            .await;
         assert!(!mgr.has_active_stream());
         assert!(mgr.shared.inner.lock().live_downloads.is_empty());
 
@@ -1828,7 +1963,9 @@ mod extra_chromium_tests {
             inner.event_tx = Some(tx);
             inner.staging_dir = staging.clone();
             inner.session_seq = 21;
-            inner.live_downloads.insert(dl_done.guid.clone(), dl_done.clone());
+            inner
+                .live_downloads
+                .insert(dl_done.guid.clone(), dl_done.clone());
             inner.live_downloads.insert(dl_inc.guid.clone(), dl_inc);
         }
 
@@ -1846,23 +1983,34 @@ mod extra_chromium_tests {
             vec!["G-INC".to_string()],
             "on_ws_disconnect must fail only incomplete downloads"
         );
-        assert!(!inc_path.exists(), "incomplete staging file must be cleaned up");
-        assert!(done_path.is_file(), "completed staging file must survive on_ws_disconnect");
         assert!(
-            mgr.shared.inner.lock().live_downloads.contains_key("G-DONE"),
+            !inc_path.exists(),
+            "incomplete staging file must be cleaned up"
+        );
+        assert!(
+            done_path.is_file(),
+            "completed staging file must survive on_ws_disconnect"
+        );
+        assert!(
+            mgr.shared
+                .inner
+                .lock()
+                .live_downloads
+                .contains_key("G-DONE"),
             "completed download must remain in live_downloads for finalizer"
         );
 
         // Finalizer now runs after disconnect and MUST emit BrowserStreamFinished + Completed
-        mgr.finalize_completed_browser_stream(dl_done, staging).await;
+        mgr.finalize_completed_browser_stream(dl_done, staging)
+            .await;
 
         let mut saw_finished = false;
         let mut saw_completed = false;
         while let Ok(ev) = rx.try_recv() {
             match ev {
-                CaptureEvent::BrowserStreamFinished { guid, staging_path, .. }
-                    if guid == "G-DONE" =>
-                {
+                CaptureEvent::BrowserStreamFinished {
+                    guid, staging_path, ..
+                } if guid == "G-DONE" => {
                     assert_eq!(staging_path, expected_done_path);
                     saw_finished = true;
                 }
@@ -1879,8 +2027,14 @@ mod extra_chromium_tests {
                 _ => {}
             }
         }
-        assert!(saw_finished, "finalizer must emit BrowserStreamFinished after ws disconnect");
-        assert!(saw_completed, "finalizer must emit Completed after ws disconnect");
+        assert!(
+            saw_finished,
+            "finalizer must emit BrowserStreamFinished after ws disconnect"
+        );
+        assert!(
+            saw_completed,
+            "finalizer must emit Completed after ws disconnect"
+        );
         assert!(!mgr.has_active_stream());
     }
 
@@ -1907,7 +2061,9 @@ mod extra_chromium_tests {
                     ce_srv.notify_one();
                     rc_srv.notified().await;
                     let resp = json!({ "id": id, "result": { "cookies": [] } });
-                    ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                    ws.send(Message::Text(resp.to_string().into()))
+                        .await
+                        .unwrap();
                 } else {
                     if method == "Browser.cancelDownload"
                         && let Some(g) = req["params"]["guid"].as_str()
@@ -1915,7 +2071,9 @@ mod extra_chromium_tests {
                         cg_srv.lock().push(g.to_string());
                     }
                     let resp = json!({ "id": id, "result": {} });
-                    ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                    ws.send(Message::Text(resp.to_string().into()))
+                        .await
+                        .unwrap();
                 }
             }
         });
@@ -1929,7 +2087,9 @@ mod extra_chromium_tests {
                 let req: Value = serde_json::from_str(&txt).unwrap();
                 let id = req["id"].as_u64().unwrap();
                 let resp = json!({ "id": id, "result": {} });
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -1983,7 +2143,11 @@ mod extra_chromium_tests {
             "download must be cancelled on original CDP when inner.cdp changed during cookie export"
         );
         assert!(
-            !mgr.shared.inner.lock().live_downloads.contains_key("G-CDP-SWAP"),
+            !mgr.shared
+                .inner
+                .lock()
+                .live_downloads
+                .contains_key("G-CDP-SWAP"),
             "live_downloads must NOT insert download after CDP connection changed"
         );
         while let Ok(ev) = rx.try_recv() {
@@ -2069,7 +2233,8 @@ mod extra_chromium_tests {
     }
 
     #[tokio::test]
-    async fn finalize_completed_browser_stream_old_session_does_not_clobber_newer_session_activity() {
+    async fn finalize_completed_browser_stream_old_session_does_not_clobber_newer_session_activity()
+    {
         let dir = tempfile::tempdir().unwrap();
         let staging = dir.path().join("staging");
         fs::create_dir_all(&staging).unwrap();
@@ -2107,7 +2272,9 @@ mod extra_chromium_tests {
             inner.staging_dir = staging.clone();
             // Newer capture session (seq 2) is already active
             inner.session_seq = 2;
-            inner.live_downloads.insert(dl_ok.guid.clone(), dl_ok.clone());
+            inner
+                .live_downloads
+                .insert(dl_ok.guid.clone(), dl_ok.clone());
         }
         mgr.emit_activity(
             true,
@@ -2141,7 +2308,9 @@ mod extra_chromium_tests {
                     saw_completed = true;
                 }
                 CaptureEvent::Activity(act) => {
-                    panic!("older session finalizer must NOT emit Activity({act:?}) for newer session");
+                    panic!(
+                        "older session finalizer must NOT emit Activity({act:?}) for newer session"
+                    );
                 }
                 _ => {}
             }
@@ -2203,12 +2372,15 @@ mod extra_chromium_tests {
                 saw_idle = true;
             }
         }
-        assert!(saw_idle, "current-session finalizer must still emit idle when no streams remain");
+        assert!(
+            saw_idle,
+            "current-session finalizer must still emit idle when no streams remain"
+        );
     }
 
     #[tokio::test]
     async fn stale_on_ws_disconnect_and_terminate_proc_leave_booting_session_untouched_when_cdp_none()
-    {
+     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -2228,14 +2400,10 @@ mod extra_chromium_tests {
         let s2_part = staging.join("session2.part");
         fs::write(&s2_part, b"in-flight").unwrap();
 
-        let relay = LocalSocksHttpRelay::start(
-            "127.0.0.1".into(),
-            9,
-            "s2-user".into(),
-            "s2-pass".into(),
-        )
-        .await
-        .unwrap();
+        let relay =
+            LocalSocksHttpRelay::start("127.0.0.1".into(), 9, "s2-user".into(), "s2-pass".into())
+                .await
+                .unwrap();
 
         let mgr = CaptureSessionManager::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2286,7 +2454,10 @@ mod extra_chromium_tests {
         let assert_session2_intact = |stage: &str| {
             let inner = mgr.shared.inner.lock();
             assert!(inner.cdp.is_none(), "{stage}: cdp must remain None");
-            assert!(inner.relay.is_some(), "{stage}: live relay must stay intact");
+            assert!(
+                inner.relay.is_some(),
+                "{stage}: live relay must stay intact"
+            );
             assert_eq!(
                 inner.active_upstream_proxy_sig.as_deref(),
                 Some("upstream-sig-s2"),
@@ -2299,7 +2470,10 @@ mod extra_chromium_tests {
             );
             assert!(inner.window_hidden, "{stage}: window_hidden must stay true");
             assert!(inner.headless_mode, "{stage}: headless_mode must stay true");
-            assert!(inner.last_activity.active, "{stage}: last_activity must stay active");
+            assert!(
+                inner.last_activity.active,
+                "{stage}: last_activity must stay active"
+            );
             assert_eq!(inner.last_activity.state, "probing");
             assert_eq!(inner.last_activity.host, "session2.example");
             assert!(
@@ -2406,7 +2580,10 @@ mod extra_chromium_tests {
             password: String::new(),
             local_address: None,
         };
-        let (sig_https, _, _) = mgr.resolve_proxy_endpoint(&req_recover_https).await.unwrap();
+        let (sig_https, _, _) = mgr
+            .resolve_proxy_endpoint(&req_recover_https)
+            .await
+            .unwrap();
         assert_eq!(sig_https.0, "https://proxy.example:443");
 
         // (b) !is_direct with missing host/port and no/invalid proxy_url MUST fail closed (never direct!)
@@ -2538,9 +2715,10 @@ mod extra_chromium_tests {
         }
 
         let mgr_promote = mgr.clone();
-        let promote_task = tokio::spawn(async move {
-            mgr_promote.promote_headless_to_visible("human_gate").await
-        });
+        let promote_task =
+            tokio::spawn(
+                async move { mgr_promote.promote_headless_to_visible("human_gate").await },
+            );
 
         // Wait until stale promotion (seq 1) is paused inside export_cookies_persist()
         cookies_entered.notified().await;
@@ -2560,8 +2738,9 @@ mod extra_chromium_tests {
             inner.event_tx = Some(tx2);
             inner.current_url = "https://newer.example/challenge".into();
             inner.context.orig_url = "https://newer.example/challenge".into();
-            inner.active_request =
-                Some(CaptureSessionRequest::new("https://newer.example/challenge"));
+            inner.active_request = Some(CaptureSessionRequest::new(
+                "https://newer.example/challenge",
+            ));
         }
         mgr.emit_activity(
             true,
@@ -2581,11 +2760,16 @@ mod extra_chromium_tests {
         assert!(!promoted);
 
         if let Ok(ev) = rx2.try_recv() {
-            panic!("stale promote_headless_to_visible must NOT emit {ev:?} onto newer session channel");
+            panic!(
+                "stale promote_headless_to_visible must NOT emit {ev:?} onto newer session channel"
+            );
         }
         {
             let inner = mgr.shared.inner.lock();
-            assert!(inner.last_activity.active, "newer session last_activity must remain active");
+            assert!(
+                inner.last_activity.active,
+                "newer session last_activity must remain active"
+            );
             assert_eq!(inner.last_activity.state, "human_gate");
             assert_eq!(inner.last_activity.host, "newer.example");
             assert_eq!(inner.promoting_headless_seq, None);
@@ -2621,7 +2805,10 @@ mod extra_chromium_tests {
         mgr.terminate_proc(None).await;
         let mut saw_idle_mismatch = false;
         while let Ok(ev) = rx2.try_recv() {
-            if let CaptureEvent::Activity(act) = ev && !act.active && act.state == "idle" {
+            if let CaptureEvent::Activity(act) = ev
+                && !act.active
+                && act.state == "idle"
+            {
                 saw_idle_mismatch = true;
             }
         }
@@ -2649,18 +2836,31 @@ mod extra_chromium_tests {
             inner.active_request =
                 Some(CaptureSessionRequest::new("ftp://blocked.example/file.bin"));
         }
-        mgr.emit_activity(true, "probing", "https://valid.example/file", 0, 0, Some(false));
+        mgr.emit_activity(
+            true,
+            "probing",
+            "https://valid.example/file",
+            0,
+            0,
+            Some(false),
+        );
         while rx3.try_recv().is_ok() {}
 
         let promoted_fail = mgr.promote_headless_to_visible("human_gate").await;
         assert!(!promoted_fail);
         let mut saw_idle_fail = false;
         while let Ok(ev) = rx3.try_recv() {
-            if let CaptureEvent::Activity(act) = ev && !act.active && act.state == "idle" {
+            if let CaptureEvent::Activity(act) = ev
+                && !act.active
+                && act.state == "idle"
+            {
                 saw_idle_fail = true;
             }
         }
-        assert!(saw_idle_fail, "same-session promotion failure must emit idle");
+        assert!(
+            saw_idle_fail,
+            "same-session promotion failure must emit idle"
+        );
         {
             let inner = mgr.shared.inner.lock();
             assert!(!inner.last_activity.active);
@@ -2779,12 +2979,22 @@ mod extra_chromium_tests {
             inner.context.orig_url = "https://example.com/file.bin".into();
             inner.active_request = Some(bad_proxy_req);
         }
-        mgr.emit_activity(true, "probing", "https://example.com/file.bin", 0, 0, Some(false));
+        mgr.emit_activity(
+            true,
+            "probing",
+            "https://example.com/file.bin",
+            0,
+            0,
+            Some(false),
+        );
         while rx2.try_recv().is_ok() {}
         assert!(!mgr.promote_headless_to_visible("human_gate").await);
         let mut saw_idle2 = false;
         while let Ok(ev) = rx2.try_recv() {
-            if let CaptureEvent::Activity(act) = ev && !act.active && act.state == "idle" {
+            if let CaptureEvent::Activity(act) = ev
+                && !act.active
+                && act.state == "idle"
+            {
                 saw_idle2 = true;
             }
         }
@@ -2804,7 +3014,14 @@ mod extra_chromium_tests {
             inner.cancel_gen = 5;
             inner.shut_down = false;
         }
-        mgr.emit_activity(true, "probing", "https://active.example/file", 0, 0, Some(true));
+        mgr.emit_activity(
+            true,
+            "probing",
+            "https://active.example/file",
+            0,
+            0,
+            Some(true),
+        );
         while rx3.try_recv().is_ok() {}
 
         // Stale session_seq or cancel_gen must NOT clobber active session
@@ -3116,7 +3333,8 @@ mod extra_chromium_tests {
         assert_eq!(extract_eval_string_result(&num_res), None);
 
         // Clean string result without exceptionDetails MUST succeed
-        let ok_res = json!({ "result": { "type": "string", "value": "{\"state\":\"already_clicked\"}" } });
+        let ok_res =
+            json!({ "result": { "type": "string", "value": "{\"state\":\"already_clicked\"}" } });
         assert_eq!(
             extract_eval_string_result(&ok_res),
             Some("{\"state\":\"already_clicked\"}")
@@ -3182,7 +3400,10 @@ mod extra_chromium_tests {
             ("PING-LOOPBACK", "http://127.0.0.1:8080/internal"),
             ("PING-IMDS", "http://169.254.169.254/latest/meta-data/"),
             ("PING-AD", "https://popads.net/track"),
-            ("PING-MAGNET", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"),
+            (
+                "PING-MAGNET",
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            ),
             ("PING-BLANK", "about:blank"),
         ] {
             mgr.on_fetch_request_paused(
@@ -3219,7 +3440,13 @@ mod extra_chromium_tests {
 
         let failed = failed_reqs.lock().clone();
         let continued = continued_reqs.lock().clone();
-        for bad in ["PING-LOOPBACK", "PING-IMDS", "PING-AD", "PING-MAGNET", "PING-BLANK"] {
+        for bad in [
+            "PING-LOOPBACK",
+            "PING-IMDS",
+            "PING-AD",
+            "PING-MAGNET",
+            "PING-BLANK",
+        ] {
             assert!(
                 failed.contains(&bad.to_string()),
                 "Ping target {bad} must be aborted via Fetch.failRequest; failed={failed:?}"
@@ -3236,10 +3463,22 @@ mod extra_chromium_tests {
         // and magnet: Ping did NOT trigger UnwrappedUrl.
         {
             let inner = mgr.shared.inner.lock();
-            assert!(inner.last_post_at.is_none(), "Ping POST must not poison last_post_at");
-            assert!(inner.recent_requests.is_empty(), "Ping must not mutate recent_requests");
-            assert!(inner.recent_req_headers.is_empty(), "Ping must not mutate recent_req_headers");
-            assert!(!inner.preintercept_claimed, "Ping must not trigger download pre-intercept");
+            assert!(
+                inner.last_post_at.is_none(),
+                "Ping POST must not poison last_post_at"
+            );
+            assert!(
+                inner.recent_requests.is_empty(),
+                "Ping must not mutate recent_requests"
+            );
+            assert!(
+                inner.recent_req_headers.is_empty(),
+                "Ping must not mutate recent_req_headers"
+            );
+            assert!(
+                !inner.preintercept_claimed,
+                "Ping must not trigger download pre-intercept"
+            );
         }
         assert!(
             rx.try_recv().is_err(),
@@ -3338,7 +3577,9 @@ mod extra_chromium_tests {
                     "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
                     _ => json!({ "id": id, "result": {} }),
                 };
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -3492,7 +3733,9 @@ mod phase2c_tests {
                     "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
                     _ => json!({ "id": id, "result": {} }),
                 };
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -3598,7 +3841,9 @@ mod phase2c_tests {
                     cg_srv.lock().push(g.to_string());
                 }
                 let resp = json!({ "id": id, "result": {} });
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -3658,8 +3903,14 @@ mod phase2c_tests {
         assert!(!mgr.shared.inner.lock().live_downloads.contains_key("G-ONE"));
         assert!(mgr.shared.inner.lock().live_downloads.contains_key("G-TWO"));
         assert!(mgr.has_active_stream());
-        assert!(!part1.exists(), "cancelled stream staging file should be unlinked");
-        assert!(part2.exists(), "sibling stream staging file must remain intact");
+        assert!(
+            !part1.exists(),
+            "cancelled stream staging file should be unlinked"
+        );
+        assert!(
+            part2.exists(),
+            "sibling stream staging file must remain intact"
+        );
 
         // Sibling stream G-TWO completes cleanly
         mgr.on_download_progress(&json!({
@@ -3722,7 +3973,9 @@ mod phase2c_tests {
                     }),
                     _ => json!({ "id": id, "result": {} }),
                 };
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -3762,7 +4015,9 @@ mod phase2c_tests {
         .await;
 
         assert!(
-            canceled_guids.lock().contains(&"G-HANDOFF-TRUE".to_string()),
+            canceled_guids
+                .lock()
+                .contains(&"G-HANDOFF-TRUE".to_string()),
             "handoff returning true MUST cancel Chromium's single-stream download"
         );
         assert!(
@@ -3773,7 +4028,10 @@ mod phase2c_tests {
                 .contains_key("G-HANDOFF-TRUE"),
             "handed-off download must not be tracked as a live browser stream"
         );
-        let seen = observed_info.lock().clone().expect("callback must receive PreInterceptInfo");
+        let seen = observed_info
+            .lock()
+            .clone()
+            .expect("callback must receive PreInterceptInfo");
         assert_eq!(seen.guid, "G-HANDOFF-TRUE");
         assert_eq!(seen.filename, "archive.7z");
         assert_eq!(seen.cookie_header, "dl_tok=cookie_abc");
@@ -3816,15 +4074,18 @@ mod phase2c_tests {
         .await;
 
         assert!(
-            !canceled_guids.lock().contains(&"G-HANDOFF-FALSE".to_string()),
+            !canceled_guids
+                .lock()
+                .contains(&"G-HANDOFF-FALSE".to_string()),
             "handoff returning false must NOT cancel Chromium download"
         );
-        assert!(mgr2
-            .shared
-            .inner
-            .lock()
-            .live_downloads
-            .contains_key("G-HANDOFF-FALSE"));
+        assert!(
+            mgr2.shared
+                .inner
+                .lock()
+                .live_downloads
+                .contains_key("G-HANDOFF-FALSE")
+        );
         let ev2 = rx2.try_recv().unwrap();
         assert!(matches!(
             ev2,
@@ -3977,7 +4238,8 @@ mod phase2c_tests {
     }
 
     #[tokio::test]
-    async fn cdp_event_pump_decouples_slow_download_will_begin_from_fetch_events_and_replays_early_progress() {
+    async fn cdp_event_pump_decouples_slow_download_will_begin_from_fetch_events_and_replays_early_progress()
+     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let cookies_entered = Arc::new(Notify::new());
@@ -4113,7 +4375,10 @@ mod phase2c_tests {
                 }
             }
         }
-        assert!(saw_started, "BrowserStreamStarted must fire once downloadWillBegin completes");
+        assert!(
+            saw_started,
+            "BrowserStreamStarted must fire once downloadWillBegin completes"
+        );
         assert!(
             saw_replayed_progress,
             "early Browser.downloadProgress received during async downloadWillBegin must replay"
@@ -4195,7 +4460,9 @@ mod phase2c_tests {
             inner.session_seq = 92;
             inner.targets.set_primary("MAIN-92", None);
             inner.context.orig_url = "https://filehost.example/dl/92".into();
-            inner.in_flight_download_begins.insert("G-HANDOFF-CLEAN".into());
+            inner
+                .in_flight_download_begins
+                .insert("G-HANDOFF-CLEAN".into());
             inner.pending_download_progress.insert(
                 "G-HANDOFF-CLEAN".into(),
                 vec![
@@ -4234,7 +4501,11 @@ mod phase2c_tests {
         }))
         .await;
 
-        assert_eq!(*seen_seq.lock(), Some(92), "PreInterceptInfo must carry session_seq");
+        assert_eq!(
+            *seen_seq.lock(),
+            Some(92),
+            "PreInterceptInfo must carry session_seq"
+        );
         assert!(
             !staged_early.exists() && !staged_early_cr.exists(),
             "validated buffered filePath inside staging_dir must be unlinked on handoff"
@@ -4369,7 +4640,8 @@ mod phase2c_tests {
     }
 
     #[tokio::test]
-    async fn subresource_ssrf_blocks_internal_fetch_xhr_image_script_ws_and_allows_public_and_loopback_session() {
+    async fn subresource_ssrf_blocks_internal_fetch_xhr_image_script_ws_and_allows_public_and_loopback_session()
+     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let actions = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
@@ -4395,7 +4667,9 @@ mod phase2c_tests {
                     cont_srv.notify_waiters();
                 }
                 let resp = json!({ "id": id, "result": {} });
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -4581,7 +4855,10 @@ mod phase2c_tests {
                 captchas += 1;
             }
         }
-        assert_eq!(captchas, 1, "consecutive HumanGate ticks must stay deduplicated");
+        assert_eq!(
+            captchas, 1,
+            "consecutive HumanGate ticks must stay deduplicated"
+        );
 
         // 3. Single transient non-gate tick on same URL does NOT prematurely reset
         mgr.handle_flow_probe_result(&countdown, 40, "S40", false)
@@ -4829,7 +5106,9 @@ mod phase2c_tests {
         }))
         .await;
         assert!(
-            cancelled_downloads.lock().contains(&"G-EVIL-EXE".to_string()),
+            cancelled_downloads
+                .lock()
+                .contains(&"G-EVIL-EXE".to_string()),
             "untrusted third-party popup download must be cancelled by subframe guard"
         );
 
@@ -4905,7 +5184,8 @@ mod phase2c_tests {
         // Loopback session using the exact same proxy URL MUST detect proxy_diff and return ProxyRouteBusy
         let mut req = CaptureSessionRequest::new("http://127.0.0.1:8080/local.bin");
         req.hidden_first = false;
-        req.chromium_proxy_endpoint = Some(("http://127.0.0.1:8888".into(), String::new(), String::new()));
+        req.chromium_proxy_endpoint =
+            Some(("http://127.0.0.1:8888".into(), String::new(), String::new()));
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let fake_spec = CaptureBrowserSpec {
@@ -4949,7 +5229,8 @@ mod phase2c_tests {
     }
 
     #[test]
-    fn sub_target_eval_transient_errors_tolerate_retries_and_evict_configured_targets_on_threshold_or_terminal() {
+    fn sub_target_eval_transient_errors_tolerate_retries_and_evict_configured_targets_on_threshold_or_terminal()
+     {
         let mgr = CaptureSessionManager::new();
         {
             let mut inner = mgr.shared.inner.lock();
@@ -4983,7 +5264,11 @@ mod phase2c_tests {
         assert!(!mgr.record_sub_target_eval_error("SUB-1", "SID-1", &transient_iw));
         assert!(!mgr.record_sub_target_eval_error("SUB-1", "SID-1", &transient_to));
         assert_eq!(
-            mgr.shared.inner.lock().targets.allowed_step_session("SUB-1"),
+            mgr.shared
+                .inner
+                .lock()
+                .targets
+                .allowed_step_session("SUB-1"),
             Some("SID-1")
         );
 
@@ -5010,7 +5295,11 @@ mod phase2c_tests {
         );
         assert!(!mgr.record_sub_target_eval_error("SUB-2", "SID-OLD", &terminal));
         assert_eq!(
-            mgr.shared.inner.lock().targets.allowed_step_session("SUB-2"),
+            mgr.shared
+                .inner
+                .lock()
+                .targets
+                .allowed_step_session("SUB-2"),
             Some("SID-2")
         );
 
@@ -5207,10 +5496,25 @@ mod phase2c_tests {
         }
 
         // Wrong seq, mismatched sid, or evicted target MUST be rejected even with allowed URL
-        assert!(!mgr.try_promote_sub_target_probe(4, "SUB-1", "SID-SUB", "https://dl.1fichier.com/step2"));
-        assert!(!mgr.try_promote_sub_target_probe(5, "SUB-1", "SID-WRONG", "https://dl.1fichier.com/step2"));
+        assert!(!mgr.try_promote_sub_target_probe(
+            4,
+            "SUB-1",
+            "SID-SUB",
+            "https://dl.1fichier.com/step2"
+        ));
+        assert!(!mgr.try_promote_sub_target_probe(
+            5,
+            "SUB-1",
+            "SID-WRONG",
+            "https://dl.1fichier.com/step2"
+        ));
         mgr.shared.inner.lock().targets.remove_non_primary("SUB-1");
-        assert!(!mgr.try_promote_sub_target_probe(5, "SUB-1", "SID-SUB", "https://dl.1fichier.com/step2"));
+        assert!(!mgr.try_promote_sub_target_probe(
+            5,
+            "SUB-1",
+            "SID-SUB",
+            "https://dl.1fichier.com/step2"
+        ));
         assert_eq!(mgr.shared.inner.lock().targets.primary_id(), "MAIN-1");
 
         // 2. End-to-end flow_assistant_loop tick: evicted mid-eval OR untrusted-URL sub_tid
@@ -5337,7 +5641,8 @@ mod phase2c_tests {
         {
             let inner = mgr.shared.inner.lock();
             assert_eq!(
-                inner.targets.primary_id(), "MAIN-1",
+                inner.targets.primary_id(),
+                "MAIN-1",
                 "evicted/untrusted sub-target must NEVER promote to primary_target_id"
             );
             assert_eq!(inner.flow_step_count, 0, "must NOT execute flow click step");
@@ -5408,12 +5713,13 @@ mod phase2c_tests {
             inner
                 .unwrap_flag_script_ids
                 .insert("SID-OLD".into(), "1".into());
-            inner
-                .guard_script_ids
-                .insert("SID-OLD".into(), "2".into());
+            inner.guard_script_ids.insert("SID-OLD".into(), "2".into());
         }
 
-        assert!(mgr.navigate_existing("https://example.com/file", false).await);
+        assert!(
+            mgr.navigate_existing("https://example.com/file", false)
+                .await
+        );
         tokio::time::sleep(Duration::from_millis(60)).await;
 
         assert!(
@@ -5448,7 +5754,9 @@ mod phase2c_tests {
                     "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
                     _ => json!({ "id": id, "result": {} }),
                 };
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 

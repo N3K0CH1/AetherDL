@@ -25,22 +25,22 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 
 use aether_core::fs_io::{enforce_private_permissions, safe_rmtree};
 use aether_core::models::{CaptureActivity, RouteSpec};
-use aether_core::platform::{default_download_dir, kill_process_tree, ChildProcessTreeGuard};
+use aether_core::platform::{ChildProcessTreeGuard, default_download_dir, kill_process_tree};
 use aether_core::proxy::LocalSocksHttpRelay;
 
 use crate::cdp::CdpClient;
 use crate::cookies::save_capture_cookies;
 use crate::policy::{
-    collect_chromium_capture_roots, default_chromium_capture_root, CaptureBrowserSpec,
-    DEFAULT_CAPTURE_USER_AGENT, HUMAN_GATE_BANNER_TEXT,
+    CaptureBrowserSpec, DEFAULT_CAPTURE_USER_AGENT, HUMAN_GATE_BANNER_TEXT,
+    collect_chromium_capture_roots, default_chromium_capture_root,
 };
 use crate::{
-    redact_headers_for_debug, redact_proxy_url_for_debug, CaptureError, CaptureEvent,
-    DownloadHandoffCallback,
+    CaptureError, CaptureEvent, DownloadHandoffCallback, redact_headers_for_debug,
+    redact_proxy_url_for_debug,
 };
 
 pub use crate::PreInterceptInfo;
@@ -207,16 +207,13 @@ pub struct CaptureSessionRequest {
 
 impl fmt::Debug for CaptureSessionRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let redacted_endpoint = self
-            .chromium_proxy_endpoint
-            .as_ref()
-            .map(|(srv, u, p)| {
-                (
-                    redact_proxy_url_for_debug(srv),
-                    if u.is_empty() { "" } else { "<redacted>" },
-                    if p.is_empty() { "" } else { "<redacted>" },
-                )
-            });
+        let redacted_endpoint = self.chromium_proxy_endpoint.as_ref().map(|(srv, u, p)| {
+            (
+                redact_proxy_url_for_debug(srv),
+                if u.is_empty() { "" } else { "<redacted>" },
+                if p.is_empty() { "" } else { "<redacted>" },
+            )
+        });
         f.debug_struct("CaptureSessionRequest")
             .field("url", &self.url)
             .field("preferred_browser", &self.preferred_browser)
@@ -491,12 +488,7 @@ impl SessionInner {
     }
 
     pub(super) fn is_running(&self) -> bool {
-        self.pid.is_some()
-            && self
-                .cdp
-                .as_ref()
-                .map(|c| !c.is_closed())
-                .unwrap_or(false)
+        self.pid.is_some() && self.cdp.as_ref().map(|c| !c.is_closed()).unwrap_or(false)
     }
 
     pub(super) fn has_active_stream(&self) -> bool {

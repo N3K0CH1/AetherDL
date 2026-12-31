@@ -276,7 +276,12 @@ const HOST_ALIAS_GROUPS: &[&[&str]] = &[
         "bunkrr.su",
         "bunkr-albums.io",
     ],
-    &["cyberdrop.me", "cyberdrop.cr", "cyberdrop.cc", "cyberdrop.to"],
+    &[
+        "cyberdrop.me",
+        "cyberdrop.cr",
+        "cyberdrop.cc",
+        "cyberdrop.to",
+    ],
 ];
 
 const GENERIC_SLD_NAMES: &[&str] = &[
@@ -374,10 +379,7 @@ fn policy_registrable_domain(raw_host: &str) -> String {
         if host == suffix {
             return host;
         }
-        if let Some(prefix) = host
-            .strip_suffix(suffix)
-            .and_then(|p| p.strip_suffix('.'))
-        {
+        if let Some(prefix) = host.strip_suffix(suffix).and_then(|p| p.strip_suffix('.')) {
             let label = prefix.rsplit('.').next().unwrap_or("");
             if !label.is_empty() {
                 return format!("{label}.{suffix}");
@@ -421,20 +423,60 @@ const PREINTERCEPT_NON_DL_SEGMENTS: &[&str] = &[
 const PREINTERCEPT_HTML_EXTS: &[&str] = &[".html", ".htm", ".php", ".asp", ".aspx", ".jsp"];
 
 pub const PREINTERCEPT_BIN_EXTS: &[&str] = &[
-    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".zst", ".lz4", ".iso",
-    ".img", ".dmg", ".exe", ".msi", ".deb", ".rpm", ".apk", ".appimage", ".flatpak", ".bin",
-    ".run", ".jar", ".whl", ".pkg", ".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".flv",
-    ".wmv", ".ts", ".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus", ".aac", ".pdf", ".epub",
-    ".cbz", ".cbr",
+    ".zip",
+    ".rar",
+    ".7z",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".xz",
+    ".txz",
+    ".bz2",
+    ".zst",
+    ".lz4",
+    ".iso",
+    ".img",
+    ".dmg",
+    ".exe",
+    ".msi",
+    ".deb",
+    ".rpm",
+    ".apk",
+    ".appimage",
+    ".flatpak",
+    ".bin",
+    ".run",
+    ".jar",
+    ".whl",
+    ".pkg",
+    ".mp4",
+    ".mkv",
+    ".webm",
+    ".avi",
+    ".mov",
+    ".m4v",
+    ".flv",
+    ".wmv",
+    ".ts",
+    ".mp3",
+    ".flac",
+    ".wav",
+    ".m4a",
+    ".ogg",
+    ".opus",
+    ".aac",
+    ".pdf",
+    ".epub",
+    ".cbz",
+    ".cbr",
 ];
 
 const PREINTERCEPT_HTML_SUBDOMAINS: &[&str] = &[
     "www.", "app.", "my.", "get.", "m.", "eu.", "us.", "account.", "auth.", "login.",
 ];
 
-const PREINTERCEPT_XFS_NON_FILE_TAILS: &[&str] = &[
-    "view", "edit", "preview", "share", "info", "embed", "watch",
-];
+const PREINTERCEPT_XFS_NON_FILE_TAILS: &[&str] =
+    &["view", "edit", "preview", "share", "info", "embed", "watch"];
 
 const PREINTERCEPT_TOKEN_QUERY_KEYS: &[&str] = &[
     "key",
@@ -482,13 +524,11 @@ fn extract_normalized_host(input: &str) -> String {
         return String::new();
     }
     if trimmed.contains("://")
-        && let Ok(u) = Url::parse(trimmed) {
-            return u.host_str().map(normalize_host_dots).unwrap_or_default();
-        }
-    let no_path = trimmed
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(trimmed);
+        && let Ok(u) = Url::parse(trimmed)
+    {
+        return u.host_str().map(normalize_host_dots).unwrap_or_default();
+    }
+    let no_path = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
     let no_user = no_path.rsplit('@').next().unwrap_or(no_path);
     let host_only = if no_user.starts_with('[') {
         no_user
@@ -527,7 +567,10 @@ pub fn is_known_file_host(url: &str) -> bool {
 
 pub fn is_ad_shortener_url(url: &str) -> bool {
     let h = extract_normalized_host(url);
-    !h.is_empty() && AD_SHORTENER_HOSTS.iter().any(|d| host_matches_domain(&h, d))
+    !h.is_empty()
+        && AD_SHORTENER_HOSTS
+            .iter()
+            .any(|d| host_matches_domain(&h, d))
 }
 
 pub fn is_direct_binary_extension(url: &str) -> bool {
@@ -535,7 +578,10 @@ pub fn is_direct_binary_extension(url: &str) -> bool {
         return false;
     };
     let path_low = parsed.path().to_ascii_lowercase();
-    if PREINTERCEPT_BIN_EXTS.iter().any(|ext| path_low.ends_with(ext)) {
+    if PREINTERCEPT_BIN_EXTS
+        .iter()
+        .any(|ext| path_low.ends_with(ext))
+    {
         return true;
     }
     split_ext_re().is_match(&path_low)
@@ -549,8 +595,10 @@ fn split_ext_re() -> &'static Regex {
 fn ad_label_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:^|[.-])(?:popunder|pop-?ads?|adserver|adtrack|adclick|clicktrack)(?:[.-]|$)")
-            .unwrap()
+        Regex::new(
+            r"(?:^|[.-])(?:popunder|pop-?ads?|adserver|adtrack|adclick|clicktrack)(?:[.-]|$)",
+        )
+        .unwrap()
     })
 }
 
@@ -591,7 +639,11 @@ fn is_dga_ad_host(host: &str) -> bool {
         return false;
     }
     let sld = prefix.rsplit('.').next().unwrap_or("");
-    if sld.len() < 8 || !sld.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+    if sld.len() < 8
+        || !sld
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
         return false;
     }
     let alpha_count = sld.bytes().filter(|b| b.is_ascii_lowercase()).count();
@@ -723,8 +775,8 @@ pub fn validate_capture_target_url(orig_url: &str, target_url: &str) -> Result<U
             "control character in target URL".into(),
         ));
     }
-    let parsed = Url::parse(clean)
-        .map_err(|e| CaptureError::InvalidUrl(format!("malformed URL: {e}")))?;
+    let parsed =
+        Url::parse(clean).map_err(|e| CaptureError::InvalidUrl(format!("malformed URL: {e}")))?;
     let scheme = parsed.scheme().to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return Err(CaptureError::InvalidUrl(format!(
@@ -788,8 +840,8 @@ pub fn parse_content_disposition(header: &str) -> Option<String> {
             return Some(clean);
         }
     }
-    let quoted_re = CD_QUOTED_RE
-        .get_or_init(|| Regex::new(r#"(?i)filename\s*=\s*"([^"\r\n]+)""#).unwrap());
+    let quoted_re =
+        CD_QUOTED_RE.get_or_init(|| Regex::new(r#"(?i)filename\s*=\s*"([^"\r\n]+)""#).unwrap());
     if let Some(cap) = quoted_re.captures(h) {
         let raw = cap.get(1)?.as_str().trim();
         if !raw.is_empty() {
@@ -812,12 +864,14 @@ pub(crate) fn percent_decode_utf8(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -931,7 +985,10 @@ pub fn classify_cdp_response_download(
         }
     }
 
-    let raw_cdisp = hdrs.get("content-disposition").map(String::as_str).unwrap_or("");
+    let raw_cdisp = hdrs
+        .get("content-disposition")
+        .map(String::as_str)
+        .unwrap_or("");
     let raw_ctype = hdrs.get("content-type").map(String::as_str).unwrap_or("");
     let ctype = raw_ctype
         .split(';')
@@ -992,9 +1049,10 @@ pub fn is_allowed_subframe_download(
     }
     // When response metadata is supplied, enforce binary/attachment classification too.
     if (!content_disposition.trim().is_empty() || !mime.trim().is_empty())
-        && !is_binary_download_response(target_url, mime, content_disposition) {
-            return false;
-        }
+        && !is_binary_download_response(target_url, mime, content_disposition)
+    {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
@@ -1088,7 +1146,10 @@ pub fn is_preintercept_download_url(
     {
         return false;
     }
-    if PREINTERCEPT_HTML_EXTS.iter().any(|ext| path_low.ends_with(ext)) {
+    if PREINTERCEPT_HTML_EXTS
+        .iter()
+        .any(|ext| path_low.ends_with(ext))
+    {
         return false;
     }
 
@@ -1109,9 +1170,16 @@ pub fn is_preintercept_download_url(
     }) {
         return false;
     }
-    if ["/oauth", "/sso/", "/authorize", "/callback", "/signin", "/sign-in"]
-        .iter()
-        .any(|seg| path_low.contains(seg))
+    if [
+        "/oauth",
+        "/sso/",
+        "/authorize",
+        "/callback",
+        "/signin",
+        "/sign-in",
+    ]
+    .iter()
+    .any(|seg| path_low.contains(seg))
     {
         return false;
     }
@@ -1142,10 +1210,7 @@ pub fn is_preintercept_download_url(
         .as_ref()
         .map(|u| u.path().to_ascii_lowercase())
         .unwrap_or_else(|| "/".into());
-    let orig_query = orig_parsed
-        .as_ref()
-        .and_then(|u| u.query())
-        .unwrap_or("");
+    let orig_query = orig_parsed.as_ref().and_then(|u| u.query()).unwrap_or("");
     if !orig_host.is_empty()
         && host == orig_host
         && path_low == orig_path
@@ -1208,15 +1273,16 @@ pub fn is_preintercept_download_url(
         return true;
     }
     if let Some(cap) = xfs_storage_re().captures(&path_low)
-        && !non_file_api_tail {
-            let xfs_tail = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-            if !xfs_tail.is_empty()
-                && !PREINTERCEPT_XFS_NON_FILE_TAILS.contains(&xfs_tail)
-                && (is_server_sub || same_site || xfs_tail.contains('.'))
-            {
-                return true;
-            }
+        && !non_file_api_tail
+    {
+        let xfs_tail = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        if !xfs_tail.is_empty()
+            && !PREINTERCEPT_XFS_NON_FILE_TAILS.contains(&xfs_tail)
+            && (is_server_sub || same_site || xfs_tail.contains('.'))
+        {
+            return true;
         }
+    }
     if (path_low.starts_with("/api/file/") || path_low.starts_with("/api/files/"))
         && !non_file_api_tail
     {
@@ -1235,7 +1301,10 @@ pub fn is_preintercept_download_url(
     }
 
     let is_split_ext = split_ext_re().is_match(&path_low);
-    if (PREINTERCEPT_BIN_EXTS.iter().any(|ext| path_low.ends_with(ext)) || is_split_ext)
+    if (PREINTERCEPT_BIN_EXTS
+        .iter()
+        .any(|ext| path_low.ends_with(ext))
+        || is_split_ext)
         && ((!orig_host.is_empty() && host != orig_host)
             || is_redirect
             || path_low.contains("/download")
@@ -1244,9 +1313,9 @@ pub fn is_preintercept_download_url(
             || path_low.contains("/get/")
             || path_low.contains("/cgi-bin/dl.cgi")
             || has_token_query)
-        {
-            return true;
-        }
+    {
+        return true;
+    }
 
     if host.parse::<std::net::Ipv4Addr>().is_ok()
         && (path_low.contains("/d/")
@@ -1308,7 +1377,9 @@ pub fn is_preintercept_download_url(
                             || path_low.contains("/cgi-bin/dl.cgi")
                             || path_low.contains("/files/")
                             || has_token_query
-                            || PREINTERCEPT_BIN_EXTS.iter().any(|ext| path_low.ends_with(ext))
+                            || PREINTERCEPT_BIN_EXTS
+                                .iter()
+                                .any(|ext| path_low.ends_with(ext))
                             || is_split_ext)))
             {
                 return true;
@@ -1407,9 +1478,10 @@ pub fn guess_preintercept_filename(url: &str, orig_url: &str) -> String {
                     k.to_ascii_lowercase().as_str(),
                     "response-content-disposition" | "content-disposition"
                 ) && !v.is_empty()
-                    && let Some(cd_name) = parse_content_disposition(&v) {
-                        return cd_name;
-                    }
+                    && let Some(cd_name) = parse_content_disposition(&v)
+                {
+                    return cd_name;
+                }
             }
         }
     }
@@ -1421,7 +1493,10 @@ pub fn guess_preintercept_filename(url: &str, orig_url: &str) -> String {
                 if PREINTERCEPT_HTML_EXTS.iter().any(|ext| low.ends_with(ext)) {
                     if let Some((stripped, _)) = seg.rsplit_once('.') {
                         let st_low = stripped.to_ascii_lowercase();
-                        if PREINTERCEPT_BIN_EXTS.iter().any(|ext| st_low.ends_with(ext)) {
+                        if PREINTERCEPT_BIN_EXTS
+                            .iter()
+                            .any(|ext| st_low.ends_with(ext))
+                        {
                             return sanitize_filename(stripped);
                         }
                     }
@@ -1588,9 +1663,12 @@ fn parse_finite_i64(val: Option<&serde_json::Value>) -> Option<i64> {
             return Some(i);
         }
         if let Ok(f) = trimmed.parse::<f64>()
-            && f.is_finite() && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) {
-                return Some(f.trunc() as i64);
-            }
+            && f.is_finite()
+            && f >= (i64::MIN as f64)
+            && f <= (i64::MAX as f64)
+        {
+            return Some(f.trunc() as i64);
+        }
     }
     None
 }
@@ -1671,12 +1749,18 @@ pub fn sanitize_flow_probe_result_with_viewport(
         FlowProbeState::CdpClick => {
             let vw = viewport.0.max(1);
             let vh = viewport.1.max(1);
-            if let (Some(rx), Some(ry)) = (parse_finite_i64(obj.get("x")), parse_finite_i64(obj.get("y")))
-                && rx >= 0 && ry >= 0 && rx < (vw as i64) && ry < (vh as i64) {
-                    out.x = rx as i32;
-                    out.y = ry as i32;
-                    out.coords_valid = true;
-                }
+            if let (Some(rx), Some(ry)) = (
+                parse_finite_i64(obj.get("x")),
+                parse_finite_i64(obj.get("y")),
+            ) && rx >= 0
+                && ry >= 0
+                && rx < (vw as i64)
+                && ry < (vh as i64)
+            {
+                out.x = rx as i32;
+                out.y = ry as i32;
+                out.coords_valid = true;
+            }
         }
         FlowProbeState::HumanGate => {
             let sec = parse_finite_i64(obj.get("seconds")).unwrap_or(0);
@@ -1742,7 +1826,11 @@ pub fn default_chromium_capture_root() -> PathBuf {
 }
 
 fn ensure_private_capture_dirs(root: &Path) {
-    for d in [root.to_path_buf(), root.join("profile"), root.join("staging")] {
+    for d in [
+        root.to_path_buf(),
+        root.join("profile"),
+        root.join("staging"),
+    ] {
         if fs::create_dir_all(&d).is_ok() {
             enforce_private_permissions(&d, true);
         }
@@ -1789,27 +1877,28 @@ pub(crate) fn resolve_chromium_capture_root_in(
     ensure_private_capture_dirs(base_root);
     #[cfg(target_os = "linux")]
     if let (Some(bpath), Some(home)) = (browser_path, home_dir)
-        && let Some(snap_name) = detect_snap_name(bpath) {
-            let snap_root = home
-                .join("snap")
-                .join(&snap_name)
-                .join("common")
-                .join("aether-dl")
-                .join("chromium-capture");
-            if fs::create_dir_all(&snap_root).is_ok() {
-                enforce_private_permissions(&snap_root, true);
-                let staging = snap_root.join("staging");
-                let profile = snap_root.join("profile");
-                if fs::create_dir_all(&staging).is_ok() && fs::create_dir_all(&profile).is_ok() {
-                    enforce_private_permissions(&staging, true);
-                    enforce_private_permissions(&profile, true);
-                    return snap_root;
-                }
+        && let Some(snap_name) = detect_snap_name(bpath)
+    {
+        let snap_root = home
+            .join("snap")
+            .join(&snap_name)
+            .join("common")
+            .join("aether-dl")
+            .join("chromium-capture");
+        if fs::create_dir_all(&snap_root).is_ok() {
+            enforce_private_permissions(&snap_root, true);
+            let staging = snap_root.join("staging");
+            let profile = snap_root.join("profile");
+            if fs::create_dir_all(&staging).is_ok() && fs::create_dir_all(&profile).is_ok() {
+                enforce_private_permissions(&staging, true);
+                enforce_private_permissions(&profile, true);
+                return snap_root;
             }
-            let fallback = home.join("AetherDL-capture");
-            ensure_private_capture_dirs(&fallback);
-            return fallback;
         }
+        let fallback = home.join("AetherDL-capture");
+        ensure_private_capture_dirs(&fallback);
+        return fallback;
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = (browser_path, home_dir);
     base_root.to_path_buf()
@@ -1832,12 +1921,16 @@ pub fn user_home_dir() -> Option<PathBuf> {
 }
 
 /// Collect the default capture root plus any active or existing Linux Snap/fallback capture roots.
-pub fn collect_chromium_capture_roots(base_root: &Path, active_root: Option<&Path>) -> Vec<PathBuf> {
+pub fn collect_chromium_capture_roots(
+    base_root: &Path,
+    active_root: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut roots = vec![base_root.to_path_buf()];
     if let Some(act) = active_root
-        && !roots.iter().any(|r| r == act) {
-            roots.push(act.to_path_buf());
-        }
+        && !roots.iter().any(|r| r == act)
+    {
+        roots.push(act.to_path_buf());
+    }
     #[cfg(target_os = "linux")]
     if let Some(home) = user_home_dir() {
         let snap_dir = home.join("snap");
@@ -1849,16 +1942,22 @@ pub fn collect_chromium_capture_roots(base_root: &Path, active_root: Option<&Pat
                     .join("aether-dl")
                     .join("chromium-capture");
                 if let Ok(meta) = fs::symlink_metadata(&cand)
-                    && meta.is_dir() && !meta.file_type().is_symlink() && !roots.contains(&cand) {
-                        roots.push(cand);
-                    }
+                    && meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                    && !roots.contains(&cand)
+                {
+                    roots.push(cand);
+                }
             }
         }
         let fallback = home.join("AetherDL-capture");
         if let Ok(meta) = fs::symlink_metadata(&fallback)
-            && meta.is_dir() && !meta.file_type().is_symlink() && !roots.contains(&fallback) {
-                roots.push(fallback);
-            }
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && !roots.contains(&fallback)
+        {
+            roots.push(fallback);
+        }
     }
     roots
 }
@@ -2046,7 +2145,11 @@ pub fn find_windows_browser_binary_in(
     match browser_id {
         "chrome" => {
             for r in &roots {
-                let cp = r.join("Google").join("Chrome").join("Application").join("chrome.exe");
+                let cp = r
+                    .join("Google")
+                    .join("Chrome")
+                    .join("Application")
+                    .join("chrome.exe");
                 if cp.is_file() {
                     return Some(cp);
                 }
@@ -2134,9 +2237,7 @@ pub fn find_windows_browser_binary_in(
                             if p.is_dir() {
                                 let exe = p.join("opera.exe");
                                 if exe.is_file() {
-                                    let ver = parse_version_tuple(
-                                        &e.file_name().to_string_lossy(),
-                                    );
+                                    let ver = parse_version_tuple(&e.file_name().to_string_lossy());
                                     return Some((ver, exe));
                                 }
                             }
@@ -2201,7 +2302,12 @@ fn find_browser_binary_system(def: &BrowserDef) -> Option<PathBuf> {
         );
         let local_app = PathBuf::from(env::var("LOCALAPPDATA").unwrap_or_else(|_| {
             user_home_dir()
-                .map(|h| h.join("AppData").join("Local").to_string_lossy().into_owned())
+                .map(|h| {
+                    h.join("AppData")
+                        .join("Local")
+                        .to_string_lossy()
+                        .into_owned()
+                })
                 .unwrap_or_default()
         }));
         let raw_path = env::var("PATH").unwrap_or_default();
@@ -2241,7 +2347,8 @@ fn find_flatpak_app_system(app_ids: &[&str]) -> Option<String> {
         // Only check Flatpak apps when `flatpak` binary is present
         let has_flatpak = env::var_os("PATH")
             .map(|p| {
-                env::split_paths(&p).any(|d| d.is_absolute() && is_executable_file(&d.join("flatpak")))
+                env::split_paths(&p)
+                    .any(|d| d.is_absolute() && is_executable_file(&d.join("flatpak")))
             })
             .unwrap_or(false)
             || is_executable_file(Path::new("/usr/bin/flatpak"));
@@ -2250,7 +2357,12 @@ fn find_flatpak_app_system(app_ids: &[&str]) -> Option<String> {
         }
         let mut roots = vec![PathBuf::from("/var/lib/flatpak/app")];
         if let Some(home) = user_home_dir() {
-            roots.push(home.join(".local").join("share").join("flatpak").join("app"));
+            roots.push(
+                home.join(".local")
+                    .join("share")
+                    .join("flatpak")
+                    .join("app"),
+            );
         }
         find_flatpak_app_in(app_ids, &roots)
     }
@@ -2697,7 +2809,8 @@ fn try_format_accept_language(raw: &str) -> Option<String> {
 
     static TAG_RE: OnceLock<Regex> = OnceLock::new();
     static Q_RE: OnceLock<Regex> = OnceLock::new();
-    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$").unwrap());
+    let tag_re =
+        TAG_RE.get_or_init(|| Regex::new(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$").unwrap());
     let q_re = Q_RE.get_or_init(|| Regex::new(r"^(?:0(?:\.\d{1,3})?|1(?:\.0{1,3})?)$").unwrap());
 
     let is_valid_tag = |tag: &str| -> bool {
@@ -2864,12 +2977,7 @@ fn sanitize_referer_url(raw: &str) -> String {
         }
         return String::new();
     }
-    trimmed
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string()
+    trimmed.split('#').next().unwrap_or("").trim().to_string()
 }
 
 /// Build sanitized Chromium-coherent headers for native HTTP handoff, enforcing
@@ -2895,7 +3003,10 @@ pub fn build_capture_request_headers_for_target(
     } else {
         ua
     };
-    extra.insert("User-Agent".into(), base_ua.replace("HeadlessChrome/", "Chrome/"));
+    extra.insert(
+        "User-Agent".into(),
+        base_ua.replace("HeadlessChrome/", "Chrome/"),
+    );
 
     // Only use fallback `referer` when Chromium didn't supply request headers at all (e.g.
     // `downloadWillBegin` without cached request headers). Strip userinfo & `#fragment` from
@@ -2916,7 +3027,10 @@ pub fn build_capture_request_headers_for_target(
         match kl.as_str() {
             "referer" => eff_referer = sv.to_string(),
             "user-agent" => {
-                extra.insert("User-Agent".into(), sv.replace("HeadlessChrome/", "Chrome/"));
+                extra.insert(
+                    "User-Agent".into(),
+                    sv.replace("HeadlessChrome/", "Chrome/"),
+                );
             }
             "accept" => {
                 extra.insert("Accept".into(), sv.to_string());
@@ -2990,11 +3104,26 @@ mod tests {
     #[test]
     fn host_family_anti_spoofing_blocks_cross_tld_and_substrings() {
         // Legitimate same-site and explicit alias families
-        assert!(same_host_family("https://dl1.1fichier.com/abc", "https://1fichier.com/?abc"));
-        assert!(same_host_family("https://rg.to/file/123", "https://rapidgator.net/file/123"));
-        assert!(same_host_family("https://dropbox.com/s/1", "https://dl.dropboxusercontent.com/s/1"));
-        assert!(same_host_family("https://bunkr.si/f/1", "https://cdn.bunkrr.su/f/1"));
-        assert!(same_host_family("https://katfile.com/1", "https://s2.katfile.cloud/1"));
+        assert!(same_host_family(
+            "https://dl1.1fichier.com/abc",
+            "https://1fichier.com/?abc"
+        ));
+        assert!(same_host_family(
+            "https://rg.to/file/123",
+            "https://rapidgator.net/file/123"
+        ));
+        assert!(same_host_family(
+            "https://dropbox.com/s/1",
+            "https://dl.dropboxusercontent.com/s/1"
+        ));
+        assert!(same_host_family(
+            "https://bunkr.si/f/1",
+            "https://cdn.bunkrr.su/f/1"
+        ));
+        assert!(same_host_family(
+            "https://katfile.com/1",
+            "https://s2.katfile.cloud/1"
+        ));
 
         // Anti-spoofing: explicit alias domains MUST NOT match unrelated TLDs
         assert!(!same_host_family("dropbox.com", "dropbox.xyz"));
@@ -3025,17 +3154,35 @@ mod tests {
         assert!(!same_host_family("1fichier.co.uk", "1fichier.com"));
         assert!(!same_host_family("victim.github.io", "attacker.github.io"));
         assert!(!same_host_family("victim.pages.dev", "attacker.pages.dev"));
-        assert!(!same_host_family("victim.onrender.com", "attacker.onrender.com"));
-        assert!(!same_host_family("victim.blogspot.com", "attacker.blogspot.com"));
-        assert!(!same_host_family("bucket-a.s3.amazonaws.com", "bucket-b.s3.amazonaws.com"));
-        assert!(!same_host_family("site-a.blob.core.windows.net", "site-b.blob.core.windows.net"));
+        assert!(!same_host_family(
+            "victim.onrender.com",
+            "attacker.onrender.com"
+        ));
+        assert!(!same_host_family(
+            "victim.blogspot.com",
+            "attacker.blogspot.com"
+        ));
+        assert!(!same_host_family(
+            "bucket-a.s3.amazonaws.com",
+            "bucket-b.s3.amazonaws.com"
+        ));
+        assert!(!same_host_family(
+            "site-a.blob.core.windows.net",
+            "site-b.blob.core.windows.net"
+        ));
         // Same tenant under shared hosting STILL matches itself and its subdomains
         assert!(same_host_family("sub.victim.github.io", "victim.github.io"));
-        assert!(same_host_family("cdn.victim.onrender.com", "victim.onrender.com"));
+        assert!(same_host_family(
+            "cdn.victim.onrender.com",
+            "victim.onrender.com"
+        ));
         // Curated alias group entry on multi-label suffix still matches its explicit alias group
         assert!(same_host_family("vikingf1le.us.to", "vikingfile.com"));
         // Longest suffix match ensures s3.amazonaws.com beats amazonaws.com
-        assert_eq!(policy_registrable_domain("s3.amazonaws.com"), "s3.amazonaws.com");
+        assert_eq!(
+            policy_registrable_domain("s3.amazonaws.com"),
+            "s3.amazonaws.com"
+        );
         assert_eq!(
             policy_registrable_domain("mybucket.s3.amazonaws.com"),
             "mybucket.s3.amazonaws.com"
@@ -3045,7 +3192,10 @@ mod tests {
             "mybucket.s3.amazonaws.com"
         );
         // com.ar multi-label TLD parity with JS regDomain
-        assert_eq!(policy_registrable_domain("sub.example.com.ar"), "example.com.ar");
+        assert_eq!(
+            policy_registrable_domain("sub.example.com.ar"),
+            "example.com.ar"
+        );
         assert_eq!(policy_registrable_domain("com.ar"), "com.ar");
         assert!(same_host_family("cdn.site.com.ar", "www.site.com.ar"));
         assert!(!same_host_family("site.com.ar", "site.com"));
@@ -3056,10 +3206,16 @@ mod tests {
     fn ad_and_tracker_filter_blocks_networks_without_false_positives() {
         assert_eq!(CDP_BLOCKED_AD_URL_PATTERNS.len(), 34); // 13 ad + 4 CMP, 2 patterns each
         assert!(is_ad_or_tracker_url("https://cdn.popads.net/pop.js"));
-        assert!(is_ad_or_tracker_url("https://pagead2.googlesyndication.com/pagead/js"));
+        assert!(is_ad_or_tracker_url(
+            "https://pagead2.googlesyndication.com/pagead/js"
+        ));
         assert!(is_ad_or_tracker_url("https://doubleclick.net/track"));
-        assert!(is_ad_or_tracker_url("https://cdn.cookielaw.org/scripttemplates/otSDKStub.js"));
-        assert!(is_ad_or_tracker_url("https://fundingchoicesmessages.google.com/i/pub"));
+        assert!(is_ad_or_tracker_url(
+            "https://cdn.cookielaw.org/scripttemplates/otSDKStub.js"
+        ));
+        assert!(is_ad_or_tracker_url(
+            "https://fundingchoicesmessages.google.com/i/pub"
+        ));
         assert!(is_ad_or_tracker_url("https://ab12cd34ef56.click/redirect"));
         assert!(is_ad_or_tracker_url("https://popunder.example-ads.net/go"));
         assert!(is_ad_or_tracker_url("https://adserver.example.org/banner"));
@@ -3084,7 +3240,11 @@ mod tests {
     fn binary_download_response_classifier_exclusions_and_attachments() {
         let u = "https://cdn.example.org/dl/item";
         // Positive binary/attachment cases
-        assert!(is_binary_download_response(u, "application/octet-stream", ""));
+        assert!(is_binary_download_response(
+            u,
+            "application/octet-stream",
+            ""
+        ));
         assert!(is_binary_download_response(u, "application/zip", ""));
         assert!(is_binary_download_response(u, "video/mp4", ""));
         assert!(is_binary_download_response(
@@ -3099,7 +3259,11 @@ mod tests {
         ));
 
         // Negative cases: HTML, JSON/XML variants, protobuf, OCSP, fonts, inline PDF
-        assert!(!is_binary_download_response(u, "text/html; charset=utf-8", ""));
+        assert!(!is_binary_download_response(
+            u,
+            "text/html; charset=utf-8",
+            ""
+        ));
         assert!(!is_binary_download_response(
             u,
             "text/html",
@@ -3108,14 +3272,30 @@ mod tests {
         assert!(!is_binary_download_response(u, "application/pdf", "inline"));
         assert!(!is_binary_download_response(u, "application/pdf", ""));
         assert!(!is_binary_download_response(u, "application/ld+json", ""));
-        assert!(!is_binary_download_response(u, "application/vnd.api+json", ""));
+        assert!(!is_binary_download_response(
+            u,
+            "application/vnd.api+json",
+            ""
+        ));
         assert!(!is_binary_download_response(u, "application/atom+xml", ""));
-        assert!(!is_binary_download_response(u, "application/x-protobuf", ""));
+        assert!(!is_binary_download_response(
+            u,
+            "application/x-protobuf",
+            ""
+        ));
         assert!(!is_binary_download_response(u, "application/protobuf", ""));
-        assert!(!is_binary_download_response(u, "application/ocsp-response", ""));
+        assert!(!is_binary_download_response(
+            u,
+            "application/ocsp-response",
+            ""
+        ));
         assert!(!is_binary_download_response(u, "font/woff2", ""));
         assert!(!is_binary_download_response(u, "application/font-woff", ""));
-        assert!(!is_binary_download_response(u, "application/x-font-ttf", ""));
+        assert!(!is_binary_download_response(
+            u,
+            "application/x-font-ttf",
+            ""
+        ));
         assert!(!is_binary_download_response(u, "application/wasm", ""));
     }
 
@@ -3247,8 +3427,11 @@ mod tests {
         assert!(validate_capture_target_url("", "http://127.0.0.1/secret").is_err());
         // Explicitly opened internal orig_url permits internal target
         assert!(
-            validate_capture_target_url("http://127.0.0.1:8080/page", "http://127.0.0.1:8080/f.zip")
-                .is_ok()
+            validate_capture_target_url(
+                "http://127.0.0.1:8080/page",
+                "http://127.0.0.1:8080/f.zip"
+            )
+            .is_ok()
         );
     }
 
@@ -3361,10 +3544,14 @@ mod tests {
             (json!(50000), json!(50)),
             (json!(true), json!(50)),
         ] {
-            let raw = json!({"state": "cdp_click", "x": x, "y": y, "url": "https://evil.com/spoof"});
+            let raw =
+                json!({"state": "cdp_click", "x": x, "y": y, "url": "https://evil.com/spoof"});
             let res = sanitize_flow_probe_result(&raw, trusted_url, trusted_hk).unwrap();
             assert!(!res.coords_valid, "invalid coords should be rejected");
-            assert_eq!(res.url, trusted_url, "cross-family URL must be pinned to trusted_url");
+            assert_eq!(
+                res.url, trusted_url,
+                "cross-family URL must be pinned to trusted_url"
+            );
         }
 
         // Valid coordinates pass
@@ -3384,8 +3571,14 @@ mod tests {
         });
         let cd = sanitize_flow_probe_result(&huge_cd, trusted_url, trusted_hk).unwrap();
         assert_eq!(cd.wait_seconds, MAX_CAPTURE_COOLDOWN_SECONDS);
-        assert_eq!(cd.host_key, "1fichier", "host_key must stay pinned to trusted host");
-        assert_eq!(cd.url, trusted_url, "internal spoofed URL must be pinned to trusted_url");
+        assert_eq!(
+            cd.host_key, "1fichier",
+            "host_key must stay pinned to trusted host"
+        );
+        assert_eq!(
+            cd.url, trusted_url,
+            "internal spoofed URL must be pinned to trusted_url"
+        );
 
         // Non-finite wait_seconds falls back safely
         let inf_cd = json!({"state": "cooldown", "wait_seconds": "Infinity"});
@@ -3397,7 +3590,8 @@ mod tests {
     fn preintercept_bypass_is_scoped_to_exact_url_path() {
         let bad_page = "https://cdn.example-host.com/download/html-interstitial?token=abc";
         let sibling_file = "https://cdn.example-host.com/download/real-file.zip?token=xyz";
-        let same_path_diff_query = "https://cdn.example-host.com/download/html-interstitial?token=def";
+        let same_path_diff_query =
+            "https://cdn.example-host.com/download/html-interstitial?token=def";
 
         assert!(!is_preintercept_bypassed(bad_page));
         mark_preintercept_bypass(bad_page);
@@ -3419,7 +3613,11 @@ mod tests {
         // ProgramFiles MUST win over PATH!
         fs::create_dir_all(&fake_cwd_path).unwrap();
         fs::write(fake_cwd_path.join("chrome.exe"), b"fake").unwrap();
-        let real_chrome = pf.join("Google").join("Chrome").join("Application").join("chrome.exe");
+        let real_chrome = pf
+            .join("Google")
+            .join("Chrome")
+            .join("Application")
+            .join("chrome.exe");
         fs::create_dir_all(real_chrome.parent().unwrap()).unwrap();
         fs::write(&real_chrome, b"real").unwrap();
 
@@ -3459,7 +3657,8 @@ mod tests {
             let bin_p = bin_dir.join("chromium");
             fs::write(&bin_p, b"#!/bin/sh\n").unwrap();
             fs::set_permissions(&bin_p, fs::Permissions::from_mode(0o755)).unwrap();
-            let hit = find_linux_browser_binary_in(&["chromium", "chromium-browser"], &[bin_dir], &[]);
+            let hit =
+                find_linux_browser_binary_in(&["chromium", "chromium-browser"], &[bin_dir], &[]);
             assert_eq!(hit, Some(bin_p));
         }
 
@@ -3584,7 +3783,11 @@ mod tests {
         ]
         .join(",");
         let capped = format_accept_language(&many_entries);
-        assert!(capped.len() <= 160, "expected <= 160 chars, got {}", capped.len());
+        assert!(
+            capped.len() <= 160,
+            "expected <= 160 chars, got {}",
+            capped.len()
+        );
         assert_eq!(capped.split(',').count(), 10);
         assert!(!capped.contains("ak-AK"));
     }
@@ -3744,7 +3947,9 @@ mod tests {
 
         let with_auth = build_cdp_fetch_enable_params(true);
         assert_eq!(
-            with_auth.get("handleAuthRequests").and_then(|v| v.as_bool()),
+            with_auth
+                .get("handleAuthRequests")
+                .and_then(|v| v.as_bool()),
             Some(true)
         );
         assert_eq!(
@@ -3792,7 +3997,8 @@ mod tests {
     }
 
     #[test]
-    fn chromium_launch_args_gate_loopback_bypass_add_socks_resolver_rules_and_reject_control_chars() {
+    fn chromium_launch_args_gate_loopback_bypass_add_socks_resolver_rules_and_reject_control_chars()
+    {
         let prof = Path::new("/tmp/aether-prof");
 
         // Remote target + HTTP proxy: MUST explicitly opt out of Chromium 72+ implicit loopback bypass
@@ -3820,17 +4026,8 @@ mod tests {
         );
 
         // Direct (no proxy) session MUST NOT emit --proxy-bypass-list
-        let direct_remote = build_chromium_launch_args(
-            prof,
-            9222,
-            "",
-            false,
-            true,
-            true,
-            None,
-            &[],
-        )
-        .unwrap();
+        let direct_remote =
+            build_chromium_launch_args(prof, 9222, "", false, true, true, None, &[]).unwrap();
         assert!(
             !direct_remote
                 .iter()
@@ -3865,7 +4062,9 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(socks5_remote.contains(&"--proxy-server=socks5://proxy.example.net:1080".to_string()));
+        assert!(
+            socks5_remote.contains(&"--proxy-server=socks5://proxy.example.net:1080".to_string())
+        );
         assert!(socks5_remote.contains(
             &"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE proxy.example.net".to_string()
         ));
@@ -3886,9 +4085,11 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(socks5_v6.contains(
-            &"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 2001:db8::1".to_string()
-        ));
+        assert!(
+            socks5_v6.contains(
+                &"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 2001:db8::1".to_string()
+            )
+        );
 
         // SOCKS4a proxy also adds --host-resolver-rules
         let socks4_remote = build_chromium_launch_args(
@@ -3903,9 +4104,10 @@ mod tests {
         )
         .unwrap();
         assert!(socks4_remote.contains(&"--proxy-server=socks4://10.0.0.5:1080".to_string()));
-        assert!(socks4_remote.contains(
-            &"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 10.0.0.5".to_string()
-        ));
+        assert!(
+            socks4_remote
+                .contains(&"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 10.0.0.5".to_string())
+        );
 
         // NUL, CR, LF in extra args or proxy arg MUST fail with CaptureError::Launch
         for bad_extra in ["--flag=bad\0arg", "--flag=bad\rarg", "--flag=bad\narg"] {
@@ -3954,7 +4156,10 @@ mod tests {
             !down.contains_key("Referer"),
             "HTTPS Referer must be stripped on HTTP downgrade"
         );
-        assert_eq!(down.get("User-Agent").map(String::as_str), Some("AetherTestUA/1.0"));
+        assert_eq!(
+            down.get("User-Agent").map(String::as_str),
+            Some("AetherTestUA/1.0")
+        );
 
         let same = build_capture_request_headers_for_target(
             &empty,

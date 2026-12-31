@@ -20,15 +20,15 @@ use aether_core::fs_io::{
     enforce_private_permissions, ensure_disk_space, is_enospc, safe_replace_async,
     safe_unlink_async, win_long_fs_path,
 };
-use aether_core::models::{
-    unix_now_f64, AppSettings, EngineStatusRow, RouteSpec, UpdateItemRow,
-};
+use aether_core::models::{AppSettings, EngineStatusRow, RouteSpec, UpdateItemRow, unix_now_f64};
 use aether_core::platform::{
-    configure_async_background_command, configure_background_command, find_binary,
-    read_windows_pe_file_version, spawn_async_command_retry_busy, spawn_command_retry_busy,
-    ChildProcessTreeGuard,
+    ChildProcessTreeGuard, configure_async_background_command, configure_background_command,
+    find_binary, read_windows_pe_file_version, spawn_async_command_retry_busy,
+    spawn_command_retry_busy,
 };
-use aether_core::proxy::{is_debrid_cdn_url, normalize_proxy_url, LocalSocksHttpRelay, ProxyManager};
+use aether_core::proxy::{
+    LocalSocksHttpRelay, ProxyManager, is_debrid_cdn_url, normalize_proxy_url,
+};
 use aether_core::quotas::QuotaTracker;
 use aether_core::security::{is_loopback_url, redact_proxy_secrets};
 use aether_core::{APP_NAME, APP_VERSION, RELEASES_URL};
@@ -40,12 +40,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::adapters::{TempYtdlpConfigGuard, AMBIENT_PROXY_ENV_VARS};
+use crate::adapters::{AMBIENT_PROXY_ENV_VARS, TempYtdlpConfigGuard};
 use crate::client::{
-    get_or_build_http_client, send_with_redirects_guarded, HttpClientConfig, RedirectHopGuard,
-    StreamDecompressor,
+    HttpClientConfig, RedirectHopGuard, StreamDecompressor, get_or_build_http_client,
+    send_with_redirects_guarded,
 };
-use crate::http_engine::{wait_for_stop_signal, wait_or_cancel, StopOrTimeout};
+use crate::http_engine::{StopOrTimeout, wait_for_stop_signal, wait_or_cancel};
 use crate::{CancelToken, NetError, NetResult};
 
 pub const GITHUB_LATEST_RELEASE_API: &str =
@@ -53,8 +53,7 @@ pub const GITHUB_LATEST_RELEASE_API: &str =
 pub const YTDLP_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
 
-const GITHUB_RELEASE_DOWNLOAD_BASE: &str =
-    "https://github.com/N3K0CH1/AetherDL/releases/download";
+const GITHUB_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/N3K0CH1/AetherDL/releases/download";
 const YTDLP_RELEASES_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases";
 const MAX_SHA256SUMS_BYTES: usize = 256 * 1024;
 const MAX_RELEASE_JSON_BYTES: usize = 1024 * 1024;
@@ -116,9 +115,8 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
             return a > b;
         }
     }
-    let pre_re = PRE_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:[-.]?(?:a|b|alpha|beta|rc|dev)\d*)$").unwrap()
-    });
+    let pre_re =
+        PRE_RE.get_or_init(|| Regex::new(r"(?i)(?:[-.]?(?:a|b|alpha|beta|rc|dev)\d*)$").unwrap());
     let lat_pre = pre_re.is_match(lat);
     let cur_pre = pre_re.is_match(cur);
     !lat_pre && cur_pre
@@ -357,7 +355,8 @@ fn recv_pipe_bounded(
         Ok(bytes) => bytes,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             guard.terminate();
-            rx.recv_timeout(Duration::from_millis(500)).unwrap_or_default()
+            rx.recv_timeout(Duration::from_millis(500))
+                .unwrap_or_default()
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
     }
@@ -473,18 +472,19 @@ fn run_version_cmd_with_timeout(bin: &Path, args: &[&str], timeout: Duration) ->
 
 fn extract_version_string(tool_id: &str, raw_output: &str) -> Option<String> {
     static VER_RE: OnceLock<Regex> = OnceLock::new();
-    let first_lines: String = raw_output
-        .lines()
-        .take(4)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let first_lines: String = raw_output.lines().take(4).collect::<Vec<_>>().join(" ");
     let trimmed = first_lines.trim();
     if trimmed.is_empty() {
         return None;
     }
     if tool_id == "ytdlp" {
         let tok = trimmed.split_whitespace().next()?;
-        if tok.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        if tok
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+        {
             return Some(tok.to_string());
         }
     }
@@ -598,8 +598,14 @@ pub fn detect_local_tools() -> (Vec<UpdateItemRow>, Vec<EngineStatusRow>) {
     (items, engines)
 }
 
-fn apply_ytdlp_release_status(items: &mut [UpdateItemRow], latest_res: Result<(String, String), String>) {
-    let Some(row) = items.iter_mut().find(|r| r.name.eq_ignore_ascii_case("yt-dlp")) else {
+fn apply_ytdlp_release_status(
+    items: &mut [UpdateItemRow],
+    latest_res: Result<(String, String), String>,
+) {
+    let Some(row) = items
+        .iter_mut()
+        .find(|r| r.name.eq_ignore_ascii_case("yt-dlp"))
+    else {
         return;
     };
     match latest_res {
@@ -641,8 +647,8 @@ pub async fn check_for_updates_with_overrides(
 
     // Avoid hitting live api.github.com for yt-dlp when a caller passes only a local loopback
     // mock URL for the app check (e.g. offline tests).
-    let should_check_ytdlp = ytdlp_api_url_override.is_some()
-        || !app_api_url_override.is_some_and(is_loopback_url);
+    let should_check_ytdlp =
+        ytdlp_api_url_override.is_some() || !app_api_url_override.is_some_and(is_loopback_url);
 
     let (app_res, ytdlp_res) = if should_check_ytdlp {
         let (a, y) = tokio::join!(
@@ -835,12 +841,14 @@ async fn update_ytdlp_with_bin(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = spawn_async_command_retry_busy(&mut cmd).await.map_err(|e| {
-        NetError::Other(redact_proxy_secrets(
-            &format!("Failed to spawn yt-dlp -U: {e}"),
-            &extra_secrets,
-        ))
-    })?;
+    let mut child = spawn_async_command_retry_busy(&mut cmd)
+        .await
+        .map_err(|e| {
+            NetError::Other(redact_proxy_secrets(
+                &format!("Failed to spawn yt-dlp -U: {e}"),
+                &extra_secrets,
+            ))
+        })?;
     let mut proc_guard = ChildProcessTreeGuard::attach(child.id().unwrap_or(0));
 
     let mut stdout_task = AbortTaskGuard::new(
@@ -1013,10 +1021,7 @@ fn parse_sha256_manifest(manifest: &str, asset_name: &str) -> NetResult<String> 
             .trim()
             .trim_start_matches('*')
             .trim_start_matches("./");
-        let base_name = clean_name
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(clean_name);
+        let base_name = clean_name.rsplit(['/', '\\']).next().unwrap_or(clean_name);
         if clean_name == asset_name || base_name == asset_name {
             return Ok(hash.to_ascii_lowercase());
         }
@@ -1127,7 +1132,9 @@ async fn download_and_verify_app_update_with_base(
     let hop_guard_fn = move |hop: &str| -> Result<(), String> {
         if enforce_https_only {
             if !hop.starts_with("https://") {
-                Err(format!("Update download blocked non-HTTPS redirect hop: {hop}"))
+                Err(format!(
+                    "Update download blocked non-HTTPS redirect hop: {hop}"
+                ))
             } else if !is_github_release_host(hop) {
                 Err(format!(
                     "Update download blocked redirect outside GitHub release hosts: {hop}"
@@ -1138,7 +1145,9 @@ async fn download_and_verify_app_update_with_base(
         } else if is_loopback_url(hop) {
             Ok(())
         } else {
-            Err(format!("Local update test blocked off-loopback redirect: {hop}"))
+            Err(format!(
+                "Local update test blocked off-loopback redirect: {hop}"
+            ))
         }
     };
     let hop_guard: Option<RedirectHopGuard<'_>> = Some(&hop_guard_fn as RedirectHopGuard<'_>);
@@ -1167,7 +1176,9 @@ async fn download_and_verify_app_update_with_base(
     {
         StopOrTimeout::Ready(res) => res?,
         StopOrTimeout::TimedOut => {
-            return Err(NetError::Other("Timed out fetching SHA256SUMS manifest".into()));
+            return Err(NetError::Other(
+                "Timed out fetching SHA256SUMS manifest".into(),
+            ));
         }
         StopOrTimeout::Stopped => return Err(NetError::Cancelled),
     };
@@ -1193,11 +1204,14 @@ async fn download_and_verify_app_update_with_base(
     {
         StopOrTimeout::Ready(v) => v,
         StopOrTimeout::TimedOut => {
-            return Err(NetError::Other("Timed out reading SHA256SUMS manifest".into()));
+            return Err(NetError::Other(
+                "Timed out reading SHA256SUMS manifest".into(),
+            ));
         }
         StopOrTimeout::Stopped => return Err(NetError::Cancelled),
     } {
-        let chunk = item.map_err(|e| NetError::Other(format!("Failed reading {sums_name}: {e}")))?;
+        let chunk =
+            item.map_err(|e| NetError::Other(format!("Failed reading {sums_name}: {e}")))?;
         if sums_buf.len().saturating_add(chunk.len()) > MAX_SHA256SUMS_BYTES {
             return Err(NetError::Other(format!(
                 "{sums_name} exceeded maximum manifest size ({MAX_SHA256SUMS_BYTES} bytes)"
@@ -1268,8 +1282,7 @@ async fn download_and_verify_app_update_with_base(
     };
 
     if total_bytes > 0 {
-        ensure_disk_space(dest_dir, total_bytes, None)
-            .map_err(NetError::InsufficientDiskSpace)?;
+        ensure_disk_space(dest_dir, total_bytes, None).map_err(NetError::InsufficientDiskSpace)?;
     } else if is_encoded_stream {
         ensure_disk_space(dest_dir, 16 * 1024 * 1024, None)
             .map_err(NetError::InsufficientDiskSpace)?;
@@ -1356,7 +1369,9 @@ async fn download_and_verify_app_update_with_base(
     {
         StopOrTimeout::Ready(v) => v,
         StopOrTimeout::TimedOut => {
-            return Err(NetError::Other("Timed out streaming app update installer".into()));
+            return Err(NetError::Other(
+                "Timed out streaming app update installer".into(),
+            ));
         }
         StopOrTimeout::Stopped => return Err(NetError::Cancelled),
     } {
@@ -1470,7 +1485,14 @@ async fn download_and_verify_app_update_with_base(
     part_guard.path = None;
 
     if let Some(ref cb) = on_progress {
-        cb(downloaded, if total_bytes > 0 { total_bytes } else { downloaded });
+        cb(
+            downloaded,
+            if total_bytes > 0 {
+                total_bytes
+            } else {
+                downloaded
+            },
+        );
     }
     Ok(final_path)
 }
@@ -1556,7 +1578,10 @@ mod tests {
         for item in report.items.iter().skip(1) {
             assert_ne!(item.status, "bundled");
             assert!(
-                matches!(item.status.as_str(), "installed" | "missing" | "update_available"),
+                matches!(
+                    item.status.as_str(),
+                    "installed" | "missing" | "update_available"
+                ),
                 "unexpected external tool status: {}",
                 item.status
             );
@@ -1575,7 +1600,11 @@ mod tests {
             proxy_mode: "always_proxy".into(),
             ..Default::default()
         };
-        assert!(check_ytdlp_release_update(&s_ap, &pm, &qt, None).await.is_err());
+        assert!(
+            check_ytdlp_release_update(&s_ap, &pm, &qt, None)
+                .await
+                .is_err()
+        );
 
         // Local mock GitHub release endpoint serving both app & yt-dlp latest tags
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1760,7 +1789,8 @@ mod tests {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
-                    let (body, ctype): (Vec<u8>, &str) = if path == format!("/v{version}/{sums_name}")
+                    let (body, ctype): (Vec<u8>, &str) = if path
+                        == format!("/v{version}/{sums_name}")
                     {
                         let m = if tampered { bad_m } else { good_m };
                         (m.into_bytes(), "text/plain")
@@ -1811,8 +1841,15 @@ mod tests {
         #[cfg(unix)]
         if asset_name.ends_with(".run") {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&verified_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700, "Linux .run installer must have 0o700 permissions");
+            let mode = std::fs::metadata(&verified_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o700,
+                "Linux .run installer must have 0o700 permissions"
+            );
         }
 
         // 2. Tampered SHA-256 MUST fail closed and leave NO verified or .part file on disk
@@ -1943,7 +1980,9 @@ mod tests {
             Some(&format!("http://127.0.0.1:{port}/redir_remote")),
         )
         .await
-        .expect_err("always_proxy must fail closed when loopback release endpoint redirects off-loopback");
+        .expect_err(
+            "always_proxy must fail closed when loopback release endpoint redirects off-loopback",
+        );
         assert!(
             err.to_ascii_lowercase().contains("proxy"),
             "expected proxy-required error, got: {err}"
@@ -1970,11 +2009,11 @@ mod tests {
             parse_sha256_manifest(&bom_manifest, "AetherDL-2.5.0-linux-installer.run").unwrap(),
             digest
         );
-        let bom_second_line = format!(
-            "# comment\n\u{FEFF}{digest} *./AetherDL-2.5.0-windows-x64-setup.exe\r\n"
-        );
+        let bom_second_line =
+            format!("# comment\n\u{FEFF}{digest} *./AetherDL-2.5.0-windows-x64-setup.exe\r\n");
         assert_eq!(
-            parse_sha256_manifest(&bom_second_line, "AetherDL-2.5.0-windows-x64-setup.exe").unwrap(),
+            parse_sha256_manifest(&bom_second_line, "AetherDL-2.5.0-windows-x64-setup.exe")
+                .unwrap(),
             digest
         );
 

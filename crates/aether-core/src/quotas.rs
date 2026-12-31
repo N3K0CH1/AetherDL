@@ -6,8 +6,8 @@
 //! and RFC 9110 / MEGA header retry parsing across 39 mapped filehosters.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -401,7 +401,10 @@ impl QuotaTracker {
         if host_key.is_empty() || bytes == 0 {
             return;
         }
-        let pre_gen = self.usage_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let pre_gen = self
+            .usage_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         let _ = self.db.record_quota_bytes(host_key, bytes);
         let mut cache = self.usage_cache.write();
         self.usage_gen.fetch_add(1, Ordering::AcqRel);
@@ -497,12 +500,17 @@ impl QuotaTracker {
 
     pub fn is_route_cooling(&self, host_key: &str, route_id: &str) -> Option<f64> {
         let now = unix_now_f64();
-        let eff = if route_id.is_empty() { "direct" } else { route_id };
+        let eff = if route_id.is_empty() {
+            "direct"
+        } else {
+            route_id
+        };
         let map = self.cooldown_cache.read();
         if let Some((reset_at, _, _)) = map.get(&(host_key.to_string(), eff.to_string()))
-            && *reset_at > now {
-                return Some(*reset_at);
-            }
+            && *reset_at > now
+        {
+            return Some(*reset_at);
+        }
         None
     }
 
@@ -524,11 +532,7 @@ impl QuotaTracker {
                 _ => return 0.0, // At least one route is free!
             }
         }
-        if earliest.is_finite() {
-            earliest
-        } else {
-            0.0
-        }
+        if earliest.is_finite() { earliest } else { 0.0 }
     }
 
     pub fn clear_cooldown(&self, host_key: &str, route_id: Option<&str>) {
@@ -575,7 +579,10 @@ impl QuotaTracker {
         self.usage_gen.fetch_add(1, Ordering::AcqRel);
         let ok = self.db.clear_quota_events(host_key).is_ok();
         let mut cache = self.usage_cache.write();
-        let post_gen = self.usage_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let post_gen = self
+            .usage_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         if ok {
             cache.insert(host_key.to_string(), (0, Instant::now(), post_gen));
         } else {
@@ -677,15 +684,13 @@ impl QuotaTracker {
             let label = spec
                 .map(|s| s.label.to_string())
                 .unwrap_or_else(|| hk.clone());
-            let scope = spec
-                .map(|s| s.scope.to_string())
-                .unwrap_or_else(|| {
-                    if is_ip_scoped_quota_host(&hk) {
-                        "ip".into()
-                    } else {
-                        "global".into()
-                    }
-                });
+            let scope = spec.map(|s| s.scope.to_string()).unwrap_or_else(|| {
+                if is_ip_scoped_quota_host(&hk) {
+                    "ip".into()
+                } else {
+                    "global".into()
+                }
+            });
             let note = spec.map(|s| s.note.to_string()).unwrap_or_default();
 
             let used = used_map.get(&hk).copied().unwrap_or(0);
@@ -773,7 +778,11 @@ impl QuotaTracker {
             hosts,
             active_cooldowns: active_hosts,
             active_route_cooldowns: active_routes,
-            next_reset_seconds: if next_reset == u64::MAX { 0 } else { next_reset },
+            next_reset_seconds: if next_reset == u64::MAX {
+                0
+            } else {
+                next_reset
+            },
         }
     }
 }
@@ -786,8 +795,14 @@ mod tests {
     #[test]
     fn host_mapping_and_global_vs_ip_scope() {
         assert_eq!(host_key_from_url("https://mega.nz/file/abc#def"), "mega");
-        assert_eq!(host_key_from_url("https://s2.fileq.net/d/xyz/test.rar"), "fileq");
-        assert_eq!(host_key_from_url("https://drive.usercontent.google.com/download?id=1"), "gdrive");
+        assert_eq!(
+            host_key_from_url("https://s2.fileq.net/d/xyz/test.rar"),
+            "fileq"
+        );
+        assert_eq!(
+            host_key_from_url("https://drive.usercontent.google.com/download?id=1"),
+            "gdrive"
+        );
         assert!(is_ip_scoped_quota_host("mega"));
         assert!(is_ip_scoped_quota_host("fileq"));
         assert!(!is_ip_scoped_quota_host("gdrive"));
@@ -830,7 +845,11 @@ mod tests {
         let qt_reloaded = QuotaTracker::new(db);
         assert!(qt_reloaded.is_route_cooling("mega", "direct").is_none());
         assert!(qt_reloaded.is_route_cooling("fileq", "direct").is_none());
-        assert!(qt_reloaded.is_route_cooling("katfile", "direct_ipv6").is_none());
+        assert!(
+            qt_reloaded
+                .is_route_cooling("katfile", "direct_ipv6")
+                .is_none()
+        );
         // Proxy route cooldown and global-cap host cooldown MUST survive
         assert!(qt_reloaded.is_route_cooling("fileq", "proxy_abc").is_some());
         assert!(qt_reloaded.is_route_cooling("gdrive", "direct").is_some());

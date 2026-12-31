@@ -4,6 +4,7 @@
 
 import { Theme } from "../theme.slint";
 import { Tr } from "../i18n.slint";
+import { SettingsStore } from "../stores.slint";
 import { SettingsState } from "../types.slint";
 import {
     GlassCard, GlassButton, GlowButton, DangerButton,
@@ -34,7 +35,7 @@ export component SettingsRightColumn inherits VerticalLayout {
     in property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
     in-out property <bool> show-advanced-torrent: false;
     in property <string> updater-summary-text: "";
-    in property <string> app-version: "3.2.3";
+    in property <string> app-version: "3.2.4";
     in-out property <string> torrent-upload-input: "0";
     in-out property <string> torrent-seed-time-input: "0";
     in-out property <string> torrent-max-peers-input: "200";
@@ -93,25 +94,13 @@ export component SettingsRightColumn inherits VerticalLayout {
     }
 
     property <bool> torrent-upload-invalid:
-        root.torrent-upload-input != ""
-        && (!root.torrent-upload-input.is-float()
-            || root.torrent-upload-input.to-float() < 0.0
-            || root.torrent-upload-input != ("" + round(root.torrent-upload-input.to-float())));
+        SettingsStore.is-invalid-uint(root.torrent-upload-input, 0, -1, true);
     property <bool> torrent-seed-time-invalid:
-        root.torrent-seed-time-input != ""
-        && (!root.torrent-seed-time-input.is-float()
-            || root.torrent-seed-time-input.to-float() < 0.0
-            || root.torrent-seed-time-input != ("" + round(root.torrent-seed-time-input.to-float())));
+        SettingsStore.is-invalid-uint(root.torrent-seed-time-input, 0, -1, true);
     property <bool> torrent-max-peers-invalid:
-        !root.torrent-max-peers-input.is-float()
-        || root.torrent-max-peers-input.to-float() < 10.0
-        || root.torrent-max-peers-input.to-float() > 500.0
-        || root.torrent-max-peers-input != ("" + round(root.torrent-max-peers-input.to-float()));
+        SettingsStore.is-invalid-uint(root.torrent-max-peers-input, 10, 500, false);
     property <bool> torrent-listen-port-invalid:
-        !root.torrent-listen-port-input.is-float()
-        || root.torrent-listen-port-input.to-float() < 1024.0
-        || root.torrent-listen-port-input.to-float() > 65535.0
-        || root.torrent-listen-port-input != ("" + round(root.torrent-listen-port-input.to-float()));
+        SettingsStore.is-invalid-uint(root.torrent-listen-port-input, 1024, 65535, false);
 
     callback browse-download-dir;
     callback set-download-dir(string);

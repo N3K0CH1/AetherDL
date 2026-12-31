@@ -376,8 +376,22 @@ for pid in "${UNINST_CANDIDATES[@]}"; do
   esac
 done
 if [[ -f "$APP_HOME/instance.json" ]]; then
-  inst_pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$APP_HOME/instance.json" | head -n 1 || true)"
-  if [[ -z "$inst_pid" ]] || ! kill -0 "$inst_pid" 2>/dev/null; then
+  inst_alive=0
+  if command -v flock >/dev/null 2>&1 && [[ -f "$APP_HOME/instance.lock" ]]; then
+    if ! flock -n "$APP_HOME/instance.lock" true 2>/dev/null; then
+      inst_alive=1
+    fi
+  else
+    inst_pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$APP_HOME/instance.json" | head -n 1 || true)"
+    if [[ -n "$inst_pid" && -d "/proc/$inst_pid" && -O "/proc/$inst_pid" ]] && kill -0 "$inst_pid" 2>/dev/null; then
+      inst_exe="$(readlink "/proc/$inst_pid/exe" 2>/dev/null || true)"
+      inst_exe="${inst_exe% (deleted)}"
+      case "$inst_exe" in
+        */aether-dl) inst_alive=1 ;;
+      esac
+    fi
+  fi
+  if [[ "$inst_alive" -eq 0 ]]; then
     rm -f "$APP_HOME/instance.json"
   fi
 fi
@@ -423,9 +437,15 @@ elif [[ "$FORCE_RESTART" -eq 1 ]]; then
       fi
     elif [[ -f "$APP_HOME/instance.json" ]]; then
       inst_pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$APP_HOME/instance.json" | head -n 1 || true)"
-      if [[ -z "$inst_pid" ]] || ! kill -0 "$inst_pid" 2>/dev/null; then
+      if [[ -z "$inst_pid" || ! -d "/proc/$inst_pid" || ! -O "/proc/$inst_pid" ]] || ! kill -0 "$inst_pid" 2>/dev/null; then
         break
       fi
+      inst_exe="$(readlink "/proc/$inst_pid/exe" 2>/dev/null || true)"
+      inst_exe="${inst_exe% (deleted)}"
+      case "$inst_exe" in
+        */aether-dl) ;;
+        *) break ;;
+      esac
     else
       break
     fi

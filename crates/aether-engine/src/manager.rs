@@ -14,10 +14,10 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use aether_capture::{
-    clear_browser_cookie_cache, detect_capture_browsers as capture_detect_browsers,
-    detect_cookie_browsers as capture_detect_cookie_browsers, load_browser_cookies,
     CaptureBrowserDetection, CaptureSessionManager, CookieBrowserInfo,
-    PreInterceptVerdict as CapturePreInterceptVerdict,
+    PreInterceptVerdict as CapturePreInterceptVerdict, clear_browser_cookie_cache,
+    detect_capture_browsers as capture_detect_browsers,
+    detect_cookie_browsers as capture_detect_cookie_browsers, load_browser_cookies,
 };
 use aether_core::database::Database;
 use aether_core::fs_io::{
@@ -25,55 +25,55 @@ use aether_core::fs_io::{
     part_path, safe_rmtree, safe_unlink, strip_win_long_prefix, win_long_fs_path,
 };
 use aether_core::models::{
-    new_short_id, sanitize_route_label, unix_now_f64, AppSettings, DownloadItem, DownloadStatus,
-    EngineStatusRow, GrabbedItem, ProxyEntry, ProxySummary, ProxyUiStatus,
+    AppSettings, DownloadItem, DownloadStatus, EngineStatusRow, GrabbedItem, ProxyEntry,
+    ProxySummary, ProxyUiStatus, new_short_id, sanitize_route_label, unix_now_f64,
 };
+#[cfg(windows)]
+use aether_core::platform::open_path;
 use aether_core::platform::{
-    app_cache_dir, app_data_dir, send_desktop_notification, SleepInhibitor,
+    SleepInhibitor, app_cache_dir, app_data_dir, send_desktop_notification,
 };
 #[cfg(not(windows))]
 use aether_core::platform::{is_executable_file, spawn_command_retry_busy};
-#[cfg(windows)]
-use aether_core::platform::open_path;
 use aether_core::proxy::{
-    base_proxy_id, build_entry_proxy_url, is_debrid_cdn_url, ProxyManager, DUAL_STACK_DIRECT_IDS,
+    DUAL_STACK_DIRECT_IDS, ProxyManager, base_proxy_id, build_entry_proxy_url, is_debrid_cdn_url,
 };
-use aether_core::quotas::{host_key_from_url, is_ip_scoped_quota_host, QuotaTracker};
+use aether_core::quotas::{QuotaTracker, host_key_from_url, is_ip_scoped_quota_host};
 use aether_core::security::{
     extract_compound_ext, is_allowed_legal_doc, is_loopback_url, is_valid_remote_http_url,
     redact_proxy_secrets, sanitize_filename,
 };
+use aether_net::CancelToken;
 use aether_net::client::{
-    build_http_client, clear_http_client_pool, get_or_build_http_client, send_with_redirects,
-    send_with_redirects_guarded, HttpClientConfig, RedirectHopGuard,
+    HttpClientConfig, RedirectHopGuard, build_http_client, clear_http_client_pool,
+    get_or_build_http_client, send_with_redirects, send_with_redirects_guarded,
 };
 use aether_net::limiter::TokenBucketLimiter;
 use aether_net::reconnect::{
-    parse_strict_ip_response, ReconnectCoordinator, ReconnectHooks, ReconnectResult,
+    ReconnectCoordinator, ReconnectHooks, ReconnectResult, parse_strict_ip_response,
 };
 use aether_net::updater::{
-    check_for_updates, detect_local_tools, download_and_verify_app_update as net_download_app_update,
-    update_ytdlp as net_update_ytdlp, UpdateCheckReport, UpdateProgressCallback,
-    GITHUB_LATEST_RELEASE_API, YTDLP_LATEST_RELEASE_API,
+    GITHUB_LATEST_RELEASE_API, UpdateCheckReport, UpdateProgressCallback, YTDLP_LATEST_RELEASE_API,
+    check_for_updates, detect_local_tools,
+    download_and_verify_app_update as net_download_app_update, update_ytdlp as net_update_ytdlp,
 };
-use aether_net::CancelToken;
 use aether_resolvers::bencode::{resolve_local_torrent_path, torrents_store_dir};
 use aether_resolvers::debrid::{
-    invalidate_domain_cache, test_account as test_debrid_account, DebridAccountStatus,
+    DebridAccountStatus, invalidate_domain_cache, test_account as test_debrid_account,
 };
-use aether_resolvers::{detect_torrent_engines, TorrentSession};
-use anyhow::{anyhow, Result};
+use aether_resolvers::{TorrentSession, detect_torrent_engines};
+use anyhow::{Result, anyhow};
 use futures::future::join_all;
 use futures::stream::{self, StreamExt};
 use http::Method;
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::coordinator::CoordinatorState;
 use crate::{
-    CaptureActivity, CookieTestResult, EngineEvent, EngineSnapshot, GrabberSnapshot,
-    ProxyTestResult, EMBEDDED_LICENSE, EMBEDDED_NOTICE,
+    CaptureActivity, CookieTestResult, EMBEDDED_LICENSE, EMBEDDED_NOTICE, EngineEvent,
+    EngineSnapshot, GrabberSnapshot, ProxyTestResult,
 };
 
 pub(crate) const SPEED_HISTORY_LEN: usize = 60;
@@ -1545,9 +1545,10 @@ impl AetherEngine {
     pub(crate) fn redact_error(&self, raw: &str, extra_secret: Option<&str>) -> String {
         let mut secrets = Vec::new();
         if let Some(s) = extra_secret
-            && !s.is_empty() {
-                secrets.push(s.to_string());
-            }
+            && !s.is_empty()
+        {
+            secrets.push(s.to_string());
+        }
         let deb_key = self.settings.read().debrid_api_key.clone();
         if !deb_key.trim().is_empty() {
             secrets.push(deb_key);
@@ -1666,7 +1667,10 @@ impl AetherEngine {
                     }
                     let final_name_key = normalized_filename_key(&item.filename);
                     if let Some((prev_dk, prev_nk)) = planned_prev_keys
-                        .insert(item.id.clone(), (item_dir_key.clone(), final_name_key.clone()))
+                        .insert(
+                            item.id.clone(),
+                            (item_dir_key.clone(), final_name_key.clone()),
+                        )
                         .or_else(|| {
                             map.get(&item.id).map(|prev| {
                                 (
@@ -1724,11 +1728,7 @@ impl AetherEngine {
     }
 
     /// Extract URLs from raw text and either start immediately or stage into LinkGrabber.
-    pub fn add_direct_urls(
-        self: &Arc<Self>,
-        text: &str,
-        download_immediately: bool,
-    ) -> usize {
+    pub fn add_direct_urls(self: &Arc<Self>, text: &str, download_immediately: bool) -> usize {
         self.grab_links_from_text(text, Some(download_immediately))
     }
 
@@ -1854,16 +1854,17 @@ impl AetherEngine {
         let updated = {
             let mut map = self.downloads.write();
             if let Some(item) = map.get_mut(id)
-                && matches!(item.status, DownloadStatus::Paused | DownloadStatus::Failed) {
-                    self.coord.lock().set_stop_seed(id, false);
-                    item.status = DownloadStatus::Queued;
-                    item.error.clear();
-                    item.quota_reset_at = 0.0;
-                    self.persist_download(item, false);
-                    true
-                } else {
-                    false
-                }
+                && matches!(item.status, DownloadStatus::Paused | DownloadStatus::Failed)
+            {
+                self.coord.lock().set_stop_seed(id, false);
+                item.status = DownloadStatus::Queued;
+                item.error.clear();
+                item.quota_reset_at = 0.0;
+                self.persist_download(item, false);
+                true
+            } else {
+                false
+            }
         };
         if updated {
             self.schedule_queued_downloads();
@@ -2006,10 +2007,7 @@ impl AetherEngine {
             let is_reorderable = |status: DownloadStatus| {
                 matches!(status, DownloadStatus::Queued | DownloadStatus::Paused)
             };
-            let Some(target_status) = map
-                .get(id)
-                .map(|d| d.status)
-                .filter(|&s| is_reorderable(s))
+            let Some(target_status) = map.get(id).map(|d| d.status).filter(|&s| is_reorderable(s))
             else {
                 return false;
             };
@@ -2340,8 +2338,7 @@ impl AetherEngine {
                 let owns_extracted = if ext_trimmed.is_empty() {
                     false
                 } else {
-                    let ext_key =
-                        normalized_save_dir_key_cached(&mut norm_dir_cache, ext_trimmed);
+                    let ext_key = normalized_save_dir_key_cached(&mut norm_dir_cache, ext_trimmed);
                     remaining_ext_dirs.contains(&ext_key)
                 };
                 entries.push(RemovedEntry {
@@ -2381,8 +2378,7 @@ impl AetherEngine {
             let item = &entry.item;
             let refresh_sibling_ownership =
                 |other_owns_path: &mut bool, other_owns_extracted: &mut bool| {
-                    let need_ext =
-                        !*other_owns_extracted && !item.extracted_dir.trim().is_empty();
+                    let need_ext = !*other_owns_extracted && !item.extracted_dir.trim().is_empty();
                     if *other_owns_path && !need_ext {
                         return;
                     }
@@ -2724,12 +2720,9 @@ impl AetherEngine {
                 let _ = self.capture.cancel_download(&guid).await;
             }
             let timed_out = if !exits.is_empty() {
-                tokio::time::timeout(
-                    wait_timeout,
-                    join_all(exits.iter().map(ExitSignal::wait)),
-                )
-                .await
-                .is_err()
+                tokio::time::timeout(wait_timeout, join_all(exits.iter().map(ExitSignal::wait)))
+                    .await
+                    .is_err()
             } else {
                 false
             };
@@ -2773,8 +2766,7 @@ impl AetherEngine {
                     "Cannot compute SHA-256 while download is not completed"
                 ));
             }
-            let target_path =
-                PathBuf::from(&item.save_dir).join(sanitize_filename(&item.filename));
+            let target_path = PathBuf::from(&item.save_dir).join(sanitize_filename(&item.filename));
             (
                 item.completed_at,
                 item.save_dir.clone(),
@@ -3521,7 +3513,9 @@ impl AetherEngine {
             pause_transfer: Arc::new(move |id| {
                 eng_pause.pause_download(id);
             }),
-            is_transfer_running: Arc::new(move |id| eng_running.coord.lock().is_transfer_running(id)),
+            is_transfer_running: Arc::new(move |id| {
+                eng_running.coord.lock().is_transfer_running(id)
+            }),
             resume_transfers: Arc::new(move |ids| {
                 for id in ids {
                     eng_resume.resume_download(id);
@@ -3570,15 +3564,18 @@ impl AetherEngine {
     /// Return the contents of strictly allow-listed legal documents (`"LICENSE"` or `"NOTICE"`).
     pub fn get_legal_doc(&self, name: &str) -> Result<String, String> {
         if !is_allowed_legal_doc(name) {
-            return Err("Invalid legal document name (only LICENSE and NOTICE are permitted)".into());
+            return Err(
+                "Invalid legal document name (only LICENSE and NOTICE are permitted)".into(),
+            );
         }
 
         // Check exe dir, app data dir, and cwd first (exact basename only)
         let mut candidates = Vec::new();
         if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent() {
-                candidates.push(dir.join(name));
-            }
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join(name));
+        }
         candidates.push(app_data_dir().join(name));
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join(name));
@@ -3587,9 +3584,10 @@ impl AetherEngine {
         for path in candidates {
             if path.is_file()
                 && let Ok(text) = fs::read_to_string(&path)
-                    && !text.trim().is_empty() {
-                        return Ok(text);
-                    }
+                && !text.trim().is_empty()
+            {
+                return Ok(text);
+            }
         }
 
         // Compile-time embedded fallback
@@ -3681,8 +3679,7 @@ impl AetherEngine {
 
         // Flush any unpersisted peak speed improvement before checkpointing SQLite
         let cur_peak = self.peak_speed_bps();
-        let persisted_peak =
-            f64::from_bits(self.persisted_peak_speed_bps.load(Ordering::Acquire));
+        let persisted_peak = f64::from_bits(self.persisted_peak_speed_bps.load(Ordering::Acquire));
         if cur_peak > persisted_peak {
             self.persist_lifetime_stats();
         }
@@ -3728,7 +3725,9 @@ impl AetherEngine {
                     })
                     .unwrap_or_else(|_| "<url>".to_string());
                 let redacted_err = redact_proxy_secrets(&e.to_string(), &[]);
-                debug!("Skipping thumbnail fetch for {scrubbed_url} (route policy): {redacted_err}");
+                debug!(
+                    "Skipping thumbnail fetch for {scrubbed_url} (route policy): {redacted_err}"
+                );
                 return None;
             }
         };
@@ -3801,11 +3800,7 @@ impl AetherEngine {
             }
             bytes.extend_from_slice(&chunk);
         }
-        if bytes.is_empty() {
-            None
-        } else {
-            Some(bytes)
-        }
+        if bytes.is_empty() { None } else { Some(bytes) }
     }
 }
 
@@ -3915,10 +3910,7 @@ pub(crate) fn scrub_url_for_log(raw_url: &str) -> String {
         parsed.set_fragment(None);
         return redact_proxy_secrets(parsed.as_str(), &[]);
     }
-    let stripped = trimmed
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(trimmed);
+    let stripped = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
     redact_proxy_secrets(stripped, &[])
 }
 
@@ -4089,7 +4081,10 @@ mod tests {
         engine.downloads.write().insert(id.clone(), done_item);
 
         // Seed every auxiliary map with stale state for `id`
-        let set_key = format!("{}::archive", crate::archives_ctrl::canonical_dir_string(&dl_dir));
+        let set_key = format!(
+            "{}::archive",
+            crate::archives_ctrl::canonical_dir_string(&dl_dir)
+        );
         {
             let mut coord = engine.coord.lock();
             coord.set_stop_seed(&id, true);
@@ -4328,7 +4323,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pause_download_and_redownload_item_detach_browser_stream_and_preserve_webkit_resolved_url() {
+    async fn pause_download_and_redownload_item_detach_browser_stream_and_preserve_webkit_resolved_url()
+     {
         let dir = tempdir().unwrap();
         let dl_dir = dir.path().join("downloads");
         let stage_dir = dir.path().join("staging");
@@ -4472,10 +4468,7 @@ mod tests {
         assert!(engine.redownload_item(&redl_id).await);
         assert!(engine.redownload_item(&http_id).await);
         assert!(
-            !engine
-                .coord
-                .lock()
-                .has_browser_stream("guid-redl-detach"),
+            !engine.coord.lock().has_browser_stream("guid-redl-detach"),
             "redownload_item MUST detach browser_stream_ids"
         );
         {
@@ -4714,7 +4707,10 @@ mod tests {
 
         let got = engine.compute_sha256(&id).await.unwrap();
         assert_eq!(got, expected_v1);
-        assert_eq!(engine.downloads.read().get(&id).unwrap().sha256, expected_v1);
+        assert_eq!(
+            engine.downloads.read().get(&id).unwrap().sha256,
+            expected_v1
+        );
         assert_eq!(
             engine
                 .db
@@ -4774,7 +4770,10 @@ mod tests {
         })
         .await
         .expect_err("changing completed_at mid-hash must be rejected");
-        assert!(err.to_string().contains("Download changed while computing SHA-256"));
+        assert!(
+            err.to_string()
+                .contains("Download changed while computing SHA-256")
+        );
         assert!(engine.downloads.read().get(&id).unwrap().sha256.is_empty());
 
         // 4. TOCTOU: `status` changed mid-hash (e.g., re-download started -> Queued/Downloading).
@@ -4796,7 +4795,10 @@ mod tests {
         })
         .await
         .expect_err("changing status mid-hash must be rejected");
-        assert!(err.to_string().contains("Download changed while computing SHA-256"));
+        assert!(
+            err.to_string()
+                .contains("Download changed while computing SHA-256")
+        );
         assert!(engine.downloads.read().get(&id).unwrap().sha256.is_empty());
 
         // 5. TOCTOU: `filename` changed mid-hash.
@@ -4818,7 +4820,10 @@ mod tests {
         })
         .await
         .expect_err("changing filename mid-hash must be rejected");
-        assert!(err.to_string().contains("Download changed while computing SHA-256"));
+        assert!(
+            err.to_string()
+                .contains("Download changed while computing SHA-256")
+        );
         assert_eq!(
             engine.downloads.read().get(&id).unwrap().sha256,
             "new-valid-sha",
@@ -4846,7 +4851,10 @@ mod tests {
         })
         .await
         .expect_err("changing save_dir mid-hash must be rejected");
-        assert!(err.to_string().contains("Download changed while computing SHA-256"));
+        assert!(
+            err.to_string()
+                .contains("Download changed while computing SHA-256")
+        );
         assert!(engine.downloads.read().get(&id).unwrap().sha256.is_empty());
 
         // 7. Worker completion (e.g. data: URL) MUST clear any pre-existing stale sha256.
@@ -4897,7 +4905,10 @@ mod tests {
         stream_item.sha256 = "cafebabe".repeat(8);
         let stream_id = stream_item.id.clone();
         engine.db.upsert_download(&stream_item, true).unwrap();
-        engine.downloads.write().insert(stream_id.clone(), stream_item);
+        engine
+            .downloads
+            .write()
+            .insert(stream_id.clone(), stream_item);
         engine
             .coord
             .lock()
@@ -5011,7 +5022,10 @@ mod tests {
         ));
         assert!(redl_task.await.unwrap());
 
-        assert!(!part_file.exists(), "redownload_item must unlink .aetherpart");
+        assert!(
+            !part_file.exists(),
+            "redownload_item must unlink .aetherpart"
+        );
         let mem = engine.downloads.read().get(&id).unwrap().clone();
         assert_eq!(mem.status, DownloadStatus::Queued);
         assert_eq!(mem.downloaded_bytes, 0);
@@ -5260,10 +5274,7 @@ mod tests {
         );
         blocker.status = DownloadStatus::Downloading;
         engine.db.upsert_download(&blocker, true).unwrap();
-        engine
-            .downloads
-            .write()
-            .insert(blocker.id.clone(), blocker);
+        engine.downloads.write().insert(blocker.id.clone(), blocker);
 
         // 1. Exit-wait timeout path: slow worker stays alive past timeout -> `redownload_item`
         //    must return false, persist parked `Paused` state (with cleared `torrent_gid` &
@@ -5608,10 +5619,7 @@ mod tests {
         sibling.status = DownloadStatus::Completed;
         sibling.extracted_dir = extracted_dir.to_string_lossy().into_owned();
         engine.db.upsert_download(&sibling, true).unwrap();
-        engine
-            .downloads
-            .write()
-            .insert(sibling.id.clone(), sibling);
+        engine.downloads.write().insert(sibling.id.clone(), sibling);
 
         // Release the active task so `remove_download` resumes, refreshes ownership, awaits
         // `torrents.remove`, refreshes ownership again, and skips deleting sibling-owned files.
@@ -5658,12 +5666,8 @@ mod tests {
         // Hold an active task so `remove_download` pauses right after Step 1 releases
         // `downloads.write()`.
         let reg = engine.register_worker_task(&id);
-        let guard = ActiveTaskGuard::worker(
-            Arc::clone(&engine),
-            id.clone(),
-            reg.run_id,
-            reg.exit_guard,
-        );
+        let guard =
+            ActiveTaskGuard::worker(Arc::clone(&engine), id.clone(), reg.run_id, reg.exit_guard);
 
         let eng_rm = Arc::clone(&engine);
         let id_rm = id.clone();
@@ -5712,9 +5716,13 @@ mod tests {
             })
             .unwrap();
 
-        let reset_at = engine
-            .quotas
-            .set_cooldown("gdrive", 600.0, "Google Drive global download quota", true, "direct");
+        let reset_at = engine.quotas.set_cooldown(
+            "gdrive",
+            600.0,
+            "Google Drive global download quota",
+            true,
+            "direct",
+        );
         assert!(reset_at > unix_now_f64() + 500.0);
 
         let mut item = DownloadItem::new(
@@ -5801,9 +5809,13 @@ mod tests {
             .unwrap();
         assert_eq!(added.len(), 1);
 
-        let reset_at = engine
-            .quotas
-            .set_cooldown("pixeldrain", 600.0, "Pixeldrain rate limit", true, "direct");
+        let reset_at = engine.quotas.set_cooldown(
+            "pixeldrain",
+            600.0,
+            "Pixeldrain rate limit",
+            true,
+            "direct",
+        );
 
         let mut pd = DownloadItem::new(
             "https://pixeldrain.com/u/test1234".into(),
@@ -5840,9 +5852,10 @@ mod tests {
 
         // Contrast: a `"mega"` item DOES match `proxy_hosts_filter = "mega"` and CAN use the
         // healthy proxy, so `reconcile_quota_auto_resume` wakes ONLY `"mega"`.
-        let mega_reset = engine
-            .quotas
-            .set_cooldown("mega", 600.0, "MEGA direct quota", true, "direct");
+        let mega_reset =
+            engine
+                .quotas
+                .set_cooldown("mega", 600.0, "MEGA direct quota", true, "direct");
         let mut mega = DownloadItem::new(
             "https://mega.nz/file/abcdefgh#key".into(),
             "mega.bin".into(),
@@ -5870,7 +5883,7 @@ mod tests {
 
     #[tokio::test]
     async fn quota_reconcile_and_start_all_do_not_fail_closed_debrid_bypass_or_loopback_under_always_proxy()
-    {
+     {
         let dir = tempdir().unwrap();
         let save_dir = dir.path().join("downloads");
         fs::create_dir_all(&save_dir).unwrap();
@@ -5961,9 +5974,18 @@ mod tests {
         );
         {
             let map = engine.downloads.read();
-            assert_eq!(map.get(&dl_debrid_label).unwrap().status, DownloadStatus::Queued);
-            assert_eq!(map.get(&dl_debrid_cdn).unwrap().status, DownloadStatus::Queued);
-            assert_eq!(map.get(&dl_loopback).unwrap().status, DownloadStatus::Queued);
+            assert_eq!(
+                map.get(&dl_debrid_label).unwrap().status,
+                DownloadStatus::Queued
+            );
+            assert_eq!(
+                map.get(&dl_debrid_cdn).unwrap().status,
+                DownloadStatus::Queued
+            );
+            assert_eq!(
+                map.get(&dl_loopback).unwrap().status,
+                DownloadStatus::Queued
+            );
             assert_eq!(
                 map.get(&dl_normal).unwrap().status,
                 DownloadStatus::Paused,
@@ -5987,7 +6009,10 @@ mod tests {
         );
         {
             let map = engine.downloads.read();
-            assert_eq!(map.get(&dl_debrid_label).unwrap().status, DownloadStatus::Queued);
+            assert_eq!(
+                map.get(&dl_debrid_label).unwrap().status,
+                DownloadStatus::Queued
+            );
             assert_eq!(map.get(&dl_normal).unwrap().status, DownloadStatus::Paused);
         }
 
@@ -6113,14 +6138,29 @@ mod tests {
             id_c.clone(),
             "missing".into(),
         ]);
-        assert_eq!(paused_cnt, 2, "pause_downloads must deduplicate and skip Completed/missing");
-        assert_eq!(engine.downloads.read().get(&id_a).unwrap().status, DownloadStatus::Paused);
-        assert_eq!(engine.downloads.read().get(&id_b).unwrap().status, DownloadStatus::Paused);
-        assert_eq!(engine.downloads.read().get(&id_c).unwrap().status, DownloadStatus::Completed);
+        assert_eq!(
+            paused_cnt, 2,
+            "pause_downloads must deduplicate and skip Completed/missing"
+        );
+        assert_eq!(
+            engine.downloads.read().get(&id_a).unwrap().status,
+            DownloadStatus::Paused
+        );
+        assert_eq!(
+            engine.downloads.read().get(&id_b).unwrap().status,
+            DownloadStatus::Paused
+        );
+        assert_eq!(
+            engine.downloads.read().get(&id_c).unwrap().status,
+            DownloadStatus::Completed
+        );
 
         // Batch remove with delete_files = true
         let removed_cnt = engine
-            .remove_downloads(&[id_a.clone(), id_b.clone(), id_a.clone(), "missing".into()], true)
+            .remove_downloads(
+                &[id_a.clone(), id_b.clone(), id_a.clone(), "missing".into()],
+                true,
+            )
             .await;
         assert_eq!(removed_cnt, 2);
         assert!(!engine.downloads.read().contains_key(&id_a));
@@ -6258,7 +6298,9 @@ mod tests {
 
         // 3. ReconnectHooks::is_always_proxy tracks live proxy_mode changes
         let hooks = engine.build_reconnect_hooks();
-        let check_ap = hooks.is_always_proxy.expect("is_always_proxy must be wired");
+        let check_ap = hooks
+            .is_always_proxy
+            .expect("is_always_proxy must be wired");
         assert!(!check_ap());
         engine
             .update_settings(|s| s.proxy_mode = "always_proxy".into())
@@ -6706,7 +6748,8 @@ mod tests {
                     reg.exit_guard,
                 );
                 let mut out = ExtractOutcome::empty(Arc::clone(&engine.coord));
-                let _ = engine.finalize_post_extract_step(&id, reg.run_id, &reg.cancel_token, &mut out);
+                let _ =
+                    engine.finalize_post_extract_step(&id, reg.run_id, &reg.cancel_token, &mut out);
                 guard.mark_finished();
                 drop(guard);
             }

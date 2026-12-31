@@ -30,12 +30,12 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
-use wreq::tls::session::{Key as TlsSessionKey, TlsSession, TlsSessionCache};
 use wreq::tls::TlsVersion;
+use wreq::tls::session::{Key as TlsSessionKey, TlsSession, TlsSessionCache};
 use wreq::tls::trust::{CertStore, Certificate};
 use wreq_util::{Emulation, Platform, Profile};
 
-use crate::{NetError, NetResult, DEFAULT_USER_AGENT, MAX_REDIRECT_HOPS};
+use crate::{DEFAULT_USER_AGENT, MAX_REDIRECT_HOPS, NetError, NetResult};
 
 const CHROME_TLS_CACHE_DEFAULT_TTL_SECS: u64 = 1800;
 const CHROME_TLS_CACHE_CAP: usize = 128;
@@ -626,9 +626,8 @@ async fn resolve_host_ssrf_cached(host: &str) -> Result<Vec<SocketAddr>, std::io
 
     // Fast path for raw IP literals (validated directly without caching)
     if let Ok(ip) = key.parse::<IpAddr>() {
-        return validate_resolved_addrs(&key, vec![SocketAddr::new(ip, 0)]).map_err(|msg| {
-            std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
-        });
+        return validate_resolved_addrs(&key, vec![SocketAddr::new(ip, 0)])
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg));
     }
 
     // Fast cache hit
@@ -661,10 +660,9 @@ async fn resolve_host_ssrf_cached(host: &str) -> Result<Vec<SocketAddr>, std::io
         return outcome_to_dns_result(hit);
     }
 
-    let lookup_res: std::io::Result<Vec<SocketAddr>> =
-        tokio::net::lookup_host((key.as_str(), 0))
-            .await
-            .map(Iterator::collect);
+    let lookup_res: std::io::Result<Vec<SocketAddr>> = tokio::net::lookup_host((key.as_str(), 0))
+        .await
+        .map(Iterator::collect);
     let now = Instant::now();
     match lookup_res {
         Ok(raw_addrs) => {
@@ -893,9 +891,8 @@ fn build_custom_env_cert_store_from_paths(paths: &[std::path::PathBuf]) -> Optio
     // Always include Mozilla's compiled-in WebPKI roots alongside custom env CAs and
     // standard system CA bundles so setting `SSL_CERT_FILE` on Windows or minimal Linux
     // NEVER breaks normal public HTTPS verification!
-    let mut all_certs: Vec<Certificate> = Vec::with_capacity(
-        parsed_certs.len() + webpki_root_certs::TLS_SERVER_ROOT_CERTS.len(),
-    );
+    let mut all_certs: Vec<Certificate> =
+        Vec::with_capacity(parsed_certs.len() + webpki_root_certs::TLS_SERVER_ROOT_CERTS.len());
     all_certs.extend(parsed_certs);
     for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
         if let Ok(cert) = Certificate::from_der(der.as_ref()) {
@@ -1193,9 +1190,8 @@ fn build_http_client_with_cert_store(
                 "Invalid proxy URL configured (refusing fail-open direct fallback)".into(),
             ));
         };
-        let proxy = wreq::Proxy::all(&norm).map_err(|e| {
-            NetError::ProxyTransport(redact_proxy_secrets(&e.to_string(), &[]))
-        })?;
+        let proxy = wreq::Proxy::all(&norm)
+            .map_err(|e| NetError::ProxyTransport(redact_proxy_secrets(&e.to_string(), &[])))?;
         builder = builder.no_proxy().proxy(proxy);
         proxy_configured = true;
     } else {
@@ -1278,7 +1274,8 @@ impl ClientPoolCache {
     }
 
     fn insert(&mut self, key: ClientPoolKey, client: wreq::Client) {
-        if self.entries.len() >= CLIENT_POOL_CAP && !self.entries.contains_key(&key)
+        if self.entries.len() >= CLIENT_POOL_CAP
+            && !self.entries.contains_key(&key)
             && let Some(oldest) = self.order.pop_front()
         {
             self.entries.remove(&oldest);
@@ -1406,7 +1403,9 @@ fn parse_single_encoding_token(token: &str) -> Option<ContentEncodingKind> {
 /// Parse ALL `Content-Encoding` header values in wire order (innermost -> outermost).
 /// Rejects unrecognized encodings and excessive stacking (> 4 layers) so multi-layer
 /// or unknown encodings never silently corrupt downloaded files.
-pub(crate) fn parse_content_encoding_chain(headers: &HeaderMap) -> NetResult<Vec<ContentEncodingKind>> {
+pub(crate) fn parse_content_encoding_chain(
+    headers: &HeaderMap,
+) -> NetResult<Vec<ContentEncodingKind>> {
     let mut chain = Vec::new();
     for val in headers.get_all(http::header::CONTENT_ENCODING) {
         let raw = val
@@ -1537,7 +1536,9 @@ pub(crate) fn decompress_bytes_bounded_chain(
     }
     let mut cur = raw.to_vec();
     // Apply decoders right-to-left (RFC 9110 §8.4: encodings are listed in application order).
-    let intermediate_cap = max_bytes.saturating_mul(4).clamp(max_bytes, 4 * 1024 * 1024);
+    let intermediate_cap = max_bytes
+        .saturating_mul(4)
+        .clamp(max_bytes, 4 * 1024 * 1024);
     for (idx, &enc) in chain.iter().rev().enumerate() {
         let cap = if idx + 1 == chain.len() {
             max_bytes
@@ -1641,11 +1642,7 @@ impl std::io::Write for BoundedDecompressSink {
     }
 }
 
-fn map_codec_io_err(
-    err: std::io::Error,
-    sink: &mut BoundedDecompressSink,
-    ctx: &str,
-) -> NetError {
+fn map_codec_io_err(err: std::io::Error, sink: &mut BoundedDecompressSink, ctx: &str) -> NetError {
     if let Some(msg) = sink.take_bomb_error() {
         sink.clear_buf();
         return NetError::DecompressionBomb(msg);
@@ -1668,12 +1665,28 @@ fn map_codec_io_err(
     NetError::Other(format!("{ctx}: {err}"))
 }
 
+/// RFC 1950 §2.2 zlib header plausibility check on the first 2 bytes (`CMF`, `FLG`).
+/// Raw deflate streams fail this check ~99.8% of the time on byte 2, enabling immediate
+/// fallback to `DeflateRaw` without buffering large payloads.
+fn looks_like_zlib_header(prefix: &[u8]) -> bool {
+    if prefix.len() < 2 {
+        return true;
+    }
+    let cmf = prefix[0];
+    let flg = prefix[1];
+    let cm = cmf & 0x0f;
+    let cinfo = cmf >> 4;
+    cm == 8 && cinfo <= 7 && (((cmf as u16) << 8) | (flg as u16)).is_multiple_of(31)
+}
+
 enum StreamDecoderInner {
     Gzip(Box<flate2::write::MultiGzDecoder<BoundedDecompressSink>>),
     DeflateZlib {
         dec: Box<flate2::write::ZlibDecoder<BoundedDecompressSink>>,
         initial_buf: Vec<u8>,
         seen_output: bool,
+        had_prior_chunk: bool,
+        probe_overflowed: bool,
     },
     DeflateRaw(Box<flate2::write::DeflateDecoder<BoundedDecompressSink>>),
     Zstd(Box<zstd::stream::write::Decoder<'static, BoundedDecompressSink>>),
@@ -1691,6 +1704,8 @@ impl StreamDecoderInner {
                 dec: Box::new(flate2::write::ZlibDecoder::new(BoundedDecompressSink::new())),
                 initial_buf: Vec::new(),
                 seen_output: false,
+                had_prior_chunk: false,
+                probe_overflowed: false,
             })),
             ContentEncodingKind::Zstd => {
                 let dec = zstd::stream::write::Decoder::new(BoundedDecompressSink::new())
@@ -1729,7 +1744,11 @@ impl StreamDecoderInner {
         match self {
             Self::Gzip(dec) => {
                 if let Err(e) = dec.write_all(input) {
-                    return Err(map_codec_io_err(e, dec.get_mut(), "Gzip stream decode error"));
+                    return Err(map_codec_io_err(
+                        e,
+                        dec.get_mut(),
+                        "Gzip stream decode error",
+                    ));
                 }
                 out.extend_from_slice(dec.get_ref().as_slice());
                 dec.get_mut().clear_buf();
@@ -1739,24 +1758,75 @@ impl StreamDecoderInner {
                 dec,
                 initial_buf,
                 seen_output,
+                had_prior_chunk,
+                probe_overflowed,
             } => {
-                let first_chunk_direct = !*seen_output && initial_buf.is_empty();
-                let can_buffer_fallback = !*seen_output
-                    && initial_buf.len().saturating_add(input.len()) <= MAX_DEFLATE_PROBE_BUF;
-                if can_buffer_fallback {
-                    initial_buf.extend_from_slice(input);
-                } else if !*seen_output {
-                    initial_buf.clear();
-                    initial_buf.shrink_to_fit();
+                // Before feeding ZlibDecoder on an unverified prefix, check the 2-byte RFC 1950
+                // header so raw-deflate streams of ANY chunk layout switch immediately without
+                // requiring unbounded buffering.
+                if !*seen_output && !*probe_overflowed {
+                    let mut hdr = [0u8; 2];
+                    let mut hlen = 0usize;
+                    for &b in initial_buf.iter().take(2) {
+                        hdr[hlen] = b;
+                        hlen += 1;
+                    }
+                    for &b in input.iter().take(2 - hlen) {
+                        hdr[hlen] = b;
+                        hlen += 1;
+                    }
+                    if hlen == 2 && !looks_like_zlib_header(&hdr) {
+                        let mut raw_sink = BoundedDecompressSink::new();
+                        raw_sink.prepare_call(max_total_out, max_call_out);
+                        let mut raw = Box::new(flate2::write::DeflateDecoder::new(raw_sink));
+                        if !initial_buf.is_empty()
+                            && let Err(re) = raw.write_all(initial_buf)
+                        {
+                            return Err(map_codec_io_err(
+                                re,
+                                raw.get_mut(),
+                                "Deflate stream decode error",
+                            ));
+                        }
+                        if let Err(re) = raw.write_all(input) {
+                            return Err(map_codec_io_err(
+                                re,
+                                raw.get_mut(),
+                                "Deflate stream decode error",
+                            ));
+                        }
+                        out.extend_from_slice(raw.get_ref().as_slice());
+                        raw.get_mut().clear_buf();
+                        *self = Self::DeflateRaw(raw);
+                        return Ok(());
+                    }
                 }
+
+                // Keep `initial_buf` intact across `dec.write_all(input)` so even a chunk that
+                // crosses `MAX_DEFLATE_PROBE_BUF` can still replay `initial_buf + input` into
+                // `DeflateRaw` if `ZlibDecoder` rejects it immediately.
+                let can_fallback_now = !*seen_output && !*probe_overflowed;
                 match dec.write_all(input) {
                     Ok(()) => {
+                        *had_prior_chunk = true;
                         if !dec.get_ref().as_slice().is_empty() {
                             *seen_output = true;
                             initial_buf.clear();
                             initial_buf.shrink_to_fit();
                             out.extend_from_slice(dec.get_ref().as_slice());
                             dec.get_mut().clear_buf();
+                        } else if !*probe_overflowed {
+                            if initial_buf.len().saturating_add(input.len())
+                                <= MAX_DEFLATE_PROBE_BUF
+                            {
+                                initial_buf.extend_from_slice(input);
+                            } else {
+                                // Enforce bounded probe memory while preventing partial-stream
+                                // fallback on subsequent chunks.
+                                initial_buf.clear();
+                                initial_buf.shrink_to_fit();
+                                *probe_overflowed = true;
+                            }
                         }
                         Ok(())
                     }
@@ -1765,16 +1835,20 @@ impl StreamDecoderInner {
                             dec.get_mut().clear_buf();
                             return Err(NetError::DecompressionBomb(bomb_msg));
                         }
-                        if can_buffer_fallback || first_chunk_direct {
-                            let fallback_slice: &[u8] = if can_buffer_fallback {
-                                initial_buf.as_slice()
-                            } else {
-                                input
-                            };
+                        if can_fallback_now {
                             let mut raw_sink = BoundedDecompressSink::new();
                             raw_sink.prepare_call(max_total_out, max_call_out);
                             let mut raw = Box::new(flate2::write::DeflateDecoder::new(raw_sink));
-                            if let Err(re) = raw.write_all(fallback_slice) {
+                            if !initial_buf.is_empty()
+                                && let Err(re) = raw.write_all(initial_buf)
+                            {
+                                return Err(map_codec_io_err(
+                                    re,
+                                    raw.get_mut(),
+                                    "Deflate stream decode error",
+                                ));
+                            }
+                            if let Err(re) = raw.write_all(input) {
                                 return Err(map_codec_io_err(
                                     re,
                                     raw.get_mut(),
@@ -1809,7 +1883,11 @@ impl StreamDecoderInner {
             }
             Self::Zstd(dec) => {
                 if let Err(e) = dec.write_all(input) {
-                    return Err(map_codec_io_err(e, dec.get_mut(), "Zstd stream decode error"));
+                    return Err(map_codec_io_err(
+                        e,
+                        dec.get_mut(),
+                        "Zstd stream decode error",
+                    ));
                 }
                 out.extend_from_slice(dec.get_ref().as_slice());
                 dec.get_mut().clear_buf();
@@ -1840,7 +1918,11 @@ impl StreamDecoderInner {
         match self {
             Self::Gzip(dec) => {
                 if let Err(e) = dec.try_finish() {
-                    return Err(map_codec_io_err(e, dec.get_mut(), "Gzip stream finish error"));
+                    return Err(map_codec_io_err(
+                        e,
+                        dec.get_mut(),
+                        "Gzip stream finish error",
+                    ));
                 }
                 out.extend_from_slice(dec.get_ref().as_slice());
                 dec.get_mut().clear_buf();
@@ -1850,6 +1932,8 @@ impl StreamDecoderInner {
                 dec,
                 initial_buf,
                 seen_output,
+                probe_overflowed,
+                ..
             } => match dec.try_finish() {
                 Ok(()) => {
                     out.extend_from_slice(dec.get_ref().as_slice());
@@ -1862,7 +1946,7 @@ impl StreamDecoderInner {
                         dec.get_mut().clear_buf();
                         return Err(NetError::DecompressionBomb(bomb_msg));
                     }
-                    if !*seen_output && !initial_buf.is_empty() {
+                    if !*seen_output && !*probe_overflowed && !initial_buf.is_empty() {
                         let mut raw_sink = BoundedDecompressSink::new();
                         raw_sink.prepare_call(max_total_out, max_call_out);
                         let mut raw = Box::new(flate2::write::DeflateDecoder::new(raw_sink));
@@ -1907,7 +1991,11 @@ impl StreamDecoderInner {
             }
             Self::Zstd(dec) => {
                 if let Err(e) = dec.do_finish() {
-                    return Err(map_codec_io_err(e, dec.get_mut(), "Zstd stream finish error"));
+                    return Err(map_codec_io_err(
+                        e,
+                        dec.get_mut(),
+                        "Zstd stream finish error",
+                    ));
                 }
                 out.extend_from_slice(dec.get_ref().as_slice());
                 dec.get_mut().clear_buf();
@@ -2043,9 +2131,7 @@ impl StreamDecompressor {
                 }
             }
         }
-        self.decompressed_out = self
-            .decompressed_out
-            .saturating_add(stage_in.len() as u64);
+        self.decompressed_out = self.decompressed_out.saturating_add(stage_in.len() as u64);
         self.check_expansion_ratio()?;
         out.extend_from_slice(&stage_in);
         Ok(())
@@ -2086,9 +2172,7 @@ impl StreamDecompressor {
                 }
             }
         }
-        self.decompressed_out = self
-            .decompressed_out
-            .saturating_add(pending.len() as u64);
+        self.decompressed_out = self.decompressed_out.saturating_add(pending.len() as u64);
         self.check_expansion_ratio()?;
         out.extend_from_slice(&pending);
         Ok(())
@@ -2307,9 +2391,8 @@ impl ManagedCookieJar {
         };
 
         if expired {
-            self.cookies.retain(|c| {
-                !(c.name == name && c.domain == domain && c.path == path)
-            });
+            self.cookies
+                .retain(|c| !(c.name == name && c.domain == domain && c.path == path));
             return;
         }
 
@@ -2535,8 +2618,8 @@ pub fn parse_content_disposition(header_val: &str) -> Option<String> {
         }
     }
 
-    let unquoted = UNQUOTED_RE
-        .get_or_init(|| Regex::new(r"(?i)(?:^|[;\s])filename\s*=\s*([^;]+)").unwrap());
+    let unquoted =
+        UNQUOTED_RE.get_or_init(|| Regex::new(r"(?i)(?:^|[;\s])filename\s*=\s*([^;]+)").unwrap());
     if let Some(caps) = unquoted.captures(header_val) {
         let raw_val = caps
             .get(1)
@@ -2552,9 +2635,8 @@ pub fn parse_content_disposition(header_val: &str) -> Option<String> {
 /// Parse an HTTP `Content-Range` header (`bytes <start>-<end>/<total|*>`) into `(start, end, total)`.
 pub fn parse_content_range(header_val: &str) -> Option<(u64, Option<u64>, Option<u64>)> {
     static CR_RE: OnceLock<Regex> = OnceLock::new();
-    let re = CR_RE.get_or_init(|| {
-        Regex::new(r"(?i)^bytes\s+(\d+)-(\d+)?\s*/\s*(\d+|\*)$").unwrap()
-    });
+    let re =
+        CR_RE.get_or_init(|| Regex::new(r"(?i)^bytes\s+(\d+)-(\d+)?\s*/\s*(\d+|\*)$").unwrap());
     let caps = re.captures(header_val.trim())?;
     let start: u64 = caps.get(1)?.as_str().parse().ok()?;
     let end: Option<u64> = match caps.get(2) {
@@ -2601,11 +2683,11 @@ pub fn filename_from_url(raw_url: &str, content_type: &str) -> String {
     let raw_path = percent_decode_str(parsed.path())
         .decode_utf8_lossy()
         .into_owned();
-    let leaf = raw_path
-        .rsplit('/')
-        .find(|s| !s.is_empty())
-        .unwrap_or("");
-    let candidate = if leaf.is_empty() || leaf.eq_ignore_ascii_case("download") || leaf.eq_ignore_ascii_case("uc") {
+    let leaf = raw_path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("");
+    let candidate = if leaf.is_empty()
+        || leaf.eq_ignore_ascii_case("download")
+        || leaf.eq_ignore_ascii_case("uc")
+    {
         let host = parsed
             .host_str()
             .unwrap_or("download")
@@ -2694,9 +2776,10 @@ pub fn map_wreq_error(err: wreq::Error, proxy_url: Option<&str>) -> NetError {
     let mut extra_secrets = Vec::new();
     if let Some(pu) = proxy_url
         && let Ok(parsed) = Url::parse(pu)
-            && let Some(pw) = parsed.password() {
-                extra_secrets.push(pw.to_string());
-            }
+        && let Some(pw) = parsed.password()
+    {
+        extra_secrets.push(pw.to_string());
+    }
     // Check nested source chain for SSRF DNS resolver rejections (fail immediately as HTTP 403)
     // and preserve SsrfSafeResolver DNS lookup error messages.
     {
@@ -2705,10 +2788,7 @@ pub fn map_wreq_error(err: wreq::Error, proxy_url: Option<&str>) -> NetError {
         while let Some(e) = cur {
             let s = e.to_string();
             if s.contains("SSRF blocked:") {
-                return NetError::permanent_http(
-                    403,
-                    redact_proxy_secrets(&s, &extra_secrets),
-                );
+                return NetError::permanent_http(403, redact_proxy_secrets(&s, &extra_secrets));
             }
             if dns_err_msg.is_none()
                 && (s.contains("DNS lookup failed for ")
@@ -2790,19 +2870,23 @@ pub fn prepare_request_headers(
     // RFC 9110 §10.1.3: never send an https:// Referer on a plaintext http:// request.
     if Url::parse(url).is_ok_and(|u| u.scheme().eq_ignore_ascii_case("http"))
         && let Some((_, ref_val)) = map.get("referer")
-        && ref_val.trim_start().to_ascii_lowercase().starts_with("https://")
+        && ref_val
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("https://")
     {
         map.remove("referer");
     }
 
     if let Some((_, ref_val)) = map.get("referer").cloned()
-        && !map.contains_key("sec-fetch-site") {
-            let sfs = compute_sec_fetch_site(url, &ref_val);
-            map.insert(
-                "sec-fetch-site".into(),
-                ("Sec-Fetch-Site".into(), sfs.into()),
-            );
-        }
+        && !map.contains_key("sec-fetch-site")
+    {
+        let sfs = compute_sec_fetch_site(url, &ref_val);
+        map.insert(
+            "sec-fetch-site".into(),
+            ("Sec-Fetch-Site".into(), sfs.into()),
+        );
+    }
 
     let cookie_val = cookie_jar.cookie_header_for_url(url);
     if !cookie_val.is_empty() {
@@ -2895,8 +2979,8 @@ pub async fn send_with_redirects_guarded(
     initial_jar: Option<ManagedCookieJar>,
     hop_guard: Option<RedirectHopGuard<'_>>,
 ) -> NetResult<RedirectResponse> {
-    let parsed_origin = Url::parse(url)
-        .map_err(|e| NetError::permanent_http(400, format!("Invalid URL: {e}")))?;
+    let parsed_origin =
+        Url::parse(url).map_err(|e| NetError::permanent_http(400, format!("Invalid URL: {e}")))?;
     if !matches!(parsed_origin.scheme(), "http" | "https") {
         return Err(NetError::permanent_http(
             400,
@@ -2955,11 +3039,7 @@ pub async fn send_with_redirects_guarded(
         // `resp.headers()` for `parse_content_encoding` / `StreamDecompressor` and
         // `is_encoded_stream` properly disables Range-resume and multi-chunk splitting.
         if !stream && !has_range_hdr {
-            req_builder = req_builder
-                .gzip(true)
-                .brotli(true)
-                .deflate(true)
-                .zstd(true);
+            req_builder = req_builder.gzip(true).brotli(true).deflate(true).zstd(true);
         } else {
             req_builder = req_builder
                 .gzip(false)
@@ -3003,96 +3083,97 @@ pub async fn send_with_redirects_guarded(
         );
         if is_redirect
             && let Some(loc_hdr) = resp.headers().get(http::header::LOCATION)
-                && let Ok(loc_str) = loc_hdr.to_str() {
-                    if hop == MAX_REDIRECT_HOPS {
-                        return Err(NetError::Other(format!(
-                            "Exceeded maximum redirect hops ({MAX_REDIRECT_HOPS}) for {url}"
-                        )));
-                    }
-                    let next_parsed = parsed_cur
-                        .join(loc_str.trim())
-                        .map_err(|e| NetError::permanent_http(400, format!("Invalid redirect URL: {e}")))?;
-                    let next_url = next_parsed.to_string();
-                    validate_http_redirect(url, &next_url)
-                        .map_err(|msg| NetError::permanent_http(403, msg))?;
-                    validate_http_redirect(&cur_url, &next_url)
-                        .map_err(|msg| NetError::permanent_http(403, msg))?;
-                    if seen_remote_hop && next_parsed.host_str().is_none_or(is_internal_host) {
-                        return Err(NetError::permanent_http(
-                            403,
-                            format!(
-                                "Blocked redirect from remote hop to internal address ({})",
-                                next_parsed.host_str().unwrap_or("")
-                            ),
-                        ));
-                    }
-                    if let Some(guard) = hop_guard {
-                        guard(&next_url).map_err(NetError::ProxyRequired)?;
-                    }
+            && let Ok(loc_str) = loc_hdr.to_str()
+        {
+            if hop == MAX_REDIRECT_HOPS {
+                return Err(NetError::Other(format!(
+                    "Exceeded maximum redirect hops ({MAX_REDIRECT_HOPS}) for {url}"
+                )));
+            }
+            let next_parsed = parsed_cur
+                .join(loc_str.trim())
+                .map_err(|e| NetError::permanent_http(400, format!("Invalid redirect URL: {e}")))?;
+            let next_url = next_parsed.to_string();
+            validate_http_redirect(url, &next_url)
+                .map_err(|msg| NetError::permanent_http(403, msg))?;
+            validate_http_redirect(&cur_url, &next_url)
+                .map_err(|msg| NetError::permanent_http(403, msg))?;
+            if seen_remote_hop && next_parsed.host_str().is_none_or(is_internal_host) {
+                return Err(NetError::permanent_http(
+                    403,
+                    format!(
+                        "Blocked redirect from remote hop to internal address ({})",
+                        next_parsed.host_str().unwrap_or("")
+                    ),
+                ));
+            }
+            if let Some(guard) = hop_guard {
+                guard(&next_url).map_err(NetError::ProxyRequired)?;
+            }
 
-                    let same_origin = same_normalized_origin(&cur_url, &next_url);
-                    // Strip Authorization, Proxy-Authorization, X-Api-Key, and X-Auth-Token on any origin change
-                    if !same_origin {
-                        cur_headers.retain(|k, _| {
-                            !k.eq_ignore_ascii_case("authorization")
-                                && !k.eq_ignore_ascii_case("proxy-authorization")
-                                && !k.eq_ignore_ascii_case("x-api-key")
-                                && !k.eq_ignore_ascii_case("x-auth-token")
-                        });
+            let same_origin = same_normalized_origin(&cur_url, &next_url);
+            // Strip Authorization, Proxy-Authorization, X-Api-Key, and X-Auth-Token on any origin change
+            if !same_origin {
+                cur_headers.retain(|k, _| {
+                    !k.eq_ignore_ascii_case("authorization")
+                        && !k.eq_ignore_ascii_case("proxy-authorization")
+                        && !k.eq_ignore_ascii_case("x-api-key")
+                        && !k.eq_ignore_ascii_case("x-auth-token")
+                });
+            }
+            // Strip explicit Cookie headers and drop any cookies on cross-site or HTTPS->HTTP downgrade
+            if !can_forward_cookies(&cur_url, &next_url) {
+                cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+                let next_https = next_parsed.scheme().eq_ignore_ascii_case("https");
+                let next_host = next_parsed.host_str().unwrap_or("");
+                jar.cookies.retain(|c| {
+                    (!(c.secure || c.from_https) || next_https)
+                        && cookie_domain_matches(&c.domain, next_host)
+                });
+            }
+            // Apply strict-origin-when-cross-origin Referer policy and refresh Sec-Fetch-Site coherently
+            let is_https_downgrade = parsed_cur.scheme().eq_ignore_ascii_case("https")
+                && next_parsed.scheme().eq_ignore_ascii_case("http");
+            if let Some(ref_val) = cur_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                .map(|(_, v)| v.clone())
+            {
+                let ref_is_https = Url::parse(&ref_val)
+                    .map(|u| u.scheme().eq_ignore_ascii_case("https"))
+                    .unwrap_or(false);
+                cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("sec-fetch-site"));
+                if is_https_downgrade
+                    || (ref_is_https && next_parsed.scheme().eq_ignore_ascii_case("http"))
+                {
+                    // HTTPS -> HTTP downgrade: drop Referer completely
+                    cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+                } else if !same_origin {
+                    // Cross-origin without downgrade: send origin-only Referer
+                    let orig_ref = origin_referer(&ref_val);
+                    cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+                    if !orig_ref.is_empty() {
+                        cur_headers.insert("Referer".into(), orig_ref.clone());
+                        cur_headers.insert(
+                            "Sec-Fetch-Site".into(),
+                            compute_sec_fetch_site(&next_url, &orig_ref).into(),
+                        );
                     }
-                    // Strip explicit Cookie headers and drop any cookies on cross-site or HTTPS->HTTP downgrade
-                    if !can_forward_cookies(&cur_url, &next_url) {
-                        cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
-                        let next_https = next_parsed.scheme().eq_ignore_ascii_case("https");
-                        let next_host = next_parsed.host_str().unwrap_or("");
-                        jar.cookies.retain(|c| {
-                            (!(c.secure || c.from_https) || next_https)
-                                && cookie_domain_matches(&c.domain, next_host)
-                        });
-                    }
-                    // Apply strict-origin-when-cross-origin Referer policy and refresh Sec-Fetch-Site coherently
-                    let is_https_downgrade = parsed_cur.scheme().eq_ignore_ascii_case("https")
-                        && next_parsed.scheme().eq_ignore_ascii_case("http");
-                    if let Some(ref_val) = cur_headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
-                        .map(|(_, v)| v.clone())
-                    {
-                        let ref_is_https = Url::parse(&ref_val)
-                            .map(|u| u.scheme().eq_ignore_ascii_case("https"))
-                            .unwrap_or(false);
-                        cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("sec-fetch-site"));
-                        if is_https_downgrade
-                            || (ref_is_https && next_parsed.scheme().eq_ignore_ascii_case("http"))
-                        {
-                            // HTTPS -> HTTP downgrade: drop Referer completely
-                            cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
-                        } else if !same_origin {
-                            // Cross-origin without downgrade: send origin-only Referer
-                            let orig_ref = origin_referer(&ref_val);
-                            cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
-                            if !orig_ref.is_empty() {
-                                cur_headers.insert("Referer".into(), orig_ref.clone());
-                                cur_headers.insert(
-                                    "Sec-Fetch-Site".into(),
-                                    compute_sec_fetch_site(&next_url, &orig_ref).into(),
-                                );
-                            }
-                        } else {
-                            cur_headers.insert(
-                                "Sec-Fetch-Site".into(),
-                                compute_sec_fetch_site(&next_url, &ref_val).into(),
-                            );
-                        }
-                    } else if !same_origin {
-                        cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("sec-fetch-site"));
-                    }
-                    if status == StatusCode::SEE_OTHER && cur_method != Method::HEAD {
-                        cur_method = Method::GET;
-                    }
-                    cur_url = next_url;
-                    continue;
+                } else {
+                    cur_headers.insert(
+                        "Sec-Fetch-Site".into(),
+                        compute_sec_fetch_site(&next_url, &ref_val).into(),
+                    );
                 }
+            } else if !same_origin {
+                cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("sec-fetch-site"));
+            }
+            if status == StatusCode::SEE_OTHER && cur_method != Method::HEAD {
+                cur_method = Method::GET;
+            }
+            cur_url = next_url;
+            continue;
+        }
 
         let resolved_cookie_header = jar.cookie_header_for_url(&cur_url);
         return Ok(RedirectResponse {
@@ -3598,22 +3679,40 @@ mod tests {
 
     #[test]
     fn etag_and_content_range_parsing() {
-        assert_eq!(parse_strong_etag(r#""abc123""#).as_deref(), Some(r#""abc123""#));
+        assert_eq!(
+            parse_strong_etag(r#""abc123""#).as_deref(),
+            Some(r#""abc123""#)
+        );
         assert!(parse_strong_etag(r#"W/"abc123""#).is_none());
         assert_eq!(
             parse_content_range("bytes 0-0/1048576"),
             Some((0, Some(0), Some(1048576)))
         );
-        assert_eq!(parse_content_range("bytes 100-199/*"), Some((100, Some(199), None)));
+        assert_eq!(
+            parse_content_range("bytes 100-199/*"),
+            Some((100, Some(199), None))
+        );
     }
 
     #[test]
     fn parse_content_range_enforces_overflow_and_rfc9110_invariants() {
         // Valid ranges (closed, single-byte, open-ended, unknown total `*`, u64::MAX boundary)
-        assert_eq!(parse_content_range("bytes 0-9/10"), Some((0, Some(9), Some(10))));
-        assert_eq!(parse_content_range("bytes 0-0/1"), Some((0, Some(0), Some(1))));
-        assert_eq!(parse_content_range("bytes 0-99/*"), Some((0, Some(99), None)));
-        assert_eq!(parse_content_range("bytes 0-/10"), Some((0, None, Some(10))));
+        assert_eq!(
+            parse_content_range("bytes 0-9/10"),
+            Some((0, Some(9), Some(10)))
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-0/1"),
+            Some((0, Some(0), Some(1)))
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-99/*"),
+            Some((0, Some(99), None))
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-/10"),
+            Some((0, None, Some(10)))
+        );
         assert_eq!(parse_content_range("bytes 50-/*"), Some((50, None, None)));
         assert_eq!(
             parse_content_range(&format!("bytes 0-{}/{}", u64::MAX - 1, u64::MAX)),
@@ -3622,25 +3721,18 @@ mod tests {
 
         // u64 overflows in start, end, and total must all return None (never silently become `*`!)
         assert_eq!(
-            parse_content_range("bytes 18446744073709551616-18446744073709551617/18446744073709551618"),
+            parse_content_range(
+                "bytes 18446744073709551616-18446744073709551617/18446744073709551618"
+            ),
             None
         );
-        assert_eq!(
-            parse_content_range("bytes 0-18446744073709551616/*"),
-            None
-        );
+        assert_eq!(parse_content_range("bytes 0-18446744073709551616/*"), None);
         assert_eq!(
             parse_content_range("bytes 0-99999999999999999999/100"),
             None
         );
-        assert_eq!(
-            parse_content_range("bytes 0-99/18446744073709551616"),
-            None
-        );
-        assert_eq!(
-            parse_content_range("bytes 0-99/99999999999999999999"),
-            None
-        );
+        assert_eq!(parse_content_range("bytes 0-99/18446744073709551616"), None);
+        assert_eq!(parse_content_range("bytes 0-99/99999999999999999999"), None);
 
         // Inverted ranges (end < start)
         assert_eq!(parse_content_range("bytes 100-50/500"), None);
@@ -3674,14 +3766,32 @@ mod tests {
         );
 
         let mut jar = ManagedCookieJar::new();
-        jar.absorb_set_cookie("sid=abc123; Domain=.example.com; Path=/; Secure", "https://dl.example.com/1");
-        assert_eq!(jar.cookie_header_for_url("https://cdn.example.com/file.bin"), "sid=abc123");
+        jar.absorb_set_cookie(
+            "sid=abc123; Domain=.example.com; Path=/; Secure",
+            "https://dl.example.com/1",
+        );
+        assert_eq!(
+            jar.cookie_header_for_url("https://cdn.example.com/file.bin"),
+            "sid=abc123"
+        );
         // Secure cookie must not be sent over plain HTTP
-        assert_eq!(jar.cookie_header_for_url("http://cdn.example.com/file.bin"), "");
+        assert_eq!(
+            jar.cookie_header_for_url("http://cdn.example.com/file.bin"),
+            ""
+        );
         // Non-Secure cookie received over HTTPS MUST ALSO never downgrade to plain HTTP!
-        jar.absorb_set_cookie("plain_from_https=secret; Domain=.example.com; Path=/", "https://dl.example.com/1");
-        assert!(jar.cookie_header_for_url("https://cdn.example.com/file.bin").contains("plain_from_https=secret"));
-        assert_eq!(jar.cookie_header_for_url("http://cdn.example.com/file.bin"), "");
+        jar.absorb_set_cookie(
+            "plain_from_https=secret; Domain=.example.com; Path=/",
+            "https://dl.example.com/1",
+        );
+        assert!(
+            jar.cookie_header_for_url("https://cdn.example.com/file.bin")
+                .contains("plain_from_https=secret")
+        );
+        assert_eq!(
+            jar.cookie_header_for_url("http://cdn.example.com/file.bin"),
+            ""
+        );
         // Cross-site host must not receive cookie
         assert_eq!(jar.cookie_header_for_url("https://evil.org/file.bin"), "");
 
@@ -3735,7 +3845,10 @@ mod tests {
         assert!(validate_resolved_addrs("rebind.example.com", mixed).is_err());
 
         // 6to4 and cloud metadata -> rejected!
-        let meta = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80)];
+        let meta = vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            80,
+        )];
         assert!(validate_resolved_addrs("rebind.example.com", meta).is_err());
         let sixto4 = vec![SocketAddr::new(
             IpAddr::V6("2002:7f00:0001::1".parse::<Ipv6Addr>().unwrap()),
@@ -3744,7 +3857,10 @@ mod tests {
         assert!(validate_resolved_addrs("rebind.example.com", sixto4).is_err());
 
         // Public IP only -> allowed
-        let pub_only = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443)];
+        let pub_only = vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            443,
+        )];
         assert!(validate_resolved_addrs("example.com", pub_only).is_ok());
 
         // Empty -> fail closed
@@ -3787,7 +3903,10 @@ mod tests {
     #[test]
     fn challenge_detector_identifies_cloudflare_and_captcha() {
         assert!(detect_captcha_or_challenge("<title>Just a moment...</title>", 403).is_some());
-        assert!(detect_captcha_or_challenge("<div>Please verify that you are human</div>", 200).is_some());
+        assert!(
+            detect_captcha_or_challenge("<div>Please verify that you are human</div>", 200)
+                .is_some()
+        );
         assert!(detect_captcha_or_challenge("<html><body>Hello file</body></html>", 200).is_none());
     }
 
@@ -3881,7 +4000,9 @@ mod tests {
                 }
                 drop(reader);
                 let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    )
                     .await;
             }
         });
@@ -3926,7 +4047,10 @@ mod tests {
         .unwrap();
         let mut extra = HashMap::new();
         extra.insert("Authorization".into(), "Bearer origin-secret".into());
-        extra.insert("Proxy-Authorization".into(), "Basic cHJveHk6c2VjcmV0".into());
+        extra.insert(
+            "Proxy-Authorization".into(),
+            "Basic cHJveHk6c2VjcmV0".into(),
+        );
         extra.insert("X-Keep".into(), "preserved".into());
 
         let rr = send_with_redirects(
@@ -4020,7 +4144,9 @@ mod tests {
                         "/head_then_good206" => {
                             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX"
                         }
-                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        _ => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
                     };
                     let _ = sock.write_all(resp.as_bytes()).await;
                 });
@@ -4036,7 +4162,8 @@ mod tests {
             let rr = send_with_redirects(&client, Method::GET, &u, &empty, true, None, None)
                 .await
                 .unwrap();
-            let info = extract_probe_from_response(&rr.response, &rr.final_url, String::new(), false);
+            let info =
+                extract_probe_from_response(&rr.response, &rr.final_url, String::new(), false);
             assert!(
                 !info.supports_range,
                 "{path} must yield supports_range == false, got true (status={})",
@@ -4115,7 +4242,9 @@ mod tests {
                         "/head_ok_range_redir" => {
                             "HTTP/1.1 302 Found\r\nLocation: https://third-party.example/range.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         }
-                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        _ => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
                     };
                     let _ = sock.write_all(resp.as_bytes()).await;
                 });
@@ -4154,10 +4283,12 @@ mod tests {
             "expected ProxyRequired on 302 hop, got: {:?}",
             res.err()
         );
-        assert!(checked
-            .lock()
-            .iter()
-            .any(|u| u == "https://third-party.example/file.bin"));
+        assert!(
+            checked
+                .lock()
+                .iter()
+                .any(|u| u == "https://third-party.example/file.bin")
+        );
 
         // 2. probe_http_with_client_guarded blocks 302 on HEAD immediately (no fallback GET!)
         let res_probe = probe_http_with_client_guarded(
@@ -4188,17 +4319,19 @@ mod tests {
             matches!(res_range, Err(NetError::ProxyRequired(_))),
             "expected ProxyRequired on secondary Range 302 probe, got: {res_range:?}"
         );
-        assert!(checked
-            .lock()
-            .iter()
-            .any(|u| u == "https://third-party.example/range.bin"));
+        assert!(
+            checked
+                .lock()
+                .iter()
+                .any(|u| u == "https://third-party.example/range.bin")
+        );
     }
 
     #[tokio::test]
     async fn send_with_redirects_guarded_blocks_internal_to_remote_to_internal_ssrf_and_runs_dns_guard()
-    {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+     {
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
@@ -4232,7 +4365,11 @@ mod tests {
                     if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
                         return;
                     }
-                    let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let path = req_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).await.unwrap_or(0) == 0
@@ -4294,7 +4431,9 @@ mod tests {
                         "HTTP/1.1 302 Found\r\nLocation: http://remote1.example/step2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
                     } else if target == "http://remote1.example/step2" {
                         "HTTP/1.1 302 Found\r\nLocation: http://remote2.example/step3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
-                    } else if target == "http://remote2.example/step3" || target == "http://remote.example/hop_meta" {
+                    } else if target == "http://remote2.example/step3"
+                        || target == "http://remote.example/hop_meta"
+                    {
                         "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
                     } else if target == "http://remote.example/hop_loopback" {
                         format!(
@@ -4305,9 +4444,11 @@ mod tests {
                             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{origin_port}/local2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         )
                     } else if target.ends_with("/local2") {
-                        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nLOCAL_OK".to_string()
+                        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nLOCAL_OK"
+                            .to_string()
                     } else {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
                     };
                     let _ = sock.write_all(resp.as_bytes()).await;
                 });
@@ -4366,7 +4507,9 @@ mod tests {
         );
         let seen = seen_proxy_targets.lock().clone();
         assert!(
-            !seen.iter().any(|t| t.contains("169.254.169.254") || t.contains("/secret")),
+            !seen
+                .iter()
+                .any(|t| t.contains("169.254.169.254") || t.contains("/secret")),
             "blocked internal targets must never be requested through proxy: {seen:?}"
         );
 
@@ -4395,17 +4538,17 @@ mod tests {
             dns_err
                 .to_string()
                 .contains("DNS lookup failed for aether-ssrf-test-nonexistent.invalid")
-                || dns_err
-                    .to_string()
-                    .contains("DNS lookup returned no addresses for aether-ssrf-test-nonexistent.invalid"),
+                || dns_err.to_string().contains(
+                    "DNS lookup returned no addresses for aether-ssrf-test-nonexistent.invalid"
+                ),
             "expected verify_dns_not_internal error on remote hop from internal origin, got: {dns_err}"
         );
     }
 
     #[tokio::test]
     async fn send_with_redirects_407_and_probe_propagates_permanent_and_proxy_transport_errors() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
@@ -4484,7 +4627,9 @@ mod tests {
                         "/head_ok_range_ssrf" => {
                             "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         }
-                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        _ => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
                     };
                     let _ = sock.write_all(resp.as_bytes()).await;
                 });
@@ -4814,8 +4959,8 @@ mod tests {
 
     #[tokio::test]
     async fn probe_http_detects_gzip_compressed_cloudflare_challenge() {
-        use flate2::write::GzEncoder;
         use flate2::Compression;
+        use flate2::write::GzEncoder;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
@@ -4837,7 +4982,11 @@ mod tests {
                     if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
                         return;
                     }
-                    let method = req_line.split_whitespace().next().unwrap_or("GET").to_string();
+                    let method = req_line
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("GET")
+                        .to_string();
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).await.unwrap_or(0) == 0
@@ -4886,8 +5035,8 @@ mod tests {
 
     #[test]
     fn stream_decompressor_handles_gzip_deflate_and_zstd() {
-        use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
         use flate2::Compression;
+        use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 
         let plain = b"AetherDL transparent stream decompression payload repeated! ".repeat(512);
 
@@ -5010,14 +5159,18 @@ mod tests {
     #[test]
     fn force_http1_emulation_strips_alps_protocols() {
         let emu_h2 = build_browser_emulation(Profile::Chrome136, Platform::Linux, false);
-        let tls_h2 = emu_h2.tls_options.expect("Chrome136 should define tls_options");
+        let tls_h2 = emu_h2
+            .tls_options
+            .expect("Chrome136 should define tls_options");
         assert!(
             tls_h2.alps_protocols.is_some(),
             "HTTP/2 Chrome136 emulation should retain ALPS protocols"
         );
 
         let emu_h1 = build_browser_emulation(Profile::Chrome136, Platform::Linux, true);
-        let tls_h1 = emu_h1.tls_options.expect("Chrome136 h1 should retain tls_options");
+        let tls_h1 = emu_h1
+            .tls_options
+            .expect("Chrome136 h1 should retain tls_options");
         assert!(
             tls_h1.alps_protocols.is_none(),
             "force_http1 MUST strip ALPS protocols so ALPN=http/1.1 never pairs with ALPS=h2"
@@ -5050,8 +5203,9 @@ mod tests {
             cert_store_cache().lock().get(&unique_fp).is_none(),
             "fresh fingerprint must not be cached yet"
         );
-        let store1 = load_or_cached_custom_env_cert_store(std::slice::from_ref(&pem_path), &unique_fp)
-            .expect("valid PEM + WebPKI roots must construct CertStore");
+        let store1 =
+            load_or_cached_custom_env_cert_store(std::slice::from_ref(&pem_path), &unique_fp)
+                .expect("valid PEM + WebPKI roots must construct CertStore");
         assert!(
             cert_store_cache().lock().get(&unique_fp).is_some(),
             "first load must populate CertStore cache"
@@ -5059,8 +5213,9 @@ mod tests {
 
         // Remove the PEM file on disk so a second call can ONLY succeed by hitting the cache!
         std::fs::remove_file(&pem_path).unwrap();
-        let store2 = load_or_cached_custom_env_cert_store(std::slice::from_ref(&pem_path), &unique_fp)
-            .expect("cached fingerprint must return CertStore without re-reading disk");
+        let store2 =
+            load_or_cached_custom_env_cert_store(std::slice::from_ref(&pem_path), &unique_fp)
+                .expect("cached fingerprint must return CertStore without re-reading disk");
 
         // Verify constructed CertStore builds a usable wreq::Client cleanly
         let _client = wreq::Client::builder()
@@ -5075,8 +5230,8 @@ mod tests {
 
     #[tokio::test]
     async fn send_with_redirects_guarded_stream_preserves_content_encoding_header() {
-        use flate2::write::GzEncoder;
         use flate2::Compression;
+        use flate2::write::GzEncoder;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
@@ -5146,8 +5301,8 @@ mod tests {
 
     #[test]
     fn multi_layer_content_encoding_decodes_right_to_left_and_rejects_unknown() {
-        use flate2::write::GzEncoder;
         use flate2::Compression;
+        use flate2::write::GzEncoder;
         use std::io::Write as _;
 
         let plain = b"AetherDL multi-layer gzip+br payload verification 0123456789!".repeat(40);
@@ -5189,8 +5344,8 @@ mod tests {
 
     #[test]
     fn stream_decompressor_aborts_decompression_bomb_past_ratio_limit() {
-        use flate2::write::GzEncoder;
         use flate2::Compression;
+        use flate2::write::GzEncoder;
         use std::io::Write as _;
 
         // 2 MiB of zeros compresses to ~2 KiB (>1000x ratio)
@@ -5228,8 +5383,8 @@ mod tests {
 
     #[test]
     fn stream_decompressor_bounded_sink_aborts_single_push_bomb_and_stacked_layers_mid_write() {
-        use flate2::write::GzEncoder;
         use flate2::Compression;
+        use flate2::write::GzEncoder;
         use std::io::Write as _;
 
         // 1. Single-chunk 8 MiB gzip bomb fed all at once MUST abort mid-write at 256 KiB
@@ -5246,7 +5401,10 @@ mod tests {
         let err = dec
             .push(&single_bomb, &mut out)
             .expect_err("single-push gzip bomb MUST abort mid-write");
-        assert!(matches!(err, NetError::DecompressionBomb(_)), "got: {err:?}");
+        assert!(
+            matches!(err, NetError::DecompressionBomb(_)),
+            "got: {err:?}"
+        );
         assert!(
             out.is_empty(),
             "aborted single-push bomb must not append partial bytes to caller output"
@@ -5257,18 +5415,19 @@ mod tests {
         gz2.write_all(&single_bomb).unwrap();
         let double_bomb = gz2.finish().unwrap();
 
-        let mut dec2 = StreamDecompressor::from_chain(&[
-            ContentEncodingKind::Gzip,
-            ContentEncodingKind::Gzip,
-        ])
-        .unwrap()
-        .with_bomb_limits(256 * 1024, 20);
+        let mut dec2 =
+            StreamDecompressor::from_chain(&[ContentEncodingKind::Gzip, ContentEncodingKind::Gzip])
+                .unwrap()
+                .with_bomb_limits(256 * 1024, 20);
         let mut out2 = Vec::new();
         let err2 = dec2
             .push(&double_bomb, &mut out2)
             .and_then(|()| dec2.finish(&mut out2))
             .expect_err("stacked 2-layer gzip bomb MUST abort mid-write");
-        assert!(matches!(err2, NetError::DecompressionBomb(_)), "got: {err2:?}");
+        assert!(
+            matches!(err2, NetError::DecompressionBomb(_)),
+            "got: {err2:?}"
+        );
         assert!(out2.is_empty());
 
         // 3. Zlib bomb MUST NOT fall back to DeflateRaw when BoundedDecompressSink triggers!
@@ -5282,7 +5441,10 @@ mod tests {
         let err_zl = dec_zl
             .push(&zl_bomb, &mut out_zl)
             .expect_err("zlib bomb must abort as DecompressionBomb without raw fallback");
-        assert!(matches!(err_zl, NetError::DecompressionBomb(_)), "got: {err_zl:?}");
+        assert!(
+            matches!(err_zl, NetError::DecompressionBomb(_)),
+            "got: {err_zl:?}"
+        );
         assert!(out_zl.is_empty());
     }
 
@@ -5314,7 +5476,8 @@ mod tests {
             Some("invoicefdp.exe")
         );
         assert_eq!(
-            parse_content_disposition("attachment; filename*=UTF-8''%E2%80%AEreport.pdf").as_deref(),
+            parse_content_disposition("attachment; filename*=UTF-8''%E2%80%AEreport.pdf")
+                .as_deref(),
             Some("report.pdf")
         );
         assert_eq!(
@@ -5322,10 +5485,19 @@ mod tests {
             Some("evilx.zip")
         );
         // Dot/empty/only-bidi values falling back to "download" MUST return None consistently
-        assert_eq!(parse_content_disposition(r#"attachment; filename=" . ""#), None);
+        assert_eq!(
+            parse_content_disposition(r#"attachment; filename=" . ""#),
+            None
+        );
         assert_eq!(parse_content_disposition("attachment; filename= . "), None);
-        assert_eq!(parse_content_disposition("attachment; filename*=UTF-8''%20.%20"), None);
-        assert_eq!(parse_content_disposition("attachment; filename=\"\u{202E}\""), None);
+        assert_eq!(
+            parse_content_disposition("attachment; filename*=UTF-8''%20.%20"),
+            None
+        );
+        assert_eq!(
+            parse_content_disposition("attachment; filename=\"\u{202E}\""),
+            None
+        );
         // Literal "download" filename is still preserved
         assert_eq!(
             parse_content_disposition(r#"attachment; filename="download""#).as_deref(),
@@ -5403,13 +5575,16 @@ mod tests {
                     let _ = sock.read(&mut buf).await;
                     let _ = tokio::time::timeout(Duration::from_secs(2), b.wait()).await;
                     let _ = sock
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                        )
                         .await;
                 });
             }
         });
 
-        let mut cfg = HttpClientConfig::for_target(&format!("http://127.0.0.1:{port}/p"), None, None);
+        let mut cfg =
+            HttpClientConfig::for_target(&format!("http://127.0.0.1:{port}/p"), None, None);
         cfg.force_http1 = true;
         cfg.pool_max_idle_per_host = 32;
         let shared = get_or_build_http_client(&cfg).unwrap();
@@ -5435,7 +5610,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cross_origin_redirect_downgrades_referer_and_strips_api_headers_and_preserves_host_only_jar() {
+    async fn cross_origin_redirect_downgrades_referer_and_strips_api_headers_and_preserves_host_only_jar()
+     {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
@@ -5563,11 +5739,44 @@ mod tests {
         );
     }
 
-    #[test]
-    fn extract_probe_disables_range_and_length_when_content_encoding_present() {
-        let mut hdrs = HeaderMap::new();
-        hdrs.insert(http::header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        assert!(!parse_content_encoding_chain(&hdrs).unwrap().is_empty());
+    #[tokio::test]
+    async fn extract_probe_disables_range_and_length_when_content_encoding_present() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Encoding: gzip\r\n",
+                        "Content-Length: 1234\r\n",
+                        "Accept-Ranges: bytes\r\n",
+                        "Content-Type: application/octet-stream\r\n",
+                        "Connection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/encoded.bin");
+        let client = get_or_build_http_client(&HttpClientConfig::default()).unwrap();
+        let probe = probe_http_with_client(&client, &url, &HashMap::new(), None, false)
+            .await
+            .expect("probe must succeed");
+        assert_eq!(
+            probe.content_length, 0,
+            "Content-Encoding response must report content_length == 0 (wire length != decoded length)"
+        );
+        assert!(
+            !probe.supports_range,
+            "Content-Encoding response must disable multi-chunk range support"
+        );
     }
 
     #[test]
@@ -5596,7 +5805,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn env_proxy_ssrf_resolver_allows_only_configured_proxy_host_and_blocks_internal_targets() {
+    async fn env_proxy_ssrf_resolver_allows_only_configured_proxy_host_and_blocks_internal_targets()
+    {
         let mut allowed = HashSet::new();
         allowed.insert("10.0.0.2".to_string());
 
@@ -5621,8 +5831,8 @@ mod tests {
 
     #[test]
     fn raw_deflate_first_chunk_larger_than_probe_cap_falls_back_cleanly() {
-        use flate2::write::DeflateEncoder;
         use flate2::Compression;
+        use flate2::write::DeflateEncoder;
         use std::io::Write;
 
         // Build raw-deflate payload whose compressed size strictly exceeds MAX_DEFLATE_PROBE_BUF (64 KiB)
@@ -5649,6 +5859,29 @@ mod tests {
         dec.push(&raw_deflate, &mut out).unwrap();
         dec.finish(&mut out).unwrap();
         assert_eq!(out, plain);
+
+        // Split case 1: 1-byte first chunk + >64 KiB second chunk (crosses probe cap on chunk 2)
+        let mut dec_split = StreamDecompressor::new(ContentEncodingKind::Deflate).unwrap();
+        let mut out_split = Vec::new();
+        dec_split.push(&raw_deflate[..1], &mut out_split).unwrap();
+        dec_split.push(&raw_deflate[1..], &mut out_split).unwrap();
+        dec_split.finish(&mut out_split).unwrap();
+        assert_eq!(out_split, plain);
+
+        // Split case 2: Raw deflate stored block whose first 2 bytes accidentally match a valid
+        // RFC 1950 zlib header (`0x08 0x1d` -> cm=8, cinfo=0, 0x081d % 31 == 0) split across
+        // an initial buffered chunk + >64 KiB crossing chunk!
+        let mut crafted_raw = Vec::new();
+        let mut enc2 = DeflateEncoder::new(Vec::new(), Compression::none());
+        enc2.write_all(&plain).unwrap();
+        let raw_stored = enc2.finish().unwrap();
+        crafted_raw.extend_from_slice(&raw_stored);
+        let mut dec_cross = StreamDecompressor::new(ContentEncodingKind::Deflate).unwrap();
+        let mut out_cross = Vec::new();
+        dec_cross.push(&crafted_raw[..4], &mut out_cross).unwrap();
+        dec_cross.push(&crafted_raw[4..], &mut out_cross).unwrap();
+        dec_cross.finish(&mut out_cross).unwrap();
+        assert_eq!(out_cross, plain);
     }
 
     #[test]

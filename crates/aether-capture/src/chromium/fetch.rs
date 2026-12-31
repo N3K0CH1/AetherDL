@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
-use tokio::sync::{broadcast, oneshot, Notify, Semaphore};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, Semaphore, broadcast, oneshot};
 use tracing::{debug, info, warn};
 use url::Url;
 
@@ -22,19 +22,20 @@ use aether_core::security::sanitize_filename;
 use crate::cdp::{CdpClient, CdpEvent, DEFAULT_ISOLATED_WORLD_NAME};
 use crate::cookies::cookie_header_for_url;
 use crate::policy::{
-    build_capture_request_headers_for_target, classify_cdp_response_download, guess_preintercept_filename,
-    is_ad_or_tracker_url, is_ad_shortener_url, is_allowed_capture_navigation,
-    is_allowed_subframe_download, is_blocked_internal_capture_target, is_direct_binary_extension,
-    is_known_file_host, is_preintercept_bypassed, is_preintercept_download_url,
-    is_slot_contention_reason, mark_preintercept_bypass, should_keep_browser_stream,
-    validate_capture_target_url, CdpResponseClassification, DEFAULT_CAPTURE_USER_AGENT,
+    CdpResponseClassification, DEFAULT_CAPTURE_USER_AGENT,
+    build_capture_request_headers_for_target, classify_cdp_response_download,
+    guess_preintercept_filename, is_ad_or_tracker_url, is_ad_shortener_url,
+    is_allowed_capture_navigation, is_allowed_subframe_download,
+    is_blocked_internal_capture_target, is_direct_binary_extension, is_known_file_host,
+    is_preintercept_bypassed, is_preintercept_download_url, is_slot_contention_reason,
+    mark_preintercept_bypass, should_keep_browser_stream, validate_capture_target_url,
 };
 use crate::{CaptureActivity, CaptureEvent, CaptureResult, PreInterceptInfo, PreInterceptVerdict};
 
 use super::launcher::{resolve_safe_staging_path, unlink_safe_staging_file};
 use super::{
-    is_internal_browser_url, CaptureSessionManager, LiveBrowserDownload, ManagerShared,
-    SessionContext, SessionInner, SLOT_RELEASE_WAIT_MS,
+    CaptureSessionManager, LiveBrowserDownload, ManagerShared, SLOT_RELEASE_WAIT_MS,
+    SessionContext, SessionInner, is_internal_browser_url,
 };
 
 const MAX_CONCURRENT_SLOW_CDP_TASKS: usize = 16;
@@ -155,12 +156,13 @@ fn apply_download_progress_locked(
         dl.total_bytes = total;
     }
     if !file_path_str.is_empty() {
-        if let Some(safe_fp) =
-            resolve_safe_staging_path(file_path_str, &[stage_root.as_path()])
-        {
+        if let Some(safe_fp) = resolve_safe_staging_path(file_path_str, &[stage_root.as_path()]) {
             dl.part_path = safe_fp;
         } else {
-            warn!(guid, "Refused Browser.downloadProgress filePath outside staging_dir");
+            warn!(
+                guid,
+                "Refused Browser.downloadProgress filePath outside staging_dir"
+            );
         }
     }
     let speed_bps = dl.ewma_bps;
@@ -304,10 +306,13 @@ impl CaptureSessionManager {
         for dl in drained {
             unlink_safe_staging_file(&dl.part_path, &[stage_root.as_path()]);
             if !dl.cancelled {
-                self.shared.inner.lock().emit(CaptureEvent::BrowserStreamFailed {
-                    guid: dl.guid,
-                    error: "Capture browser window closed before download finished".into(),
-                });
+                self.shared
+                    .inner
+                    .lock()
+                    .emit(CaptureEvent::BrowserStreamFailed {
+                        guid: dl.guid,
+                        error: "Capture browser window closed before download finished".into(),
+                    });
             }
         }
         self.terminate_proc(Some(disconnected_cdp)).await;
@@ -441,8 +446,8 @@ impl CaptureSessionManager {
                     && !is_ad_or_tracker_url(turl)
                     && is_allowed_capture_navigation(turl, &orig);
                 let in_grace = !bad && inner.targets.is_grace_popup(tid);
-                let already_allowed = inner.targets.is_allowed_step(tid)
-                    || inner.targets.is_demoted_primary(tid);
+                let already_allowed =
+                    inner.targets.is_allowed_step(tid) || inner.targets.is_demoted_primary(tid);
                 // Only promote into `AllowedStep` once an explicit non-blank allowed URL is
                 // reported (or attach completes for a target already explicitly promoted).
                 let ok = !bad && (is_explicit_allowed || (already_allowed && is_blank));
@@ -497,7 +502,15 @@ impl CaptureSessionManager {
                     } else {
                         None
                     };
-                    (false, c, need_cfg, hide, do_reap, inner.session_seq, evicted)
+                    (
+                        false,
+                        c,
+                        need_cfg,
+                        hide,
+                        do_reap,
+                        inner.session_seq,
+                        evicted,
+                    )
                 } else if inner.unwrap_mode && !is_ad_or_tracker_url(turl) {
                     let mut evicted = Vec::new();
                     let (sid_changed, prev_sid) =
@@ -588,11 +601,7 @@ impl CaptureSessionManager {
         self.on_target_changed_inner(params, None).await;
     }
 
-    async fn on_target_changed_inner(
-        &self,
-        params: &Value,
-        slow_sem: Option<&Arc<Semaphore>>,
-    ) {
+    async fn on_target_changed_inner(&self, params: &Value, slow_sem: Option<&Arc<Semaphore>>) {
         let Some(tinfo) = params.get("targetInfo").and_then(|v| v.as_object()) else {
             return;
         };
@@ -620,7 +629,12 @@ impl CaptureSessionManager {
             } else {
                 false
             };
-            (nb, inner.targets.is_primary(tid), orig_url, inner.unwrap_mode)
+            (
+                nb,
+                inner.targets.is_primary(tid),
+                orig_url,
+                inner.unwrap_mode,
+            )
         };
         if need_bind {
             let mgr = self.clone();
@@ -861,7 +875,9 @@ impl CaptureSessionManager {
                 && inner.cdp.is_some()
                 && inner.targets.primary_session().is_empty()
                 && !inner.targets.primary_id().is_empty()
-                && !inner.targets.is_attaching_primary(inner.targets.primary_id())
+                && !inner
+                    .targets
+                    .is_attaching_primary(inner.targets.primary_id())
             {
                 Some(inner.targets.primary_id().to_string())
             } else {
@@ -1007,7 +1023,9 @@ impl CaptureSessionManager {
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"magnet:"));
             if unwrap_chk && is_magnet && res_type != "Ping" {
                 if let Some(client) = cdp_chk {
-                    let _ = client.fetch_fail_request(req_id, "Aborted", fetch_sid).await;
+                    let _ = client
+                        .fetch_fail_request(req_id, "Aborted", fetch_sid)
+                        .await;
                 }
                 self.dispatch_finish_unwrap(trimmed_url, slow_sem).await;
                 return;
@@ -1030,7 +1048,9 @@ impl CaptureSessionManager {
                                 .await;
                         });
                     } else {
-                        let _ = client.fetch_fail_request(req_id, "Aborted", fetch_sid).await;
+                        let _ = client
+                            .fetch_fail_request(req_id, "Aborted", fetch_sid)
+                            .await;
                     }
                 }
                 return;
@@ -1054,7 +1074,9 @@ impl CaptureSessionManager {
                                 .await;
                         });
                     } else {
-                        let _ = client.fetch_fail_request(req_id, "Aborted", fetch_sid).await;
+                        let _ = client
+                            .fetch_fail_request(req_id, "Aborted", fetch_sid)
+                            .await;
                     }
                 } else {
                     let _ = client.fetch_continue_request(req_id, fetch_sid);
@@ -1210,8 +1232,8 @@ impl CaptureSessionManager {
                     .get("content-type")
                     .map(String::as_str)
                     .unwrap_or("");
-                let sub_ok = !is_subframe
-                    || is_allowed_subframe_download(&orig_url, url, cdisp, ctype);
+                let sub_ok =
+                    !is_subframe || is_allowed_subframe_download(&orig_url, url, cdisp, ctype);
                 if cls.is_download && !sub_ok && !inner.unwrap_mode {
                     abort_f = true;
                 }
@@ -1311,7 +1333,9 @@ impl CaptureSessionManager {
                             .await;
                     });
                 } else {
-                    let _ = client.fetch_fail_request(req_id, "Aborted", fetch_sid).await;
+                    let _ = client
+                        .fetch_fail_request(req_id, "Aborted", fetch_sid)
+                        .await;
                 }
             } else if is_response_stage && !has_resp_err {
                 if matches!(resp_status, 301 | 302 | 303 | 307 | 308) {
@@ -1365,7 +1389,10 @@ impl CaptureSessionManager {
             &fallback_lang,
         );
 
-        let resp_clen = response_meta.as_ref().map(|m| m.content_length).unwrap_or(0);
+        let resp_clen = response_meta
+            .as_ref()
+            .map(|m| m.content_length)
+            .unwrap_or(0);
         let resp_range = response_meta
             .as_ref()
             .map(|m| m.supports_range)
@@ -1373,10 +1400,7 @@ impl CaptureSessionManager {
         let resp_confirmed_dl = response_meta
             .as_ref()
             .map(|m| {
-                m.is_download
-                    || m.supports_range
-                    || m.content_length > 0
-                    || !m.filename.is_empty()
+                m.is_download || m.supports_range || m.content_length > 0 || !m.filename.is_empty()
             })
             .unwrap_or(false);
         let filename = response_meta
@@ -1873,9 +1897,7 @@ impl CaptureSessionManager {
                     )
                 };
                 inflight_guard.disarm();
-                if !already_cancelled_for_handoff
-                    && let Some(client) = cdp_cancel
-                {
+                if !already_cancelled_for_handoff && let Some(client) = cdp_cancel {
                     let _ = client.browser_cancel_download(guid).await;
                 }
                 let part_path = stage_root.join(sanitize_filename(guid));
@@ -2216,7 +2238,8 @@ impl CaptureSessionManager {
             };
             if should_close {
                 self.emit_activity(false, "idle", "", 0, 0, Some(false));
-                self.close_internal(false, false, Some(dl.session_seq)).await;
+                self.close_internal(false, false, Some(dl.session_seq))
+                    .await;
             }
             return;
         };
@@ -2259,7 +2282,8 @@ impl CaptureSessionManager {
         };
         if should_close {
             self.emit_activity(false, "idle", "", 0, 0, Some(false));
-            self.close_internal(false, false, Some(dl.session_seq)).await;
+            self.close_internal(false, false, Some(dl.session_seq))
+                .await;
         }
     }
 }
@@ -2364,9 +2388,18 @@ mod tests {
             let mut inner = mgr.shared.inner.lock();
             let short_exp = Instant::now() + Duration::from_millis(15);
             let long_exp = Instant::now() + Duration::from_secs(6);
-            assert!(!inner.targets.mark_grace_popup("TID-PRIMARY", short_exp, None).0);
-            inner.targets.mark_grace_popup("TID-EVIL-TIMER", short_exp, None);
-            inner.targets.mark_grace_popup("TID-NOT-EXPIRED", long_exp, None);
+            assert!(
+                !inner
+                    .targets
+                    .mark_grace_popup("TID-PRIMARY", short_exp, None)
+                    .0
+            );
+            inner
+                .targets
+                .mark_grace_popup("TID-EVIL-TIMER", short_exp, None);
+            inner
+                .targets
+                .mark_grace_popup("TID-NOT-EXPIRED", long_exp, None);
         }
         mgr.spawn_grace_popup_reap_timer_with_delay(
             "TID-PRIMARY".into(),
@@ -2586,7 +2619,9 @@ mod tests {
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                 rec_srv.lock().push((method, sid, params));
                 let _ = ws
-                    .send(Message::Text(json!({ "id": id, "result": {} }).to_string().into()))
+                    .send(Message::Text(
+                        json!({ "id": id, "result": {} }).to_string().into(),
+                    ))
                     .await;
             }
         });
@@ -2595,15 +2630,17 @@ mod tests {
             Some(port),
             Duration::from_secs(2),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
 
         let mgr = CaptureSessionManager::new();
         {
             let mut inner = mgr.shared.inner.lock();
             inner.cdp = Some(cdp.clone());
             inner.context.orig_url = "https://1fichier.com/?abc123".into();
-            inner.targets.set_primary("TID-PRIMARY", Some("SID-PRIMARY"));
+            inner
+                .targets
+                .set_primary("TID-PRIMARY", Some("SID-PRIMARY"));
             // Newly opened blank tabs awaiting commit in GracePopup:
             let exp = Instant::now() + Duration::from_secs(6);
             inner.targets.mark_grace_popup("TID-STEP2", exp, None);
@@ -2700,7 +2737,9 @@ mod tests {
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                 rec_srv.lock().push((method, sid, params));
                 let _ = ws
-                    .send(Message::Text(json!({ "id": id, "result": {} }).to_string().into()))
+                    .send(Message::Text(
+                        json!({ "id": id, "result": {} }).to_string().into(),
+                    ))
                     .await;
             }
         });
@@ -2709,8 +2748,8 @@ mod tests {
             Some(port),
             Duration::from_secs(2),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
 
         let mgr = CaptureSessionManager::new();
         {

@@ -105,17 +105,11 @@ impl AetherEngine {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| item.filename.clone());
-        self.commit_or_unlink_promoted_file(
-            download_id,
-            run_id,
-            cancel_token,
-            &out_path,
-            |it| {
-                it.filename = final_name;
-                it.total_bytes = final_sz.max(it.total_bytes);
-                it.downloaded_bytes = final_sz;
-            },
-        )?;
+        self.commit_or_unlink_promoted_file(download_id, run_id, cancel_token, &out_path, |it| {
+            it.filename = final_name;
+            it.total_bytes = final_sz.max(it.total_bytes);
+            it.downloaded_bytes = final_sz;
+        })?;
         Ok(out_path)
     }
 
@@ -243,5 +237,4 @@ impl AetherEngine {
         )?;
         Ok(outcome.final_path)
     }
-
 }

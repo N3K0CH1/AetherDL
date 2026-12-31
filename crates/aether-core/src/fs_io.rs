@@ -301,7 +301,11 @@ pub fn fast_preallocate(file: &File, size: u64, keep_size: bool) -> io::Result<(
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
-        let mode = if keep_size { libc::FALLOC_FL_KEEP_SIZE } else { 0 };
+        let mode = if keep_size {
+            libc::FALLOC_FL_KEEP_SIZE
+        } else {
+            0
+        };
         if let Ok(len64) = libc::off64_t::try_from(size) {
             // SAFETY: `file.as_raw_fd()` is an open writable file descriptor.
             let rc = unsafe { libc::fallocate64(file.as_raw_fd(), mode, 0, len64) };
@@ -366,8 +370,8 @@ pub fn fast_preallocate(file: &File, size: u64, keep_size: bool) -> io::Result<(
     {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::HANDLE;
-        use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
         use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 
         let handle = file.as_raw_handle() as HANDLE;
         let mut bytes_ret: u32 = 0;
@@ -481,10 +485,8 @@ pub fn allocated_bytes(path: &Path) -> u64 {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{GetLastError, SetLastError, NO_ERROR};
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetCompressedFileSizeW, INVALID_FILE_SIZE,
-        };
+        use windows_sys::Win32::Foundation::{GetLastError, NO_ERROR, SetLastError};
+        use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
         let wide: Vec<u16> = p
             .as_os_str()
             .encode_wide()
@@ -506,7 +508,11 @@ pub fn allocated_bytes(path: &Path) -> u64 {
 }
 
 /// Ensure the filesystem containing `dir` has enough free space (`needed - already_alloc + 64 MiB`).
-pub fn ensure_disk_space(dir: &Path, needed_bytes: u64, existing_part: Option<&Path>) -> Result<(), String> {
+pub fn ensure_disk_space(
+    dir: &Path,
+    needed_bytes: u64,
+    existing_part: Option<&Path>,
+) -> Result<(), String> {
     if needed_bytes == 0 {
         return Ok(());
     }
@@ -515,13 +521,14 @@ pub fn ensure_disk_space(dir: &Path, needed_bytes: u64, existing_part: Option<&P
         .saturating_sub(already)
         .saturating_add(DISK_HEADROOM_BYTES);
     if let Ok((free, _)) = disk_usage(dir)
-        && free < net_needed {
-            return Err(format!(
-                "Insufficient disk space: need {} more, only {} free",
-                format_bytes(net_needed),
-                format_bytes(free)
-            ));
-        }
+        && free < net_needed
+    {
+        return Err(format!(
+            "Insufficient disk space: need {} more, only {} free",
+            format_bytes(net_needed),
+            format_bytes(free)
+        ));
+    }
     Ok(())
 }
 
@@ -805,10 +812,7 @@ impl Drop for ReservedTargetGuard {
     }
 }
 
-fn is_target_slot_free_locked(
-    p: &Path,
-    reserved: &std::collections::HashSet<PathBuf>,
-) -> bool {
+fn is_target_slot_free_locked(p: &Path, reserved: &std::collections::HashSet<PathBuf>) -> bool {
     !reserved.contains(&target_reservation_key(p))
         && fs::symlink_metadata(win_long_fs_path(p)).is_err()
         && fs::symlink_metadata(win_long_fs_path(&part_path(p))).is_err()
@@ -992,11 +996,7 @@ mod tests {
         // 1. Pre-existing 64 KiB file shrunk to 16 KiB with keep_size = false
         let p = dir.path().join("oversized.bin");
         fs::write(&p, vec![0xABu8; 64 * 1024]).unwrap();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&p)
-            .unwrap();
+        let file = OpenOptions::new().read(true).write(true).open(&p).unwrap();
         fast_preallocate(&file, 16 * 1024, false).unwrap();
         assert_eq!(
             file.metadata().unwrap().len(),
@@ -1047,7 +1047,7 @@ mod tests {
         fs::write(&ro, b"readonly").unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{symlink, PermissionsExt};
+            use std::os::unix::fs::{PermissionsExt, symlink};
             symlink(&victim, target.join("link")).unwrap();
             fs::set_permissions(&ro, fs::Permissions::from_mode(0o400)).unwrap();
         }
@@ -1076,8 +1076,7 @@ mod tests {
     fn disk_usage_handles_empty_and_nonexistent_relative_paths() {
         let (_free_empty, total_empty) = disk_usage(Path::new("")).unwrap();
         assert!(total_empty > 0, "expected total > 0 for empty path");
-        let (_free_rel, total_rel) =
-            disk_usage(Path::new("nonexistent_relative_dir_xyz")).unwrap();
+        let (_free_rel, total_rel) = disk_usage(Path::new("nonexistent_relative_dir_xyz")).unwrap();
         assert!(
             total_rel > 0,
             "expected total > 0 for nonexistent relative path"
@@ -1104,14 +1103,20 @@ mod tests {
             symlink(&real_dir, &dir_link).unwrap();
             safe_unlink(&dir_link).unwrap();
             assert!(fs::symlink_metadata(&dir_link).is_err());
-            assert!(keep.is_file(), "directory symlink target must survive safe_unlink");
+            assert!(
+                keep.is_file(),
+                "directory symlink target must survive safe_unlink"
+            );
 
             let tree = dir.path().join("tree_with_dir_link");
             fs::create_dir_all(&tree).unwrap();
             symlink(&real_dir, tree.join("nested_dir_link")).unwrap();
             safe_rmtree(&tree).unwrap();
             assert!(!tree.exists());
-            assert!(keep.is_file(), "directory symlink target must survive safe_rmtree");
+            assert!(
+                keep.is_file(),
+                "directory symlink target must survive safe_rmtree"
+            );
         }
 
         #[cfg(windows)]
@@ -1121,14 +1126,20 @@ mod tests {
             if symlink_dir(&real_dir, &dir_link).is_ok() {
                 safe_unlink(&dir_link).unwrap();
                 assert!(fs::symlink_metadata(&dir_link).is_err());
-                assert!(keep.is_file(), "directory symlink target must survive safe_unlink");
+                assert!(
+                    keep.is_file(),
+                    "directory symlink target must survive safe_unlink"
+                );
 
                 let tree = dir.path().join("tree_with_dir_link");
                 fs::create_dir_all(&tree).unwrap();
                 if symlink_dir(&real_dir, tree.join("nested_dir_link")).is_ok() {
                     safe_rmtree(&tree).unwrap();
                     assert!(!tree.exists());
-                    assert!(keep.is_file(), "directory symlink target must survive safe_rmtree");
+                    assert!(
+                        keep.is_file(),
+                        "directory symlink target must survive safe_rmtree"
+                    );
                 }
             }
         }
@@ -1172,7 +1183,11 @@ mod tests {
         {
             use std::os::unix::fs::symlink;
             // Dangling symlink at target path MUST NOT be chosen
-            symlink(dir.path().join("nonexistent_1"), dir.path().join("report.tar.gz")).unwrap();
+            symlink(
+                dir.path().join("nonexistent_1"),
+                dir.path().join("report.tar.gz"),
+            )
+            .unwrap();
             // Dangling symlink at `.aetherpart` of "(1)" MUST ALSO be skipped
             symlink(
                 dir.path().join("nonexistent_2"),
@@ -1224,7 +1239,11 @@ mod tests {
         // UNC path >= 235 UTF-16 code units gets \\?\UNC\
         let unc = PathBuf::from(format!(r"\\server\share\{}", "x".repeat(230)));
         let unc_long = win_long_fs_path_with_cwd(&unc, None);
-        assert!(unc_long.to_string_lossy().starts_with(r"\\?\UNC\server\share\"));
+        assert!(
+            unc_long
+                .to_string_lossy()
+                .starts_with(r"\\?\UNC\server\share\")
+        );
     }
 
     #[test]
@@ -1282,7 +1301,10 @@ mod tests {
         assert_eq!(name2, "archive (1).zip");
         drop(guard1);
         let (name3, guard3) = reserve_unique_target_filename(dir.path(), "archive.zip");
-        assert_eq!(name3, "archive.zip", "dropped guard must release its reservation slot");
+        assert_eq!(
+            name3, "archive.zip",
+            "dropped guard must release its reservation slot"
+        );
         drop(guard2);
         drop(guard3);
     }
@@ -1292,9 +1314,11 @@ mod tests {
         let plain = Path::new("/tmp/aether_dl_test/file.bin");
         let prefixed = Path::new(r"\\?\tmp/aether_dl_test/file.bin");
         // On all platforms strip_win_long_prefix must normalize a leading `\\?\` when present.
-        assert!(!target_reservation_key(prefixed)
-            .to_string_lossy()
-            .starts_with(r"\\?\"));
+        assert!(
+            !target_reservation_key(prefixed)
+                .to_string_lossy()
+                .starts_with(r"\\?\")
+        );
         let win_plain = Path::new(r"C:\Downloads\file.bin");
         let win_long = Path::new(r"\\?\C:\Downloads\file.bin");
         assert_eq!(

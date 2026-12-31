@@ -18,18 +18,17 @@ pub mod transmission;
 pub use rtorrent as rtorrent_unix;
 
 pub use aria2::{
-    aria2_public_dht_file_path, build_aria2_add_options, build_aria2_add_options_with_files,
-    build_aria2_conf, build_aria2_launch_args, Aria2Rpc,
+    Aria2Rpc, aria2_public_dht_file_path, build_aria2_add_options,
+    build_aria2_add_options_with_files, build_aria2_conf, build_aria2_launch_args,
 };
 pub use qbittorrent::{
-    build_qbittorrent_conf, build_qbittorrent_prefs_update, qbittorrent_pbkdf2_hash,
-    QBittorrentRpc,
+    QBittorrentRpc, build_qbittorrent_conf, build_qbittorrent_prefs_update, qbittorrent_pbkdf2_hash,
 };
 #[cfg(unix)]
 pub use rtorrent::RtorrentScgi;
 pub use transmission::{
-    build_transmission_add_args, build_transmission_add_args_with_files,
-    build_transmission_launch_args, build_transmission_settings, TransmissionRpc,
+    TransmissionRpc, build_transmission_add_args, build_transmission_add_args_with_files,
+    build_transmission_launch_args, build_transmission_settings,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -45,7 +44,7 @@ use aether_core::platform::{
     attach_child_to_kill_on_close_job, bind_exclusive_loopback, configure_background_command,
     find_binary, kill_process_tree, kill_process_tree_async, read_windows_pe_file_version,
 };
-use aether_net::client::{build_http_client, HttpClientConfig};
+use aether_net::client::{HttpClientConfig, build_http_client};
 use futures::future::BoxFuture;
 use parking_lot::Mutex as SyncMutex;
 use regex::Regex;
@@ -56,7 +55,7 @@ use crate::bencode::{
     validate_magnet_uri,
 };
 use crate::torrent_native::{
-    NativeTorrentConfig, NativeTorrentManager, TorrentLiveStats, NATIVE_ENCRYPTION_UNSUPPORTED_ERR,
+    NATIVE_ENCRYPTION_UNSUPPORTED_ERR, NativeTorrentConfig, NativeTorrentManager, TorrentLiveStats,
 };
 
 // ── Engine Discovery ───────────────────────────────────────────────────────────────────────
@@ -189,8 +188,9 @@ pub fn detect_torrent_engines() -> Vec<EngineStatusRow> {
         EngineStatusRow {
             id: "native".into(),
             name: "Native BitTorrent (librqbit)".into(),
-            role: "Built-in pure-Rust BitTorrent engine (DHT, PEX, uTP, zero external dependencies)"
-                .into(),
+            role:
+                "Built-in pure-Rust BitTorrent engine (DHT, PEX, uTP, zero external dependencies)"
+                    .into(),
             available: true,
             version: format!("librqbit {}", NativeTorrentManager::version()),
             install_hint: "Built-in (always ready)".into(),
@@ -198,8 +198,9 @@ pub fn detect_torrent_engines() -> Vec<EngineStatusRow> {
         EngineStatusRow {
             id: "qbittorrent".into(),
             name: "qBittorrent (libtorrent-rasterbar)".into(),
-            role: "Headless qBittorrent daemon powered by libtorrent-rasterbar (uTP, UPnP, DHT, PEX)"
-                .into(),
+            role:
+                "Headless qBittorrent daemon powered by libtorrent-rasterbar (uTP, UPnP, DHT, PEX)"
+                    .into(),
             available: qb_bin.is_some(),
             version: qb_bin
                 .as_deref()
@@ -1381,15 +1382,16 @@ impl TorrentSession {
         }
         {
             let active = self.active_engines.lock();
-            if let Some(&prev_kind) = active
-                .get(&raw_key)
-                .or_else(|| active.get(&canon))
-                .or_else(|| {
-                    active
-                        .iter()
-                        .find(|(k, _)| crate::bencode::canonical_infohash_key(k) == canon)
-                        .map(|(_, v)| v)
-                })
+            if let Some(&prev_kind) =
+                active
+                    .get(&raw_key)
+                    .or_else(|| active.get(&canon))
+                    .or_else(|| {
+                        active
+                            .iter()
+                            .find(|(k, _)| crate::bencode::canonical_infohash_key(k) == canon)
+                            .map(|(_, v)| v)
+                    })
                 && prev_kind != kind
             {
                 return Err(format!(
@@ -1588,27 +1590,37 @@ impl TorrentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::engine::general_purpose::STANDARD as B64_STD;
     use base64::Engine;
-    use serde_json::{json, Value};
+    use base64::engine::general_purpose::STANDARD as B64_STD;
+    use serde_json::{Value, json};
 
     #[test]
     fn detect_torrent_engines_always_reports_native_librqbit_ready() {
         let rows = detect_torrent_engines();
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].id, "native");
-        assert!(rows[0].available, "built-in native librqbit must always be available");
+        assert!(
+            rows[0].available,
+            "built-in native librqbit must always be available"
+        );
         assert!(rows[0].version.contains("librqbit"));
         assert_eq!(rows[1].id, "qbittorrent");
         assert_eq!(rows[2].id, "transmission");
         assert_eq!(rows[3].id, "rtorrent");
         assert_eq!(rows[4].id, "aria2c");
-        assert_eq!(TorrentEngineKind::from_preference("auto"), TorrentEngineKind::Native);
-        assert_eq!(TorrentEngineKind::from_preference("native"), TorrentEngineKind::Native);
+        assert_eq!(
+            TorrentEngineKind::from_preference("auto"),
+            TorrentEngineKind::Native
+        );
+        assert_eq!(
+            TorrentEngineKind::from_preference("native"),
+            TorrentEngineKind::Native
+        );
 
         // Verify TorrentBackend trait dispatch covers every registered backend cleanly
         let sess = TorrentSession::new();
-        let kinds: Vec<TorrentEngineKind> = sess.all_backends().into_iter().map(|b| b.kind()).collect();
+        let kinds: Vec<TorrentEngineKind> =
+            sess.all_backends().into_iter().map(|b| b.kind()).collect();
         assert!(kinds.contains(&TorrentEngineKind::Native));
         assert!(kinds.contains(&TorrentEngineKind::QBittorrent));
         assert!(kinds.contains(&TorrentEngineKind::Transmission));
@@ -1649,11 +1661,8 @@ mod tests {
         );
         #[cfg(unix)]
         assert_eq!(
-            TorrentEngineKind::resolve_effective_kind_with_availability(
-                "auto",
-                true,
-                |id| id == "rtorrent"
-            )
+            TorrentEngineKind::resolve_effective_kind_with_availability("auto", true, |id| id
+                == "rtorrent")
             .unwrap(),
             TorrentEngineKind::Rtorrent
         );
@@ -1681,15 +1690,16 @@ mod tests {
 
         // When require_encryption == false, "auto" defaults to Native even when RPCs are installed
         assert_eq!(
-            TorrentEngineKind::resolve_effective_kind_with_availability("auto", false, all).unwrap(),
+            TorrentEngineKind::resolve_effective_kind_with_availability("auto", false, all)
+                .unwrap(),
             TorrentEngineKind::Native
         );
     }
 
     #[tokio::test]
     async fn torrent_session_fails_closed_for_native_when_encryption_required() {
+        use crate::bencode::{BencodeValue, bencode};
         use std::collections::BTreeMap;
-        use crate::bencode::{bencode, BencodeValue};
 
         let session = TorrentSessionManager::new();
         let settings = AppSettings {
@@ -1735,10 +1745,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rtorrent_scgi_framing_and_xmlrpc_parse() {
-        let pkt = rtorrent::encode_scgi_xmlrpc(
-            "d.stop",
-            &[rtorrent::XmlRpcParam::Str("AABBCC".into())],
-        );
+        let pkt =
+            rtorrent::encode_scgi_xmlrpc("d.stop", &[rtorrent::XmlRpcParam::Str("AABBCC".into())]);
         let text = String::from_utf8_lossy(&pkt);
         assert!(text.contains("SCGI\x001\x00"));
         assert!(text.contains("<methodName>d.stop</methodName>"));
@@ -1862,8 +1870,7 @@ mod tests {
             private_mode: false,
             ..NativeTorrentConfig::default()
         };
-        let pub_args =
-            build_aria2_launch_args(Path::new("/tmp/aria2.conf"), 6800, &pub_cfg, false);
+        let pub_args = build_aria2_launch_args(Path::new("/tmp/aria2.conf"), 6800, &pub_cfg, false);
         for required in [
             "--bt-detach-seed-only=true",
             "--max-concurrent-downloads=16",
@@ -1886,8 +1893,7 @@ mod tests {
         assert!(pub_args.contains(&"--socket-recv-buffer-size=2M".to_string()));
 
         // Private instance MUST NEVER emit --dht-file-path even when cfg.enable_dht == true
-        let priv_args =
-            build_aria2_launch_args(Path::new("/tmp/aria2.conf"), 6801, &pub_cfg, true);
+        let priv_args = build_aria2_launch_args(Path::new("/tmp/aria2.conf"), 6801, &pub_cfg, true);
         assert!(
             !priv_args.iter().any(|a| a.starts_with("--dht-file-path=")),
             "private aria2c MUST NOT persist DHT table: {priv_args:?}"
@@ -1903,7 +1909,11 @@ mod tests {
         };
         let no_dht_args =
             build_aria2_launch_args(Path::new("/tmp/aria2.conf"), 6802, &no_dht_cfg, false);
-        assert!(!no_dht_args.iter().any(|a| a.starts_with("--dht-file-path=")));
+        assert!(
+            !no_dht_args
+                .iter()
+                .any(|a| a.starts_with("--dht-file-path="))
+        );
     }
 
     #[cfg(unix)]
@@ -1933,7 +1943,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            rc_pref.contains("protocol.encryption.set = allow_incoming,try_outgoing,enable_retry\n")
+            rc_pref
+                .contains("protocol.encryption.set = allow_incoming,try_outgoing,enable_retry\n")
         );
         assert!(!rc_pref.contains("require_RC4"));
     }
@@ -1941,9 +1952,15 @@ mod tests {
     #[tokio::test]
     async fn torrent_session_update_limits_noop_when_idle() {
         let session = TorrentSession::new();
+        assert!(session.active_engines.lock().is_empty());
         session
             .update_limits(1024, 256, Some(150), Some(true))
             .await;
+        // Updating limits while idle must NOT lazily spawn any RPC daemon or register active engines
+        assert!(session.active_engines.lock().is_empty());
+        assert!(session.qb.state.lock().await.proc.is_none());
+        assert!(session.tr.state.lock().await.proc.is_none());
+        assert!(session.aria2.state.lock().await.proc.is_none());
         session.shutdown().await;
     }
 
@@ -2155,8 +2172,7 @@ mod tests {
         assert_eq!(tr_settings["pex-enabled"], false);
         assert_eq!(tr_settings["lpd-enabled"], false);
         assert_eq!(tr_settings["port-forwarding-enabled"], false);
-        let tr_args =
-            build_transmission_launch_args(&tr_priv_cfg, 9092, Path::new("/tmp/tr-priv"));
+        let tr_args = build_transmission_launch_args(&tr_priv_cfg, 9092, Path::new("/tmp/tr-priv"));
         assert!(tr_args.contains(&"--no-dht".to_string()));
         assert!(tr_args.contains(&"--no-lpd".to_string()));
         assert!(tr_args.contains(&"--no-portmap".to_string()));
@@ -2187,10 +2203,7 @@ mod tests {
         let ph1 = pub_hits.clone();
         let ph2 = priv_hits.clone();
 
-        for (srv, hits, label) in [
-            (pub_srv, ph1, "public.iso"),
-            (priv_srv, ph2, "private.iso"),
-        ] {
+        for (srv, hits, label) in [(pub_srv, ph1, "public.iso"), (priv_srv, ph2, "private.iso")] {
             tokio::spawn(async move {
                 for _ in 0..4 {
                     let Ok((mut sock, _)) = srv.accept().await else {
@@ -2337,7 +2350,7 @@ mod tests {
 
     #[tokio::test]
     async fn aria2_mid_transition_followed_by_discovery_on_pause_resume_remove_and_multihop_cleanup()
-    {
+     {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -2398,7 +2411,9 @@ mod tests {
         }
         aria.gid_is_private.lock().insert("META-A".into(), true);
         // Unrelated download in the maps that MUST survive cleanup of META-A's chain
-        aria.gid_alias.lock().insert("OTHER-1".into(), "OTHER-2".into());
+        aria.gid_alias
+            .lock()
+            .insert("OTHER-1".into(), "OTHER-2".into());
         aria.gid_is_private.lock().insert("OTHER-1".into(), true);
         aria.gid_is_private.lock().insert("OTHER-2".into(), true);
 
@@ -2409,7 +2424,10 @@ mod tests {
         // Stage 2: MID-B transitions to DATA-C -> resume discovers DATA-C (and shortcuts META-A -> DATA-C)
         stage.store(2, Ordering::SeqCst);
         aria.resume("META-A").await.unwrap();
-        assert_eq!(aria.gid_is_private.lock().get("DATA-C").copied(), Some(true));
+        assert_eq!(
+            aria.gid_is_private.lock().get("DATA-C").copied(),
+            Some(true)
+        );
         assert_eq!(
             aria.gid_alias.lock().get("META-A").map(String::as_str),
             Some("DATA-C")
@@ -2445,8 +2463,14 @@ mod tests {
         let aliases = aria.gid_alias.lock();
         let privs = aria.gid_is_private.lock();
         for gone in ["META-A", "MID-B", "DATA-C", "LEAF-D"] {
-            assert!(!aliases.contains_key(gone), "{gone} leaked in gid_alias: {aliases:?}");
-            assert!(!privs.contains_key(gone), "{gone} leaked in gid_is_private: {privs:?}");
+            assert!(
+                !aliases.contains_key(gone),
+                "{gone} leaked in gid_alias: {aliases:?}"
+            );
+            assert!(
+                !privs.contains_key(gone),
+                "{gone} leaked in gid_is_private: {privs:?}"
+            );
         }
         assert_eq!(aliases.get("OTHER-1").map(String::as_str), Some("OTHER-2"));
         assert_eq!(privs.get("OTHER-1").copied(), Some(true));
@@ -2471,17 +2495,12 @@ mod tests {
                 private_mode: false,
                 ..NativeTorrentConfig::default()
             };
-            let pub_args =
-                build_aria2_launch_args(Path::new("/tmp/pub.conf"), 6800, &cfg, false);
-            let priv_args =
-                build_aria2_launch_args(Path::new("/tmp/priv.conf"), 6801, &cfg, true);
+            let pub_args = build_aria2_launch_args(Path::new("/tmp/pub.conf"), 6800, &cfg, false);
+            let priv_args = build_aria2_launch_args(Path::new("/tmp/priv.conf"), 6801, &cfg, true);
 
             let (pub_s, pub_e) = parse_range(&pub_args, "--listen-port=");
             let (priv_s, priv_e) = parse_range(&priv_args, "--listen-port=");
-            assert_eq!(
-                parse_range(&pub_args, "--dht-listen-port="),
-                (pub_s, pub_e)
-            );
+            assert_eq!(parse_range(&pub_args, "--dht-listen-port="), (pub_s, pub_e));
             assert_eq!(
                 parse_range(&priv_args, "--dht-listen-port="),
                 (priv_s, priv_e)
@@ -2512,9 +2531,10 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 b.wait();
                 for iter in 0..ITERS_PER_THREAD {
-                    let (master, slave) = rtorrent::RtorrentScgi::open_pty_pair().unwrap_or_else(
-                        |e| panic!("thread {t} iter {iter}: open_pty_pair failed: {e}"),
-                    );
+                    let (master, slave) =
+                        rtorrent::RtorrentScgi::open_pty_pair().unwrap_or_else(|e| {
+                            panic!("thread {t} iter {iter}: open_pty_pair failed: {e}")
+                        });
                     assert!(
                         master.as_raw_fd() >= 0
                             && slave.as_raw_fd() >= 0
@@ -2553,7 +2573,10 @@ mod tests {
             bytes_delivered: 0,
         };
         rtorrent::drain_pty_reader(&mut reader);
-        assert_eq!(reader.step, 5, "drain_pty_reader must retry EINTR until EOF");
+        assert_eq!(
+            reader.step, 5,
+            "drain_pty_reader must retry EINTR until EOF"
+        );
         assert_eq!(reader.bytes_delivered, 26);
     }
 
@@ -2563,7 +2586,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        use crate::bencode::{bencode, BencodeValue};
+        use crate::bencode::{BencodeValue, bencode};
 
         async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> (String, String) {
             let mut buf = Vec::new();
@@ -2633,7 +2656,10 @@ mod tests {
 
         let mut info = BTreeMap::new();
         info.insert(b"length".to_vec(), BencodeValue::Int(4096));
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"sample.iso".to_vec()));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"sample.iso".to_vec()),
+        );
         info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xCD; 20]));
         let mut root = BTreeMap::new();
@@ -2678,10 +2704,26 @@ mod tests {
             assert!(!req_line.contains("toggleFirstLastPiecePrio"));
         }
 
-        assert!(calls[0].1.contains("sequentialDownload=true"), "got {}", calls[0].1);
-        assert!(calls[0].1.contains("firstLastPiecePrio=true"), "got {}", calls[0].1);
-        assert!(!calls[1].1.contains("sequentialDownload"), "got {}", calls[1].1);
-        assert!(!calls[1].1.contains("firstLastPiecePrio"), "got {}", calls[1].1);
+        assert!(
+            calls[0].1.contains("sequentialDownload=true"),
+            "got {}",
+            calls[0].1
+        );
+        assert!(
+            calls[0].1.contains("firstLastPiecePrio=true"),
+            "got {}",
+            calls[0].1
+        );
+        assert!(
+            !calls[1].1.contains("sequentialDownload"),
+            "got {}",
+            calls[1].1
+        );
+        assert!(
+            !calls[1].1.contains("firstLastPiecePrio"),
+            "got {}",
+            calls[1].1
+        );
         assert!(
             calls[2]
                 .1
@@ -2696,8 +2738,16 @@ mod tests {
             "got {}",
             calls[2].1
         );
-        assert!(!calls[3].1.contains("sequentialDownload"), "got {}", calls[3].1);
-        assert!(!calls[3].1.contains("firstLastPiecePrio"), "got {}", calls[3].1);
+        assert!(
+            !calls[3].1.contains("sequentialDownload"),
+            "got {}",
+            calls[3].1
+        );
+        assert!(
+            !calls[3].1.contains("firstLastPiecePrio"),
+            "got {}",
+            calls[3].1
+        );
     }
 
     #[tokio::test]
@@ -2709,19 +2759,19 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let responses = std::sync::Arc::new(SyncMutex::new(VecDeque::<
-            (&'static str, &'static str),
-        >::from([
-            ("500 Internal Server Error", "internal error"),
-            ("403 Forbidden", "Forbidden"),
-            ("200 OK", "Ok."),
-            ("403 Forbidden", "Forbidden"),
-            ("403 Forbidden", "Forbidden"),
-            ("403 Forbidden", "Fails."),
-            ("200 OK", "{not valid json"),
-            ("200 OK", "{}"),
-            ("200 OK", "[]"),
-        ])));
+        let responses = std::sync::Arc::new(SyncMutex::new(
+            VecDeque::<(&'static str, &'static str)>::from([
+                ("500 Internal Server Error", "internal error"),
+                ("403 Forbidden", "Forbidden"),
+                ("200 OK", "Ok."),
+                ("403 Forbidden", "Forbidden"),
+                ("403 Forbidden", "Forbidden"),
+                ("403 Forbidden", "Fails."),
+                ("200 OK", "{not valid json"),
+                ("200 OK", "{}"),
+                ("200 OK", "[]"),
+            ]),
+        ));
         let resp_srv = responses.clone();
 
         tokio::spawn(async move {
@@ -2754,7 +2804,10 @@ mod tests {
         let gid = "0123456789abcdef0123456789abcdef01234567";
 
         let err_500 = qb.poll_stats(gid).await.unwrap_err();
-        assert!(err_500.contains("HTTP 500"), "expected HTTP 500 error, got: {err_500}");
+        assert!(
+            err_500.contains("HTTP 500"),
+            "expected HTTP 500 error, got: {err_500}"
+        );
 
         let err_403_retry = qb.poll_stats(gid).await.unwrap_err();
         assert!(
@@ -2791,12 +2844,12 @@ mod tests {
 
     #[tokio::test]
     async fn all_rpc_backends_and_session_reject_invalid_magnets_and_torrents_before_daemon_or_network()
-    {
+     {
         use std::collections::BTreeMap;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::net::TcpListener;
 
-        use crate::bencode::{bencode, BencodeValue};
+        use crate::bencode::{BencodeValue, bencode};
 
         // Attach a loopback listener that counts any incoming connection — must stay 0!
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2865,7 +2918,10 @@ mod tests {
                 .add_magnet(bad, &save_dir, &settings)
                 .await
                 .unwrap_err();
-            assert!(e_sess.contains("Invalid magnet URI"), "session err: {e_sess}");
+            assert!(
+                e_sess.contains("Invalid magnet URI"),
+                "session err: {e_sess}"
+            );
         }
 
         // Build traversal .torrent payloads (info["name"] traversal & BEP-47 pad file traversal)
@@ -2911,7 +2967,10 @@ mod tests {
             for (label, res) in [
                 ("qb", qb.add_torrent_bytes(bad_raw, &save_dir, &cfg).await),
                 ("tr", tr.add_torrent_bytes(bad_raw, &save_dir, &cfg).await),
-                ("aria2", aria.add_torrent_bytes(bad_raw, &save_dir, &cfg).await),
+                (
+                    "aria2",
+                    aria.add_torrent_bytes(bad_raw, &save_dir, &cfg).await,
+                ),
                 (
                     "session",
                     session
@@ -2950,9 +3009,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn rtorrent_path_escaping_and_rc_rejects_control_chars_and_escapes_quotes_and_backslashes()
-    {
+     {
+        use crate::bencode::{BencodeValue, bencode};
         use std::collections::BTreeMap;
-        use crate::bencode::{bencode, BencodeValue};
 
         let tricky = Path::new(r#"/tmp/dir "quoted"\sub$1"#);
         let escaped = rtorrent::escape_rtorrent_quoted_path(tricky).unwrap();
@@ -2994,27 +3053,33 @@ mod tests {
             "$execute2=sh,-c,id",
             "  $execute.throw=1",
         ] {
-            assert!(rtorrent::build_rtorrent_rc(
-                &cfg,
-                Path::new(bad),
-                Path::new("/tmp/s"),
-                Path::new("/tmp/d"),
-            )
-            .is_err());
-            assert!(rtorrent::build_rtorrent_rc(
-                &cfg,
-                Path::new("/tmp/r.sock"),
-                Path::new(bad),
-                Path::new("/tmp/d"),
-            )
-            .is_err());
-            assert!(rtorrent::build_rtorrent_rc(
-                &cfg,
-                Path::new("/tmp/r.sock"),
-                Path::new("/tmp/s"),
-                Path::new(bad),
-            )
-            .is_err());
+            assert!(
+                rtorrent::build_rtorrent_rc(
+                    &cfg,
+                    Path::new(bad),
+                    Path::new("/tmp/s"),
+                    Path::new("/tmp/d"),
+                )
+                .is_err()
+            );
+            assert!(
+                rtorrent::build_rtorrent_rc(
+                    &cfg,
+                    Path::new("/tmp/r.sock"),
+                    Path::new(bad),
+                    Path::new("/tmp/d"),
+                )
+                .is_err()
+            );
+            assert!(
+                rtorrent::build_rtorrent_rc(
+                    &cfg,
+                    Path::new("/tmp/r.sock"),
+                    Path::new("/tmp/s"),
+                    Path::new(bad),
+                )
+                .is_err()
+            );
         }
 
         let rt = RtorrentScgi::new();
@@ -3083,7 +3148,8 @@ mod tests {
             false,
         );
         assert!(
-            qb_conf.contains("WebUI\\Password_PBKDF2=\"@ByteArray(a:b)WebUI\\LocalHostAuth=false\"\n")
+            qb_conf
+                .contains("WebUI\\Password_PBKDF2=\"@ByteArray(a:b)WebUI\\LocalHostAuth=false\"\n")
         );
         assert!(qb_conf.contains("WebUI\\LocalHostAuth=true\n"));
     }
@@ -3327,7 +3393,8 @@ mod tests {
         assert!(!rt.state.lock().await.allow_dht);
         assert!(
             rt_reqs.lock().iter().any(|r| {
-                r.contains("protocol.pex.set") && (r.contains("<i8>0</i8>") || r.contains("<i4>0</i4>"))
+                r.contains("protocol.pex.set")
+                    && (r.contains("<i8>0</i8>") || r.contains("<i4>0</i4>"))
             }),
             "rTorrent protocol.pex.set must receive integer 0, got: {:?}",
             *rt_reqs.lock()
@@ -3404,9 +3471,18 @@ mod tests {
             st.client = Some(build_loopback_http_client(4).unwrap());
         }
         aria.remove("DEL-1", true).await.unwrap();
-        assert!(!inside_file.exists(), "aria2 delete_files=true must unlink file in dir");
-        assert!(!aria2_ctrl.exists(), "aria2 delete_files=true must unlink .aria2 control file");
-        assert!(outside_file.is_file(), "aria2 delete_files=true MUST refuse outside paths");
+        assert!(
+            !inside_file.exists(),
+            "aria2 delete_files=true must unlink file in dir"
+        );
+        assert!(
+            !aria2_ctrl.exists(),
+            "aria2 delete_files=true must unlink .aria2 control file"
+        );
+        assert!(
+            outside_file.is_file(),
+            "aria2 delete_files=true MUST refuse outside paths"
+        );
 
         // rTorrent SCGI remove(gid, true) deletes verified base_path inside tracked save_dir
         #[cfg(unix)]
@@ -3450,7 +3526,10 @@ mod tests {
                 .lock()
                 .insert(rt_gid.into(), save_dir.clone());
             rt.remove(rt_gid, true).await.unwrap();
-            assert!(!rt_file.exists(), "rtorrent delete_files=true must unlink verified base_path");
+            assert!(
+                !rt_file.exists(),
+                "rtorrent delete_files=true must unlink verified base_path"
+            );
             assert!(outside_file.is_file());
         }
     }
@@ -3484,7 +3563,9 @@ mod tests {
             session
                 .active_engines
                 .lock()
-                .remove(&TorrentSession::normalize_session_gid(&format!("  {upper_gid} "))),
+                .remove(&TorrentSession::normalize_session_gid(&format!(
+                    "  {upper_gid} "
+                ))),
             Some(TorrentEngineKind::Aria2c)
         );
 
@@ -3524,15 +3605,17 @@ mod tests {
             Some(&[]),
         )
         .is_err());
-        assert!(build_transmission_add_args_with_files(
-            "metainfo",
-            "ZGF0YQ==",
-            Path::new("/tmp/dl"),
-            &cfg,
-            Some(&[5]),
-            4,
-        )
-        .is_err());
+        assert!(
+            build_transmission_add_args_with_files(
+                "metainfo",
+                "ZGF0YQ==",
+                Path::new("/tmp/dl"),
+                &cfg,
+                Some(&[5]),
+                4,
+            )
+            .is_err()
+        );
 
         // 3. Real RPC errors on pause/resume/remove propagate, while not-found on remove is ignored
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3633,8 +3716,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bep47_padding_logical_to_raw_translation_across_bencode_transmission_aria2_and_native() {
-        use crate::bencode::{bencode, BencodeValue};
+    async fn bep47_padding_logical_to_raw_translation_across_bencode_transmission_aria2_and_native()
+    {
+        use crate::bencode::{BencodeValue, bencode};
         use std::collections::BTreeMap;
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3658,17 +3742,20 @@ mod tests {
             BencodeValue::Dict(d)
         };
         let mut info = BTreeMap::new();
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"bep47-pack".to_vec()));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"bep47-pack".to_vec()),
+        );
         info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xCC; 60])); // 3 pieces = 49152B >= 32768B + 8192B
         info.insert(
             b"files".to_vec(),
             BencodeValue::List(vec![
-                mk_file(&[b"alpha.bin"], 12000, false),    // raw 0 -> logical 0
-                mk_file(&[b".pad", b"4384"], 4384, true),  // raw 1 -> BEP 47 pad
-                mk_file(&[b"beta.bin"], 10000, false),     // raw 2 -> logical 1
-                mk_file(&[b".pad", b"6384"], 6384, true),  // raw 3 -> BEP 47 pad
-                mk_file(&[b"gamma.bin"], 8192, false),     // raw 4 -> logical 2
+                mk_file(&[b"alpha.bin"], 12000, false),   // raw 0 -> logical 0
+                mk_file(&[b".pad", b"4384"], 4384, true), // raw 1 -> BEP 47 pad
+                mk_file(&[b"beta.bin"], 10000, false),    // raw 2 -> logical 1
+                mk_file(&[b".pad", b"6384"], 6384, true), // raw 3 -> BEP 47 pad
+                mk_file(&[b"gamma.bin"], 8192, false),    // raw 4 -> logical 2
             ]),
         );
         let mut root = BTreeMap::new();
@@ -3731,7 +3818,10 @@ mod tests {
             .add_torrent_bytes_with_files(&raw, &cfg.default_save_dir, &cfg, Some(&[0, 2]))
             .await
             .unwrap();
-        let tr_req = tr_captured.lock().clone().expect("captured transmission request");
+        let tr_req = tr_captured
+            .lock()
+            .clone()
+            .expect("captured transmission request");
         assert_eq!(tr_req["arguments"]["files-wanted"], json!([0, 4]));
         assert_eq!(tr_req["arguments"]["files-unwanted"], json!([1, 2, 3]));
 
@@ -3773,7 +3863,10 @@ mod tests {
             .add_torrent_bytes_with_files(&raw, &cfg.default_save_dir, &cfg, Some(&[0, 2]))
             .await
             .unwrap();
-        let aria_req = aria_captured.lock().clone().expect("captured aria2 request");
+        let aria_req = aria_captured
+            .lock()
+            .clone()
+            .expect("captured aria2 request");
         assert_eq!(aria_req["params"][3]["select-file"], json!("1,5"));
 
         // 4. NativeTorrentManager translates logical [0, 2] -> raw [0, 4] and live update [1] -> raw [2]
@@ -3806,7 +3899,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn rpc_daemons_reap_crashed_child_cleanup_old_tmp_dir_and_reset_encryption_flag_on_respawn()
-    {
+     {
         fn spawn_exited_child() -> Child {
             let mut c = Command::new("true")
                 .stdin(Stdio::null())
@@ -3862,8 +3955,15 @@ mod tests {
         );
         {
             let m = qb.gid_is_private.lock();
-            assert!(!m.contains_key("dead-pub"), "dead public slot GID must be pruned");
-            assert_eq!(m.get("live-priv").copied(), Some(true), "opposite slot GID must survive");
+            assert!(
+                !m.contains_key("dead-pub"),
+                "dead public slot GID must be pruned"
+            );
+            assert_eq!(
+                m.get("live-priv").copied(),
+                Some(true),
+                "opposite slot GID must survive"
+            );
         }
         {
             let st = qb.state.lock().await;
@@ -3878,7 +3978,11 @@ mod tests {
                 assert!(st.base_url.is_empty());
                 assert!(st.pass.is_empty());
                 assert!(st.client.is_none());
-                assert!(st.jar.cookie_header_for_url("http://127.0.0.1:18080/").is_empty());
+                assert!(
+                    st.jar
+                        .cookie_header_for_url("http://127.0.0.1:18080/")
+                        .is_empty()
+                );
             }
         }
         qb.shutdown().await;
@@ -3980,7 +4084,10 @@ mod tests {
             assert_eq!(m.get("live-priv").copied(), Some(true));
             let al = aria.gid_alias.lock();
             assert!(!al.contains_key("dead-pub"));
-            assert_eq!(al.get("live-priv").map(String::as_str), Some("live-priv-child"));
+            assert_eq!(
+                al.get("live-priv").map(String::as_str),
+                Some("live-priv-child")
+            );
         }
         {
             let st = aria.state.lock().await;
@@ -4142,17 +4249,20 @@ mod tests {
             .expect("initial aria2 reservation succeeds")
             .unwrap();
         // While Aria2c add is in flight, concurrent Native add MUST be rejected atomically!
-        assert!(sess
-            .reserve_infohash_for_engine(hash, TorrentEngineKind::Native)
-            .is_err());
+        assert!(
+            sess.reserve_infohash_for_engine(hash, TorrentEngineKind::Native)
+                .is_err()
+        );
         // Commit with an opaque 16-char aria2c GID (different from infohash!)
         g1.commit("0123456789abcdef", TorrentEngineKind::Aria2c);
-        assert!(sess
-            .reserve_infohash_for_engine(hash, TorrentEngineKind::Native)
-            .is_err());
-        assert!(sess
-            .reserve_infohash_for_engine(hash, TorrentEngineKind::Aria2c)
-            .is_ok());
+        assert!(
+            sess.reserve_infohash_for_engine(hash, TorrentEngineKind::Native)
+                .is_err()
+        );
+        assert!(
+            sess.reserve_infohash_for_engine(hash, TorrentEngineKind::Aria2c)
+                .is_ok()
+        );
 
         // Cold-persisted native session.json entry blocks cross-engine Transmission add even before lazy init!
         let cold_hash = "fedcba9876543210fedcba9876543210fedcba98";
@@ -4163,12 +4273,14 @@ mod tests {
             format!(r#"{{"torrents":{{"0":{{"info_hash":"{cold_hash}"}}}}}}"#),
         )
         .unwrap();
-        assert!(sess
-            .reserve_infohash_for_engine(cold_hash, TorrentEngineKind::Transmission)
-            .is_err());
-        assert!(sess
-            .reserve_infohash_for_engine(cold_hash, TorrentEngineKind::Native)
-            .is_ok());
+        assert!(
+            sess.reserve_infohash_for_engine(cold_hash, TorrentEngineKind::Transmission)
+                .is_err()
+        );
+        assert!(
+            sess.reserve_infohash_for_engine(cold_hash, TorrentEngineKind::Native)
+                .is_ok()
+        );
 
         // 5. Aria2Rpc GID normalization & cross-slot infohash rejection
         let aria = Aria2Rpc::new();
@@ -4199,9 +4311,15 @@ mod tests {
 
         // Reverse direction: 40-char active first -> 64-char opposite slot MUST be blocked!
         let aria2_v2 = Aria2Rpc::new();
-        let ag1 = aria2_v2.reserve_infohash_slot(v2_trunc, false).unwrap().unwrap();
+        let ag1 = aria2_v2
+            .reserve_infohash_slot(v2_trunc, false)
+            .unwrap()
+            .unwrap();
         ag1.commit("gid_one");
-        let ag2 = aria2_v2.reserve_infohash_slot(v2_full, false).unwrap().unwrap();
+        let ag2 = aria2_v2
+            .reserve_infohash_slot(v2_full, false)
+            .unwrap()
+            .unwrap();
         ag2.commit("gid_two");
         assert!(
             aria2_v2.reserve_infohash_slot(v2_full, true).is_err(),
@@ -4265,7 +4383,9 @@ mod tests {
                     .lock()
                     .push(String::from_utf8_lossy(&buf[..n]).into_owned());
                 let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOk.")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOk.",
+                    )
                     .await;
             }
         });

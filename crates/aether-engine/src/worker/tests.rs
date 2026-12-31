@@ -96,7 +96,12 @@ fn torrent_infohash_reservation_blocks_concurrent_duplicate_and_releases_on_drop
     let ih = "0123456789abcdef0123456789abcdef01234567".to_string();
 
     let guard1 = {
-        assert!(engine.coord.lock().reserve_torrent_infohash(ih.clone(), "dl-1"));
+        assert!(
+            engine
+                .coord
+                .lock()
+                .reserve_torrent_infohash(ih.clone(), "dl-1")
+        );
         TorrentInfohashGuard {
             coord: Arc::clone(&engine.coord),
             infohash: ih.clone(),
@@ -115,14 +120,20 @@ fn torrent_infohash_reservation_blocks_concurrent_duplicate_and_releases_on_drop
 
     // Dropping guard1 releases the reservation atomically
     drop(guard1);
-    assert!(!engine.coord.lock().active_torrent_infohashes.contains_key(&ih));
+    assert!(
+        !engine
+            .coord
+            .lock()
+            .active_torrent_infohashes
+            .contains_key(&ih)
+    );
 }
 
 #[tokio::test]
 async fn rapid_pause_resume_pause_still_pauses_active_torrent_in_backend() {
     let _torrent_lock = torrent_test_lock().lock().await;
     purge_synthetic_test_torrent_persistence();
-    use aether_resolvers::bencode::{bencode, BencodeValue};
+    use aether_resolvers::bencode::{BencodeValue, bencode};
     use std::collections::BTreeMap;
 
     let dir = tempdir().unwrap();
@@ -141,7 +152,10 @@ async fn rapid_pause_resume_pause_still_pauses_active_torrent_in_backend() {
     // Build a private `.torrent` (no DHT / no external trackers) and start it in `self.torrents`
     let mut info = BTreeMap::new();
     info.insert(b"length".to_vec(), BencodeValue::Int(65536));
-    info.insert(b"name".to_vec(), BencodeValue::Bytes(b"pause-race.iso".to_vec()));
+    info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(b"pause-race.iso".to_vec()),
+    );
     info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
     info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xCD; 80]));
     info.insert(b"private".to_vec(), BencodeValue::Int(1));
@@ -226,7 +240,7 @@ async fn rapid_pause_resume_pause_still_pauses_active_torrent_in_backend() {
 async fn pause_then_resume_to_queued_while_slots_full_is_not_reverted_by_exiting_worker() {
     let _torrent_lock = torrent_test_lock().lock().await;
     purge_synthetic_test_torrent_persistence();
-    use aether_resolvers::bencode::{bencode, BencodeValue};
+    use aether_resolvers::bencode::{BencodeValue, bencode};
     use std::collections::BTreeMap;
 
     let dir = tempdir().unwrap();
@@ -258,7 +272,10 @@ async fn pause_then_resume_to_queued_while_slots_full_is_not_reverted_by_exiting
     let make_private_torrent = |name: &str, byte: u8| {
         let mut info = BTreeMap::new();
         info.insert(b"length".to_vec(), BencodeValue::Int(65536));
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(name.as_bytes().to_vec()));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(name.as_bytes().to_vec()),
+        );
         info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![byte; 80]));
         info.insert(b"private".to_vec(), BencodeValue::Int(1));
@@ -357,7 +374,13 @@ async fn pause_then_resume_to_queued_while_slots_full_is_not_reverted_by_exiting
         engine.downloads.read().get(&dl_id1).unwrap().status,
         DownloadStatus::Queued
     );
-    engine.pause_item_on_quota(&dl_id1, reg_q.run_id, "example", unix_now_f64() + 60.0, "quota");
+    engine.pause_item_on_quota(
+        &dl_id1,
+        reg_q.run_id,
+        "example",
+        unix_now_f64() + 60.0,
+        "quota",
+    );
     assert_eq!(
         engine.downloads.read().get(&dl_id1).unwrap().status,
         DownloadStatus::Queued
@@ -610,7 +633,7 @@ async fn shutdown_during_extraction_preserves_extracting_in_memory_and_sqlite() 
 async fn cancelled_torrent_worker_retains_io_owner_and_removes_gid_after_cancel_all_tasks() {
     let _torrent_lock = torrent_test_lock().lock().await;
     purge_synthetic_test_torrent_persistence();
-    use aether_resolvers::bencode::{bencode, BencodeValue};
+    use aether_resolvers::bencode::{BencodeValue, bencode};
     use std::collections::BTreeMap;
 
     let dir = tempdir().unwrap();
@@ -739,7 +762,7 @@ async fn cancelled_torrent_worker_retains_io_owner_and_removes_gid_after_cancel_
 async fn remove_download_delete_file_true_deletes_disk_files_for_active_torrent_worker() {
     let _torrent_lock = torrent_test_lock().lock().await;
     purge_synthetic_test_torrent_persistence();
-    use aether_resolvers::bencode::{bencode, BencodeValue};
+    use aether_resolvers::bencode::{BencodeValue, bencode};
     use std::collections::BTreeMap;
 
     let dir = tempdir().unwrap();
@@ -795,12 +818,10 @@ async fn remove_download_delete_file_true_deletes_disk_files_for_active_torrent_
     let piece_b = vec![0x42u8; 16384];
     let mut pieces = Vec::with_capacity(40);
     pieces.extend_from_slice(&[
-        125, 182, 123, 172, 238, 236, 179, 164, 32, 191, 55, 167, 190, 202, 74, 69, 24, 95,
-        143, 60,
+        125, 182, 123, 172, 238, 236, 179, 164, 32, 191, 55, 167, 190, 202, 74, 69, 24, 95, 143, 60,
     ]);
     pieces.extend_from_slice(&[
-        121, 153, 111, 191, 89, 10, 173, 157, 167, 206, 47, 224, 72, 8, 35, 51, 25, 19, 182,
-        240,
+        121, 153, 111, 191, 89, 10, 173, 157, 167, 206, 47, 224, 72, 8, 35, 51, 25, 19, 182, 240,
     ]);
     info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
     info.insert(b"private".to_vec(), BencodeValue::Int(1));
@@ -849,9 +870,10 @@ async fn remove_download_delete_file_true_deletes_disk_files_for_active_torrent_
     // Wait until the active worker persists `torrent_gid` and reaches Seeding.
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        let ready = engine.downloads.read().get(&dl_id).is_some_and(|it| {
-            !it.torrent_gid.is_empty() && it.status == DownloadStatus::Seeding
-        });
+        let ready =
+            engine.downloads.read().get(&dl_id).is_some_and(|it| {
+                !it.torrent_gid.is_empty() && it.status == DownloadStatus::Seeding
+            });
         if ready {
             break;
         }
@@ -877,7 +899,12 @@ async fn remove_download_delete_file_true_deletes_disk_files_for_active_torrent_
         .unwrap();
 
     assert_eq!(
-        engine.torrents.poll_stats(&expected_gid).await.unwrap().state,
+        engine
+            .torrents
+            .poll_stats(&expected_gid)
+            .await
+            .unwrap()
+            .state,
         "removed",
         "torrent GID must be removed from backend"
     );
@@ -894,7 +921,7 @@ async fn remove_download_delete_file_true_deletes_disk_files_for_active_torrent_
 async fn superseded_torrent_worker_persists_new_gid_and_concurrent_remove_cleans_up() {
     let _torrent_lock = torrent_test_lock().lock().await;
     purge_synthetic_test_torrent_persistence();
-    use aether_resolvers::bencode::{bencode, BencodeValue};
+    use aether_resolvers::bencode::{BencodeValue, bencode};
     use std::collections::BTreeMap;
 
     let dir = tempdir().unwrap();
@@ -913,9 +940,15 @@ async fn superseded_torrent_worker_persists_new_gid_and_concurrent_remove_cleans
     let make_private_torrent = |name: &str, piece_byte: u8| {
         let mut info = BTreeMap::new();
         info.insert(b"length".to_vec(), BencodeValue::Int(65536));
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(name.as_bytes().to_vec()));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(name.as_bytes().to_vec()),
+        );
         info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
-        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![piece_byte; 80]));
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(vec![piece_byte; 80]),
+        );
         info.insert(b"private".to_vec(), BencodeValue::Int(1));
         let mut root = BTreeMap::new();
         root.insert(
@@ -949,7 +982,10 @@ async fn superseded_torrent_worker_persists_new_gid_and_concurrent_remove_cleans
     item1.resolved_url = resolved1;
     let dl_id1 = item1.id.clone();
     engine.db.upsert_download(&item1, true).unwrap();
-    engine.downloads.write().insert(dl_id1.clone(), item1.clone());
+    engine
+        .downloads
+        .write()
+        .insert(dl_id1.clone(), item1.clone());
 
     let reg1 = engine.register_worker_task(&dl_id1);
     let guard1 = ActiveTaskGuard::worker(
@@ -1050,14 +1086,7 @@ async fn superseded_torrent_worker_persists_new_gid_and_concurrent_remove_cleans
     let cancel_n2 = Arc::new(Notify::new());
     let res2 = engine
         .execute_torrent_download(
-            &dl_id2,
-            9001,
-            &item2,
-            &settings,
-            &pause2,
-            &cancel2,
-            &pause_n2,
-            &cancel_n2,
+            &dl_id2, 9001, &item2, &settings, &pause2, &cancel2, &pause_n2, &cancel_n2,
         )
         .await;
     assert!(
@@ -1083,7 +1112,10 @@ async fn superseded_torrent_worker_persists_new_gid_and_concurrent_remove_cleans
     item3.resolved_url = resolved3;
     let dl_id3 = item3.id.clone();
     engine.db.upsert_download(&item3, true).unwrap();
-    engine.downloads.write().insert(dl_id3.clone(), item3.clone());
+    engine
+        .downloads
+        .write()
+        .insert(dl_id3.clone(), item3.clone());
 
     let reg3 = engine.register_worker_task(&dl_id3);
     let guard3 = ActiveTaskGuard::worker(
@@ -1132,7 +1164,7 @@ async fn superseded_torrent_worker_persists_new_gid_and_concurrent_remove_cleans
 
 #[tokio::test]
 async fn always_proxy_blocks_bittorrent_even_with_loopback_torrent_url() {
-    use aether_resolvers::bencode::{bencode, BencodeValue};
+    use aether_resolvers::bencode::{BencodeValue, bencode};
     use std::collections::BTreeMap;
 
     let dir = tempdir().unwrap();
@@ -1151,7 +1183,10 @@ async fn always_proxy_blocks_bittorrent_even_with_loopback_torrent_url() {
 
     let mut info = BTreeMap::new();
     info.insert(b"length".to_vec(), BencodeValue::Int(65536));
-    info.insert(b"name".to_vec(), BencodeValue::Bytes(b"loopback-test.iso".to_vec()));
+    info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(b"loopback-test.iso".to_vec()),
+    );
     info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
     info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x77; 80]));
     info.insert(b"private".to_vec(), BencodeValue::Int(1));
@@ -1204,7 +1239,12 @@ async fn always_proxy_blocks_bittorrent_even_with_loopback_torrent_url() {
         "blocked BitTorrent item must never persist a torrent_gid"
     );
     assert_eq!(
-        engine.torrents.poll_stats(&expected_gid).await.unwrap().state,
+        engine
+            .torrents
+            .poll_stats(&expected_gid)
+            .await
+            .unwrap()
+            .state,
         "removed",
         "blocked BitTorrent item must never be launched in self.torrents"
     );
@@ -1213,7 +1253,8 @@ async fn always_proxy_blocks_bittorrent_even_with_loopback_torrent_url() {
 }
 
 #[tokio::test]
-async fn shutdown_after_transfer_and_post_extract_preserves_completion_extracted_dir_and_strips_headers() {
+async fn shutdown_after_transfer_and_post_extract_preserves_completion_extracted_dir_and_strips_headers()
+ {
     use std::io::{Cursor, Write};
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
@@ -1235,8 +1276,7 @@ async fn shutdown_after_transfer_and_post_extract_preserves_completion_extracted
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zw = ZipWriter::new(&mut cursor);
-            let opts =
-                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
             zw.start_file(entry_name, opts).unwrap();
             zw.write_all(body).unwrap();
             zw.finish().unwrap();
@@ -1286,11 +1326,7 @@ async fn shutdown_after_transfer_and_post_extract_preserves_completion_extracted
     );
     engine.shutting_down.store(true, Ordering::Release);
     reg_plain.cancel_token.store(true, Ordering::Release);
-    engine.finalize_transfer_complete_on_shutdown(
-        &plain_id,
-        reg_plain.run_id,
-        Some(&plain_path),
-    );
+    engine.finalize_transfer_complete_on_shutdown(&plain_id, reg_plain.run_id, Some(&plain_path));
 
     let mem_plain = engine.downloads.read().get(&plain_id).unwrap().clone();
     assert_eq!(mem_plain.status, DownloadStatus::Completed);
@@ -1347,11 +1383,7 @@ async fn shutdown_after_transfer_and_post_extract_preserves_completion_extracted
         reg_dir.run_id,
         reg_dir.exit_guard,
     );
-    engine.finalize_transfer_complete_on_shutdown(
-        &dir_id,
-        reg_dir.run_id,
-        Some(&dir_pack),
-    );
+    engine.finalize_transfer_complete_on_shutdown(&dir_id, reg_dir.run_id, Some(&dir_pack));
     let db_dir = engine
         .db
         .load_downloads()
@@ -1622,7 +1654,9 @@ async fn run_download_worker_pauses_instead_of_discarding_cancelled_during_grace
     let reg_b = eng_b.register_worker_task(&pre_id);
     eng_b.shutting_down.store(true, Ordering::Release);
     reg_b.cancel_token.store(true, Ordering::Release);
-    Arc::clone(&eng_b).run_download_worker(pre_id.clone(), reg_b).await;
+    Arc::clone(&eng_b)
+        .run_download_worker(pre_id.clone(), reg_b)
+        .await;
     assert_eq!(
         eng_b.downloads.read().get(&pre_id).unwrap().status,
         DownloadStatus::Paused
@@ -1647,7 +1681,10 @@ async fn run_download_worker_pauses_instead_of_discarding_cancelled_during_grace
     cancel_item.status = DownloadStatus::Queued;
     let cancel_id = cancel_item.id.clone();
     eng_b.db.upsert_download(&cancel_item, true).unwrap();
-    eng_b.downloads.write().insert(cancel_id.clone(), cancel_item);
+    eng_b
+        .downloads
+        .write()
+        .insert(cancel_id.clone(), cancel_item);
     let reg_c = eng_b.register_worker_task(&cancel_id);
     let _ = eng_b.cancel_all_tasks_for(&cancel_id);
     Arc::clone(&eng_b)
@@ -1664,7 +1701,7 @@ async fn run_download_worker_pauses_instead_of_discarding_cancelled_during_grace
 async fn torrent_shutdown_preserves_gid_and_pauses_never_removes() {
     let _torrent_lock = torrent_test_lock().lock().await;
     purge_synthetic_test_torrent_persistence();
-    use aether_resolvers::bencode::{bencode, BencodeValue};
+    use aether_resolvers::bencode::{BencodeValue, bencode};
     use std::collections::BTreeMap;
 
     let dir = tempdir().unwrap();
@@ -1683,9 +1720,15 @@ async fn torrent_shutdown_preserves_gid_and_pauses_never_removes() {
     let make_private_torrent = |name: &str, piece_byte: u8| {
         let mut info = BTreeMap::new();
         info.insert(b"length".to_vec(), BencodeValue::Int(65536));
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(name.as_bytes().to_vec()));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(name.as_bytes().to_vec()),
+        );
         info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
-        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![piece_byte; 80]));
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(vec![piece_byte; 80]),
+        );
         info.insert(b"private".to_vec(), BencodeValue::Int(1));
         let mut root = BTreeMap::new();
         root.insert(
@@ -1721,7 +1764,10 @@ async fn torrent_shutdown_preserves_gid_and_pauses_never_removes() {
     item1.resolved_url = resolved1;
     let dl_id1 = item1.id.clone();
     engine.db.upsert_download(&item1, true).unwrap();
-    engine.downloads.write().insert(dl_id1.clone(), item1.clone());
+    engine
+        .downloads
+        .write()
+        .insert(dl_id1.clone(), item1.clone());
 
     let reg1 = engine.register_worker_task(&dl_id1);
     let guard1 = ActiveTaskGuard::worker(
@@ -1829,8 +1875,7 @@ async fn torrent_shutdown_preserves_gid_and_pauses_never_removes() {
 }
 
 #[tokio::test]
-async fn worker_error_and_proxy_transport_preserve_paused_never_quarantine_or_emit_on_shutdown()
-{
+async fn worker_error_and_proxy_transport_preserve_paused_never_quarantine_or_emit_on_shutdown() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1943,9 +1988,7 @@ async fn worker_error_and_proxy_transport_preserve_paused_never_quarantine_or_em
     sd_ext_item.status = DownloadStatus::Extracting;
     let sd_ext_id = sd_ext_item.id.clone();
     eng.db.upsert_download(&sd_ext_item, true).unwrap();
-    eng.downloads
-        .write()
-        .insert(sd_ext_id.clone(), sd_ext_item);
+    eng.downloads.write().insert(sd_ext_id.clone(), sd_ext_item);
     let reg_se = eng.register_worker_task(&sd_ext_id);
     eng.mark_item_failed_if_current(&sd_ext_id, reg_se.run_id, "shutdown interrupted");
     assert_eq!(
@@ -1974,7 +2017,13 @@ async fn worker_error_and_proxy_transport_preserve_paused_never_quarantine_or_em
         let reg_x = eng.register_worker_task(&did);
         while ev_rx.try_recv().is_ok() {}
         if use_quota {
-            eng.pause_item_on_quota(&did, reg_x.run_id, "example", unix_now_f64() + 60.0, "quota");
+            eng.pause_item_on_quota(
+                &did,
+                reg_x.run_id,
+                "example",
+                unix_now_f64() + 60.0,
+                "quota",
+            );
         } else {
             eng.mark_item_paused_if_current(&did, reg_x.run_id);
         }
@@ -2121,8 +2170,7 @@ async fn worker_error_and_proxy_transport_preserve_paused_never_quarantine_or_em
             let _ = sock.flush().await;
         });
 
-        let eng_px =
-            AetherEngine::open(&dir.path().join(format!("proxy_err_{idx}.db"))).unwrap();
+        let eng_px = AetherEngine::open(&dir.path().join(format!("proxy_err_{idx}.db"))).unwrap();
         eng_px
             .update_settings(|s| {
                 s.download_dir = dl_dir.to_string_lossy().into_owned();
@@ -2300,7 +2348,10 @@ async fn trigger_worker_reconnect_honors_pause_token_and_skips_quota_pause_on_st
             &reg1.cancel_notify,
         )
         .await;
-    assert!(!ok1, "trigger_worker_reconnect must return false when pause_token is set");
+    assert!(
+        !ok1,
+        "trigger_worker_reconnect must return false when pause_token is set"
+    );
     assert!(
         started1.elapsed() < Duration::from_secs(1),
         "pre-paused trigger_worker_reconnect must return immediately"
@@ -2522,10 +2573,7 @@ async fn trigger_worker_reconnect_honors_pause_token_and_skips_quota_pause_on_st
     item_e2e.status = DownloadStatus::Downloading;
     let did_e2e = item_e2e.id.clone();
     eng_e2e.db.upsert_download(&item_e2e, true).unwrap();
-    eng_e2e
-        .downloads
-        .write()
-        .insert(did_e2e.clone(), item_e2e);
+    eng_e2e.downloads.write().insert(did_e2e.clone(), item_e2e);
 
     let reg_e2e = eng_e2e.register_worker_task(&did_e2e);
     let eng_w = Arc::clone(&eng_e2e);
@@ -2694,7 +2742,9 @@ async fn torrent_require_encryption_fails_closed_on_native_without_retries() {
 
     let reg = engine.register_worker_task(&dl_id);
     let started = Instant::now();
-    Arc::clone(&engine).run_download_worker(dl_id.clone(), reg).await;
+    Arc::clone(&engine)
+        .run_download_worker(dl_id.clone(), reg)
+        .await;
 
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -2771,9 +2821,11 @@ async fn resolve_file_host_does_not_leak_hoster_or_secure_cookies_cross_site() {
             &settings,
         )
         .await;
-    assert!(same_hdrs
-        .get("Cookie")
-        .is_some_and(|c| c.contains("RG_SECURE_SECRET")));
+    assert!(
+        same_hdrs
+            .get("Cookie")
+            .is_some_and(|c| c.contains("RG_SECURE_SECRET"))
+    );
 
     //    - Cross-site Debrid CDN URL MUST discard filehoster cookies (zero leak!)
     let mut debrid_hdrs = HashMap::new();
@@ -2967,7 +3019,10 @@ async fn mega_quota_exceeded_cools_rotating_base_proxy_when_cannot_hop() {
     mega_item.status = DownloadStatus::Downloading;
     let dl_id = mega_item.id.clone();
     engine.db.upsert_download(&mega_item, true).unwrap();
-    engine.downloads.write().insert(dl_id.clone(), mega_item.clone());
+    engine
+        .downloads
+        .write()
+        .insert(dl_id.clone(), mega_item.clone());
     let reg = engine.register_worker_task(&dl_id);
     let mut guard = ActiveTaskGuard::worker(
         Arc::clone(&engine),
@@ -3068,7 +3123,8 @@ async fn mega_quota_exceeded_cools_rotating_base_proxy_when_cannot_hop() {
 }
 
 #[tokio::test]
-async fn mark_item_failed_if_current_emits_notification_and_quota_batcher_fetch_max_avoids_double_count() {
+async fn mark_item_failed_if_current_emits_notification_and_quota_batcher_fetch_max_avoids_double_count()
+ {
     let dir = tempdir().unwrap();
     let dl_dir = dir.path().join("downloads");
     fs::create_dir_all(&dl_dir).unwrap();
@@ -3498,7 +3554,8 @@ async fn post_promotion_non_cancelled_supersession_completes_cleanly_and_success
 }
 
 #[tokio::test]
-async fn active_task_guard_abnormal_drop_handles_seeding_and_never_clobbers_newer_worker_or_shutdown() {
+async fn active_task_guard_abnormal_drop_handles_seeding_and_never_clobbers_newer_worker_or_shutdown()
+ {
     let dir = tempdir().unwrap();
     let dl_dir = dir.path().join("downloads");
     fs::create_dir_all(&dl_dir).unwrap();
@@ -3599,5 +3656,87 @@ async fn active_task_guard_abnormal_drop_handles_seeding_and_never_clobbers_newe
         "abnormal drop during shutdown must not overwrite item as Failed"
     );
     engine.shutting_down.store(false, Ordering::Release);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn captured_http_509_quota_pause_delivers_preintercept_verdict_after_teardown() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 509 Bandwidth Limit Exceeded\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("aether.db");
+    let dl_dir = dir.path().join("dl");
+    fs::create_dir_all(&dl_dir).unwrap();
+    let engine = AetherEngine::open(&db_path).unwrap();
+    engine
+        .update_settings(|s| {
+            s.download_dir = dl_dir.to_string_lossy().into_owned();
+            s.proxy_mode = "off".into();
+        })
+        .unwrap();
+
+    let url = format!("http://127.0.0.1:{port}/limited.bin");
+    let mut item = DownloadItem::new(
+        url.clone(),
+        "limited.bin".into(),
+        dl_dir.to_string_lossy().into_owned(),
+    );
+    item.resolved_url = url;
+    item.quality_label = "Captured".into();
+    item.status = DownloadStatus::Downloading;
+    let dl_id = item.id.clone();
+    engine.db.upsert_download(&item, true).unwrap();
+    engine.downloads.write().insert(dl_id.clone(), item);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    engine.preintercept_txs.lock().insert(dl_id.clone(), tx);
+
+    let reg = engine.register_worker_task(&dl_id);
+    let eng_run = Arc::clone(&engine);
+    let dl_id_run = dl_id.clone();
+    let worker_handle = tokio::spawn(async move {
+        eng_run.run_download_worker(dl_id_run, reg).await;
+    });
+
+    // Worker hits HTTP 509 -> pause_item_on_quota() -> returns Ok(()) -> MUST still deliver
+    // Rejected / SlotContention on `rx` promptly instead of hanging until Chromium timeout!
+    let verdict = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("pre-intercept oneshot must resolve promptly on HTTP 509 quota pause")
+        .expect("pre-intercept sender must send a verdict rather than dropping");
+    assert!(
+        matches!(
+            verdict,
+            aether_capture::PreInterceptVerdict::Rejected { .. }
+                | aether_capture::PreInterceptVerdict::SlotContention { .. }
+        ),
+        "expected Rejected or SlotContention verdict on HTTP 509 quota pause, got {verdict:?}"
+    );
+    worker_handle.await.unwrap();
+    assert!(
+        !engine.preintercept_txs.lock().contains_key(&dl_id),
+        "preintercept_txs entry must be drained on Ok(()) quota exit"
+    );
+    assert_eq!(
+        engine.downloads.read().get(&dl_id).unwrap().status,
+        DownloadStatus::Paused
+    );
     engine.shutdown().await;
 }

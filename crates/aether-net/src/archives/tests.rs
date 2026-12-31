@@ -167,10 +167,20 @@ fn native_7z_and_tar_gz_and_split_join_extraction() {
     let v2 = dir.path().join("pkg.tar.gz.002");
     fs::write(&v1, &tgz_bytes[..half]).unwrap();
     fs::write(&v2, &tgz_bytes[half..]).unwrap();
-    assert_eq!(split_archive_info("pkg.tar.gz.001").unwrap().volume_number, 1);
-    assert_eq!(split_archive_info("pkg.tar.gz.002").unwrap().volume_number, 2);
+    assert_eq!(
+        split_archive_info("pkg.tar.gz.001").unwrap().volume_number,
+        1
+    );
+    assert_eq!(
+        split_archive_info("pkg.tar.gz.002").unwrap().volume_number,
+        2
+    );
     // Volume 2 returns Ok(None)
-    assert!(extract_archive(&v2, &ExtractOptions::default()).unwrap().is_none());
+    assert!(
+        extract_archive(&v2, &ExtractOptions::default())
+            .unwrap()
+            .is_none()
+    );
     let out_split = extract_archive(
         &v1,
         &ExtractOptions {
@@ -213,31 +223,59 @@ fn external_cli_prelisting_validators_block_symlinks_reparse_zipslip_and_globs()
 
     // 7z -slt listing: Symbolic Link / POSIX `l` mode / Win32 `L` reparse / zip-slip rejected
     assert!(matches!(
-        validate_7z_slt_listing("----------\nPath = link\nSymbolic Link = /etc/passwd\n", dir.path(), test_budget()),
+        validate_7z_slt_listing(
+            "----------\nPath = link\nSymbolic Link = /etc/passwd\n",
+            dir.path(),
+            test_budget()
+        ),
         Err(ArchiveError::UnsafePath(_))
     ));
     assert!(matches!(
-        validate_7z_slt_listing("----------\nPath = link\nAttributes = lrwxrwxrwx\n", dir.path(), test_budget()),
+        validate_7z_slt_listing(
+            "----------\nPath = link\nAttributes = lrwxrwxrwx\n",
+            dir.path(),
+            test_budget()
+        ),
         Err(ArchiveError::UnsafePath(_))
     ));
     assert!(matches!(
-        validate_7z_slt_listing("----------\nPath = junc\nAttributes = DL\n", dir.path(), test_budget()),
+        validate_7z_slt_listing(
+            "----------\nPath = junc\nAttributes = DL\n",
+            dir.path(),
+            test_budget()
+        ),
         Err(ArchiveError::UnsafePath(_))
     ));
     assert!(matches!(
-        validate_7z_slt_listing("----------\nPath = ../escape.txt\nAttributes = -rw-r--r--\n", dir.path(), test_budget()),
+        validate_7z_slt_listing(
+            "----------\nPath = ../escape.txt\nAttributes = -rw-r--r--\n",
+            dir.path(),
+            test_budget()
+        ),
         Err(ArchiveError::UnsafePath(_))
     ));
 
     // unrar vt listing: safe passes, Symlink/Target/zip-slip rejected
     let ok_unrar = "        Name: sub/file.bin\n        Type: File\n        Size: 12\n  Attributes: -rw-r--r--\n";
-    assert!(validate_unrar_vt_listing(ok_unrar, dir.path(), test_budget()).unwrap().is_some());
+    assert!(
+        validate_unrar_vt_listing(ok_unrar, dir.path(), test_budget())
+            .unwrap()
+            .is_some()
+    );
     assert!(matches!(
-        validate_unrar_vt_listing("        Name: lnk\n        Type: Symlink\n      Target: /etc/shadow\n", dir.path(), test_budget()),
+        validate_unrar_vt_listing(
+            "        Name: lnk\n        Type: Symlink\n      Target: /etc/shadow\n",
+            dir.path(),
+            test_budget()
+        ),
         Err(ArchiveError::UnsafePath(_))
     ));
     assert!(matches!(
-        validate_unrar_vt_listing("        Name: ../evil\n        Type: File\n", dir.path(), test_budget()),
+        validate_unrar_vt_listing(
+            "        Name: ../evil\n        Type: File\n",
+            dir.path(),
+            test_budget()
+        ),
         Err(ArchiveError::UnsafePath(_))
     ));
 
@@ -245,16 +283,36 @@ fn external_cli_prelisting_validators_block_symlinks_reparse_zipslip_and_globs()
     assert!(has_unzip_glob_wildcards("/tmp/[evil]*.zip"));
     assert!(!has_unzip_glob_wildcards("/tmp/normal_file.zip"));
     assert!(matches!(
-        validate_unzip_zipinfo_listing("lrwxrwxrwx  3.0 unx 7 tx stor 26-Dec-23 15:00 lnk\n", "lnk\n", dir.path(), test_budget()),
+        validate_unzip_zipinfo_listing(
+            "lrwxrwxrwx  3.0 unx 7 tx stor 26-Dec-23 15:00 lnk\n",
+            "lnk\n",
+            dir.path(),
+            test_budget()
+        ),
         Err(ArchiveError::UnsafePath(_))
     ));
 
     // safe_cli_archive_path neutralizes leading `-` and `@`
-    assert!(safe_cli_archive_path(Path::new("@listfile.7z")).unwrap().starts_with('.'));
-    assert!(safe_cli_archive_path(Path::new("-switch.rar")).unwrap().starts_with('.'));
+    assert!(
+        safe_cli_archive_path(Path::new("@listfile.7z"))
+            .unwrap()
+            .starts_with('.')
+    );
+    assert!(
+        safe_cli_archive_path(Path::new("-switch.rar"))
+            .unwrap()
+            .starts_with('.')
+    );
 
     // unrar-free explicitly rejected
-    let err = run_unrar_cli(Path::new("/usr/bin/unrar-free"), Path::new("a.rar"), dir.path(), "", &None, test_budget());
+    let err = run_unrar_cli(
+        Path::new("/usr/bin/unrar-free"),
+        Path::new("a.rar"),
+        dir.path(),
+        "",
+        &None,
+        test_budget(),
+    );
     assert!(matches!(err, Err(ArchiveError::ToolMissing(_))));
 }
 
@@ -279,7 +337,10 @@ fn archive_attr_and_listing_hardening_blocks_combined_symlinks_newlines_and_allo
         "....L",
         "L",
     ] {
-        assert!(is_unsafe_archive_attrs(bad), "must reject unsafe attr: {bad}");
+        assert!(
+            is_unsafe_archive_attrs(bad),
+            "must reject unsafe attr: {bad}"
+        );
     }
 
     // Safe attributes and English prose words MUST NEVER false-trigger
@@ -297,29 +358,46 @@ fn archive_attr_and_listing_hardening_blocks_combined_symlinks_newlines_and_allo
         "local",
         "links",
     ] {
-        assert!(!is_unsafe_archive_attrs(ok), "must not false-positive on: {ok}");
+        assert!(
+            !is_unsafe_archive_attrs(ok),
+            "must not false-positive on: {ok}"
+        );
     }
 
     // 2. 7z -slt: combined `A_lrwxrwxrwx`, embedded newline filename, and trailing-space traversal
     assert!(matches!(
-        validate_7z_slt_listing("----------\nPath = sym\nAttributes = A_lrwxrwxrwx\n", dir.path(), test_budget()),
+        validate_7z_slt_listing(
+            "----------\nPath = sym\nAttributes = A_lrwxrwxrwx\n",
+            dir.path(),
+            test_budget()
+        ),
         Err(ArchiveError::UnsafePath(_))
     ));
     assert!(matches!(
-        validate_7z_slt_listing("----------\nPath = safe\n../../escape.txt\nSize = 5\n", dir.path(), test_budget()),
+        validate_7z_slt_listing(
+            "----------\nPath = safe\n../../escape.txt\nSize = 5\n",
+            dir.path(),
+            test_budget()
+        ),
         Err(ArchiveError::UnsafePath(_))
     ));
     assert!(matches!(
-        validate_7z_slt_listing("----------\nPath = sub/CON \nSize = 5\n", dir.path(), test_budget()),
+        validate_7z_slt_listing(
+            "----------\nPath = sub/CON \nSize = 5\n",
+            dir.path(),
+            test_budget()
+        ),
         Err(ArchiveError::UnsafePath(_))
     ));
     // Empty value with `" = "` on optional fields still passes cleanly
-    assert!(validate_7z_slt_listing(
-        "----------\nPath = ok.txt\nSize = 5\nPacked Size = \nAttributes = A_-rw-r--r--\n",
-        dir.path(),
-        test_budget()
-    )
-    .is_ok());
+    assert!(
+        validate_7z_slt_listing(
+            "----------\nPath = ok.txt\nSize = 5\nPacked Size = \nAttributes = A_-rw-r--r--\n",
+            dir.path(),
+            test_budget()
+        )
+        .is_ok()
+    );
 
     // 3. unrar vt: embedded newline continuation after Name: rejected; banner/prose allowed
     assert!(matches!(
@@ -348,7 +426,11 @@ Details: RAR 5\n\
     Type: File\n\
     Size: 42\n\
   Attributes: -rw-r--r--\n";
-    assert!(validate_unrar_vt_listing(ok_unrar_with_banner, dir.path(), test_budget()).unwrap().is_some());
+    assert!(
+        validate_unrar_vt_listing(ok_unrar_with_banner, dir.path(), test_budget())
+            .unwrap()
+            .is_some()
+    );
 
     // 4. unzip -Z: archive comments with prose words allowed; tabular symlink/device entries blocked
     let ok_zipinfo = "\
@@ -360,7 +442,15 @@ LICENSE ALL LOCAL\n\
 -rw-r--r--  3.0 unx       10 tx stor 26-Dec-23 15:00 readme.txt\n\
 -rw-a--     2.0 fat       20 t- defN 26-Dec-23 15:00 win.txt\n\
 2 files, 30 bytes uncompressed, 30 bytes compressed:  0.0%\n";
-    assert!(validate_unzip_zipinfo_listing(ok_zipinfo, "readme.txt\nwin.txt\n", dir.path(), test_budget()).is_ok());
+    assert!(
+        validate_unzip_zipinfo_listing(
+            ok_zipinfo,
+            "readme.txt\nwin.txt\n",
+            dir.path(),
+            test_budget()
+        )
+        .is_ok()
+    );
     assert!(matches!(
         validate_unzip_zipinfo_listing(
             "Archive: bad.zip\nA_lrwxrwxrwx  3.0 unx 7 tx stor 26-Dec-23 15:00 lnk\n",
@@ -403,9 +493,18 @@ fn unrar_cli_passes_no_comments_and_all_volumes_flags() {
     run_unrar_cli(&mock_unrar, &src, &dest, "", &None, test_budget()).unwrap();
     let logged = fs::read_to_string(&args_log).unwrap();
     let first_line = logged.lines().next().unwrap_or("");
-    assert!(first_line.starts_with("vt "), "expected vt invocation, got: {first_line}");
-    assert!(first_line.contains(" -c- "), "unrar vt must pass -c-: {first_line}");
-    assert!(first_line.contains(" -v "), "unrar vt must pass -v: {first_line}");
+    assert!(
+        first_line.starts_with("vt "),
+        "expected vt invocation, got: {first_line}"
+    );
+    assert!(
+        first_line.contains(" -c- "),
+        "unrar vt must pass -c-: {first_line}"
+    );
+    assert!(
+        first_line.contains(" -v "),
+        "unrar vt must pass -v: {first_line}"
+    );
 }
 
 #[cfg(unix)]
@@ -428,7 +527,11 @@ fn listing_validators_fail_closed_and_block_embedded_newline_bypasses() {
 
     // 1. 7z -slt missing `----------` separator MUST fail closed (never Ok(()))
     assert!(matches!(
-        validate_7z_slt_listing("Listing archive: test.7z\nPath = ok.txt\nSize = 5\n", dir.path(), test_budget()),
+        validate_7z_slt_listing(
+            "Listing archive: test.7z\nPath = ok.txt\nSize = 5\n",
+            dir.path(),
+            test_budget()
+        ),
         Err(ArchiveError::UnsafePath(_))
     ));
     assert!(matches!(
@@ -527,7 +630,11 @@ Details: RAR 5, volume\n\
  Packed size: 64\n\
    Ratio: 100%\n\
   Attributes: ..A....\n";
-    assert!(validate_unrar_vt_listing(valid_multivol, dir.path(), test_budget()).unwrap().is_some());
+    assert!(
+        validate_unrar_vt_listing(valid_multivol, dir.path(), test_budget())
+            .unwrap()
+            .is_some()
+    );
 
     // 5. unrar vt spoofed `Comment:` / `Size:` / `Packed size:` / `Ratio:` / `Attributes:` / duplicate fields
     // Spoofed Comment: before Type: (Type: MUST come immediately after Name:)
@@ -695,8 +802,12 @@ fn cli_extractors_pass_safe_flags_and_redact_passwords_from_errors() {
     fs::write(&mock_bsdtar, bsdtar_script).unwrap();
     fs::set_permissions(&mock_bsdtar, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let err_wp = run_bsdtar_cli(&mock_bsdtar, &src, &dest, secret_pw, &None, test_budget()).unwrap_err();
-    assert!(matches!(err_wp, ArchiveError::WrongPassword(_)), "got: {err_wp:?}");
+    let err_wp =
+        run_bsdtar_cli(&mock_bsdtar, &src, &dest, secret_pw, &None, test_budget()).unwrap_err();
+    assert!(
+        matches!(err_wp, ArchiveError::WrongPassword(_)),
+        "got: {err_wp:?}"
+    );
     assert!(
         !err_wp.to_string().contains(secret_pw),
         "WrongPassword error leaked archive password: {err_wp}"
@@ -720,7 +831,10 @@ fn cli_extractors_pass_safe_flags_and_redact_passwords_from_errors() {
     .unwrap();
     fs::set_permissions(&mock_fail, fs::Permissions::from_mode(0o755)).unwrap();
     let err_fail = run_extractor_cli(&mock_fail, &[], secret_pw, &None).unwrap_err();
-    assert!(matches!(err_fail, ArchiveError::Failed(_)), "got: {err_fail:?}");
+    assert!(
+        matches!(err_fail, ArchiveError::Failed(_)),
+        "got: {err_fail:?}"
+    );
     assert!(
         !err_fail.to_string().contains(secret_pw),
         "Failed error leaked archive password: {err_fail}"
@@ -776,7 +890,11 @@ Original time: 2026-12-23 18:52:27\n\
   BLAKE2 MAC: 0123456789abcdef0123456789abcdef\n\
  Pack-BLAKE2: fedcba9876543210fedcba9876543210\n\
  Host OS: OS/2\n";
-    assert!(validate_unrar_vt_listing(unrar7_ok, dir.path(), test_budget()).unwrap().is_some());
+    assert!(
+        validate_unrar_vt_listing(unrar7_ok, dir.path(), test_budget())
+            .unwrap()
+            .is_some()
+    );
 
     // 2. Real-world 7z 26.06 RAR4/Unix/NTFS listing MUST PASS.
     let sevenz_ok = "\
@@ -897,6 +1015,10 @@ Comment = Build 2026/12 (see https://example.com/docs)\n";
 #[test]
 fn real_7z_cli_slt_listing_validates_zip_7z_and_tar() {
     let Some(bin) = find_7z_bin() else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "7z CLI (`p7zip-full`) is required in Linux CI for real_7z_cli_slt_listing_validates_zip_7z_and_tar"
+        );
         return;
     };
     let dir = tempdir().unwrap();
@@ -937,7 +1059,8 @@ fn real_7z_cli_slt_listing_validates_zip_7z_and_tar() {
 }
 
 #[test]
-fn pass5_bsdtar_listing_blocks_ae_ifreg_hardlinks_and_desync_while_allowing_crlf_and_link_to_names() {
+fn pass5_bsdtar_listing_blocks_ae_ifreg_hardlinks_and_desync_while_allowing_crlf_and_link_to_names()
+{
     let dir = tempdir().unwrap();
 
     // 1. Legitimate Windows tar.exe CRLF output including a filename literally containing " link to "
@@ -949,18 +1072,22 @@ drwxr-xr-x  0 user group 0 Dec 23 15:00 docs/\r\n\
 docs/\r\n\
 docs/readme.txt\r\n\
 docs/notes link to readme.txt\r\n";
-    assert!(validate_bsdtar_listing(ok_verbose_crlf, ok_names_crlf, dir.path(), test_budget()).is_ok());
+    assert!(
+        validate_bsdtar_listing(ok_verbose_crlf, ok_names_crlf, dir.path(), test_budget()).is_ok()
+    );
 
     // On non-Windows (where '>' is a legal filename char), filenames containing " -> " also pass.
     #[cfg(not(windows))]
     {
-        assert!(validate_bsdtar_listing(
-            "-rw-r--r--  0 user group 10 Dec 23 15:00 docs/a -> b.txt\n",
-            "docs/a -> b.txt\n",
-            dir.path(),
-            test_budget()
-        )
-        .is_ok());
+        assert!(
+            validate_bsdtar_listing(
+                "-rw-r--r--  0 user group 10 Dec 23 15:00 docs/a -> b.txt\n",
+                "docs/a -> b.txt\n",
+                dir.path(),
+                test_budget()
+            )
+            .is_ok()
+        );
     }
 
     // 2. AE_IFREG RAR5 hardlinks (`-rw-r--r--` mode + trailing ` link to <target>`) MUST be blocked
@@ -1039,7 +1166,11 @@ Original time: ????-??-?? ??:??\n\
    ctime: ????-??-?? ??:??:??\n\
    atime: 2026-12-23 18:52:26\n\
   Attributes: ?\n";
-    assert!(validate_unrar_vt_listing(unrar_unknown_fields, dir.path(), test_budget()).unwrap().is_some());
+    assert!(
+        validate_unrar_vt_listing(unrar_unknown_fields, dir.path(), test_budget())
+            .unwrap()
+            .is_some()
+    );
 
     // Strict rejections: Packed size / File version remain strictly numeric; malformed `?` rejected.
     for bad in [
@@ -1114,7 +1245,11 @@ Details: RAR 5\n\
     Name: notes.txt\n\
     Type: File\n\
     Size: 10\n";
-    assert!(validate_unrar_vt_listing(ok_unrar_paths, dir.path(), test_budget()).unwrap().is_some());
+    assert!(
+        validate_unrar_vt_listing(ok_unrar_paths, dir.path(), test_budget())
+            .unwrap()
+            .is_some()
+    );
 
     // End-to-end unrar Archive: traversal (`C:../evil`) MUST still be blocked
     assert!(matches!(
@@ -1127,12 +1262,14 @@ Details: RAR 5\n\
     ));
 
     // End-to-end 7z Comment with `https://example.com/.../docs` passes; `C:../evil` blocked
-    assert!(validate_7z_slt_listing(
-        "----------\nPath = ok.txt\nSize = 5\nComment = https://example.com/.../docs\n",
-        dir.path(),
-        test_budget()
-    )
-    .is_ok());
+    assert!(
+        validate_7z_slt_listing(
+            "----------\nPath = ok.txt\nSize = 5\nComment = https://example.com/.../docs\n",
+            dir.path(),
+            test_budget()
+        )
+        .is_ok()
+    );
     assert!(matches!(
         validate_7z_slt_listing(
             "----------\nPath = ok.txt\nComment = C:../evil\n",
@@ -1153,7 +1290,9 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
 -rw-r--r--+  0 user group 12 Dec 23 15:00 docs/readme.txt\n\
 -rw-r--r--.  0 user group 12 Dec 23 15:00 docs/selinux.txt\n";
     let ok_acl_names = "docs/\ndocs/readme.txt\ndocs/selinux.txt\n";
-    assert!(validate_bsdtar_listing(ok_acl_verbose, ok_acl_names, dir.path(), test_budget()).is_ok());
+    assert!(
+        validate_bsdtar_listing(ok_acl_verbose, ok_acl_names, dir.path(), test_budget()).is_ok()
+    );
 
     for ok_attr in [
         "-rw-r--r--+",
@@ -1192,10 +1331,7 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
             "brw-rw----+  0 root wheel 1, 0 Dec 23 15:00 disk\n",
             "disk\n",
         ),
-        (
-            "prw-r--r--+  0 user group 0 Dec 23 15:00 pipe\n",
-            "pipe\n",
-        ),
+        ("prw-r--r--+  0 user group 0 Dec 23 15:00 pipe\n", "pipe\n"),
         (
             "lrwxrwxrwx+  0 user group 0 Dec 23 15:00 sym -> ../../target\n",
             "sym\n",
@@ -1205,10 +1341,7 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
             "hard\n",
         ),
         // Sockets and unknown mode type
-        (
-            "srwxr-xr-x   0 user group 0 Dec 23 15:00 sock\n",
-            "sock\n",
-        ),
+        ("srwxr-xr-x   0 user group 0 Dec 23 15:00 sock\n", "sock\n"),
         (
             "srwxr-xr-x+  0 user group 0 Dec 23 15:00 sock_acl\n",
             "sock_acl\n",
@@ -1286,10 +1419,7 @@ fn pass7_bsdtar_hardlink_to_prefix_and_zipinfo_unknown_dos_mode_hardening() {
             "to target.txt\r\n",
         ),
         // Malformed metadata prefixes (too few tokens, non-numeric nlink/size, bad time/year)
-        (
-            "-rw-r--r--  0 12 Dec 15:00 short.txt\n",
-            "short.txt\n",
-        ),
+        ("-rw-r--r--  0 12 Dec 15:00 short.txt\n", "short.txt\n"),
         (
             "-rw-r--r--  x user group 12 Dec 23 15:00 bad_nlink.txt\n",
             "bad_nlink.txt\n",
@@ -1364,14 +1494,16 @@ fn pass7_bsdtar_hardlink_to_prefix_and_zipinfo_unknown_dos_mode_hardening() {
         ),
         Err(ArchiveError::UnsafePath(_))
     ));
-    assert!(validate_unzip_zipinfo_listing(
-        "drw-a--     2.0 fat        0 bx stor 26-Dec-23 15:00 sub/\n\
+    assert!(
+        validate_unzip_zipinfo_listing(
+            "drw-a--     2.0 fat        0 bx stor 26-Dec-23 15:00 sub/\n\
          -rw-a--     2.0 fat       20 t- defN 26-Dec-23 15:00 sub/ok.txt\n",
-        "sub/\nsub/ok.txt\n",
-        dir.path(),
-        test_budget()
-    )
-    .is_ok());
+            "sub/\nsub/ok.txt\n",
+            dir.path(),
+            test_budget()
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -1462,20 +1594,29 @@ fn pass9_detect_archive_encryption_overflow_and_truncation_safety() {
     zip64_max_fn[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
     zip64_max_fn[26..28].copy_from_slice(&u16::MAX.to_le_bytes());
     zip64_max_fn[28..30].copy_from_slice(&u16::MAX.to_le_bytes());
-    assert_eq!(detect_archive_encryption(&zip64_max_fn, &[], 64), Some(false));
+    assert_eq!(
+        detect_archive_encryption(&zip64_max_fn, &[], 64),
+        Some(false)
+    );
 
     // 5. Crafted RAR4 with pack_size = u32::MAX and service header add_size = u32::MAX
     let mut rar4_max_pack = b"Rar!\x1a\x07\x00".to_vec();
     rar4_max_pack.extend_from_slice(&[0x00, 0x00, 0x74, 0x00, 0x00, 0x20, 0x00]); // file hdr, size=32
     rar4_max_pack.extend_from_slice(&u32::MAX.to_le_bytes()); // pack_size = u32::MAX
     rar4_max_pack.resize(64, 0);
-    assert_eq!(detect_archive_encryption(&rar4_max_pack, &[], u64::MAX), Some(false));
+    assert_eq!(
+        detect_archive_encryption(&rar4_max_pack, &[], u64::MAX),
+        Some(false)
+    );
 
     let mut rar4_max_add = b"Rar!\x1a\x07\x00".to_vec();
     rar4_max_add.extend_from_slice(&[0x00, 0x00, 0x7A, 0x00, 0x80, 0x10, 0x00]); // ADD_SIZE flag 0x8000
     rar4_max_add.extend_from_slice(&u32::MAX.to_le_bytes()); // add_size = u32::MAX
     rar4_max_add.resize(64, 0);
-    assert_eq!(detect_archive_encryption(&rar4_max_add, &[], u64::MAX), None);
+    assert_eq!(
+        detect_archive_encryption(&rar4_max_add, &[], u64::MAX),
+        None
+    );
 
     // Truncated 7-byte RAR4 0x74 header (no pack_size bytes remaining)
     let mut rar4_short = b"Rar!\x1a\x07\x00".to_vec();
@@ -1502,15 +1643,21 @@ fn pass9_strip_symlinks_in_tree_removes_directory_symlinks_without_touching_targ
 
     strip_symlinks_in_tree(&stage);
 
-    assert!(fs::symlink_metadata(&dir_link).is_err(), "directory symlink must be removed");
+    assert!(
+        fs::symlink_metadata(&dir_link).is_err(),
+        "directory symlink must be removed"
+    );
     assert!(stage.join("sub/normal.txt").is_file());
-    assert!(secret.is_file(), "outside target contents must remain untouched");
+    assert!(
+        secret.is_file(),
+        "outside target contents must remain untouched"
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn pass10_merge_staged_tree_propagates_destination_symlink_unlink_failure() {
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     let dir = tempdir().unwrap();
     let outside = dir.path().join("outside_secret.txt");
@@ -1556,7 +1703,10 @@ fn find_multipart_group_separates_split_archive_kinds_and_rejects_symlinks() {
     fs::write(&release_p1, b"rar1").unwrap();
     fs::write(&release_p2, b"rar2").unwrap();
 
-    assert_eq!(find_multipart_group(&release_zip), vec![release_zip.clone()]);
+    assert_eq!(
+        find_multipart_group(&release_zip),
+        vec![release_zip.clone()]
+    );
     assert_eq!(
         find_multipart_group(&release_p1),
         vec![release_p1.clone(), release_p2.clone()]
@@ -1608,7 +1758,10 @@ fn find_multipart_group_separates_split_archive_kinds_and_rejects_symlinks() {
         find_multipart_group(&foo_001),
         vec![foo_001.clone(), foo_002.clone()]
     );
-    assert_eq!(find_multipart_group(&foo_zip_zip), vec![foo_zip_zip.clone()]);
+    assert_eq!(
+        find_multipart_group(&foo_zip_zip),
+        vec![foo_zip_zip.clone()]
+    );
 
     // 4. Symlinked sibling volumes MUST be ignored (never followed into group)
     #[cfg(unix)]
@@ -1791,12 +1944,11 @@ fn zero_copy_multivolume_reader_and_split_zip_7z_tar_extraction_create_no_joined
         b"zero-copy-zip-volume-data!".repeat(100)
     );
     // Ensure zero `.__aether_joined_*` files remain or were needed
-    assert!(
-        !fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with(".__aether_joined_"))
-    );
+    assert!(!fs::read_dir(dir.path()).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with(".__aether_joined_")
+    }));
 
     // 3. Zero-copy `.7z.001` + `.7z.002` extraction!
     let sz_bytes = {
@@ -1904,7 +2056,10 @@ fn wrong_password_short_circuits_directly_to_next_password_without_extractor_sto
     )
     .unwrap()
     .unwrap();
-    assert_eq!(fs::read(out.join("secret.txt")).unwrap(), b"top secret payload");
+    assert_eq!(
+        fs::read(out.join("secret.txt")).unwrap(),
+        b"top secret payload"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "password loop took too long ({:?}), suggesting Cartesian extractor storm",
@@ -1921,7 +2076,10 @@ fn wrong_password_short_circuits_directly_to_next_password_without_extractor_sto
         },
     )
     .unwrap_err();
-    assert!(matches!(err, ArchiveError::WrongPassword(_)), "got: {err:?}");
+    assert!(
+        matches!(err, ArchiveError::WrongPassword(_)),
+        "got: {err:?}"
+    );
 }
 
 #[test]
@@ -1979,26 +2137,29 @@ fn wrong_password_mapping_gates_on_encryption_and_preserves_enospc() {
     let flip_idx = 50.min(zip_bytes.len() - 1);
     zip_bytes[flip_idx] ^= 0xFF;
     let out_dir = tempdir().unwrap();
-    let zip_err = safe_extract_zip_reader(
-        io::Cursor::new(zip_bytes),
-        out_dir.path(),
-        "",
-        &None,
-        None,
-    )
-    .unwrap_err();
+    let zip_err =
+        safe_extract_zip_reader(io::Cursor::new(zip_bytes), out_dir.path(), "", &None, None)
+            .unwrap_err();
     assert!(
         matches!(zip_err, ArchiveError::Failed(_)),
         "corrupt unencrypted ZIP must return Failed (not WrongPassword), got: {zip_err:?}"
     );
 
     // 4. is_password_error_text rejects unsupported/unknown method and bare 'encrypted'
-    assert!(!is_password_error_text("Unsupported Method for encrypted archive"));
+    assert!(!is_password_error_text(
+        "Unsupported Method for encrypted archive"
+    ));
     assert!(!is_password_error_text("unknown method: zstd"));
     assert!(!is_password_error_text("encrypted header metadata info"));
-    assert!(is_password_error_text("Can not open encrypted archive. Wrong password?"));
-    assert!(is_password_error_text("CRC failed in encrypted file. Incorrect password"));
-    assert!(is_password_error_text("Enter password (will not be echoed):"));
+    assert!(is_password_error_text(
+        "Can not open encrypted archive. Wrong password?"
+    ));
+    assert!(is_password_error_text(
+        "CRC failed in encrypted file. Incorrect password"
+    ));
+    assert!(is_password_error_text(
+        "Enter password (will not be echoed):"
+    ));
 }
 
 #[test]
@@ -2017,7 +2178,8 @@ fn maybe_unpack_7z_staged_tar_unpacks_single_inner_tar_file() {
         hdr.set_size(data.len() as u64);
         hdr.set_mode(0o644);
         hdr.set_cksum();
-        tb.append_data(&mut hdr, "sub/hello.txt", &data[..]).unwrap();
+        tb.append_data(&mut hdr, "sub/hello.txt", &data[..])
+            .unwrap();
         tb.finish().unwrap();
     }
 
@@ -2032,7 +2194,10 @@ fn maybe_unpack_7z_staged_tar_unpacks_single_inner_tar_file() {
 
     // Compressed TAR name triggers stage-2 TAR unpack and removes the intermediate `.tar`
     maybe_unpack_7z_staged_tar(&stage_dir, "release.tar.gz", &opts, test_budget()).unwrap();
-    assert!(!inner_tar.exists(), "intermediate .tar file should be removed");
+    assert!(
+        !inner_tar.exists(),
+        "intermediate .tar file should be removed"
+    );
     assert_eq!(
         fs::read(stage_dir.join("sub/hello.txt")).unwrap(),
         b"two-stage-compressed-tar-contents!"
@@ -2062,8 +2227,7 @@ fn missing_middle_split_volume_and_zip_bomb_ratio_fail_closed() {
         disable_external_tools: true,
         ..Default::default()
     };
-    let err = extract_archive(&p1, &opts)
-        .expect_err("split archive missing .002 must fail closed");
+    let err = extract_archive(&p1, &opts).expect_err("split archive missing .002 must fail closed");
     assert!(
         !dir.path().join("split").join("payload.bin").exists(),
         "failed split extraction must not publish corrupt payload: {err}"
@@ -2095,8 +2259,8 @@ fn missing_middle_split_volume_and_zip_bomb_ratio_fail_closed() {
 
 #[test]
 fn lying_header_zip_bomb_and_compressed_tar_bomb_abort_on_actual_bytes() {
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use zip::write::SimpleFileOptions;
 
     let dir = tempdir().unwrap();
@@ -2308,7 +2472,10 @@ Details: RAR 5, volume\n\
     let sum = validate_unrar_vt_listing(split_rar_ok, dir.path(), tiny_budget)
         .unwrap()
         .unwrap();
-    assert_eq!(sum, 10_000_000, "split continuation must not double-count Size");
+    assert_eq!(
+        sum, 10_000_000,
+        "split continuation must not double-count Size"
+    );
 }
 
 #[cfg(unix)]
@@ -2377,8 +2544,8 @@ fn nested_archive_unwrapping_enforces_root_budget_across_layers() {
         let mut cur = io::Cursor::new(Vec::new());
         {
             let mut zw = zip::ZipWriter::new(&mut cur);
-            let opts_store = SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
+            let opts_store =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
             zw.start_file("payload.bin", opts_store).unwrap();
             let chunk = vec![0u8; 64 * 1024];
             for _ in 0..160 {
@@ -2389,9 +2556,7 @@ fn nested_archive_unwrapping_enforces_root_budget_across_layers() {
         }
         cur.into_inner()
     };
-    assert!(
-        inner_zip_bytes.len() >= 10 * 1024 * 1024 && inner_zip_bytes.len() < 11 * 1024 * 1024
-    );
+    assert!(inner_zip_bytes.len() >= 10 * 1024 * 1024 && inner_zip_bytes.len() < 11 * 1024 * 1024);
 
     let outer_zip = dir.path().join("nested_bomb.zip");
     {
@@ -2426,8 +2591,8 @@ fn nested_archive_unwrapping_enforces_root_budget_across_layers() {
 
 #[test]
 fn tar_bounded_decompressor_rejects_pre_entry_longname_and_zero_padding_bombs() {
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
 
     let dir = tempdir().unwrap();
 
@@ -2499,8 +2664,8 @@ fn xz_4gib_dictionary_bomb_rejected_without_allocation_in_tar_and_zip() {
     // 24-byte valid XZ Stream Header + Block Header declaring LZMA2 props=40 (0x28),
     // which specifies a 4 GiB - 1 byte (0xFFFF_FFFF) dictionary!
     const XZ_4GIB_DICT_HDR: &[u8] = &[
-        0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00, 0x01, 0x69, 0x22, 0xDE, 0x36, 0x02, 0x00,
-        0x21, 0x01, 0x28, 0x00, 0x00, 0x00, 0xE6, 0xA0, 0x11, 0xB3,
+        0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00, 0x01, 0x69, 0x22, 0xDE, 0x36, 0x02, 0x00, 0x21,
+        0x01, 0x28, 0x00, 0x00, 0x00, 0xE6, 0xA0, 0x11, 0xB3,
     ];
 
     // 1. `.tar.xz`: MUST fail closed with ArchiveBomb (never allocate 4 GiB, never fall back!)
@@ -2528,38 +2693,43 @@ fn xz_4gib_dictionary_bomb_rejected_without_allocation_in_tar_and_zip() {
     );
 
     // Helper to build a single-file ZIP with raw payload patched to CompressionMethod::Xz (95)
-    let make_xz_zip = |name: &str, raw_xz: &[u8], uncomp_len: u32, crc32: u32, encrypted: bool| -> Vec<u8> {
-        let mut cur = io::Cursor::new(Vec::<u8>::new());
-        {
-            let mut zw = zip::ZipWriter::new(&mut cur);
-            let fopts = SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            zw.start_file(name, fopts).unwrap();
-            zw.write_all(raw_xz).unwrap();
-            zw.finish().unwrap();
-        }
-        let mut bytes = cur.into_inner();
-        assert_eq!(&bytes[0..4], b"PK\x03\x04");
-        let cd_pos = find_subslice(&bytes, b"PK\x01\x02").expect("CD header");
-        // Patch compression method (LFH +8..10, CD +10..12) to 95 (Xz)
-        bytes[8..10].copy_from_slice(&95u16.to_le_bytes());
-        bytes[cd_pos + 10..cd_pos + 12].copy_from_slice(&95u16.to_le_bytes());
-        // Patch CRC32 (LFH +14..18, CD +16..20) and uncompressed size (LFH +22..26, CD +24..28)
-        bytes[14..18].copy_from_slice(&crc32.to_le_bytes());
-        bytes[cd_pos + 16..cd_pos + 20].copy_from_slice(&crc32.to_le_bytes());
-        bytes[22..26].copy_from_slice(&uncomp_len.to_le_bytes());
-        bytes[cd_pos + 24..cd_pos + 28].copy_from_slice(&uncomp_len.to_le_bytes());
-        if encrypted {
-            // Set general-purpose bit 0 (encrypted) in LFH +6..8 and CD +8..10
-            bytes[6] |= 0x01;
-            bytes[cd_pos + 8] |= 0x01;
-        }
-        bytes
-    };
+    let make_xz_zip =
+        |name: &str, raw_xz: &[u8], uncomp_len: u32, crc32: u32, encrypted: bool| -> Vec<u8> {
+            let mut cur = io::Cursor::new(Vec::<u8>::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                let fopts =
+                    SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+                zw.start_file(name, fopts).unwrap();
+                zw.write_all(raw_xz).unwrap();
+                zw.finish().unwrap();
+            }
+            let mut bytes = cur.into_inner();
+            assert_eq!(&bytes[0..4], b"PK\x03\x04");
+            let cd_pos = find_subslice(&bytes, b"PK\x01\x02").expect("CD header");
+            // Patch compression method (LFH +8..10, CD +10..12) to 95 (Xz)
+            bytes[8..10].copy_from_slice(&95u16.to_le_bytes());
+            bytes[cd_pos + 10..cd_pos + 12].copy_from_slice(&95u16.to_le_bytes());
+            // Patch CRC32 (LFH +14..18, CD +16..20) and uncompressed size (LFH +22..26, CD +24..28)
+            bytes[14..18].copy_from_slice(&crc32.to_le_bytes());
+            bytes[cd_pos + 16..cd_pos + 20].copy_from_slice(&crc32.to_le_bytes());
+            bytes[22..26].copy_from_slice(&uncomp_len.to_le_bytes());
+            bytes[cd_pos + 24..cd_pos + 28].copy_from_slice(&uncomp_len.to_le_bytes());
+            if encrypted {
+                // Set general-purpose bit 0 (encrypted) in LFH +6..8 and CD +8..10
+                bytes[6] |= 0x01;
+                bytes[cd_pos + 8] |= 0x01;
+            }
+            bytes
+        };
 
     // 2. `.zip` (`CompressionMethod::Xz`): 4 GiB dict MUST fail closed with ArchiveBomb!
     let bomb_zip = dir.path().join("dict_bomb_xz.zip");
-    fs::write(&bomb_zip, make_xz_zip("payload.bin", XZ_4GIB_DICT_HDR, 16, 0, false)).unwrap();
+    fs::write(
+        &bomb_zip,
+        make_xz_zip("payload.bin", XZ_4GIB_DICT_HDR, 16, 0, false),
+    )
+    .unwrap();
     let dest_zip = dir.path().join("out_zip_xz");
     fs::create_dir_all(&dest_zip).unwrap();
     let err_zip = safe_extract_zip(&bomb_zip, &dest_zip, "", &None, None)
@@ -2571,10 +2741,10 @@ fn xz_4gib_dictionary_bomb_rejected_without_allocation_in_tar_and_zip() {
 
     // 3. Valid normal XZ-compressed ZIP entry extracts cleanly and verifies IEEE CRC32!
     const VALID_XZ_HELLO: &[u8] = &[
-        253, 55, 122, 88, 90, 0, 0, 4, 230, 214, 180, 70, 2, 0, 33, 1, 22, 0, 0, 0, 116, 47,
-        229, 163, 1, 0, 11, 104, 101, 108, 108, 111, 32, 120, 122, 32, 122, 105, 112, 0, 97,
-        74, 57, 208, 187, 124, 97, 164, 0, 1, 36, 12, 166, 24, 216, 216, 31, 182, 243, 125, 1,
-        0, 0, 0, 0, 4, 89, 90,
+        253, 55, 122, 88, 90, 0, 0, 4, 230, 214, 180, 70, 2, 0, 33, 1, 22, 0, 0, 0, 116, 47, 229,
+        163, 1, 0, 11, 104, 101, 108, 108, 111, 32, 120, 122, 32, 122, 105, 112, 0, 97, 74, 57,
+        208, 187, 124, 97, 164, 0, 1, 36, 12, 166, 24, 216, 216, 31, 182, 243, 125, 1, 0, 0, 0, 0,
+        4, 89, 90,
     ];
     let valid_zip = dir.path().join("valid_xz.zip");
     fs::write(
@@ -2586,7 +2756,10 @@ fn xz_4gib_dictionary_bomb_rejected_without_allocation_in_tar_and_zip() {
     fs::create_dir_all(&dest_ok).unwrap();
     safe_extract_zip(&valid_zip, &dest_ok, "", &None, None)
         .expect("valid XZ-compressed ZIP entry must extract cleanly");
-    assert_eq!(fs::read(dest_ok.join("hello.txt")).unwrap(), b"hello xz zip");
+    assert_eq!(
+        fs::read(dest_ok.join("hello.txt")).unwrap(),
+        b"hello xz zip"
+    );
 
     // 4. Corrupted CRC32 on XZ ZIP entry MUST fail
     let bad_crc_zip = dir.path().join("bad_crc_xz.zip");
@@ -2748,7 +2921,12 @@ Details: RAR 5\n\
 #[test]
 fn archive_member_path_handles_extended_win32_reserved_devices() {
     let dir = tempdir().unwrap();
-    for name in ["COM0.txt", "LPT\u{00B9}.dat", "sub/COM0.txt", "sub/LPT\u{00B9}.dat"] {
+    for name in [
+        "COM0.txt",
+        "LPT\u{00B9}.dat",
+        "sub/COM0.txt",
+        "sub/LPT\u{00B9}.dat",
+    ] {
         // CLI validator rejects unconditionally across all platforms
         assert!(
             matches!(
@@ -2773,30 +2951,29 @@ fn zip_lzma_huge_dictionary_bomb_rejected_and_legit_lzma_extracts() {
 
     // Helper to build a single-file ZIP whose stored payload is patched to
     // `CompressionMethod::Lzma` (method 14).
-    let make_lzma_zip =
-        |name: &str, raw_lzma: &[u8], uncomp_len: u32, crc32: u32| -> Vec<u8> {
-            let mut cur = io::Cursor::new(Vec::<u8>::new());
-            {
-                let mut zw = zip::ZipWriter::new(&mut cur);
-                let fopts = SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Stored);
-                zw.start_file(name, fopts).unwrap();
-                zw.write_all(raw_lzma).unwrap();
-                zw.finish().unwrap();
-            }
-            let mut bytes = cur.into_inner();
-            assert_eq!(&bytes[0..4], b"PK\x03\x04");
-            let cd_pos = find_subslice(&bytes, b"PK\x01\x02").expect("CD header");
-            // Patch compression method (LFH +8..10, CD +10..12) to 14 (Lzma)
-            bytes[8..10].copy_from_slice(&14u16.to_le_bytes());
-            bytes[cd_pos + 10..cd_pos + 12].copy_from_slice(&14u16.to_le_bytes());
-            // Patch CRC32 (LFH +14..18, CD +16..20) and uncompressed size (LFH +22..26, CD +24..28)
-            bytes[14..18].copy_from_slice(&crc32.to_le_bytes());
-            bytes[cd_pos + 16..cd_pos + 20].copy_from_slice(&crc32.to_le_bytes());
-            bytes[22..26].copy_from_slice(&uncomp_len.to_le_bytes());
-            bytes[cd_pos + 24..cd_pos + 28].copy_from_slice(&uncomp_len.to_le_bytes());
-            bytes
-        };
+    let make_lzma_zip = |name: &str, raw_lzma: &[u8], uncomp_len: u32, crc32: u32| -> Vec<u8> {
+        let mut cur = io::Cursor::new(Vec::<u8>::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur);
+            let fopts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file(name, fopts).unwrap();
+            zw.write_all(raw_lzma).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut bytes = cur.into_inner();
+        assert_eq!(&bytes[0..4], b"PK\x03\x04");
+        let cd_pos = find_subslice(&bytes, b"PK\x01\x02").expect("CD header");
+        // Patch compression method (LFH +8..10, CD +10..12) to 14 (Lzma)
+        bytes[8..10].copy_from_slice(&14u16.to_le_bytes());
+        bytes[cd_pos + 10..cd_pos + 12].copy_from_slice(&14u16.to_le_bytes());
+        // Patch CRC32 (LFH +14..18, CD +16..20) and uncompressed size (LFH +22..26, CD +24..28)
+        bytes[14..18].copy_from_slice(&crc32.to_le_bytes());
+        bytes[cd_pos + 16..cd_pos + 20].copy_from_slice(&crc32.to_le_bytes());
+        bytes[22..26].copy_from_slice(&uncomp_len.to_le_bytes());
+        bytes[cd_pos + 24..cd_pos + 28].copy_from_slice(&uncomp_len.to_le_bytes());
+        bytes
+    };
 
     // Helper to build an AES-256 encrypted single-file ZIP whose `0x9901` AES extra field
     // actual compression method is patched from Stored (0) to Lzma (14).
@@ -2894,14 +3071,8 @@ fn zip_lzma_huge_dictionary_bomb_rejected_and_legit_lzma_extracts() {
     let bomb_4g_zip = make_lzma_zip("bomb4g.bin", &bomb_4g, 16, 0);
     let dest_4g = dir.path().join("out_lzma_4g");
     fs::create_dir_all(&dest_4g).unwrap();
-    let err_4g = safe_extract_zip_reader(
-        io::Cursor::new(bomb_4g_zip),
-        &dest_4g,
-        "",
-        &None,
-        None,
-    )
-    .expect_err("4 GiB - 1 LZMA dictionary in ZIP MUST fail closed");
+    let err_4g = safe_extract_zip_reader(io::Cursor::new(bomb_4g_zip), &dest_4g, "", &None, None)
+        .expect_err("4 GiB - 1 LZMA dictionary in ZIP MUST fail closed");
     assert!(
         matches!(err_4g, ArchiveError::ArchiveBomb(_)),
         "expected ArchiveError::ArchiveBomb for u32::MAX LZMA dict, got: {err_4g:?}"
@@ -2945,8 +3116,8 @@ fn zip_lzma_huge_dictionary_bomb_rejected_and_legit_lzma_extracts() {
         // ZIP LZMA header: version (9.20), props_size (5), props (93=0x5d), dict_size (8 MiB)
         9, 20, 5, 0, 93, 0, 0, 128, 0,
         // Raw LZMA compressed stream for b"Hello, world!" (with EOS marker)
-        0, 36, 25, 73, 152, 111, 22, 2, 140, 232, 230, 91, 177, 71, 198, 206, 183, 99, 255,
-        255, 60, 172, 0, 0,
+        0, 36, 25, 73, 152, 111, 22, 2, 140, 232, 230, 91, 177, 71, 198, 206, 183, 99, 255, 255, 60,
+        172, 0, 0,
     ];
     let mut crc = flate2::Crc::new();
     crc.update(b"Hello, world!");
@@ -2955,9 +3126,18 @@ fn zip_lzma_huge_dictionary_bomb_rejected_and_legit_lzma_extracts() {
 
     let dest_ok = dir.path().join("out_lzma_ok");
     fs::create_dir_all(&dest_ok).unwrap();
-    safe_extract_zip_reader(io::Cursor::new(valid_lzma_zip.clone()), &dest_ok, "", &None, None)
-        .expect("legitimate ZIP LZMA entry must extract cleanly");
-    assert_eq!(fs::read(dest_ok.join("hello.txt")).unwrap(), b"Hello, world!");
+    safe_extract_zip_reader(
+        io::Cursor::new(valid_lzma_zip.clone()),
+        &dest_ok,
+        "",
+        &None,
+        None,
+    )
+    .expect("legitimate ZIP LZMA entry must extract cleanly");
+    assert_eq!(
+        fs::read(dest_ok.join("hello.txt")).unwrap(),
+        b"Hello, world!"
+    );
 
     let valid_lzma_path = dir.path().join("valid_lzma.zip");
     fs::write(&valid_lzma_path, &valid_lzma_zip).unwrap();
@@ -2976,8 +3156,7 @@ fn zip_lzma_huge_dictionary_bomb_rejected_and_legit_lzma_extracts() {
     );
 
     // 5. AES-256 encrypted legitimate small ZIP LZMA entry still works with right password
-    let enc_ok_zip =
-        make_aes_lzma_zip("secret.txt", VALID_ZIP_LZMA_HELLO, 13, hello_crc, "pw123");
+    let enc_ok_zip = make_aes_lzma_zip("secret.txt", VALID_ZIP_LZMA_HELLO, 13, hello_crc, "pw123");
     let dest_enc_ok = dir.path().join("out_lzma_enc_ok");
     fs::create_dir_all(&dest_enc_ok).unwrap();
     assert!(matches!(
@@ -3105,7 +3284,9 @@ fn split_archive_rejects_symlinks_truncation_and_supports_over_999_volumes() {
         fs::write(&p1, b"PART1").unwrap();
         std::os::unix::fs::symlink(&secret, &p2).unwrap();
 
-        let mv_err = MultiVolumeReader::open(vec![p1.clone(), p2.clone()]).err().unwrap();
+        let mv_err = MultiVolumeReader::open(vec![p1.clone(), p2.clone()])
+            .err()
+            .unwrap();
         assert_eq!(
             mv_err.kind(),
             io::ErrorKind::PermissionDenied,

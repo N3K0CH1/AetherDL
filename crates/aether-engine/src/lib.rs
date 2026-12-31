@@ -21,8 +21,8 @@ mod worker;
 use serde::{Deserialize, Serialize};
 
 pub use aether_capture::{
-    validate_capture_target_url, CaptureActivity, CaptureBrowserDetection, CaptureBrowserOption,
-    CookieBrowserInfo,
+    CaptureActivity, CaptureBrowserDetection, CaptureBrowserOption, CookieBrowserInfo,
+    validate_capture_target_url,
 };
 pub use aether_core::models::{
     AppSettings, ChunkState, DownloadItem, DownloadStatus, EngineStatusRow, GrabbedItem,

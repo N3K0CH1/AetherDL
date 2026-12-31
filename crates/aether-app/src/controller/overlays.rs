@@ -9,14 +9,14 @@ use std::sync::{Arc, OnceLock};
 
 use aether_core::RELEASES_URL;
 use aether_engine::{
-    expand_url_pattern, validate_capture_target_url, AetherEngine, UpdateProgressCallback,
+    AetherEngine, UpdateProgressCallback, expand_url_pattern, validate_capture_target_url,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use super::{resolve_pw_modal_state, ConfirmKey, CtxTarget, UiController};
+use super::{ConfirmKey, CtxTarget, UiController, resolve_pw_modal_state};
 use crate::models_bridge::{
-    build_command_palette_items, build_shortcuts_rows, engine_status_to_row, format_bytes,
-    preview_batch_pattern, update_item_to_row, BATCH_PATTERN_MAX_ITEMS,
+    BATCH_PATTERN_MAX_ITEMS, build_command_palette_items, build_shortcuts_rows,
+    engine_status_to_row, format_bytes, preview_batch_pattern, update_item_to_row,
 };
 use crate::{AppWindow, GrabberStore, OverlayStore, SettingsStore};
 
@@ -94,7 +94,8 @@ impl UiController {
                 os.set_active_modal(SharedString::from("batch"));
             }
             "capture" => {
-                let default_label = tr.t_or("modal.capture.default_browser", "Verification Browser");
+                let default_label =
+                    tr.t_or("modal.capture.default_browser", "Verification Browser");
                 let desc = tr.fmt_or(
                     "modal.capture.desc",
                     "Open any filehost, Cloudflare Turnstile page, or member download link using {browser}. Complete any human check and click Download — AetherDL intercepts the transfer automatically:",
@@ -378,7 +379,11 @@ impl UiController {
                 ctrl.push_toast(
                     "info",
                     tr.t_or("updater.title", "Package & Engine Updater"),
-                    tr.fmt_or("toast.updater_started", "Updating {name}…", &[("name", "yt-dlp")]),
+                    tr.fmt_or(
+                        "toast.updater_started",
+                        "Updating {name}…",
+                        &[("name", "yt-dlp")],
+                    ),
                     false,
                     "",
                     "",
@@ -449,7 +454,10 @@ impl UiController {
                 ctrl.push_toast(
                     "info",
                     tr.t_or("updater.title", "Package & Engine Updater"),
-                    tr.t_or("updater.app_download_started", "Downloading AetherDL update…"),
+                    tr.t_or(
+                        "updater.app_download_started",
+                        "Downloading AetherDL update…",
+                    ),
                     false,
                     "",
                     "",
@@ -457,7 +465,10 @@ impl UiController {
 
                 let c = Arc::clone(&ctrl);
                 let weak_prog = ctrl.window_weak.clone();
-                let dl_prefix = tr.t_or("updater.app_download_started", "Downloading AetherDL update…");
+                let dl_prefix = tr.t_or(
+                    "updater.app_download_started",
+                    "Downloading AetherDL update…",
+                );
                 let last_pct = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
                 let progress_cb: UpdateProgressCallback = Arc::new(move |done, total| {
                     let bucket = done
@@ -753,7 +764,7 @@ impl UiController {
             ctrl.state.lock().toasts.retain(|t| t.id != id.as_str());
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_toasts(&w);
-                w.invoke_restore_key_focus();
+                w.invoke_restore_key_focus_from_toast();
             }
         });
     }

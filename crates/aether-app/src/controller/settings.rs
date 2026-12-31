@@ -11,9 +11,36 @@ use std::sync::Arc;
 
 use slint::{ComponentHandle, SharedString};
 
-use super::{new_file_dialog, ConfirmKey, UiController};
+use super::{ConfirmKey, UiController, new_file_dialog};
 use crate::models_bridge::{compute_settings_search_matches, merge_archive_passwords};
 use crate::{AppWindow, SettingsStore};
+
+/// Validate unsigned integer settings inputs using the exact same `trimmed.parse::<u64>()`
+/// rules as the Rust setters (accepting `01`, `+1`, and surrounding whitespace while rejecting
+/// decimals, scientific notation, negatives, and out-of-range values).
+/// Pass `max_val < 0` for an unbounded upper limit (`u64::MAX`).
+pub(super) fn is_valid_settings_uint(
+    raw: &str,
+    min_val: i32,
+    max_val: i32,
+    allow_empty: bool,
+) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return allow_empty;
+    }
+    let Ok(val) = trimmed.parse::<u64>() else {
+        return false;
+    };
+    let min_u = min_val.max(0) as u64;
+    if val < min_u {
+        return false;
+    }
+    if max_val >= 0 && val > max_val as u64 {
+        return false;
+    }
+    true
+}
 
 impl UiController {
     pub(super) fn wire_settings(self: &Arc<Self>, window: &AppWindow) {
@@ -268,13 +295,16 @@ impl UiController {
                     |c, w, ns| {
                         let ss = w.global::<SettingsStore>();
                         let mut slint_s = ss.get_settings();
-                        slint_s.speed_limit_kbps =
-                            ns.speed_limit_kbps.min(i32::MAX as u64) as i32;
+                        slint_s.speed_limit_kbps = ns.speed_limit_kbps.min(i32::MAX as u64) as i32;
                         ss.set_settings(slint_s);
                         c.refresh_telemetry_and_sparkline(w);
                     },
                 );
             }
+        });
+
+        ss.on_is_invalid_uint(|txt, min_v, max_v, allow_empty| {
+            !is_valid_settings_uint(txt.as_str(), min_v, max_v, allow_empty)
         });
 
         let ctrl = Arc::clone(self);
@@ -710,7 +740,10 @@ impl UiController {
             ctrl.push_toast(
                 "info",
                 tr.t_or("proxy.reconnect.test_btn", "Test Reconnect"),
-                tr.t_or("proxy.reconnect.enable", "Enable VPN / Router Reconnect Fallback Command"),
+                tr.t_or(
+                    "proxy.reconnect.enable",
+                    "Enable VPN / Router Reconnect Fallback Command",
+                ),
                 false,
                 "",
                 "",
@@ -825,7 +858,10 @@ impl UiController {
         let weak = window.as_weak();
         ss.on_browse_cookies_file(move || {
             let tr = ctrl.translator();
-            let title = tr.t_or("dialog.select_cookies_title", "Select Netscape cookies.txt File");
+            let title = tr.t_or(
+                "dialog.select_cookies_title",
+                "Select Netscape cookies.txt File",
+            );
             let win_opt = weak.upgrade();
             let dlg = new_file_dialog(win_opt.as_ref(), title).add_filter("Cookies", &["txt"]);
             let c = Arc::clone(&ctrl);

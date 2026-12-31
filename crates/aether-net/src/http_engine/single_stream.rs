@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
@@ -26,19 +26,20 @@ use http::Method;
 use parking_lot::Mutex;
 
 use crate::client::{
-    is_chrome_tls_host, map_wreq_error, parse_content_disposition, parse_content_encoding_chain,
-    parse_content_range, parse_content_range_total, parse_strong_etag, same_normalized_origin,
-    send_with_redirects_guarded, ManagedCookieJar, StreamDecompressor,
+    ManagedCookieJar, StreamDecompressor, is_chrome_tls_host, map_wreq_error,
+    parse_content_disposition, parse_content_encoding_chain, parse_content_range,
+    parse_content_range_total, parse_strong_etag, same_normalized_origin,
+    send_with_redirects_guarded,
 };
 use crate::limiter::SpeedMeter;
-use crate::{NetError, NetResult, HTTP_SLICE_MAX, MAX_CHUNK_RETRIES};
+use crate::{HTTP_SLICE_MAX, MAX_CHUNK_RETRIES, NetError, NetResult};
 
 use super::{
-    build_request_headers, check_archive_encryption_and_notify, check_file_tail_encryption_async,
-    extract_user_agent, fire_verdict, http_last_modified_mismatch, make_pooled_client_for_url,
-    read_html_snippet, sleep_interruptible_notify, validate_refreshed_http_url,
-    wait_for_stop_signal, wait_or_cancel, HttpDownloadOptions, ProgressUpdate,
-    SequentialWritePipeline, SharedTransferState, StopOrTimeout, SOLO_STALL_TIMEOUT,
+    HttpDownloadOptions, ProgressUpdate, SOLO_STALL_TIMEOUT, SequentialWritePipeline,
+    SharedTransferState, StopOrTimeout, build_request_headers, check_archive_encryption_and_notify,
+    check_file_tail_encryption_async, extract_user_agent, fire_verdict,
+    http_last_modified_mismatch, make_pooled_client_for_url, read_html_snippet,
+    sleep_interruptible_notify, validate_refreshed_http_url, wait_for_stop_signal, wait_or_cancel,
 };
 
 const MAX_CAPPED_RANGE_SLICES: u32 = 4096;
@@ -112,9 +113,8 @@ pub(super) async fn run_single_stream_http(
         4,
         extract_user_agent(&extra_headers),
     )?;
-    let should_stop = || {
-        opts.pause_token.load(Ordering::Relaxed) || opts.cancel_token.load(Ordering::Relaxed)
-    };
+    let should_stop =
+        || opts.pause_token.load(Ordering::Relaxed) || opts.cancel_token.load(Ordering::Relaxed);
 
     let mut attempt = 0u32;
     let mut capped_range_slices = 0u32;
@@ -158,14 +158,14 @@ pub(super) async fn run_single_stream_http(
             )
         };
 
-        let mut existing = if force_no_range || caller_no_range || !supports_range || has_chunks_meta
-        {
-            0
-        } else {
-            fs::metadata(win_long_fs_path(&part_path))
-                .map(|m| m.len())
-                .unwrap_or(0)
-        };
+        let mut existing =
+            if force_no_range || caller_no_range || !supports_range || has_chunks_meta {
+                0
+            } else {
+                fs::metadata(win_long_fs_path(&part_path))
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            };
         if known_total > 0 && existing == known_total && !has_chunks_meta {
             fire_verdict(state, &opts.on_preintercept, true, "ok");
             return Ok(());
@@ -852,9 +852,7 @@ pub(super) async fn run_single_stream_http(
                     .await;
                 last_data_at = tokio::time::Instant::now();
                 let next_dl = last_data_at + SOLO_STALL_TIMEOUT;
-                if next_dl.saturating_duration_since(armed_deadline)
-                    >= Duration::from_millis(250)
-                {
+                if next_dl.saturating_duration_since(armed_deadline) >= Duration::from_millis(250) {
                     armed_deadline = next_dl;
                     stall_sleep.as_mut().reset(armed_deadline);
                 }
@@ -918,9 +916,8 @@ pub(super) async fn run_single_stream_http(
                             break;
                         }
                         Err(e) => {
-                            stream_err = Some(NetError::Other(format!(
-                                "Disk space check join error: {e}"
-                            )));
+                            stream_err =
+                                Some(NetError::Other(format!("Disk space check join error: {e}")));
                             break;
                         }
                     }

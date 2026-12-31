@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use aether_core::fs_io::safe_rmtree;
 use aether_core::platform::find_binary;
-use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use parking_lot::Mutex as SyncMutex;
 use regex::Regex;
 use tokio::sync::Mutex as AsyncMutex;
@@ -107,8 +107,7 @@ pub fn parse_scgi_xmlrpc_scalars(raw: &[u8]) -> Result<Vec<String>, String> {
         return Err(format!("rTorrent XML-RPC fault: {}", xml.trim()));
     }
     let re = VAL_RE.get_or_init(|| {
-        Regex::new(r"(?is)<(?:string|i4|i8|int)>(.*?)</(?:string|i4|i8|int)>|<string\s*/>")
-            .unwrap()
+        Regex::new(r"(?is)<(?:string|i4|i8|int)>(.*?)</(?:string|i4|i8|int)>|<string\s*/>").unwrap()
     });
     Ok(re
         .captures_iter(&xml)
@@ -135,9 +134,7 @@ pub fn escape_rtorrent_quoted_path(path: &Path) -> Result<String, String> {
         return Err("rTorrent path contains disallowed control characters".into());
     }
     if raw.trim_start().starts_with('$') {
-        return Err(
-            "rTorrent path must not start with '$' (disallowed command expansion)".into(),
-        );
+        return Err("rTorrent path must not start with '$' (disallowed command expansion)".into());
     }
     Ok(raw.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -194,8 +191,7 @@ pub fn build_rtorrent_rc(
          throttle.max_peers.normal.set = {peers_n}\n\
          throttle.global_down.max_rate.set_kb = {}\n\
          throttle.global_up.max_rate.set_kb = {}\n",
-        cfg.dl_limit_kbps,
-        cfg.ul_limit_kbps,
+        cfg.dl_limit_kbps, cfg.ul_limit_kbps,
     ))
 }
 
@@ -541,8 +537,8 @@ impl RtorrentScgi {
 
         let eff_require_encryption = eff_cfg.require_encryption;
         // Offload all blocking FS setup, PTY allocation, and child process spawn from Tokio workers.
-        let (child, master_fd, tmp_dir, sock_path) =
-            tokio::task::spawn_blocking(move || -> Result<(Child, OwnedFd, PathBuf, PathBuf), String> {
+        let (child, master_fd, tmp_dir, sock_path) = tokio::task::spawn_blocking(
+            move || -> Result<(Child, OwnedFd, PathBuf, PathBuf), String> {
                 let tmp_dir = make_temp_daemon_dir(prefix)?;
                 let sess_dir = tmp_dir.join("session");
                 let dl_dir = tmp_dir.join("dl");
@@ -585,9 +581,10 @@ impl RtorrentScgi {
                         Err(e)
                     }
                 }
-            })
-            .await
-            .map_err(|e| format!("rTorrent setup worker panicked: {e}"))??;
+            },
+        )
+        .await
+        .map_err(|e| format!("rTorrent setup worker panicked: {e}"))??;
 
         // Drain PTY master output in a dedicated thread using safe `File::read` (retrying EINTR)
         // so rTorrent's ncurses output never stalls and transient signals never cause SIGHUP.
@@ -684,11 +681,10 @@ impl RtorrentScgi {
         )
         .await?;
         let _ = Self::scgi_call(sock, "d.start", vec![XmlRpcParam::Str(ih.clone())]).await;
-        let canonical_dir = std::fs::canonicalize(save_dir).unwrap_or_else(|_| save_dir.to_path_buf());
+        let canonical_dir =
+            std::fs::canonicalize(save_dir).unwrap_or_else(|_| save_dir.to_path_buf());
         self.gid_is_private.lock().insert(ih.clone(), is_priv);
-        self.gid_save_dir
-            .lock()
-            .insert(ih.clone(), canonical_dir);
+        self.gid_save_dir.lock().insert(ih.clone(), canonical_dir);
         Ok(ih)
     }
 
@@ -700,8 +696,8 @@ impl RtorrentScgi {
     ) -> Result<String, String> {
         let meta = validate_magnet_uri(magnet_url).map_err(|e| e.to_string())?;
         let clean_url = magnet_url.trim_matches(' ');
-        let ih = normalize_infohash_hex(&meta.info_hash)
-            .ok_or("Magnet URI missing valid infohash")?;
+        let ih =
+            normalize_infohash_hex(&meta.info_hash).ok_or("Magnet URI missing valid infohash")?;
         if ih.len() != 40 {
             return Err("rTorrent does not support pure BitTorrent v2 magnets".into());
         }
@@ -723,11 +719,10 @@ impl RtorrentScgi {
         )
         .await?;
         let _ = Self::scgi_call(sock, "d.start", vec![XmlRpcParam::Str(ih.clone())]).await;
-        let canonical_dir = std::fs::canonicalize(save_dir).unwrap_or_else(|_| save_dir.to_path_buf());
+        let canonical_dir =
+            std::fs::canonicalize(save_dir).unwrap_or_else(|_| save_dir.to_path_buf());
         self.gid_is_private.lock().insert(ih.clone(), is_priv);
-        self.gid_save_dir
-            .lock()
-            .insert(ih.clone(), canonical_dir);
+        self.gid_save_dir.lock().insert(ih.clone(), canonical_dir);
         Ok(ih)
     }
 
@@ -887,7 +882,8 @@ impl RtorrentScgi {
             (None, None)
         };
 
-        if let Err(e) = Self::scgi_call(sock.clone(), "d.stop", vec![XmlRpcParam::Str(h.clone())]).await
+        if let Err(e) =
+            Self::scgi_call(sock.clone(), "d.stop", vec![XmlRpcParam::Str(h.clone())]).await
             && !is_rpc_not_found_error(&e)
         {
             return Err(e);
@@ -901,9 +897,7 @@ impl RtorrentScgi {
         self.gid_is_private.lock().remove(&h);
         let tracked_save_dir = self.gid_save_dir.lock().remove(&h);
 
-        if delete_files
-            && let Some(target) = base_path_opt
-        {
+        if delete_files && let Some(target) = base_path_opt {
             // Prefer the caller-supplied save_dir boundary (handles rTorrent multi-file torrents
             // where `d.directory` equals `d.base_path`); fall back to `d.directory` when unknown.
             let boundary = tracked_save_dir.or(rpc_dir_opt);
@@ -971,13 +965,8 @@ impl RtorrentScgi {
         // Note: upstream libtorrent-rakshasa / rTorrent XML-RPC does not expose a sequential
         // piece-ordering toggle; bandwidth caps and max peer counts are updated live below.
         Self::update_limits_slot(&self.state, dl_limit_kbps, ul_limit_kbps, max_peers).await;
-        Self::update_limits_slot(
-            &self.private_state,
-            dl_limit_kbps,
-            ul_limit_kbps,
-            max_peers,
-        )
-        .await;
+        Self::update_limits_slot(&self.private_state, dl_limit_kbps, ul_limit_kbps, max_peers)
+            .await;
     }
 
     async fn shutdown_slot(slot: &AsyncMutex<RtState>) {

@@ -16,9 +16,9 @@
 //!   without opening the clipboard or allocating text.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -205,10 +205,7 @@ enum ClipboardReadError {
 impl ClipboardReadError {
     fn into_message(self) -> String {
         match self {
-            Self::Occupied(m)
-            | Self::NonText(m)
-            | Self::Unsupported(m)
-            | Self::Transport(m) => m,
+            Self::Occupied(m) | Self::NonText(m) | Self::Unsupported(m) | Self::Transport(m) => m,
         }
     }
 }
@@ -666,10 +663,12 @@ mod tests {
 
             // Simulate failed internal copy: last_seen should roll back cleanly
             fail_writes.store(true, Ordering::Release);
-            assert!(handle
-                .copy_text("https://failed.example/write.zip".into())
-                .await
-                .is_err());
+            assert!(
+                handle
+                    .copy_text("https://failed.example/write.zip".into())
+                    .await
+                    .is_err()
+            );
             fail_writes.store(false, Ordering::Release);
 
             // Now simulate an external application updating the clipboard

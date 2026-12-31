@@ -27,7 +27,7 @@ use slint::{
 };
 use tracing::{info, warn};
 
-use crate::motion::{adapt_rgb_for_light_mode, VisualSceneState};
+use crate::motion::{VisualSceneState, adapt_rgb_for_light_mode};
 
 /// Callback invoked inside `AfterRendering` when a deterministic GPU frame capture is requested.
 pub type FrameCaptureCallback = Box<dyn FnMut(u32, u32, Vec<u8>) + Send + 'static>;
@@ -115,10 +115,9 @@ impl GpuSharedState {
 /// Build a zero-copy Slint `Image` on the UI thread referencing an FBO texture owned by this window.
 pub fn borrowed_gl_image(tex: (u32, u32, u32)) -> Option<Image> {
     let id = NonZeroU32::new(tex.0)?;
-    let builder = unsafe {
-        BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, [tex.1, tex.2].into())
-    }
-    .origin(BorrowedOpenGLTextureOrigin::BottomLeft);
+    let builder =
+        unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, [tex.1, tex.2].into()) }
+            .origin(BorrowedOpenGLTextureOrigin::BottomLeft);
     Some(builder.build())
 }
 
@@ -292,7 +291,9 @@ impl OffscreenTarget {
                 glow::CLAMP_TO_EDGE as i32,
             );
 
-            let fbo = gl.create_framebuffer().map_err(|e| format!("gl fbo: {e}"))?;
+            let fbo = gl
+                .create_framebuffer()
+                .map_err(|e| format!("gl fbo: {e}"))?;
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
@@ -2173,7 +2174,11 @@ fn compute_satellites_uniforms(scene: &VisualSceneState) -> (i32, [f32; 32], [f3
     (count as i32, pos, col)
 }
 
-unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, render_starmap: bool) {
+unsafe fn render_all_fbo_canvases(
+    res: &GlResources,
+    scene: &VisualSceneState,
+    render_starmap: bool,
+) {
     let gl = &res.gl;
     unsafe {
         gl.disable(glow::DEPTH_TEST);
@@ -2186,7 +2191,12 @@ unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, r
 
         // 1. Aether Core FBO
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(res.core_target.fbo));
-        gl.viewport(0, 0, res.core_target.width as i32, res.core_target.height as i32);
+        gl.viewport(
+            0,
+            0,
+            res.core_target.width as i32,
+            res.core_target.height as i32,
+        );
         gl.clear_color(0.0, 0.0, 0.0, 0.0);
         gl.clear(glow::COLOR_BUFFER_BIT);
         gl.use_program(Some(res.prog_core));
@@ -2194,10 +2204,16 @@ unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, r
         gl.uniform_1_f32(uc.u_time.as_ref(), scene.time_secs);
         gl.uniform_1_f32(uc.u_speed.as_ref(), scene.speed_norm);
         gl.uniform_1_f32(uc.u_dark.as_ref(), scene.dark_blend);
-        gl.uniform_1_f32(uc.u_hc.as_ref(), if scene.high_contrast { 1.0 } else { 0.0 });
+        gl.uniform_1_f32(
+            uc.u_hc.as_ref(),
+            if scene.high_contrast { 1.0 } else { 0.0 },
+        );
         gl.uniform_1_f32(uc.u_record.as_ref(), scene.record_flare);
         gl.uniform_1_f32(uc.u_frost.as_ref(), scene.frost_amount);
-        gl.uniform_1_f32(uc.u_capture.as_ref(), if scene.capture_active { 1.0 } else { 0.0 });
+        gl.uniform_1_f32(
+            uc.u_capture.as_ref(),
+            if scene.capture_active { 1.0 } else { 0.0 },
+        );
         gl.uniform_1_f32(uc.u_capture_prog.as_ref(), scene.capture_progress);
         gl.uniform_1_f32(uc.u_offline.as_ref(), if scene.offline { 1.0 } else { 0.0 });
         gl.uniform_1_f32(uc.u_error.as_ref(), scene.error_blend);
@@ -2211,7 +2227,12 @@ unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, r
 
         // 2. Velocity Waveform FBO
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(res.waveform_target.fbo));
-        gl.viewport(0, 0, res.waveform_target.width as i32, res.waveform_target.height as i32);
+        gl.viewport(
+            0,
+            0,
+            res.waveform_target.width as i32,
+            res.waveform_target.height as i32,
+        );
         gl.clear_color(0.0, 0.0, 0.0, 0.0);
         gl.clear(glow::COLOR_BUFFER_BIT);
         gl.use_program(Some(res.prog_waveform));
@@ -2247,7 +2268,10 @@ unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, r
         }
         gl.uniform_1_f32(uw.u_time.as_ref(), scene.time_secs);
         gl.uniform_1_f32(uw.u_dark.as_ref(), scene.dark_blend);
-        gl.uniform_1_f32(uw.u_hc.as_ref(), if scene.high_contrast { 1.0 } else { 0.0 });
+        gl.uniform_1_f32(
+            uw.u_hc.as_ref(),
+            if scene.high_contrast { 1.0 } else { 0.0 },
+        );
         gl.uniform_1_f32(
             uw.u_aspect.as_ref(),
             if scene.waveform_aspect.is_finite() && scene.waveform_aspect >= 1.2 {
@@ -2266,7 +2290,12 @@ unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, r
         // 3. Universe Constellation Star Map FBO (rendered on demand when Universe sky is visible)
         if render_starmap {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(res.starmap_target.fbo));
-            gl.viewport(0, 0, res.starmap_target.width as i32, res.starmap_target.height as i32);
+            gl.viewport(
+                0,
+                0,
+                res.starmap_target.width as i32,
+                res.starmap_target.height as i32,
+            );
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.use_program(Some(res.prog_starmap));
@@ -2308,18 +2337,24 @@ unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, r
                 res.starmap_target.height as f32,
             );
             gl.uniform_1_f32(us.u_aspect.as_ref(), scene.starmap_aspect.clamp(1.5, 10.0));
-            let corner_frac =
-                (crate::motion::tokens::RADIUS_LG - 1.0).max(0.0) / scene.starmap_logical_h.max(120.0);
+            let corner_frac = (crate::motion::tokens::RADIUS_LG - 1.0).max(0.0)
+                / scene.starmap_logical_h.max(120.0);
             gl.uniform_1_f32(us.u_corner_frac.as_ref(), corner_frac);
             gl.uniform_1_f32(us.u_time.as_ref(), scene.time_secs);
             gl.uniform_1_f32(us.u_dark.as_ref(), scene.dark_blend);
-            gl.uniform_1_f32(us.u_hc.as_ref(), if scene.high_contrast { 1.0 } else { 0.0 });
+            gl.uniform_1_f32(
+                us.u_hc.as_ref(),
+                if scene.high_contrast { 1.0 } else { 0.0 },
+            );
             gl.uniform_1_f32(us.u_accent.as_ref(), scene.accent_index as f32);
             gl.uniform_1_f32(us.u_speed.as_ref(), scene.speed_norm);
             gl.uniform_1_f32(us.u_record.as_ref(), scene.record_flare);
             gl.uniform_1_f32(us.u_error.as_ref(), scene.error_blend);
             gl.uniform_1_f32(us.u_frost.as_ref(), scene.frost_amount);
-            gl.uniform_1_f32(us.u_capture.as_ref(), if scene.capture_active { 1.0 } else { 0.0 });
+            gl.uniform_1_f32(
+                us.u_capture.as_ref(),
+                if scene.capture_active { 1.0 } else { 0.0 },
+            );
             gl.uniform_2_f32(
                 us.u_parallax.as_ref(),
                 scene.cursor_parallax[0],
@@ -2338,7 +2373,11 @@ unsafe fn render_all_fbo_canvases(res: &GlResources, scene: &VisualSceneState, r
     }
 }
 
-unsafe fn render_atmosphere_underlay(res: &GlResources, saved: &SavedGlState, scene: &VisualSceneState) {
+unsafe fn render_atmosphere_underlay(
+    res: &GlResources,
+    saved: &SavedGlState,
+    scene: &VisualSceneState,
+) {
     let gl = &res.gl;
     unsafe {
         let fbo = NonZeroU32::new(saved.draw_fbo as u32).map(glow::NativeFramebuffer);
@@ -2370,8 +2409,16 @@ unsafe fn render_atmosphere_underlay(res: &GlResources, saved: &SavedGlState, sc
         gl.uniform_1_f32(ua.u_frost.as_ref(), scene.frost_amount);
         gl.uniform_1_f32(ua.u_focus.as_ref(), scene.focus_blend);
         gl.uniform_1_f32(ua.u_error.as_ref(), scene.error_blend);
-        gl.uniform_2_f32(ua.u_orb_center.as_ref(), scene.orb_center[0], scene.orb_center[1]);
-        gl.uniform_2_f32(ua.u_parallax.as_ref(), scene.cursor_parallax[0], scene.cursor_parallax[1]);
+        gl.uniform_2_f32(
+            ua.u_orb_center.as_ref(),
+            scene.orb_center[0],
+            scene.orb_center[1],
+        );
+        gl.uniform_2_f32(
+            ua.u_parallax.as_ref(),
+            scene.cursor_parallax[0],
+            scene.cursor_parallax[1],
+        );
         gl.uniform_2_f32(
             ua.u_mouse.as_ref(),
             scene.overlay.cursor_norm[0],
@@ -2383,7 +2430,11 @@ unsafe fn render_atmosphere_underlay(res: &GlResources, saved: &SavedGlState, sc
     }
 }
 
-unsafe fn render_particle_overlay(res: &GlResources, saved: &SavedGlState, scene: &VisualSceneState) {
+unsafe fn render_particle_overlay(
+    res: &GlResources,
+    saved: &SavedGlState,
+    scene: &VisualSceneState,
+) {
     let fx = &scene.overlay;
     if !fx.warp_active
         && !fx.supernova_active
@@ -2428,7 +2479,11 @@ unsafe fn render_particle_overlay(res: &GlResources, saved: &SavedGlState, scene
         gl.uniform_1_f32(uo.u_dark.as_ref(), scene.dark_blend);
         gl.uniform_1_f32(
             uo.u_warp_p.as_ref(),
-            if fx.warp_active { fx.warp_progress } else { -1.0 },
+            if fx.warp_active {
+                fx.warp_progress
+            } else {
+                -1.0
+            },
         );
         gl.uniform_2_f32(uo.u_warp_from.as_ref(), fx.warp_from[0], fx.warp_from[1]);
         gl.uniform_2_f32(uo.u_warp_to.as_ref(), fx.warp_to[0], fx.warp_to[1]);
@@ -2440,9 +2495,17 @@ unsafe fn render_particle_overlay(res: &GlResources, saved: &SavedGlState, scene
         );
         gl.uniform_1_f32(
             uo.u_sup_p.as_ref(),
-            if fx.supernova_active { fx.supernova_progress } else { -1.0 },
+            if fx.supernova_active {
+                fx.supernova_progress
+            } else {
+                -1.0
+            },
         );
-        gl.uniform_2_f32(uo.u_sup_from.as_ref(), fx.supernova_from[0], fx.supernova_from[1]);
+        gl.uniform_2_f32(
+            uo.u_sup_from.as_ref(),
+            fx.supernova_from[0],
+            fx.supernova_from[1],
+        );
         gl.uniform_2_f32(uo.u_sup_to.as_ref(), fx.supernova_to[0], fx.supernova_to[1]);
         gl.uniform_3_f32(
             uo.u_sup_rgb.as_ref(),
@@ -2452,7 +2515,11 @@ unsafe fn render_particle_overlay(res: &GlResources, saved: &SavedGlState, scene
         );
         gl.uniform_1_f32(
             uo.u_rec_p.as_ref(),
-            if fx.record_burst_active { fx.record_burst_progress } else { -1.0 },
+            if fx.record_burst_active {
+                fx.record_burst_progress
+            } else {
+                -1.0
+            },
         );
         gl.uniform_2_f32(
             uo.u_rec_origin.as_ref(),
@@ -2461,7 +2528,11 @@ unsafe fn render_particle_overlay(res: &GlResources, saved: &SavedGlState, scene
         );
         gl.uniform_1_f32(
             uo.u_port_p.as_ref(),
-            if fx.portal_active { fx.portal_progress } else { -1.0 },
+            if fx.portal_active {
+                fx.portal_progress
+            } else {
+                -1.0
+            },
         );
         gl.uniform_2_f32(
             uo.u_port_origin.as_ref(),
@@ -2886,7 +2957,11 @@ mod tests {
         assert_eq!(setup_calls.load(Ordering::Relaxed), 1);
         assert_eq!(shared.lock().bound_starmap_tex_id, 12);
 
-        let on_teardown = shared.lock().on_teardown.clone().expect("teardown hook set");
+        let on_teardown = shared
+            .lock()
+            .on_teardown
+            .clone()
+            .expect("teardown hook set");
         on_teardown();
         assert_eq!(teardown_calls.load(Ordering::Relaxed), 1);
         assert_eq!(shared.lock().bound_starmap_tex_id, 0);
@@ -2930,30 +3005,83 @@ mod tests {
     #[test]
     fn glsl_shaders_declare_every_rust_uniform_and_clean_light_mode_blending() {
         for name in [
-            "u_res", "u_time", "u_speed", "u_dark", "u_record", "u_frost", "u_focus",
-            "u_error", "u_orb_center", "u_parallax", "u_mouse", "u_accent", "u_glow",
+            "u_res",
+            "u_time",
+            "u_speed",
+            "u_dark",
+            "u_record",
+            "u_frost",
+            "u_focus",
+            "u_error",
+            "u_orb_center",
+            "u_parallax",
+            "u_mouse",
+            "u_accent",
+            "u_glow",
         ] {
-            assert!(ATMOSPHERE_FS.contains(name), "ATMOSPHERE_FS missing uniform {name}");
+            assert!(
+                ATMOSPHERE_FS.contains(name),
+                "ATMOSPHERE_FS missing uniform {name}"
+            );
         }
         for name in [
-            "u_time", "u_speed", "u_dark", "u_hc", "u_record", "u_frost", "u_capture",
-            "u_capture_prog", "u_offline", "u_error", "u_error_agitation", "u_accent",
-            "u_sat_count", "u_sat_pos", "u_sat_col",
+            "u_time",
+            "u_speed",
+            "u_dark",
+            "u_hc",
+            "u_record",
+            "u_frost",
+            "u_capture",
+            "u_capture_prog",
+            "u_offline",
+            "u_error",
+            "u_error_agitation",
+            "u_accent",
+            "u_sat_count",
+            "u_sat_pos",
+            "u_sat_col",
         ] {
             assert!(CORE_FS.contains(name), "CORE_FS missing uniform {name}");
         }
         for name in [
-            "u_time", "u_dark", "u_hc", "u_aspect", "u_record", "u_error", "u_accent",
-            "u_peak_norm", "u_samples",
+            "u_time",
+            "u_dark",
+            "u_hc",
+            "u_aspect",
+            "u_record",
+            "u_error",
+            "u_accent",
+            "u_peak_norm",
+            "u_samples",
         ] {
-            assert!(WAVEFORM_FS.contains(name), "WAVEFORM_FS missing uniform {name}");
+            assert!(
+                WAVEFORM_FS.contains(name),
+                "WAVEFORM_FS missing uniform {name}"
+            );
         }
         for name in [
-            "u_res", "u_aspect", "u_corner_frac", "u_time", "u_dark", "u_hc", "u_accent",
-            "u_speed", "u_record", "u_error", "u_frost", "u_capture", "u_parallax",
-            "u_cursor", "u_star_count", "u_star_pos", "u_star_col",
+            "u_res",
+            "u_aspect",
+            "u_corner_frac",
+            "u_time",
+            "u_dark",
+            "u_hc",
+            "u_accent",
+            "u_speed",
+            "u_record",
+            "u_error",
+            "u_frost",
+            "u_capture",
+            "u_parallax",
+            "u_cursor",
+            "u_star_count",
+            "u_star_pos",
+            "u_star_col",
         ] {
-            assert!(STARMAP_FS.contains(name), "STARMAP_FS missing uniform {name}");
+            assert!(
+                STARMAP_FS.contains(name),
+                "STARMAP_FS missing uniform {name}"
+            );
         }
         assert!(
             !STARMAP_FS.contains("col - starfield"),

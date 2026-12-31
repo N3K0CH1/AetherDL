@@ -54,7 +54,7 @@ export component AppWindow inherits Window {
     in-out property <string> active-view: "downloads"; // downloads|grabber|history|quotas|settings
     in-out property <string> active-category: "all";
     in property <string> active-category-label: "";
-    in property <string> app-version: "3.2.3";
+    in property <string> app-version: "3.2.4";
 
     // ── Titlebar & Live Throughput State ──────────────────────────────────
     in property <string> speed-text: "0 B/s";
@@ -308,6 +308,17 @@ export component AppWindow inherits Window {
             && OverlayStore.telemetry-popover == "none"
             && !root.any-non-inspector-search-focused()
             && !root.inspector-had-focus) {
+            key-scope.focus();
+        }
+    }
+
+    public function restore-key-focus-from-toast() {
+        if (OverlayStore.active-modal == "none"
+            && !OverlayStore.command-palette-open
+            && OverlayStore.telemetry-popover == "none"
+            && !OverlayStore.context-menu-open
+            && !titlebar.has-open-menu()
+            && !root.any-text-input-focused()) {
             key-scope.focus();
         }
     }

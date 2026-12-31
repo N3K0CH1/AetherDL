@@ -131,13 +131,14 @@ impl SpeedMeter {
 
         // Explicit 2.5s stall decay to 0.0 so UI never shows stale trailing speed.
         if let Some(last_rec) = self.last_record_ts
-            && now.saturating_duration_since(last_rec).as_secs_f64() >= Self::STALL_DECAY_SECS {
-                self.samples.clear();
-                self.window_bytes = 0;
-                self.ewma = 0.0;
-                self.last_sample_ts = Some(now);
-                return 0.0;
-            }
+            && now.saturating_duration_since(last_rec).as_secs_f64() >= Self::STALL_DECAY_SECS
+        {
+            self.samples.clear();
+            self.window_bytes = 0;
+            self.ewma = 0.0;
+            self.last_sample_ts = Some(now);
+            return 0.0;
+        }
 
         let elapsed_since_start = now.saturating_duration_since(start).as_secs_f64();
         let denom = self.window_s.min(elapsed_since_start.max(0.25));
@@ -360,8 +361,8 @@ impl TokenBucketLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn speed_meter_buckets_ewma_and_stall_decay() {

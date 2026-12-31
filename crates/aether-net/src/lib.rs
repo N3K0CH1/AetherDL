@@ -17,49 +17,49 @@ pub mod reconnect;
 pub mod updater;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use thiserror::Error;
 
 pub use adapters::{
-    download_data_uri, download_ftp, download_ytdlp, probe_ftp, resolve_ytdlp_cookies_browser_arg,
-    FtpDownloadOptions, FtpDownloadOutcome, FtpProbeResult, YtdlpOptions,
+    FtpDownloadOptions, FtpDownloadOutcome, FtpProbeResult, YtdlpOptions, download_data_uri,
+    download_ftp, download_ytdlp, probe_ftp, resolve_ytdlp_cookies_browser_arg,
 };
 pub use archives::{
+    ArchiveError, ExtractOptions, MultiVolumeReader, SplitArchiveInfo, SplitArchiveKind,
     archive_stem, detect_archive_encryption, detect_archive_file_encryption, extract_archive,
-    is_extractable_archive_name, sanitize_archive_member_path, split_archive_info, ArchiveError,
-    ExtractOptions, MultiVolumeReader, SplitArchiveInfo, SplitArchiveKind,
+    is_extractable_archive_name, sanitize_archive_member_path, split_archive_info,
 };
 pub use chunk_pool::{ChunkPoolCoordinator, ChunkWritePipeline};
 pub use client::{
+    HttpClientConfig, ManagedCookieJar, ProbeResult, RedirectHopGuard, RedirectResponse,
     build_http_client, clear_chrome_tls_hosts, clear_dns_cache, clear_http_client_pool,
     compute_sec_fetch_site, detect_captcha_or_challenge, get_or_build_http_client,
     infer_tls_profile, is_chrome_tls_host, mark_chrome_tls_host, mark_chrome_tls_host_ttl,
     origin_referer, parse_content_disposition, parse_content_range, parse_strong_etag, probe_http,
     probe_http_with_client_guarded, promote_working_ip, send_with_redirects,
-    send_with_redirects_guarded, HttpClientConfig, ManagedCookieJar, ProbeResult, RedirectHopGuard,
-    RedirectResponse,
+    send_with_redirects_guarded,
 };
 pub use http_engine::{
-    download_http, global_host_caps, wait_for_stop_signal, wait_or_cancel,
     EncryptionDetectedCallback, HttpDownloadOptions, HttpDownloadOutcome, MetadataCallback,
     MetadataUpdate, PreInterceptVerdict, ProgressCallback, ProgressUpdate,
     RedirectHopGuardCallback, RefreshUrlCallback, RuntimeHostCapTable, StopOrTimeout,
+    download_http, global_host_caps, wait_for_stop_signal, wait_or_cancel,
 };
 pub use limiter::{SpeedMeter, TokenBucketLimiter};
 pub use mega::{
-    aes_ecb_decrypt, decrypt_attr, fetch_mega_file_download, make_ctr_keystream, mega_b64decode,
-    mega_b64encode, parse_mega_url, resolve_mega_url, split_file_key, stream_mega_file,
     MegaCtrDecryptor, MegaDownloadOptions, MegaDownloadOutcome, MegaFileMeta, MegaLinkKind,
-    MegaParsedUrl,
+    MegaParsedUrl, aes_ecb_decrypt, decrypt_attr, fetch_mega_file_download, make_ctr_keystream,
+    mega_b64decode, mega_b64encode, parse_mega_url, resolve_mega_url, split_file_key,
+    stream_mega_file,
 };
 pub use reconnect::{AlwaysProxyCheckFn, ReconnectCoordinator, ReconnectHooks, ReconnectResult};
 pub use updater::{
+    GITHUB_LATEST_RELEASE_API, UpdateCheckReport, UpdateProgressCallback, YTDLP_LATEST_RELEASE_API,
     check_app_release_update, check_for_updates, check_for_updates_with_overrides,
     check_ytdlp_release_update, detect_local_tools, download_and_verify_app_update,
-    is_newer_version, parse_version_tuple, update_ytdlp, UpdateCheckReport,
-    UpdateProgressCallback, GITHUB_LATEST_RELEASE_API, YTDLP_LATEST_RELEASE_API,
+    is_newer_version, parse_version_tuple, update_ytdlp,
 };
 
 /// Shared cooperative cancellation / pause flag.
@@ -101,11 +101,9 @@ pub const SINGLE_CONNECTION_HOSTS: &[&str] = &["rapidgator", "rg.to", "nitroflar
 
 /// Default Chrome 136 User-Agent matching `wreq_util::Profile::Chrome136`.
 #[cfg(windows)]
-pub const DEFAULT_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 #[cfg(not(windows))]
-pub const DEFAULT_USER_AGENT: &str =
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
 /// Unified error type across all `aether-net` engines, adapters, and clients.
 #[derive(Debug, Error)]
@@ -224,9 +222,8 @@ pub fn host_matches_token(dom: &str, token: &str) -> bool {
     if t.contains('.') {
         return d == t || d.ends_with(&format!(".{t}"));
     }
-    d.split('.').any(|lbl| {
-        lbl == t || lbl.starts_with(&format!("{t}-")) || lbl.ends_with(&format!("-{t}"))
-    })
+    d.split('.')
+        .any(|lbl| lbl == t || lbl.starts_with(&format!("{t}-")) || lbl.ends_with(&format!("-{t}")))
 }
 
 /// Return a copy of headers with `Cookie`, `Authorization`, and `Proxy-Authorization` stripped.

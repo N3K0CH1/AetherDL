@@ -5515,12 +5515,25 @@ test('v3.2.3: optional-chaining calls, parenthesized receiver, frames/defaultVie
     }
   }
 
-  // Positive control: benign same-origin direct window.open remains allowed
+  // Positive controls: benign handlers remain allowed across all 3 scripts
   {
     const { result, clicks } = runProbe(SCRIPTS.flow, ({ body, h }) => {
       body.appendChild(h('button', { type: 'button', class: 'download-btn', onclick: "window.open('https://example.com/ok.zip')" }, 'Free Download'));
     });
     assert.strictEqual(result.state, 'clicked');
+    assert.strictEqual(clicks.length, 1);
+  }
+  {
+    const { result, clicks } = runProbe(SCRIPTS.hidden, ({ body, h }) => {
+      body.appendChild(h('button', { id: 'download-btn', type: 'button', onclick: "window.open('https://example.com/ok.zip')" }, 'Download'));
+    });
+    assert.strictEqual(result.state, 'clicked');
+    assert.strictEqual(clicks.length, 1);
+  }
+  {
+    const { clicks } = runProbe(SCRIPTS.cmp, ({ body, h }) => {
+      body.appendChild(h('button', { type: 'button', onclick: 'dismissBanner()' }, 'Reject All'));
+    });
     assert.strictEqual(clicks.length, 1);
   }
 });

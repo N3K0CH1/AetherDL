@@ -239,8 +239,14 @@ pub fn render_sparkline_styled(
                 Point::from_xy(0.0, pad_top),
                 Point::from_xy(0.0, h as f32 - pad_bot),
                 vec![
-                    GradientStop::new(0.0, Color::from_rgba8(rgb_b[0], rgb_b[1], rgb_b[2], fill_alpha)),
-                    GradientStop::new(0.5, Color::from_rgba8(rgb_a[0], rgb_a[1], rgb_a[2], fill_alpha / 3)),
+                    GradientStop::new(
+                        0.0,
+                        Color::from_rgba8(rgb_b[0], rgb_b[1], rgb_b[2], fill_alpha),
+                    ),
+                    GradientStop::new(
+                        0.5,
+                        Color::from_rgba8(rgb_a[0], rgb_a[1], rgb_a[2], fill_alpha / 3),
+                    ),
                     GradientStop::new(1.0, Color::from_rgba8(rgb_a[0], rgb_a[1], rgb_a[2], 0)),
                 ],
                 SpreadMode::Pad,
@@ -270,9 +276,18 @@ pub fn render_sparkline_styled(
                     Point::from_xy(pad_x, 0.0),
                     Point::from_xy(w as f32 - pad_x, 0.0),
                     vec![
-                        GradientStop::new(0.0, Color::from_rgba8(rgb_a[0], rgb_a[1], rgb_a[2], halo_alpha)),
-                        GradientStop::new(0.55, Color::from_rgba8(rgb_b[0], rgb_b[1], rgb_b[2], halo_alpha)),
-                        GradientStop::new(1.0, Color::from_rgba8(rgb_c[0], rgb_c[1], rgb_c[2], halo_alpha)),
+                        GradientStop::new(
+                            0.0,
+                            Color::from_rgba8(rgb_a[0], rgb_a[1], rgb_a[2], halo_alpha),
+                        ),
+                        GradientStop::new(
+                            0.55,
+                            Color::from_rgba8(rgb_b[0], rgb_b[1], rgb_b[2], halo_alpha),
+                        ),
+                        GradientStop::new(
+                            1.0,
+                            Color::from_rgba8(rgb_c[0], rgb_c[1], rgb_c[2], halo_alpha),
+                        ),
                     ],
                     SpreadMode::Pad,
                     Transform::identity(),
@@ -386,7 +401,13 @@ mod tests {
     #[test]
     fn render_sparkline_produces_non_empty_wide_premultiplied_rgba_with_faded_left_edge() {
         let samples = vec![
-            0.0, 120_000.0, 850_000.0, 2_400_000.0, 5_100_000.0, 4_200_000.0, 6_800_000.0,
+            0.0,
+            120_000.0,
+            850_000.0,
+            2_400_000.0,
+            5_100_000.0,
+            4_200_000.0,
+            6_800_000.0,
         ];
 
         for dark in [true, false] {

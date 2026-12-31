@@ -16,26 +16,25 @@ use aether_i18n::Translator;
 use slint::{Model, ModelRc, SharedString, VecModel};
 
 use super::downloads::{
-    apply_multi_select_click, prune_keyboard_focus, prune_multi_selection,
-    sort_downloads_filtered, step_grabber_keyboard_nav, step_keyboard_focus,
-    visible_keyboard_focus_id,
+    apply_multi_select_click, prune_keyboard_focus, prune_multi_selection, sort_downloads_filtered,
+    step_grabber_keyboard_nav, step_keyboard_focus, visible_keyboard_focus_id,
 };
 use super::grabber::{
-    complete_thumbnail_fetch, decode_thumbnail_rgba, grabber_item_matches_search,
-    select_thumbnail_urls_bounded, try_reserve_thumbnail_fetch, visible_grabber_ready_ids,
-    visible_grabber_selected_ready_ids, LruCache, THUMB_CACHE_CAPACITY, THUMB_FAILED_TTL,
+    LruCache, THUMB_CACHE_CAPACITY, THUMB_FAILED_TTL, complete_thumbnail_fetch,
+    decode_thumbnail_rgba, grabber_item_matches_search, select_thumbnail_urls_bounded,
+    try_reserve_thumbnail_fetch, visible_grabber_ready_ids, visible_grabber_selected_ready_ids,
 };
 use super::window::{
-    clamp_restored_geometry, mark_gpu_hidden_for_tray, position_visible_on_monitors,
-    prepare_gpu_restore_rebind, GpuRestoreTextures, RestoredGeometry,
+    GpuRestoreTextures, RestoredGeometry, clamp_restored_geometry, mark_gpu_hidden_for_tray,
+    position_visible_on_monitors, prepare_gpu_restore_rebind,
 };
 use super::{
-    build_universe_stars, check_speed_record_milestone, compute_sha_verify_state,
-    compute_shift_range, download_row_eq, enqueue_toast, extract_display_host, flush_db_channel,
-    format_torrent_engine_status, grabbed_row_eq, quota_row_eq, resolve_pw_modal_state,
-    resolve_sha256_completion_ui, sync_download_rows_in_place, sync_grabbed_rows_in_place,
-    sync_quota_rows_in_place, DbJob, MotionGpuTexCache, Sha256JobSnapshot, SparklineKey, UiState,
-    UiToast, MAX_ACTIVE_TOASTS, MAX_EPHEMERAL_TOASTS,
+    DbJob, MAX_ACTIVE_TOASTS, MAX_EPHEMERAL_TOASTS, MotionGpuTexCache, Sha256JobSnapshot,
+    SparklineKey, UiState, UiToast, build_universe_stars, check_speed_record_milestone,
+    compute_sha_verify_state, compute_shift_range, download_row_eq, enqueue_toast,
+    extract_display_host, flush_db_channel, format_torrent_engine_status, grabbed_row_eq,
+    quota_row_eq, resolve_pw_modal_state, resolve_sha256_completion_ui,
+    sync_download_rows_in_place, sync_grabbed_rows_in_place, sync_quota_rows_in_place,
 };
 use crate::gpu_renderer::GpuSharedState;
 use crate::{ChunkBarData, DownloadRow, GrabbedRow, QuotaRow};
@@ -96,7 +95,13 @@ fn persistent_toasts_deduplicate_by_kind_and_message() {
     let mut toasts = Vec::new();
     assert!(enqueue_toast(
         &mut toasts,
-        mk_toast("1", "warning", "Archive Locked", "file.rar needs password", true)
+        mk_toast(
+            "1",
+            "warning",
+            "Archive Locked",
+            "file.rar needs password",
+            true
+        )
     ));
     assert!(!enqueue_toast(
         &mut toasts,
@@ -125,7 +130,13 @@ fn toast_queue_caps_ephemeral_and_total_active_toasts() {
     for i in 0..8 {
         enqueue_toast(
             &mut toasts,
-            mk_toast(&format!("e{i}"), "info", "Info", &format!("ephem {i}"), false),
+            mk_toast(
+                &format!("e{i}"),
+                "info",
+                "Info",
+                &format!("ephem {i}"),
+                false,
+            ),
         );
     }
     assert_eq!(toasts.len(), MAX_EPHEMERAL_TOASTS);
@@ -135,7 +146,13 @@ fn toast_queue_caps_ephemeral_and_total_active_toasts() {
     for i in 0..4 {
         enqueue_toast(
             &mut toasts,
-            mk_toast(&format!("p{i}"), "warning", "Warn", &format!("persist {i}"), true),
+            mk_toast(
+                &format!("p{i}"),
+                "warning",
+                "Warn",
+                &format!("persist {i}"),
+                true,
+            ),
         );
     }
     assert_eq!(toasts.len(), MAX_ACTIVE_TOASTS);
@@ -145,7 +162,13 @@ fn toast_queue_caps_ephemeral_and_total_active_toasts() {
     for i in 4..10 {
         enqueue_toast(
             &mut toasts,
-            mk_toast(&format!("p{i}"), "warning", "Warn", &format!("persist {i}"), true),
+            mk_toast(
+                &format!("p{i}"),
+                "warning",
+                "Warn",
+                &format!("persist {i}"),
+                true,
+            ),
         );
     }
     assert_eq!(toasts.len(), MAX_ACTIVE_TOASTS);
@@ -402,7 +425,11 @@ fn download_row_eq_compares_fields_floats_and_chunks_by_value() {
     let b = mk_download_row("d1", 0.5, vec![mk_chunk(0, 0.5, 50), mk_chunk(1, 0.25, 25)]);
     assert!(download_row_eq(&a, &b));
 
-    let c = mk_download_row("d1", 0.5, vec![mk_chunk(0, 0.55, 55), mk_chunk(1, 0.25, 25)]);
+    let c = mk_download_row(
+        "d1",
+        0.5,
+        vec![mk_chunk(0, 0.55, 55), mk_chunk(1, 0.25, 25)],
+    );
     assert!(!download_row_eq(&a, &c));
 
     let d = mk_download_row("d1", 0.5, vec![mk_chunk(0, 0.5, 50)]);
@@ -449,10 +476,28 @@ fn sync_download_rows_in_place_updates_inserts_removes_reorders_and_preserves_un
     ));
     assert_eq!(model.row_count(), 3);
     assert!((model.row_data(1).unwrap().progress - 0.35).abs() < 1e-6);
-    assert_eq!(model.row_data(1).unwrap().chunks.row_data(0).unwrap().percent, 35);
+    assert_eq!(
+        model
+            .row_data(1)
+            .unwrap()
+            .chunks
+            .row_data(0)
+            .unwrap()
+            .percent,
+        35
+    );
 
     tracked_chunks.set_row_data(0, mk_chunk(0, 0.41, 41));
-    assert_eq!(model.row_data(0).unwrap().chunks.row_data(0).unwrap().percent, 41);
+    assert_eq!(
+        model
+            .row_data(0)
+            .unwrap()
+            .chunks
+            .row_data(0)
+            .unwrap()
+            .percent,
+        41
+    );
     tracked_chunks.set_row_data(0, mk_chunk(0, 0.4, 40));
 
     let mut d1_speed_only = mk_download_row("d1", 0.4, vec![mk_chunk(0, 0.4, 40)]);
@@ -468,7 +513,16 @@ fn sync_download_rows_in_place_updates_inserts_removes_reorders_and_preserves_un
     ));
     assert_eq!(model.row_data(0).unwrap().speed_text.as_str(), "55.0 MB/s");
     tracked_chunks.set_row_data(0, mk_chunk(0, 0.42, 42));
-    assert_eq!(model.row_data(0).unwrap().chunks.row_data(0).unwrap().percent, 42);
+    assert_eq!(
+        model
+            .row_data(0)
+            .unwrap()
+            .chunks
+            .row_data(0)
+            .unwrap()
+            .percent,
+        42
+    );
 
     assert!(!sync_download_rows_in_place(
         &model,
@@ -531,7 +585,10 @@ fn sync_quota_rows_in_place_updates_inserts_removes_and_reorders() {
             mk_quota_row("pixeldrain", 0.2, false, "Ready"),
         ],
     ));
-    assert_eq!(model.row_data(0).unwrap().status_badge.as_str(), "Resets in 09:59");
+    assert_eq!(
+        model.row_data(0).unwrap().status_badge.as_str(),
+        "Resets in 09:59"
+    );
 
     assert!(!sync_quota_rows_in_place(
         &model,
@@ -582,11 +639,25 @@ fn resolve_sha256_completion_ui_guards_stale_digest_and_suppresses_non_completed
         (Some("mismatch"), false)
     );
     assert_eq!(
-        resolve_sha256_completion_ui(true, false, &orig, Some(&item), "abcd1234", Some("abcd1234")),
+        resolve_sha256_completion_ui(
+            true,
+            false,
+            &orig,
+            Some(&item),
+            "abcd1234",
+            Some("abcd1234")
+        ),
         (None, false)
     );
     assert_eq!(
-        resolve_sha256_completion_ui(false, true, &orig, Some(&item), "abcd1234", Some("abcd1234")),
+        resolve_sha256_completion_ui(
+            false,
+            true,
+            &orig,
+            Some(&item),
+            "abcd1234",
+            Some("abcd1234")
+        ),
         (None, false)
     );
     assert_eq!(
@@ -648,7 +719,9 @@ fn ui_state_active_sha_jobs_tracks_selection_switching_dedup_and_redownload_inva
 
     st.inspected_id = Some("item-a".into());
     assert!(!st.is_inspected_sha_computing());
-    let job1 = st.begin_sha_job("item-a").expect("first SHA job must succeed");
+    let job1 = st
+        .begin_sha_job("item-a")
+        .expect("first SHA job must succeed");
     assert!(st.is_sha_computing("item-a"));
     assert!(st.is_inspected_sha_computing());
 
@@ -662,7 +735,9 @@ fn ui_state_active_sha_jobs_tracks_selection_switching_dedup_and_redownload_inva
     assert!(!st.is_sha_computing("item-a"));
     assert!(!st.is_inspected_sha_computing());
 
-    let job2 = st.begin_sha_job("item-a").expect("second SHA job must succeed");
+    let job2 = st
+        .begin_sha_job("item-a")
+        .expect("second SHA job must succeed");
     assert_ne!(job1, job2);
     assert!(!st.finish_sha_job("item-a", job1));
     assert!(st.is_inspected_sha_computing());
@@ -678,15 +753,42 @@ fn ui_state_active_sha_jobs_tracks_selection_switching_dedup_and_redownload_inva
 
 #[test]
 fn resolve_pw_modal_state_covers_all_statuses_and_completed_hint_precedence() {
-    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Completed), true), (true, false, false));
-    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Completed), false), (true, false, false));
-    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Extracting), true), (false, true, false));
-    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Extracting), false), (false, true, false));
-    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Downloading), true), (false, false, true));
-    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Queued), false), (false, false, true));
-    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Seeding), true), (false, false, true));
-    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Paused), true), (false, false, false));
-    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Failed), true), (false, false, false));
+    assert_eq!(
+        resolve_pw_modal_state(Some(DownloadStatus::Completed), true),
+        (true, false, false)
+    );
+    assert_eq!(
+        resolve_pw_modal_state(Some(DownloadStatus::Completed), false),
+        (true, false, false)
+    );
+    assert_eq!(
+        resolve_pw_modal_state(Some(DownloadStatus::Extracting), true),
+        (false, true, false)
+    );
+    assert_eq!(
+        resolve_pw_modal_state(Some(DownloadStatus::Extracting), false),
+        (false, true, false)
+    );
+    assert_eq!(
+        resolve_pw_modal_state(Some(DownloadStatus::Downloading), true),
+        (false, false, true)
+    );
+    assert_eq!(
+        resolve_pw_modal_state(Some(DownloadStatus::Queued), false),
+        (false, false, true)
+    );
+    assert_eq!(
+        resolve_pw_modal_state(Some(DownloadStatus::Seeding), true),
+        (false, false, true)
+    );
+    assert_eq!(
+        resolve_pw_modal_state(Some(DownloadStatus::Paused), true),
+        (false, false, false)
+    );
+    assert_eq!(
+        resolve_pw_modal_state(Some(DownloadStatus::Failed), true),
+        (false, false, false)
+    );
     assert_eq!(resolve_pw_modal_state(None, false), (false, false, false));
     assert_eq!(resolve_pw_modal_state(None, true), (true, false, false));
 }
@@ -696,7 +798,10 @@ fn resolve_pw_modal_state_covers_all_statuses_and_completed_hint_precedence() {
 #[test]
 fn clamp_restored_geometry_enforces_bounds_and_handles_unset_defaults() {
     // Unset 0x0 and not maximized -> None (use Slint default 1280x820)
-    assert_eq!(clamp_restored_geometry(0, 0, i32::MIN, i32::MIN, false), None);
+    assert_eq!(
+        clamp_restored_geometry(0, 0, i32::MIN, i32::MIN, false),
+        None
+    );
 
     // Maximized even with 0x0 restores maximized state cleanly
     assert_eq!(
@@ -758,7 +863,10 @@ fn visible_grabber_helpers_scope_selection_to_active_search() {
     b.id = "b".into();
     b.selected = false;
 
-    let mut c = GrabbedItem::ready("https://example.com/alpha_2.mkv".into(), "alpha_2.mkv".into());
+    let mut c = GrabbedItem::ready(
+        "https://example.com/alpha_2.mkv".into(),
+        "alpha_2.mkv".into(),
+    );
     c.id = "c".into();
     c.selected = true;
 
@@ -808,7 +916,10 @@ fn multi_select_click_and_keyboard_focus_navigation() {
 
     // Ctrl+Click d2 toggles d2 off while preserving d1 & d3
     apply_multi_select_click(&mut selected, &ordered, &mut anchor, "d2", true, false);
-    assert_eq!(selected, HashSet::from(["d1".to_string(), "d3".to_string()]));
+    assert_eq!(
+        selected,
+        HashSet::from(["d1".to_string(), "d3".to_string()])
+    );
 
     // Plain click clears multi-selection
     apply_multi_select_click(&mut selected, &ordered, &mut anchor, "d4", false, false);
@@ -816,11 +927,26 @@ fn multi_select_click_and_keyboard_focus_navigation() {
     assert_eq!(anchor.as_deref(), Some("d4"));
 
     // Keyboard Up/Down stepping clamps to ends
-    assert_eq!(step_keyboard_focus(&ordered, None, "down").as_deref(), Some("d1"));
-    assert_eq!(step_keyboard_focus(&ordered, Some("d1"), "down").as_deref(), Some("d2"));
-    assert_eq!(step_keyboard_focus(&ordered, Some("d4"), "down").as_deref(), Some("d4"));
-    assert_eq!(step_keyboard_focus(&ordered, Some("d2"), "up").as_deref(), Some("d1"));
-    assert_eq!(step_keyboard_focus(&ordered, Some("d1"), "up").as_deref(), Some("d1"));
+    assert_eq!(
+        step_keyboard_focus(&ordered, None, "down").as_deref(),
+        Some("d1")
+    );
+    assert_eq!(
+        step_keyboard_focus(&ordered, Some("d1"), "down").as_deref(),
+        Some("d2")
+    );
+    assert_eq!(
+        step_keyboard_focus(&ordered, Some("d4"), "down").as_deref(),
+        Some("d4")
+    );
+    assert_eq!(
+        step_keyboard_focus(&ordered, Some("d2"), "up").as_deref(),
+        Some("d1")
+    );
+    assert_eq!(
+        step_keyboard_focus(&ordered, Some("d1"), "up").as_deref(),
+        Some("d1")
+    );
 }
 
 #[test]
@@ -843,8 +969,8 @@ fn sparkline_dirty_key_detects_history_theme_glow_accent_and_high_contrast_chang
 
 #[test]
 fn flush_db_channel_waits_for_all_prior_fifo_jobs() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::mpsc;
 
@@ -855,10 +981,8 @@ fn flush_db_channel_waits_for_all_prior_fifo_jobs() {
         .unwrap();
 
     rt.block_on(async {
-        let dir = std::env::temp_dir().join(format!(
-            "aether_app_flush_db_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("aether_app_flush_db_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let db_path = dir.join("test.sqlite");
         let engine = aether_engine::AetherEngine::open(&db_path).expect("temp engine");
@@ -1023,25 +1147,50 @@ fn thumbnail_inflight_and_failed_ttl_allow_evicted_refetch_and_retry_after_ttl()
     let url = "https://i.ytimg.com/vi/abc/hqdefault.webp";
 
     // First reservation succeeds; duplicate inflight is deduplicated
-    assert!(try_reserve_thumbnail_fetch(&mut inflight, &mut failed, url, t0));
-    assert!(!try_reserve_thumbnail_fetch(&mut inflight, &mut failed, url, t0));
+    assert!(try_reserve_thumbnail_fetch(
+        &mut inflight,
+        &mut failed,
+        url,
+        t0
+    ));
+    assert!(!try_reserve_thumbnail_fetch(
+        &mut inflight,
+        &mut failed,
+        url,
+        t0
+    ));
 
     // Successful completion clears inflight (and does not mark failed), so LRU-evicted
     // thumbnails can cleanly be re-fetched later!
     complete_thumbnail_fetch(&mut inflight, &mut failed, url, true, t0);
     assert!(inflight.is_empty());
     assert!(failed.is_empty());
-    assert!(try_reserve_thumbnail_fetch(&mut inflight, &mut failed, url, t0));
+    assert!(try_reserve_thumbnail_fetch(
+        &mut inflight,
+        &mut failed,
+        url,
+        t0
+    ));
 
     // Failed fetch clears inflight and records TTL backoff
     complete_thumbnail_fetch(&mut inflight, &mut failed, url, false, t0);
     assert!(inflight.is_empty());
     assert!(failed.contains_key(url));
-    assert!(!try_reserve_thumbnail_fetch(&mut inflight, &mut failed, url, t0));
+    assert!(!try_reserve_thumbnail_fetch(
+        &mut inflight,
+        &mut failed,
+        url,
+        t0
+    ));
 
     // After THUMB_FAILED_TTL elapses, retry is permitted again
     let after_ttl = t0 + THUMB_FAILED_TTL + std::time::Duration::from_secs(1);
-    assert!(try_reserve_thumbnail_fetch(&mut inflight, &mut failed, url, after_ttl));
+    assert!(try_reserve_thumbnail_fetch(
+        &mut inflight,
+        &mut failed,
+        url,
+        after_ttl
+    ));
 }
 
 #[test]
@@ -1064,9 +1213,8 @@ fn decode_thumbnail_rgba_supports_png_webp_and_blocks_oversized_dimensions() {
 
     // 3. Valid minimal 1x1 lossless WebP (VP8L)
     let webp_1x1: &[u8] = &[
-        b'R', b'I', b'F', b'F', 26, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'L',
-        13, 0, 0, 0, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x07, 0x10, 0x11, 0x11, 0x88, 0x88, 0xfe,
-        0x07, 0x00,
+        b'R', b'I', b'F', b'F', 26, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'L', 13, 0,
+        0, 0, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x07, 0x10, 0x11, 0x11, 0x88, 0x88, 0xfe, 0x07, 0x00,
     ];
     let (ww, wh, wrgba) = decode_thumbnail_rgba(webp_1x1).expect("valid WebP must decode");
     assert_eq!((ww, wh), (1, 1));
@@ -1164,13 +1312,22 @@ fn grabber_thumbnail_selection_caps_70_items_without_lru_eviction_thrashing() {
     // Re-running selection + snapshot must find 100% cache hits and 0 missing URLs (no thrash!)
     let urls_pass2 = select_thumbnail_urls_bounded(&items, "", &collapsed, THUMB_CACHE_CAPACITY);
     let cached = cache.snapshot_for_keys(urls_pass2.iter().map(String::as_str));
-    let missing_count = urls_pass2.iter().filter(|u| !cached.contains_key(*u)).count();
-    assert_eq!(missing_count, 0, "steady-state >64 playlist must schedule 0 refetches");
+    let missing_count = urls_pass2
+        .iter()
+        .filter(|u| !cached.contains_key(*u))
+        .count();
+    assert_eq!(
+        missing_count, 0,
+        "steady-state >64 playlist must schedule 0 refetches"
+    );
 
     // Searching for item #68 surfaces its thumbnail inside the bounded working set
     let filtered_urls =
         select_thumbnail_urls_bounded(&items, "episode_68", &collapsed, THUMB_CACHE_CAPACITY);
-    assert_eq!(filtered_urls, vec!["https://img.example/thumb_68.webp".to_string()]);
+    assert_eq!(
+        filtered_urls,
+        vec!["https://img.example/thumb_68.webp".to_string()]
+    );
 }
 
 #[test]
@@ -1188,7 +1345,11 @@ fn position_visible_on_monitors_handles_dwm_overhang_wayland_zero_and_unplugged_
     assert!(!position_visible_on_monitors((1870, 100), 1280, &primary));
     // Wayland / virtual zero-size monitor entries fall back gracefully to valid
     let wayland_zero = vec![((0, 0), (0, 0))];
-    assert!(position_visible_on_monitors((2100, 100), 1280, &wayland_zero));
+    assert!(position_visible_on_monitors(
+        (2100, 100),
+        1280,
+        &wayland_zero
+    ));
     // Empty monitor list (headless) falls back gracefully
     assert!(position_visible_on_monitors((2100, 100), 1280, &[]));
 }
@@ -1208,11 +1369,7 @@ fn build_universe_stars_marks_only_single_largest_record_star() {
         d
     };
     // Ascending sizes all > 500 MiB — previously all 3 would get `is_record = true`!
-    let downloads = vec![
-        mk_done("d1", 600),
-        mk_done("d2", 1200),
-        mk_done("d3", 2400),
-    ];
+    let downloads = vec![mk_done("d1", 600), mk_done("d2", 1200), mk_done("d3", 2400)];
     let (stars, ids, biggest, total, count) = build_universe_stars(&downloads, "", "all", "");
     assert_eq!(count, 3);
     assert_eq!(biggest, 2400 * 1024 * 1024);
@@ -1287,10 +1444,22 @@ fn speed_record_milestone_does_not_ratchet_on_smooth_tcp_ramp_up() {
     // 3. Restarting with a persisted 50 MiB/s record does not celebrate at 50..52 MiB/s,
     //    and DOES celebrate once crossing 52.5 MiB/s via small 0.5 MiB/s increments!
     let mut persisted_rec = 50.0 * MIB;
-    assert!(!check_speed_record_milestone(&mut persisted_rec, 50.0 * MIB));
-    assert!(!check_speed_record_milestone(&mut persisted_rec, 51.0 * MIB));
-    assert!(!check_speed_record_milestone(&mut persisted_rec, 52.0 * MIB));
-    assert!(!check_speed_record_milestone(&mut persisted_rec, 52.5 * MIB));
+    assert!(!check_speed_record_milestone(
+        &mut persisted_rec,
+        50.0 * MIB
+    ));
+    assert!(!check_speed_record_milestone(
+        &mut persisted_rec,
+        51.0 * MIB
+    ));
+    assert!(!check_speed_record_milestone(
+        &mut persisted_rec,
+        52.0 * MIB
+    ));
+    assert!(!check_speed_record_milestone(
+        &mut persisted_rec,
+        52.5 * MIB
+    ));
     assert!(
         (persisted_rec - 50.0 * MIB).abs() < 1.0,
         "sub-5% ticks must NOT ratchet persisted baseline"
@@ -1470,4 +1639,35 @@ fn should_stop_motion_timer_parks_at_zero_hz_only_when_truly_settled() {
     assert!(!UiController::should_stop_motion_timer(
         true, false, false, false, true
     ));
+}
+
+#[test]
+fn is_valid_settings_uint_accepts_backend_integer_spellings_and_rejects_invalid() {
+    use super::settings::is_valid_settings_uint;
+
+    // Unbounded non-negative fields that allow empty (speed limit, torrent upload, seed time)
+    for ok in ["", "   ", "0", "01", "+1", " 250 ", "9999999999"] {
+        assert!(
+            is_valid_settings_uint(ok, 0, -1, true),
+            "expected '{ok}' to be accepted by unbounded uint validator"
+        );
+    }
+    for bad in ["-1", "1.5", "1.0", "1e3", "abc", "12px", "+"] {
+        assert!(
+            !is_valid_settings_uint(bad, 0, -1, true),
+            "expected '{bad}' to be rejected by unbounded uint validator"
+        );
+    }
+
+    // Bounded required fields (max_peers 10..=500, listen_port 1024..=65535)
+    assert!(is_valid_settings_uint("010", 10, 500, false));
+    assert!(is_valid_settings_uint("+200", 10, 500, false));
+    assert!(!is_valid_settings_uint("", 10, 500, false));
+    assert!(!is_valid_settings_uint("9", 10, 500, false));
+    assert!(!is_valid_settings_uint("501", 10, 500, false));
+
+    assert!(is_valid_settings_uint("06881", 1024, 65535, false));
+    assert!(is_valid_settings_uint("+65535", 1024, 65535, false));
+    assert!(!is_valid_settings_uint("1023", 1024, 65535, false));
+    assert!(!is_valid_settings_uint("65536", 1024, 65535, false));
 }

@@ -9,26 +9,26 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, oneshot, Notify};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, trace, warn};
 use url::Url;
 
+use crate::CaptureError;
 use crate::cookies::StoredCookie;
 use crate::policy::build_cdp_fetch_enable_params;
-use crate::CaptureError;
 
 pub const CDP_MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_ISOLATED_WORLD_NAME: &str = "aether_capture_probe";
@@ -69,10 +69,7 @@ pub struct CdpVersionInfo {
 /// - Must target loopback host ONLY (`127.0.0.1`, `[::1]`, or `localhost`)
 /// - Must have an explicit non-zero port matching `expected_port` when provided
 /// - Rejects control chars, whitespace, userinfo (`@`), and fragments (`#`)
-pub fn validate_cdp_ws_url(
-    ws_url: &str,
-    expected_port: Option<u16>,
-) -> Result<Url, CaptureError> {
+pub fn validate_cdp_ws_url(ws_url: &str, expected_port: Option<u16>) -> Result<Url, CaptureError> {
     validate_cdp_ws_url_with_path(ws_url, expected_port, "")
 }
 
@@ -148,11 +145,12 @@ pub fn validate_cdp_ws_url_with_path(
         ));
     }
     if let Some(exp) = expected_port
-        && port != exp {
-            return Err(CaptureError::InvalidUrl(format!(
-                "CDP WebSocket port mismatch: {port} != {exp}"
-            )));
-        }
+        && port != exp
+    {
+        return Err(CaptureError::InvalidUrl(format!(
+            "CDP WebSocket port mismatch: {port} != {exp}"
+        )));
+    }
     if !expected_path.is_empty() && parsed.path() != expected_path {
         return Err(CaptureError::InvalidUrl(format!(
             "CDP WebSocket path mismatch: '{}' != '{}'",
@@ -279,9 +277,7 @@ fn try_decode_chunked_body(raw: &[u8]) -> Result<Option<Vec<u8>>, CaptureError> 
         pos += rel_crlf + 2;
         if chunk_len == 0 {
             // Wait for empty trailer terminator (`\r\n`) or non-empty trailers ending in `\r\n\r\n`.
-            if raw[pos..].starts_with(b"\r\n")
-                || raw[pos..].windows(4).any(|w| w == b"\r\n\r\n")
-            {
+            if raw[pos..].starts_with(b"\r\n") || raw[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
                 return Ok(Some(out));
             }
             return Ok(None);
@@ -514,10 +510,9 @@ impl CdpClient {
             cfg.max_message_size = Some(CDP_MAX_MESSAGE_BYTES);
             cfg.max_frame_size = Some(CDP_MAX_MESSAGE_BYTES);
 
-            let (stream, _resp) =
-                tokio_tungstenite::client_async_with_config(req, tcp, Some(cfg))
-                    .await
-                    .map_err(|e| CaptureError::CdpProtocol(format!("WS handshake failed: {e}")))?;
+            let (stream, _resp) = tokio_tungstenite::client_async_with_config(req, tcp, Some(cfg))
+                .await
+                .map_err(|e| CaptureError::CdpProtocol(format!("WS handshake failed: {e}")))?;
             Ok::<_, CaptureError>(stream)
         })
         .await
@@ -544,11 +539,9 @@ impl CdpClient {
                 if closed_w.load(Ordering::SeqCst) {
                     while let Ok(msg) = rx.try_recv() {
                         if matches!(msg, Message::Close(_)) {
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(250),
-                                ws_sink.send(msg),
-                            )
-                            .await;
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(250), ws_sink.send(msg))
+                                    .await;
                             break;
                         }
                     }
@@ -735,9 +728,7 @@ impl CdpClient {
         let _ = self.tx.send(Message::Close(None));
         self.isolated_worlds.lock().clear();
         for (_, waiter) in drained {
-            let _ = waiter.send(Err(CaptureError::CdpProtocol(
-                "CDP socket closed".into(),
-            )));
+            let _ = waiter.send(Err(CaptureError::CdpProtocol("CDP socket closed".into())));
         }
         self.disconnected.notify_waiters();
     }
@@ -759,9 +750,10 @@ impl CdpClient {
             "params": params,
         });
         if let Some(sid) = session_id
-            && !sid.is_empty() {
-                msg["sessionId"] = Value::String(sid.to_string());
-            }
+            && !sid.is_empty()
+        {
+            msg["sessionId"] = Value::String(sid.to_string());
+        }
         let text = serde_json::to_string(&msg)
             .map_err(|e| CaptureError::CdpProtocol(format!("serialize CDP msg failed: {e}")))?;
         self.tx
@@ -803,17 +795,19 @@ impl CdpClient {
 
         if self.tx.send(Message::Text(text.into())).is_err() {
             self.pending.lock().remove(&id);
-            return Err(CaptureError::CdpProtocol("CDP writer channel closed".into()));
+            return Err(CaptureError::CdpProtocol(
+                "CDP writer channel closed".into(),
+            ));
         }
-        if self.closed.load(Ordering::SeqCst)
-            && self.pending.lock().remove(&id).is_some()
-        {
+        if self.closed.load(Ordering::SeqCst) && self.pending.lock().remove(&id).is_some() {
             return Err(CaptureError::CdpProtocol("CDP socket closed".into()));
         }
 
         match tokio::time::timeout(timeout, resp_rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(CaptureError::CdpProtocol("CDP response channel dropped".into())),
+            Ok(Err(_)) => Err(CaptureError::CdpProtocol(
+                "CDP response channel dropped".into(),
+            )),
             Err(_) => {
                 self.pending.lock().remove(&id);
                 Err(CaptureError::CdpTimeout(method.to_string()))
@@ -859,12 +853,13 @@ impl CdpClient {
             fid.to_string()
         } else {
             let ft = self
-                .page_get_frame_tree_with_timeout(session_id, timeout.min(Duration::from_millis(1500)))
+                .page_get_frame_tree_with_timeout(
+                    session_id,
+                    timeout.min(Duration::from_millis(1500)),
+                )
                 .await
                 .map_err(|e| {
-                    CaptureError::IsolatedWorldUnavailable(format!(
-                        "Page.getFrameTree failed: {e}"
-                    ))
+                    CaptureError::IsolatedWorldUnavailable(format!("Page.getFrameTree failed: {e}"))
                 })?;
             ft.pointer("/frameTree/frame/id")
                 .and_then(|v| v.as_str())
@@ -932,7 +927,13 @@ impl CdpClient {
             .await?;
 
         match self
-            .runtime_evaluate(expression, Some(ctx_id), return_by_value, session_id, timeout)
+            .runtime_evaluate(
+                expression,
+                Some(ctx_id),
+                return_by_value,
+                session_id,
+                timeout,
+            )
             .await
         {
             Ok(v) => Ok(v),
@@ -1026,8 +1027,13 @@ impl CdpClient {
     }
 
     pub async fn browser_close(&self) -> Result<Value, CaptureError> {
-        self.call("Browser.close", json!({}), None, Duration::from_millis(1500))
-            .await
+        self.call(
+            "Browser.close",
+            json!({}),
+            None,
+            Duration::from_millis(1500),
+        )
+        .await
     }
 
     pub async fn target_get_targets(&self) -> Result<Vec<Value>, CaptureError> {
@@ -1215,11 +1221,7 @@ impl CdpClient {
         .await
     }
 
-    pub async fn page_navigate(
-        &self,
-        url: &str,
-        session_id: &str,
-    ) -> Result<Value, CaptureError> {
+    pub async fn page_navigate(&self, url: &str, session_id: &str) -> Result<Value, CaptureError> {
         self.call(
             "Page.navigate",
             json!({ "url": url }),
@@ -1403,7 +1405,12 @@ impl CdpClient {
 
     pub async fn storage_get_cookies(&self) -> Result<Vec<StoredCookie>, CaptureError> {
         let res = self
-            .call("Storage.getCookies", json!({}), None, Duration::from_secs(3))
+            .call(
+                "Storage.getCookies",
+                json!({}),
+                None,
+                Duration::from_secs(3),
+            )
             .await?;
         let raw = res
             .get("cookies")
@@ -1431,10 +1438,7 @@ impl CdpClient {
         if cookies.is_empty() {
             return Ok(());
         }
-        let cdp_cookies: Vec<Value> = cookies
-            .iter()
-            .filter_map(format_cdp_cookie_param)
-            .collect();
+        let cdp_cookies: Vec<Value> = cookies.iter().filter_map(format_cdp_cookie_param).collect();
         if cdp_cookies.is_empty() {
             return Ok(());
         }
@@ -1698,28 +1702,38 @@ mod tests {
     #[test]
     fn cdp_ws_url_validation_enforces_scheme_loopback_port_ipv6_and_rejects_whitespace() {
         // Valid loopback endpoints
-        assert!(validate_cdp_ws_url("ws://127.0.0.1:9222/devtools/browser/abc", Some(9222)).is_ok());
-        assert!(validate_cdp_ws_url("ws://localhost:9222/devtools/browser/abc", Some(9222)).is_ok());
+        assert!(
+            validate_cdp_ws_url("ws://127.0.0.1:9222/devtools/browser/abc", Some(9222)).is_ok()
+        );
+        assert!(
+            validate_cdp_ws_url("ws://localhost:9222/devtools/browser/abc", Some(9222)).is_ok()
+        );
         assert!(validate_cdp_ws_url("ws://[::1]:9222/devtools/browser/abc", Some(9222)).is_ok());
-        assert!(validate_cdp_ws_url_with_path(
-            "ws://127.0.0.1:9222/devtools/browser/uuid-1",
-            Some(9222),
-            "/devtools/browser/uuid-1"
-        )
-        .is_ok());
+        assert!(
+            validate_cdp_ws_url_with_path(
+                "ws://127.0.0.1:9222/devtools/browser/uuid-1",
+                Some(9222),
+                "/devtools/browser/uuid-1"
+            )
+            .is_ok()
+        );
 
         // Wrong port / missing port
-        assert!(validate_cdp_ws_url("ws://127.0.0.1:9223/devtools/browser/abc", Some(9222)).is_err());
+        assert!(
+            validate_cdp_ws_url("ws://127.0.0.1:9223/devtools/browser/abc", Some(9222)).is_err()
+        );
         assert!(validate_cdp_ws_url("ws://127.0.0.1/devtools/browser/abc", Some(9222)).is_err());
         assert!(validate_cdp_ws_url("ws://127.0.0.1:0/devtools/browser/abc", None).is_err());
 
         // Path mismatch
-        assert!(validate_cdp_ws_url_with_path(
-            "ws://127.0.0.1:9222/devtools/browser/wrong",
-            Some(9222),
-            "/devtools/browser/right"
-        )
-        .is_err());
+        assert!(
+            validate_cdp_ws_url_with_path(
+                "ws://127.0.0.1:9222/devtools/browser/wrong",
+                Some(9222),
+                "/devtools/browser/right"
+            )
+            .is_err()
+        );
 
         // Non-ws schemes
         for bad_scheme in [
@@ -1728,7 +1742,10 @@ mod tests {
             "https://127.0.0.1:9222/devtools/browser/abc",
             "file:///etc/passwd",
         ] {
-            assert!(validate_cdp_ws_url(bad_scheme, Some(9222)).is_err(), "should fail: {bad_scheme}");
+            assert!(
+                validate_cdp_ws_url(bad_scheme, Some(9222)).is_err(),
+                "should fail: {bad_scheme}"
+            );
         }
 
         // Non-loopback hosts
@@ -1740,7 +1757,10 @@ mod tests {
             "ws://localhost.evil.com:9222/devtools/browser/abc",
             "ws://[::ffff:127.0.0.1]:9222/devtools/browser/abc",
         ] {
-            assert!(validate_cdp_ws_url(bad_host, Some(9222)).is_err(), "should fail: {bad_host}");
+            assert!(
+                validate_cdp_ws_url(bad_host, Some(9222)).is_err(),
+                "should fail: {bad_host}"
+            );
         }
 
         // Whitespace, control chars, userinfo, fragments
@@ -1752,7 +1772,10 @@ mod tests {
             "ws://127.0.0.1:9222/devtools/browser/abc#frag",
             "",
         ] {
-            assert!(validate_cdp_ws_url(malformed, Some(9222)).is_err(), "should fail: {malformed:?}");
+            assert!(
+                validate_cdp_ws_url(malformed, Some(9222)).is_err(),
+                "should fail: {malformed:?}"
+            );
         }
     }
 
@@ -1817,7 +1840,10 @@ mod tests {
                         if ctx.is_none() {
                             mw_srv.store(true, Ordering::SeqCst);
                         }
-                        if ctx == Some(101) && params["expression"].as_str() == Some("trigger_stale") && stale_once {
+                        if ctx == Some(101)
+                            && params["expression"].as_str() == Some("trigger_stale")
+                            && stale_once
+                        {
                             stale_once = false;
                             json!({ "id": id, "error": { "code": -32000, "message": "Cannot find context with specified id" } })
                         } else {
@@ -1826,7 +1852,9 @@ mod tests {
                     }
                     _ => json!({ "id": id, "result": {} }),
                 };
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -1837,12 +1865,24 @@ mod tests {
 
         // First two evals reuse cached isolated world (101)
         let r1 = client
-            .eval_isolated("S1", "1+1", DEFAULT_ISOLATED_WORLD_NAME, true, Duration::from_secs(2))
+            .eval_isolated(
+                "S1",
+                "1+1",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap();
         assert_eq!(r1.pointer("/result/value"), Some(&json!("ctx:Some(101)")));
         let r2 = client
-            .eval_isolated("S1", "2+2", DEFAULT_ISOLATED_WORLD_NAME, true, Duration::from_secs(2))
+            .eval_isolated(
+                "S1",
+                "2+2",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap();
         assert_eq!(r2.pointer("/result/value"), Some(&json!("ctx:Some(101)")));
@@ -1850,7 +1890,13 @@ mod tests {
 
         // Stale context refreshes isolated world once to 102
         let r3 = client
-            .eval_isolated("S1", "trigger_stale", DEFAULT_ISOLATED_WORLD_NAME, true, Duration::from_secs(2))
+            .eval_isolated(
+                "S1",
+                "trigger_stale",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap();
         assert_eq!(r3.pointer("/result/value"), Some(&json!("ctx:Some(102)")));
@@ -1860,7 +1906,13 @@ mod tests {
         client.clear_isolated_world_cache(Some("S1"));
         fail_world_creation.store(true, Ordering::SeqCst);
         let err = client
-            .eval_isolated("S1", "probe()", DEFAULT_ISOLATED_WORLD_NAME, true, Duration::from_secs(2))
+            .eval_isolated(
+                "S1",
+                "probe()",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, CaptureError::IsolatedWorldUnavailable(_)));
@@ -1917,7 +1969,10 @@ mod extra_cdp_tests {
             "must return immediately after Content-Length bytes without blocking for TCP EOF"
         );
         assert_eq!(info.browser, "Chrome/159.0");
-        assert!(info.web_socket_debugger_url.ends_with("/devtools/browser/abc"));
+        assert!(
+            info.web_socket_debugger_url
+                .ends_with("/devtools/browser/abc")
+        );
     }
 
     #[tokio::test]
@@ -1946,7 +2001,10 @@ mod extra_cdp_tests {
             .await
             .unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(info.web_socket_debugger_url.ends_with("/devtools/browser/chk"));
+        assert!(
+            info.web_socket_debugger_url
+                .ends_with("/devtools/browser/chk")
+        );
     }
 
     #[tokio::test]
@@ -2033,12 +2091,24 @@ mod extra_cdp_tests {
 
         // Populate cache for S1 (ctx 201) and S2 (ctx 202)
         let r1 = client
-            .eval_isolated("S1", "1", DEFAULT_ISOLATED_WORLD_NAME, true, Duration::from_secs(2))
+            .eval_isolated(
+                "S1",
+                "1",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap();
         assert_eq!(r1.pointer("/result/value"), Some(&json!(201)));
         let r2 = client
-            .eval_isolated("S2", "1", DEFAULT_ISOLATED_WORLD_NAME, true, Duration::from_secs(2))
+            .eval_isolated(
+                "S2",
+                "1",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap();
         assert_eq!(r2.pointer("/result/value"), Some(&json!(202)));
@@ -2052,9 +2122,17 @@ mod extra_cdp_tests {
                 "params": { "frame": { "id": "SUB-F", "parentId": "MAIN-F" } }
             }))
             .unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+            .await
+            .unwrap();
         let r1_sub = client
-            .eval_isolated("S1", "1", DEFAULT_ISOLATED_WORLD_NAME, true, Duration::from_secs(2))
+            .eval_isolated(
+                "S1",
+                "1",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap();
         assert_eq!(r1_sub.pointer("/result/value"), Some(&json!(201)));
@@ -2068,14 +2146,28 @@ mod extra_cdp_tests {
                 "params": { "frame": { "id": "MAIN-F" } }
             }))
             .unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+            .await
+            .unwrap();
         let r1_nav = client
-            .eval_isolated("S1", "1", DEFAULT_ISOLATED_WORLD_NAME, true, Duration::from_secs(2))
+            .eval_isolated(
+                "S1",
+                "1",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap();
         assert_eq!(r1_nav.pointer("/result/value"), Some(&json!(203)));
         let r2_still = client
-            .eval_isolated("S2", "1", DEFAULT_ISOLATED_WORLD_NAME, true, Duration::from_secs(2))
+            .eval_isolated(
+                "S2",
+                "1",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap();
         assert_eq!(r2_still.pointer("/result/value"), Some(&json!(202)));
@@ -2088,14 +2180,28 @@ mod extra_cdp_tests {
                 "params": { "executionContextId": 203 }
             }))
             .unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+            .await
+            .unwrap();
         let r1_dest = client
-            .eval_isolated("S1", "1", DEFAULT_ISOLATED_WORLD_NAME, true, Duration::from_secs(2))
+            .eval_isolated(
+                "S1",
+                "1",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap();
         assert_eq!(r1_dest.pointer("/result/value"), Some(&json!(204)));
         let r2_still2 = client
-            .eval_isolated("S2", "1", DEFAULT_ISOLATED_WORLD_NAME, true, Duration::from_secs(2))
+            .eval_isolated(
+                "S2",
+                "1",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap();
         assert_eq!(r2_still2.pointer("/result/value"), Some(&json!(202)));
@@ -2108,9 +2214,17 @@ mod extra_cdp_tests {
                 "params": {}
             }))
             .unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+            .await
+            .unwrap();
         let r2_cleared = client
-            .eval_isolated("S2", "1", DEFAULT_ISOLATED_WORLD_NAME, true, Duration::from_secs(2))
+            .eval_isolated(
+                "S2",
+                "1",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap();
         assert_eq!(r2_cleared.pointer("/result/value"), Some(&json!(205)));
@@ -2236,7 +2350,9 @@ mod extra_cdp_tests {
                     }
                     _ => json!({ "id": id, "result": {} }),
                 };
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -2249,9 +2365,17 @@ mod extra_cdp_tests {
         client.dispatch_trusted_click(120, 240, "S1").await;
         {
             let recorded = eval_exprs.lock();
-            assert_eq!(recorded.len(), 1, "expected exactly 1 fallback Runtime.evaluate call");
+            assert_eq!(
+                recorded.len(),
+                1,
+                "expected exactly 1 fallback Runtime.evaluate call"
+            );
             let (ctx, expr) = &recorded[0];
-            assert_eq!(*ctx, Some(301), "fallback MUST execute inside isolated world");
+            assert_eq!(
+                *ctx,
+                Some(301),
+                "fallback MUST execute inside isolated world"
+            );
             assert!(
                 expr.contains("window.__aetherLastClickedEl"),
                 "fallback must reference isolated-world __aetherLastClickedEl: {expr}"
@@ -2294,12 +2418,16 @@ mod extra_cdp_tests {
         assert!(!should_broadcast_cdp_event("Network.responseReceived"));
         assert!(!should_broadcast_cdp_event("Network.dataReceived"));
         assert!(!should_broadcast_cdp_event("Network.loadingFinished"));
-        assert!(!should_broadcast_cdp_event("Network.responseReceivedExtraInfo"));
+        assert!(!should_broadcast_cdp_event(
+            "Network.responseReceivedExtraInfo"
+        ));
         assert!(should_broadcast_cdp_event("Fetch.requestPaused"));
         assert!(should_broadcast_cdp_event("Browser.downloadWillBegin"));
         assert!(should_broadcast_cdp_event("Target.targetCreated"));
         assert!(should_broadcast_cdp_event("Page.frameNavigated"));
-        assert!(should_broadcast_cdp_event("Runtime.executionContextsCleared"));
+        assert!(should_broadcast_cdp_event(
+            "Runtime.executionContextsCleared"
+        ));
         assert!(should_broadcast_cdp_event("Security.securityStateChanged"));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2323,7 +2451,9 @@ mod extra_cdp_tests {
                 "method": "Fetch.requestPaused",
                 "params": { "requestId": "CRITICAL-1" }
             });
-            ws.send(Message::Text(fetch_ev.to_string().into())).await.unwrap();
+            ws.send(Message::Text(fetch_ev.to_string().into()))
+                .await
+                .unwrap();
             tokio::time::sleep(Duration::from_millis(500)).await;
         });
 
@@ -2385,7 +2515,9 @@ mod extra_cdp_tests {
                     }
                     _ => json!({ "id": id, "result": {} }),
                 };
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -2439,7 +2571,12 @@ mod extra_cdp_tests {
         let c_call = client.clone();
         let call_task = tokio::spawn(async move {
             c_call
-                .call("Target.getTargets", json!({}), None, Duration::from_secs(10))
+                .call(
+                    "Target.getTargets",
+                    json!({}),
+                    None,
+                    Duration::from_secs(10),
+                )
                 .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2457,7 +2594,12 @@ mod extra_cdp_tests {
         // Subsequent call after close() must fail immediately
         let res2 = tokio::time::timeout(
             Duration::from_millis(200),
-            client.call("Target.getTargets", json!({}), None, Duration::from_secs(10)),
+            client.call(
+                "Target.getTargets",
+                json!({}),
+                None,
+                Duration::from_secs(10),
+            ),
         )
         .await
         .expect("call() after close() must fail immediately");
@@ -2498,7 +2640,10 @@ mod extra_cdp_tests {
             .await
             .expect("reader task MUST exit promptly on close() even against a hung WS server");
         assert!(
-            matches!(recv_res, Err(tokio::sync::broadcast::error::RecvError::Closed)),
+            matches!(
+                recv_res,
+                Err(tokio::sync::broadcast::error::RecvError::Closed)
+            ),
             "expected broadcast channel Closed once reader task exits, got: {recv_res:?}"
         );
 
@@ -2506,7 +2651,8 @@ mod extra_cdp_tests {
     }
 
     #[tokio::test]
-    async fn storage_set_cookies_preserves_session_cookies_without_expires_and_sets_persistent_cookies() {
+    async fn storage_set_cookies_preserves_session_cookies_without_expires_and_sets_persistent_cookies()
+     {
         use futures::{SinkExt, StreamExt};
         use parking_lot::Mutex as SyncMutex;
 
@@ -2528,7 +2674,9 @@ mod extra_cdp_tests {
                     *seen_srv.lock() = arr.clone();
                 }
                 let resp = json!({ "id": id, "result": {} });
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -2584,7 +2732,8 @@ mod extra_cdp_tests {
     }
 
     #[tokio::test]
-    async fn storage_set_cookies_preserves_ipv6_brackets_samesite_and_falls_back_per_cookie_on_batch_reject() {
+    async fn storage_set_cookies_preserves_ipv6_brackets_samesite_and_falls_back_per_cookie_on_batch_reject()
+     {
         use futures::{SinkExt, StreamExt};
         use parking_lot::Mutex as SyncMutex;
 
@@ -2662,7 +2811,9 @@ mod extra_cdp_tests {
                             "id": id,
                             "error": { "code": -32602, "message": "Invalid cookie fields" }
                         });
-                        ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                        ws.send(Message::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
                         continue;
                     }
                     for c in &arr {
@@ -2672,7 +2823,9 @@ mod extra_cdp_tests {
                     }
                 }
                 let resp = json!({ "id": id, "result": {} });
-                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -2730,7 +2883,11 @@ mod extra_cdp_tests {
         ];
 
         client.storage_set_cookies(&jar).await.unwrap();
-        assert_eq!(*rpc_calls.lock(), 4, "1 failed batch + 3 individual retries");
+        assert_eq!(
+            *rpc_calls.lock(),
+            4,
+            "1 failed batch + 3 individual retries"
+        );
         assert_eq!(
             *accepted.lock(),
             vec!["good_one".to_string(), "good_ipv6".to_string()],
@@ -2828,11 +2985,15 @@ mod extra_cdp_tests {
                             "id": id,
                             "error": { "code": -32602, "message": "Invalid cookie" }
                         });
-                        ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                        ws.send(Message::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
                     } else if n == 2 {
                         // 1st individual cookie succeeds
                         let resp = json!({ "id": id, "result": {} });
-                        ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                        ws.send(Message::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
                     }
                     // 2nd individual cookie (call #3) hangs -> times out
                 }

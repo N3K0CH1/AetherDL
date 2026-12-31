@@ -12,33 +12,34 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
-use tokio::sync::{mpsc, Notify};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
 use url::Url;
 
 use aether_core::fs_io::{safe_replace, safe_rmtree, safe_unlink, win_long_fs_path};
-use aether_core::platform::{kill_process_tree, ChildProcessTreeGuard};
+use aether_core::platform::{ChildProcessTreeGuard, kill_process_tree};
 use aether_core::proxy::LocalSocksHttpRelay;
 use aether_core::security::is_loopback_url;
 
 use crate::cdp::{
-    fetch_cdp_json_version, read_devtools_active_port, CdpClient, DEFAULT_ISOLATED_WORLD_NAME,
+    CdpClient, DEFAULT_ISOLATED_WORLD_NAME, fetch_cdp_json_version, read_devtools_active_port,
 };
 use crate::cookies::StoredCookie;
 use crate::js_assets;
 use crate::policy::{
-    build_chromium_launch_args, build_headless_ua_override, format_accept_language,
-    offscreen_window_xy, percent_decode_utf8, pick_capture_browser, resolve_chromium_capture_root,
-    should_use_hidden_first, validate_capture_target_url, validate_chromium_launch_args,
-    CaptureBrowserKind, CaptureBrowserSpec, CDP_BLOCKED_AD_URL_PATTERNS,
-    DEFAULT_CAPTURE_USER_AGENT,
+    CDP_BLOCKED_AD_URL_PATTERNS, CaptureBrowserKind, CaptureBrowserSpec,
+    DEFAULT_CAPTURE_USER_AGENT, build_chromium_launch_args, build_headless_ua_override,
+    format_accept_language, offscreen_window_xy, percent_decode_utf8, pick_capture_browser,
+    resolve_chromium_capture_root, should_use_hidden_first, validate_capture_target_url,
+    validate_chromium_launch_args,
 };
 use crate::{CaptureError, CaptureEvent};
 
 use super::targets::NonPrimaryBindAction;
 use super::{
-    create_private_dir_all, is_internal_browser_url, CaptureSessionManager, CaptureSessionRequest,
-    LiveBrowserDownload, ManagerShared, OpenUrlLaunchSpec, SessionContext, SessionInner,
+    CaptureSessionManager, CaptureSessionRequest, LiveBrowserDownload, ManagerShared,
+    OpenUrlLaunchSpec, SessionContext, SessionInner, create_private_dir_all,
+    is_internal_browser_url,
 };
 
 fn clear_primary_target_tracking(
@@ -186,9 +187,7 @@ pub fn normalize_profile_exit_state(profile_dir: &Path) {
         prof.insert("exited_cleanly".into(), Value::Bool(true));
         changed = true;
     }
-    if changed
-        && let Ok(serialized) = serde_json::to_string(&data)
-    {
+    if changed && let Ok(serialized) = serde_json::to_string(&data) {
         let tmp_path = prefs_path.with_file_name("Preferences.aether-tmp");
         if fs::write(win_long_fs_path(&tmp_path), serialized).is_ok() {
             let _ = safe_replace(&tmp_path, &prefs_path);
@@ -254,10 +253,7 @@ pub fn prune_stale_staging_dir(
 }
 
 /// Resolve a staging file path ONLY if it is not a symlink and stays strictly inside one of `allowed_roots`.
-pub fn resolve_safe_staging_path(
-    file_path_str: &str,
-    allowed_roots: &[&Path],
-) -> Option<PathBuf> {
+pub fn resolve_safe_staging_path(file_path_str: &str, allowed_roots: &[&Path]) -> Option<PathBuf> {
     let raw = file_path_str.trim();
     if raw.is_empty() {
         return None;
@@ -361,7 +357,10 @@ pub(crate) fn split_proxy_url_credentials(
             None => format!("{scheme}://{host_fmt}"),
         };
         let parsed_user = percent_decode_utf8(parsed.username());
-        let parsed_pass = parsed.password().map(percent_decode_utf8).unwrap_or_default();
+        let parsed_pass = parsed
+            .password()
+            .map(percent_decode_utf8)
+            .unwrap_or_default();
         let (user, pass) = if !parsed_user.is_empty() || !parsed_pass.is_empty() {
             (parsed_user, parsed_pass)
         } else {
@@ -443,8 +442,8 @@ impl CaptureSessionManager {
             inner.cancel_gen
         };
 
-        let browser_spec = pick_capture_browser(&req.preferred_browser)
-            .ok_or(CaptureError::NoBrowserAvailable)?;
+        let browser_spec =
+            pick_capture_browser(&req.preferred_browser).ok_or(CaptureError::NoBrowserAvailable)?;
 
         self.open_url_with_spec(
             req,
@@ -759,7 +758,12 @@ impl CaptureSessionManager {
         }
         if !profile_is_live {
             normalize_profile_exit_state(&profile_dir);
-            for lock_name in ["SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"] {
+            for lock_name in [
+                "SingletonLock",
+                "SingletonSocket",
+                "SingletonCookie",
+                "lockfile",
+            ] {
                 let lp = profile_dir.join(lock_name);
                 if fs::symlink_metadata(&lp).is_ok() {
                     let _ = safe_unlink(&lp);
@@ -1084,7 +1088,13 @@ impl CaptureSessionManager {
                 if eff_hidden {
                     self.hide_window_offscreen(&cdp, &new_tid).await;
                 }
-                let sid = self.shared.inner.lock().targets.primary_session().to_string();
+                let sid = self
+                    .shared
+                    .inner
+                    .lock()
+                    .targets
+                    .primary_session()
+                    .to_string();
                 if !sid.is_empty() {
                     cdp.page_navigate(&nav_url, &sid).await?;
                 }
@@ -1164,8 +1174,7 @@ impl CaptureSessionManager {
                     let inner = self.shared.inner.lock();
                     if inner.is_running()
                         && inner.relay.is_some()
-                        && inner.active_upstream_proxy_sig.as_deref()
-                            == Some(upstream_sig.as_str())
+                        && inner.active_upstream_proxy_sig.as_deref() == Some(upstream_sig.as_str())
                         && !inner.active_proxy_sig.0.is_empty()
                     {
                         Some((
@@ -1594,8 +1603,9 @@ impl CaptureSessionManager {
                     {
                         (false, false, None)
                     } else {
-                        let (ok, prev) =
-                            inner.targets.finish_allowed_attach(target_id, &sid, bind_token);
+                        let (ok, prev) = inner
+                            .targets
+                            .finish_allowed_attach(target_id, &sid, bind_token);
                         if let Some(ref old_s) = prev {
                             inner.evict_session_id(old_s);
                         }
@@ -1646,7 +1656,13 @@ impl CaptureSessionManager {
         }
         if sid.is_empty() && !tid.is_empty() {
             self.bind_primary_target(&tid).await;
-            sid = self.shared.inner.lock().targets.primary_session().to_string();
+            sid = self
+                .shared
+                .inner
+                .lock()
+                .targets
+                .primary_session()
+                .to_string();
         }
         let old_tid = tid;
         if !sid.is_empty() {
@@ -1690,7 +1706,13 @@ impl CaptureSessionManager {
                 }
                 let _ = client.target_close_target(&cleared_old_tid);
             }
-            let new_sid = self.shared.inner.lock().targets.primary_session().to_string();
+            let new_sid = self
+                .shared
+                .inner
+                .lock()
+                .targets
+                .primary_session()
+                .to_string();
             if focus {
                 self.restore_and_focus_window(&client, &new_tid, &new_sid, "probing")
                     .await;
@@ -2078,15 +2100,7 @@ impl CaptureSessionManager {
             };
             let stage_root = inner.staging_dir.clone();
             (
-                cdp,
-                pid,
-                child,
-                proc_guard,
-                ep,
-                plock,
-                promoting,
-                drained,
-                stage_root,
+                cdp, pid, child, proc_guard, ep, plock, promoting, drained, stage_root,
             )
         };
 
@@ -2279,8 +2293,8 @@ fn spawn_windows_noactivate(
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, ResumeThread, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
-        PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
+        CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CreateProcessW, PROCESS_INFORMATION,
+        ResumeThread, STARTF_USESHOWWINDOW, STARTUPINFOW,
     };
 
     const SW_SHOWNOACTIVATE: u16 = 4;
@@ -2373,7 +2387,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_primary_target_preclaims_primary_so_inflight_attached_event_never_marks_grace_or_kills_on_html()
-    {
+     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let closed_targets = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -2539,9 +2553,11 @@ mod tests {
             inner.cdp = Some(cdp.clone());
             inner.headless_mode = true;
             // Simulate an early auto-attach putting TID-PRE into GracePopup before bind
-            inner
-                .targets
-                .mark_grace_popup("TID-PRE", Instant::now() + Duration::from_secs(6), None);
+            inner.targets.mark_grace_popup(
+                "TID-PRE",
+                Instant::now() + Duration::from_secs(6),
+                None,
+            );
         }
 
         mgr.bind_primary_target("TID-PRE").await;
@@ -2556,9 +2572,11 @@ mod tests {
         // Failed attach MUST roll back primary_id / primary_session
         {
             let mut inner = mgr.shared.inner.lock();
-            inner
-                .targets
-                .mark_grace_popup("TID-FAIL", Instant::now() + Duration::from_secs(6), None);
+            inner.targets.mark_grace_popup(
+                "TID-FAIL",
+                Instant::now() + Duration::from_secs(6),
+                None,
+            );
         }
         mgr.bind_primary_target("TID-FAIL").await;
         {

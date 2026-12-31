@@ -3,7 +3,7 @@
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
 //! Headless Slint software-renderer screenshot generator for visual UI/UX verification
-//! and `docs/screenshots/*.png` generation of AetherDL 3.2.3 across Obsidian Studio,
+//! and `docs/screenshots/*.png` generation of AetherDL 3.2.4 across Obsidian Studio,
 //! Light Pearl, LinkGrabber (with video thumbnail), Host Quotas, Proxies Settings,
 //! Command Palette, and German Localization.
 
@@ -87,7 +87,11 @@ fn sample_video_thumbnail() -> Image {
             // Rich twilight aurora cinema sky + warm horizon + silhouette hills
             let ridge = 0.66 + 0.08 * (nx * 5.2).sin() + 0.04 * (nx * 11.0).cos();
             let (mut r, mut g, mut b) = if ny > ridge {
-                (10.0 + 10.0 * (1.0 - ny), 16.0 + 14.0 * (1.0 - ny), 32.0 + 22.0 * (1.0 - ny))
+                (
+                    10.0 + 10.0 * (1.0 - ny),
+                    16.0 + 14.0 * (1.0 - ny),
+                    32.0 + 22.0 * (1.0 - ny),
+                )
             } else {
                 let glow = (-((nx - 0.65).powi(2) * 5.0 + (ny - 0.34).powi(2) * 7.0)).exp();
                 let r = 14.0 + 42.0 * ny + 180.0 * glow * 0.65;
@@ -126,10 +130,34 @@ fn sample_video_thumbnail() -> Image {
 
 fn sample_downloads() -> Vec<DownloadRow> {
     let chunks_4 = ModelRc::new(VecModel::from(vec![
-        ChunkBarData { id: 0, start_ratio: 0.0, width_ratio: 0.25, fill_ratio: 0.70, percent: 70 },
-        ChunkBarData { id: 1, start_ratio: 0.25, width_ratio: 0.25, fill_ratio: 0.59, percent: 59 },
-        ChunkBarData { id: 2, start_ratio: 0.50, width_ratio: 0.25, fill_ratio: 0.53, percent: 53 },
-        ChunkBarData { id: 3, start_ratio: 0.75, width_ratio: 0.25, fill_ratio: 0.42, percent: 42 },
+        ChunkBarData {
+            id: 0,
+            start_ratio: 0.0,
+            width_ratio: 0.25,
+            fill_ratio: 0.70,
+            percent: 70,
+        },
+        ChunkBarData {
+            id: 1,
+            start_ratio: 0.25,
+            width_ratio: 0.25,
+            fill_ratio: 0.59,
+            percent: 59,
+        },
+        ChunkBarData {
+            id: 2,
+            start_ratio: 0.50,
+            width_ratio: 0.25,
+            fill_ratio: 0.53,
+            percent: 53,
+        },
+        ChunkBarData {
+            id: 3,
+            start_ratio: 0.75,
+            width_ratio: 0.25,
+            fill_ratio: 0.42,
+            percent: 42,
+        },
     ]));
     let empty_chunks = ModelRc::new(VecModel::from(Vec::<ChunkBarData>::new()));
     vec![
@@ -248,8 +276,20 @@ fn sample_downloads() -> Vec<DownloadRow> {
             media_profile: s(""),
             completed_at_text: s(""),
             chunks: ModelRc::new(VecModel::from(vec![
-                ChunkBarData { id: 0, start_ratio: 0.0, width_ratio: 0.50, fill_ratio: 0.49, percent: 49 },
-                ChunkBarData { id: 1, start_ratio: 0.50, width_ratio: 0.50, fill_ratio: 0.39, percent: 39 },
+                ChunkBarData {
+                    id: 0,
+                    start_ratio: 0.0,
+                    width_ratio: 0.50,
+                    fill_ratio: 0.49,
+                    percent: 49,
+                },
+                ChunkBarData {
+                    id: 1,
+                    start_ratio: 0.50,
+                    width_ratio: 0.50,
+                    fill_ratio: 0.39,
+                    percent: 39,
+                },
             ])),
             is_selected: false,
             is_multi_selected: false,
@@ -366,7 +406,7 @@ fn main() {
         })
         .collect();
 
-    app.set_app_version(s("3.2.3"));
+    app.set_app_version(s("3.2.4"));
     app.set_speed_text(s("129.4 MB/s"));
     app.set_active_status_text(s("4 active"));
     app.set_has_active_downloads(true);
@@ -679,7 +719,9 @@ fn main() {
             direct_badge: s(""),
             proxy_badge: s(""),
             reason: s(""),
-            note: s("Account-wide Dropbox bandwidth limit — IP rotation cannot bypass global caps."),
+            note: s(
+                "Account-wide Dropbox bandwidth limit — IP rotation cannot bypass global caps.",
+            ),
             tracked_text: s("Tracked: 640 MB"),
         },
         QuotaRow {
@@ -762,14 +804,70 @@ fn main() {
     os.set_command_palette_open(true);
     os.set_command_selected_index(3);
     os.set_command_items(ModelRc::new(VecModel::from(vec![
-        CommandRow { id: s("nav.downloads"), group: s("NAVIGATION"), title: s("Downloads"), shortcut: s("Ctrl+1"), active: true, badge: s("") },
-        CommandRow { id: s("tx.import"), group: s("TRANSFERS"), title: s("Import Links or .torrent…"), shortcut: s("Ctrl+I"), active: false, badge: s("") },
-        CommandRow { id: s("proxy.mode.auto_rotate"), group: s("PROXIES & CAPTURE"), title: s("Auto-Rotate on Quota / Cooldown (Recommended)"), shortcut: s(""), active: true, badge: s("") },
-        CommandRow { id: s("proxy.mode.always_proxy"), group: s("PROXIES & CAPTURE"), title: s("Always Use Proxy Pool"), shortcut: s(""), active: false, badge: s("") },
-        CommandRow { id: s("proxy.mode.off"), group: s("PROXIES & CAPTURE"), title: s("Off (Direct Only)"), shortcut: s(""), active: false, badge: s("") },
-        CommandRow { id: s("ui.toggle_theme"), group: s("INTERFACE & TOOLS"), title: s("Switch Dark / Light Theme"), shortcut: s("Ctrl+T"), active: false, badge: s("Dark") },
-        CommandRow { id: s("lang.en"), group: s("LANGUAGE"), title: s("Language: English"), shortcut: s(""), active: true, badge: s("EN") },
-        CommandRow { id: s("lang.de"), group: s("LANGUAGE"), title: s("Language: Deutsch (German)"), shortcut: s(""), active: false, badge: s("DE") },
+        CommandRow {
+            id: s("nav.downloads"),
+            group: s("NAVIGATION"),
+            title: s("Downloads"),
+            shortcut: s("Ctrl+1"),
+            active: true,
+            badge: s(""),
+        },
+        CommandRow {
+            id: s("tx.import"),
+            group: s("TRANSFERS"),
+            title: s("Import Links or .torrent…"),
+            shortcut: s("Ctrl+I"),
+            active: false,
+            badge: s(""),
+        },
+        CommandRow {
+            id: s("proxy.mode.auto_rotate"),
+            group: s("PROXIES & CAPTURE"),
+            title: s("Auto-Rotate on Quota / Cooldown (Recommended)"),
+            shortcut: s(""),
+            active: true,
+            badge: s(""),
+        },
+        CommandRow {
+            id: s("proxy.mode.always_proxy"),
+            group: s("PROXIES & CAPTURE"),
+            title: s("Always Use Proxy Pool"),
+            shortcut: s(""),
+            active: false,
+            badge: s(""),
+        },
+        CommandRow {
+            id: s("proxy.mode.off"),
+            group: s("PROXIES & CAPTURE"),
+            title: s("Off (Direct Only)"),
+            shortcut: s(""),
+            active: false,
+            badge: s(""),
+        },
+        CommandRow {
+            id: s("ui.toggle_theme"),
+            group: s("INTERFACE & TOOLS"),
+            title: s("Switch Dark / Light Theme"),
+            shortcut: s("Ctrl+T"),
+            active: false,
+            badge: s("Dark"),
+        },
+        CommandRow {
+            id: s("lang.en"),
+            group: s("LANGUAGE"),
+            title: s("Language: English"),
+            shortcut: s(""),
+            active: true,
+            badge: s("EN"),
+        },
+        CommandRow {
+            id: s("lang.de"),
+            group: s("LANGUAGE"),
+            title: s("Language: Deutsch (German)"),
+            shortcut: s(""),
+            active: false,
+            badge: s("DE"),
+        },
     ])));
     save_frame(&sw, 1280, 820, &out_dir.join("command-palette-dark.png"));
 

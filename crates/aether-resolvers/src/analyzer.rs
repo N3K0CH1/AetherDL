@@ -17,7 +17,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
-use aether_core::models::{infer_category, GrabbedItem, MediaStreamInfo};
+use aether_core::models::{GrabbedItem, MediaStreamInfo, infer_category};
 use aether_core::platform::{
     configure_async_background_command, find_binary, kill_process_tree_async,
 };
@@ -31,9 +31,9 @@ use aether_net::client::{
     send_with_redirects_guarded,
 };
 use aether_net::mega::resolve_mega_url;
-use aether_net::{NetError, DEFAULT_USER_AGENT};
-use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE as B64_URL};
+use aether_net::{DEFAULT_USER_AGENT, NetError};
 use base64::Engine;
+use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE as B64_URL};
 use http::Method;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
@@ -43,8 +43,8 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::bencode::{
-    analyze_torrent_source, read_bounded_torrent_bytes, resolve_local_torrent_path,
-    MAX_MAGNET_TORRENT_BYTES,
+    MAX_MAGNET_TORRENT_BYTES, analyze_torrent_source, read_bounded_torrent_bytes,
+    resolve_local_torrent_path,
 };
 use crate::debrid::{
     is_debrid_only_host, is_debrid_supported_host_with_local_address,
@@ -52,12 +52,12 @@ use crate::debrid::{
 };
 use crate::direct_code::resolve_file_host;
 use crate::{
+    FAST_FREE_HOSTS, KNOWN_MEDIA_HOSTS, MAX_RESOLVER_HTML_BYTES, ResolverContext, ResolverError,
     build_initial_jar, build_resolver_client, check_proxy_hop, host_matches_domain, html_unescape,
     is_bunkr_or_cyberdrop, is_direct_extension, is_file_host, is_remote_to_internal,
     is_viking_mirror, make_error_item, make_proxy_hop_guard, map_net_err, redact_err_for_ctx,
     resolve_relative_url, same_site_for_cookies, send_get_single, try_read_bounded_bytes,
-    try_read_bounded_text, ResolverContext, ResolverError, FAST_FREE_HOSTS, KNOWN_MEDIA_HOSTS,
-    MAX_RESOLVER_HTML_BYTES,
+    try_read_bounded_text,
 };
 
 /// 12 plain URL shorteners followed automatically during redirect unwrapping.
@@ -112,9 +112,33 @@ const KNOWN_QUERY_REDIRECT_HOSTS: &[&str] = &[
 ];
 
 const NON_MEDIA_BINARY_EXTS: &[&str] = &[
-    ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".zst", ".iso", ".img",
-    ".dmg", ".exe", ".msi", ".deb", ".rpm", ".apk", ".appimage", ".pkg", ".bin", ".pdf", ".epub",
-    ".docx", ".xlsx", ".pptx", ".torrent",
+    ".zip",
+    ".7z",
+    ".rar",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".xz",
+    ".txz",
+    ".bz2",
+    ".zst",
+    ".iso",
+    ".img",
+    ".dmg",
+    ".exe",
+    ".msi",
+    ".deb",
+    ".rpm",
+    ".apk",
+    ".appimage",
+    ".pkg",
+    ".bin",
+    ".pdf",
+    ".epub",
+    ".docx",
+    ".xlsx",
+    ".pptx",
+    ".torrent",
 ];
 
 const DEEP_SCAN_SKIP_EXTS: &[&str] = &[".json", ".xml", ".svg", ".webp", ".ico", ".css", ".js"];
@@ -353,16 +377,14 @@ pub fn extract_urls(raw_text: &str) -> Vec<String> {
             .as_str()
             .trim_end_matches(['.', ',', ';', ':', '!', '?', '"', '\''])
             .to_string();
-        while cleaned.ends_with(')')
-            && cleaned.matches('(').count() < cleaned.matches(')').count()
+        while cleaned.ends_with(')') && cleaned.matches('(').count() < cleaned.matches(')').count()
         {
             cleaned.pop();
             cleaned = cleaned
                 .trim_end_matches(['.', ',', ';', ':', '!', '?', '"', '\''])
                 .to_string();
         }
-        while cleaned.ends_with(']')
-            && cleaned.matches('[').count() < cleaned.matches(']').count()
+        while cleaned.ends_with(']') && cleaned.matches('[').count() < cleaned.matches(']').count()
         {
             cleaned.pop();
             cleaned = cleaned
@@ -428,9 +450,11 @@ pub fn normalize_share_url(raw_url: &str) -> String {
         }
     }
 
-    if matches!(host.as_str(), "drive.google.com" | "docs.google.com") && !path.contains("/folders/")
+    if matches!(host.as_str(), "drive.google.com" | "docs.google.com")
+        && !path.contains("/folders/")
     {
-        let file_re = GDRIVE_FILE_RE.get_or_init(|| Regex::new(r"/file/d/([a-zA-Z0-9_-]+)").unwrap());
+        let file_re =
+            GDRIVE_FILE_RE.get_or_init(|| Regex::new(r"/file/d/([a-zA-Z0-9_-]+)").unwrap());
         let valid_re = VALID_ID_RE.get_or_init(|| Regex::new(r"^[a-zA-Z0-9_-]+$").unwrap());
         let fid = file_re
             .captures(&path)
@@ -546,9 +570,10 @@ pub fn decode_adfly_ysmm(ysmm: &str) -> Option<String> {
                 if let Some(d2) = joined[j].to_digit(10) {
                     let s = d1 ^ d2;
                     if s < 10
-                        && let Some(c) = char::from_digit(s, 10) {
-                            joined[i] = c;
-                        }
+                        && let Some(c) = char::from_digit(s, 10)
+                    {
+                        joined[i] = c;
+                    }
                     i = j;
                     break;
                 }
@@ -608,8 +633,10 @@ fn should_check_query_redirect(raw_url: &str) -> bool {
 }
 
 fn starts_with_http_scheme(s: &str) -> bool {
-    s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        || s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    s.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || s.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
 fn extract_static_query_redirect(raw_url: &str) -> Option<String> {
@@ -718,15 +745,17 @@ pub async fn unwrap_redirect_chain(
 
         if should_check_query_redirect(&current)
             && let Some(q_next) = extract_static_query_redirect(&current)
-                && q_next != current {
-                    if is_remote_to_internal(&current, &q_next) {
-                        return Err(ResolverError::BlockedInternal(
-                            "Blocked redirect from a remote URL to a loopback or internal network address".into(),
-                        ));
-                    }
-                    current = q_next;
-                    continue;
-                }
+            && q_next != current
+        {
+            if is_remote_to_internal(&current, &q_next) {
+                return Err(ResolverError::BlockedInternal(
+                    "Blocked redirect from a remote URL to a loopback or internal network address"
+                        .into(),
+                ));
+            }
+            current = q_next;
+            continue;
+        }
 
         let is_ad = is_ad_shortener_host(&current);
         let is_plain = is_plain_shortener_host(&current);
@@ -866,17 +895,18 @@ pub fn classify_host_speed(raw_url: &str, is_debrid: bool, engine: &str) -> (u8,
         return (1, "fast");
     }
     if let Ok(parsed) = Url::parse(raw_url)
-        && let Some(host) = parsed.host_str() {
-            let norm = normalize_host_dots(host);
-            if FAST_FREE_HOSTS
-                .iter()
-                .any(|tok| host_matches_domain(&norm, tok))
-                || is_bunkr_or_cyberdrop(&norm)
-                || is_viking_mirror(&norm)
-            {
-                return (1, "fast");
-            }
+        && let Some(host) = parsed.host_str()
+    {
+        let norm = normalize_host_dots(host);
+        if FAST_FREE_HOSTS
+            .iter()
+            .any(|tok| host_matches_domain(&norm, tok))
+            || is_bunkr_or_cyberdrop(&norm)
+            || is_viking_mirror(&norm)
+        {
+            return (1, "fast");
         }
+    }
     if is_debrid_only_host(raw_url) {
         return (3, "throttled");
     }
@@ -896,7 +926,10 @@ fn normalize_vcodec(raw: &str) -> String {
     if v.starts_with("avc1") || v.starts_with("h264") {
         return "avc1".into();
     }
-    if v.starts_with("hev1") || v.starts_with("hvc1") || v.starts_with("hevc") || v.starts_with("h265")
+    if v.starts_with("hev1")
+        || v.starts_with("hvc1")
+        || v.starts_with("hevc")
+        || v.starts_with("h265")
     {
         return "hevc".into();
     }
@@ -919,11 +952,12 @@ fn infer_format_height(f: &Value) -> u32 {
     for key in ["resolution", "format_note"] {
         if let Some(s) = f.get(key).and_then(Value::as_str)
             && let Some(c) = re.captures(s)
-                && let Some(m) = c.get(1).or_else(|| c.get(2))
-                    && let Ok(h) = m.as_str().parse::<u32>()
-                        && h > 0 {
-                            return h;
-                        }
+            && let Some(m) = c.get(1).or_else(|| c.get(2))
+            && let Ok(h) = m.as_str().parse::<u32>()
+            && h > 0
+        {
+            return h;
+        }
     }
     0
 }
@@ -965,7 +999,10 @@ pub fn extract_media_catalog(info: &Value) -> (Vec<MediaStreamInfo>, Vec<MediaSt
         return (Vec::new(), Vec::new());
     };
     let duration = info.get("duration").map(json_duration_secs).unwrap_or(0);
-    let is_live = info.get("is_live").and_then(Value::as_bool).unwrap_or(false);
+    let is_live = info
+        .get("is_live")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let has_direct_video = formats.iter().any(|f| {
         let proto = f
@@ -1044,7 +1081,10 @@ pub fn extract_media_catalog(info: &Value) -> (Vec<MediaStreamInfo>, Vec<MediaSt
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0)
                 .round() as u32;
-            let has_exact_sz = f.get("filesize").and_then(Value::as_u64).is_some_and(|s| s > 0);
+            let has_exact_sz = f
+                .get("filesize")
+                .and_then(Value::as_u64)
+                .is_some_and(|s| s > 0);
             let filesize = if is_live {
                 0
             } else {
@@ -1112,10 +1152,9 @@ pub fn extract_media_catalog(info: &Value) -> (Vec<MediaStreamInfo>, Vec<MediaSt
         }
     }
 
-    let mut media_streams: Vec<MediaStreamInfo> = best_video.into_values().map(|(_, s)| s).collect();
-    media_streams.sort_by(|a, b| {
-        (b.height, b.fps, b.tbr_kbps).cmp(&(a.height, a.fps, a.tbr_kbps))
-    });
+    let mut media_streams: Vec<MediaStreamInfo> =
+        best_video.into_values().map(|(_, s)| s).collect();
+    media_streams.sort_by_key(|a| std::cmp::Reverse((a.height, a.fps, a.tbr_kbps)));
 
     audio_scored.sort_by_key(|b| std::cmp::Reverse(b.0));
     let audio_streams: Vec<MediaStreamInfo> = audio_scored.into_iter().map(|(_, s)| s).collect();
@@ -1123,7 +1162,10 @@ pub fn extract_media_catalog(info: &Value) -> (Vec<MediaStreamInfo>, Vec<MediaSt
     (media_streams, audio_streams)
 }
 
-fn match_tier_streams<'a>(streams: &'a [MediaStreamInfo], tier_id: &str) -> Vec<&'a MediaStreamInfo> {
+fn match_tier_streams<'a>(
+    streams: &'a [MediaStreamInfo],
+    tier_id: &str,
+) -> Vec<&'a MediaStreamInfo> {
     if streams.is_empty() {
         return Vec::new();
     }
@@ -1151,13 +1193,17 @@ fn pick_audio_for_container<'a>(
         return None;
     }
     if container == "mp4" {
-        if let Some(a) = audio_streams.iter().find(|a| a.ext == "m4a" || a.ext == "mp4") {
+        if let Some(a) = audio_streams
+            .iter()
+            .find(|a| a.ext == "m4a" || a.ext == "mp4")
+        {
             return Some(a);
         }
     } else if container == "webm"
-        && let Some(a) = audio_streams.iter().find(|a| a.ext == "webm") {
-            return Some(a);
-        }
+        && let Some(a) = audio_streams.iter().find(|a| a.ext == "webm")
+    {
+        return Some(a);
+    }
     audio_streams.first()
 }
 
@@ -1178,11 +1224,7 @@ pub fn replace_media_ext(filename: &str, ext: &str) -> String {
             end -= 1;
         }
         let trimmed = stem[..end].trim_end_matches([' ', '.']);
-        if trimmed.is_empty() {
-            "media"
-        } else {
-            trimmed
-        }
+        if trimmed.is_empty() { "media" } else { trimmed }
     } else {
         stem
     };
@@ -1303,7 +1345,8 @@ pub fn resolve_grabbed_media_selection(item: &mut GrabbedItem, changed_field: &s
     if !item.media_streams.is_empty() {
         let mut formats_out = Vec::new();
         for &(tid, band, always_show) in RESOLUTION_TIERS {
-            let present_any = band.is_none() || !match_tier_streams(&item.media_streams, tid).is_empty();
+            let present_any =
+                band.is_none() || !match_tier_streams(&item.media_streams, tid).is_empty();
             if !always_show && !present_any {
                 continue;
             }
@@ -1375,9 +1418,10 @@ pub fn resolve_grabbed_media_selection(item: &mut GrabbedItem, changed_field: &s
 
     if pool_c.is_empty() {
         if let Some(&sz) = item.size_by_format.get(&item.selected_format)
-            && sz > 0 {
-                item.size_bytes = sz;
-            }
+            && sz > 0
+        {
+            item.size_bytes = sz;
+        }
         item.available_codecs.clear();
         item.resolved_format_spec.clear();
         return;
@@ -1500,7 +1544,8 @@ pub fn resolve_grabbed_media_selection(item: &mut GrabbedItem, changed_field: &s
                 };
                 sizes.insert(
                     tid.clone(),
-                    bv.filesize.saturating_add(aud.map(|a| a.filesize).unwrap_or(0)),
+                    bv.filesize
+                        .saturating_add(aud.map(|a| a.filesize).unwrap_or(0)),
                 );
             }
         }
@@ -1558,10 +1603,11 @@ pub fn pick_thumbnail(info: &Value) -> String {
         if !rt.is_empty() && is_web_url(rt) {
             if let Some((_, rest)) = rt.split_once("i.ytimg.com/vi_webp/")
                 && rt.ends_with(".webp")
-                    && let Some((vid_id, _)) = rest.split_once('/')
-                        && !vid_id.is_empty() {
-                            return format!("https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg");
-                        }
+                && let Some((vid_id, _)) = rest.split_once('/')
+                && !vid_id.is_empty()
+            {
+                return format!("https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg");
+            }
             return rt.to_string();
         }
     }
@@ -1628,7 +1674,11 @@ struct TempYtdlpConfigGuard {
 }
 
 impl TempYtdlpConfigGuard {
-    fn write_private_temp_file(prefix: &str, ext: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    fn write_private_temp_file(
+        prefix: &str,
+        ext: &str,
+        bytes: &[u8],
+    ) -> Result<std::path::PathBuf, String> {
         let path = env::temp_dir().join(format!(
             "{prefix}-{}-{}.{ext}",
             std::process::id(),
@@ -1718,7 +1768,9 @@ fn firefox_fork_profile_roots(browser_id: &str) -> Vec<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = env::var("HOME") {
-            let app_sup = PathBuf::from(home).join("Library").join("Application Support");
+            let app_sup = PathBuf::from(home)
+                .join("Library")
+                .join("Application Support");
             match browser_id {
                 "librewolf" => {
                     out.push(app_sup.join("librewolf"));
@@ -1749,10 +1801,7 @@ fn firefox_fork_profile_roots(browser_id: &str) -> Vec<std::path::PathBuf> {
                             .join("librewolf"),
                     );
                     out.push(home.join(".librewolf"));
-                    out.push(
-                        var.join("io.gitlab.librewolf-community")
-                            .join(".librewolf"),
-                    );
+                    out.push(var.join("io.gitlab.librewolf-community").join(".librewolf"));
                 }
                 "waterfox" => {
                     out.push(home.join(".waterfox"));
@@ -1767,10 +1816,7 @@ fn firefox_fork_profile_roots(browser_id: &str) -> Vec<std::path::PathBuf> {
 }
 
 fn find_newest_firefox_profile_dir(roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
-    fn consider_dir(
-        dir: &Path,
-        best: &mut Option<(std::time::SystemTime, std::path::PathBuf)>,
-    ) {
+    fn consider_dir(dir: &Path, best: &mut Option<(std::time::SystemTime, std::path::PathBuf)>) {
         let db = dir.join("cookies.sqlite");
         if let Ok(meta) = std::fs::metadata(&db)
             && meta.is_file()
@@ -1782,10 +1828,7 @@ fn find_newest_firefox_profile_dir(roots: &[std::path::PathBuf]) -> Option<std::
         }
     }
 
-    fn scan_parent(
-        parent: &Path,
-        best: &mut Option<(std::time::SystemTime, std::path::PathBuf)>,
-    ) {
+    fn scan_parent(parent: &Path, best: &mut Option<(std::time::SystemTime, std::path::PathBuf)>) {
         let Ok(rd) = std::fs::read_dir(parent) else {
             return;
         };
@@ -1936,9 +1979,7 @@ fn build_ytdlp_command_with_proxy(
         guard.path = Some(cfg_path);
     } else {
         cmd.args(["--proxy", ""]);
-        if !is_loop
-            && let Some(ref la) = ctx.local_address
-        {
+        if !is_loop && let Some(ref la) = ctx.local_address {
             let clean = la.trim();
             if !clean.is_empty() {
                 cmd.args(["--source-address", clean]);
@@ -2034,12 +2075,12 @@ async fn run_ytdlp_json(
         let relay =
             aether_core::proxy::LocalSocksHttpRelay::start(host.to_string(), port, user, pass)
                 .await
-            .map_err(|e| {
-                redact_err_for_ctx(
-                    &format!("Failed starting local SOCKS5 relay for yt-dlp: {e}"),
-                    ctx,
-                )
-            })?;
+                .map_err(|e| {
+                    redact_err_for_ctx(
+                        &format!("Failed starting local SOCKS5 relay for yt-dlp: {e}"),
+                        ctx,
+                    )
+                })?;
         proxy_override = Some(relay.proxy_url.clone());
         _relay_guard = Some(relay);
     }
@@ -2369,7 +2410,10 @@ pub async fn analyze_with_ytdlp(url: &str, ctx: &ResolverContext) -> Vec<Grabbed
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            item.formats = DEFAULT_MEDIA_FORMATS.iter().map(|s| (*s).to_string()).collect();
+            item.formats = DEFAULT_MEDIA_FORMATS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
             item.selected_format = default_quality.to_string();
             item.is_live = entry
                 .get("is_live")
@@ -2399,11 +2443,7 @@ pub async fn analyze_with_ytdlp(url: &str, ctx: &ResolverContext) -> Vec<Grabbed
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(url);
-    let raw_stream = info
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+    let raw_stream = info.get("url").and_then(Value::as_str).unwrap_or("").trim();
     let raw_manifest = info
         .get("manifest_url")
         .and_then(Value::as_str)
@@ -2446,7 +2486,10 @@ pub async fn analyze_with_ytdlp(url: &str, ctx: &ResolverContext) -> Vec<Grabbed
     } else {
         url.to_string()
     };
-    let is_live = info.get("is_live").and_then(Value::as_bool).unwrap_or(false);
+    let is_live = info
+        .get("is_live")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let was_live = info
         .get("was_live")
         .and_then(Value::as_bool)
@@ -2506,7 +2549,10 @@ pub async fn analyze_with_ytdlp(url: &str, ctx: &ResolverContext) -> Vec<Grabbed
     single.thumbnail = pick_thumbnail(&info);
     single.duration = info.get("duration").map(json_duration_secs).unwrap_or(0);
     single.uploader = uploader;
-    single.formats = DEFAULT_MEDIA_FORMATS.iter().map(|s| (*s).to_string()).collect();
+    single.formats = DEFAULT_MEDIA_FORMATS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     single.selected_format = default_quality.to_string();
     single.is_live = is_live;
     single.was_live = was_live;
@@ -2542,8 +2588,8 @@ fn parse_scraped_html(
         .unwrap_or(safe_host);
 
     const NAV_WORDS: &[&str] = &[
-        "login", "signin", "signup", "register", "pricing", "premium", "terms", "privacy",
-        "about", "contact", "faq", "help", "dmca", "support", "blog", "api",
+        "login", "signin", "signup", "register", "pricing", "premium", "terms", "privacy", "about",
+        "contact", "faq", "help", "dmca", "support", "blog", "api",
     ];
 
     let mut found_urls = Vec::new();
@@ -2599,7 +2645,9 @@ fn parse_scraped_html(
                         .to_ascii_lowercase()
                 })
                 .unwrap_or_default();
-            if DEEP_SCAN_SKIP_EXTS.iter().any(|e| path_decoded.ends_with(e))
+            if DEEP_SCAN_SKIP_EXTS
+                .iter()
+                .any(|e| path_decoded.ends_with(e))
                 && !(has_dl_attr || attr == "data-download-url")
             {
                 continue;
@@ -2607,52 +2655,55 @@ fn parse_scraped_html(
 
             let mut is_deep_fh = false;
             if is_file_host(&abs_url)
-                && let Ok(p_abs) = Url::parse(&abs_url) {
-                    let h_abs = p_abs
-                        .host_str()
-                        .map(normalize_host_dots)
-                        .unwrap_or_default();
-                    let path_abs = p_abs.path().trim();
-                    let path_low = path_abs.to_ascii_lowercase();
-                    let segs: Vec<&str> = path_abs.split('/').filter(|s| !s.is_empty()).collect();
-                    let frag = p_abs.fragment().unwrap_or("");
-                    if host_matches_domain(&h_abs, "mega.nz")
-                        || host_matches_domain(&h_abs, "mega.co.nz")
-                    {
-                        is_deep_fh = (path_low.contains("/file/") || frag.starts_with('!'))
-                            && !path_low.contains("/folder/")
-                            && !frag.is_empty();
-                    } else if matches!(h_abs.as_str(), "github.com" | "www.github.com" | "codeberg.org")
-                        || host_matches_domain(&h_abs, "gitlab.com")
-                    {
-                        is_deep_fh = [
-                            "/releases/download/",
-                            "/archive/",
-                            "/raw/",
-                            "/-/raw/",
-                            "/blob/",
-                            "/-/blob/",
-                            "/src/branch/",
-                        ]
+                && let Ok(p_abs) = Url::parse(&abs_url)
+            {
+                let h_abs = p_abs
+                    .host_str()
+                    .map(normalize_host_dots)
+                    .unwrap_or_default();
+                let path_abs = p_abs.path().trim();
+                let path_low = path_abs.to_ascii_lowercase();
+                let segs: Vec<&str> = path_abs.split('/').filter(|s| !s.is_empty()).collect();
+                let frag = p_abs.fragment().unwrap_or("");
+                if host_matches_domain(&h_abs, "mega.nz")
+                    || host_matches_domain(&h_abs, "mega.co.nz")
+                {
+                    is_deep_fh = (path_low.contains("/file/") || frag.starts_with('!'))
+                        && !path_low.contains("/folder/")
+                        && !frag.is_empty();
+                } else if matches!(
+                    h_abs.as_str(),
+                    "github.com" | "www.github.com" | "codeberg.org"
+                ) || host_matches_domain(&h_abs, "gitlab.com")
+                {
+                    is_deep_fh = [
+                        "/releases/download/",
+                        "/archive/",
+                        "/raw/",
+                        "/-/raw/",
+                        "/blob/",
+                        "/-/blob/",
+                        "/src/branch/",
+                    ]
+                    .iter()
+                    .any(|tok| path_low.contains(tok));
+                } else if ((path_low.starts_with("/api/file/")
+                    || path_low.starts_with("/api/download/"))
+                    && !path_low.ends_with("/info")
+                    && !path_low.ends_with("/thumbnail")
+                    && !path_low.ends_with("/preview"))
+                    || (host_matches_domain(&h_abs, "1fichier.com") && p_abs.query().is_some())
+                {
+                    is_deep_fh = true;
+                } else if let Some(&first_seg) = segs.first()
+                    && !NAV_WORDS.contains(&first_seg.to_ascii_lowercase().as_str())
+                    && !["/folder/", "/folders/", "/album/", "/a/"]
                         .iter()
-                        .any(|tok| path_low.contains(tok));
-                    } else if ((path_low.starts_with("/api/file/")
-                        || path_low.starts_with("/api/download/"))
-                        && !path_low.ends_with("/info")
-                        && !path_low.ends_with("/thumbnail")
-                        && !path_low.ends_with("/preview"))
-                        || (host_matches_domain(&h_abs, "1fichier.com") && p_abs.query().is_some())
-                    {
-                        is_deep_fh = true;
-                    } else if let Some(&first_seg) = segs.first()
-                        && !NAV_WORDS.contains(&first_seg.to_ascii_lowercase().as_str())
-                        && !["/folder/", "/folders/", "/album/", "/a/"]
-                            .iter()
-                            .any(|tok| path_low.contains(tok))
-                    {
-                        is_deep_fh = true;
-                    }
+                        .any(|tok| path_low.contains(tok))
+                {
+                    is_deep_fh = true;
                 }
+            }
 
             if is_direct_extension(&abs_url)
                 || has_dl_attr
@@ -2675,19 +2726,20 @@ fn parse_scraped_html(
                 .attr("http-equiv")
                 .is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
                 && let Some(content) = meta.value().attr("content")
-                    && let Some(caps) = meta_re.captures(content) {
-                        let raw_u = html_unescape(&caps[1]);
-                        if let Some(joined) = resolve_relative_url(base_url, &raw_u) {
-                            let abs_u = normalize_share_url(&joined);
-                            if !seen.contains(&abs_u)
-                                && is_direct_extension(&abs_u)
-                                && is_scrapable_link(page_url, &abs_u)
-                            {
-                                seen.insert(abs_u.clone());
-                                found_urls.push(abs_u);
-                            }
-                        }
+                && let Some(caps) = meta_re.captures(content)
+            {
+                let raw_u = html_unescape(&caps[1]);
+                if let Some(joined) = resolve_relative_url(base_url, &raw_u) {
+                    let abs_u = normalize_share_url(&joined);
+                    if !seen.contains(&abs_u)
+                        && is_direct_extension(&abs_u)
+                        && is_scrapable_link(page_url, &abs_u)
+                    {
+                        seen.insert(abs_u.clone());
+                        found_urls.push(abs_u);
                     }
+                }
+            }
         }
     }
 
@@ -2771,7 +2823,10 @@ pub async fn scrape_download_links(url: &str, ctx: &ResolverContext) -> Vec<Grab
         let is_mega =
             host_matches_domain(&h_link, "mega.nz") || host_matches_domain(&h_link, "mega.co.nz");
         let mut fname = filename_from_url(&link, "");
-        if is_mega && (matches!(fname.as_str(), "" | "file" | "download") || fname.eq_ignore_ascii_case(&h_link)) {
+        if is_mega
+            && (matches!(fname.as_str(), "" | "file" | "download")
+                || fname.eq_ignore_ascii_case(&h_link))
+        {
             fname = "MEGA File".into();
         } else if fname.eq_ignore_ascii_case(&h_link) && is_file_host(&link) {
             let hk = host_key_from_url(&link);
@@ -2908,7 +2963,10 @@ async fn analyze_ftp(url: &str) -> Vec<GrabbedItem> {
 fn safe_url_hostname(raw_url: &str, default: &str) -> String {
     Url::parse(raw_url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.trim_matches(|c| c == '[' || c == ']').to_string()))
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_matches(|c| c == '[' || c == ']').to_string())
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| default.to_string())
 }
@@ -3031,9 +3089,10 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
                 eff_ctx.local_address.as_deref(),
             )
             .await
-                && deb_item.status == "ready" {
-                    return vec![deb_item];
-                }
+            && deb_item.status == "ready"
+        {
+            return vec![deb_item];
+        }
         return Vec::new();
     }
 
@@ -3143,9 +3202,10 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
                             eff_ctx.local_address.as_deref(),
                         )
                         .await
-                            && deb.status == "ready" {
-                                return vec![deb];
-                            }
+                        && deb.status == "ready"
+                    {
+                        return vec![deb];
+                    }
                     return mega_items;
                 }
                 Err(NetError::MegaQuotaExceeded { wait_seconds, .. }) => {
@@ -3276,7 +3336,14 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
         }) => {
             let mut err = make_error_item(
                 &url,
-                &safe_url_hostname(&url, if host_key.is_empty() { "File Host" } else { &host_key }),
+                &safe_url_hostname(
+                    &url,
+                    if host_key.is_empty() {
+                        "File Host"
+                    } else {
+                        &host_key
+                    },
+                ),
                 &message,
                 Some(true),
             );
@@ -3341,9 +3408,10 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
     // Step 13: HTTP probe with SSRF & Always-Proxy hop guard
     let mut probe_hdrs = HashMap::new();
     if let Some(ref ck) = eff_ctx.cookie_header
-        && !ck.trim().is_empty() {
-            probe_hdrs.insert("Cookie".into(), ck.clone());
-        }
+        && !ck.trim().is_empty()
+    {
+        probe_hdrs.insert("Cookie".into(), ck.clone());
+    }
     let probe_res = match build_resolver_client(&effective_url, &eff_ctx, 12) {
         Ok(cli) => {
             let hop_guard = make_proxy_hop_guard(&eff_ctx, &effective_url);
@@ -3405,9 +3473,10 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
                     eff_ctx.local_address.as_deref(),
                 )
                 .await
-                    && deb_item.status == "ready" {
-                        return vec![deb_item];
-                    }
+                && deb_item.status == "ready"
+            {
+                return vec![deb_item];
+            }
             let clean_err: String = redact_err_for_ctx(&e.to_string(), &eff_ctx)
                 .chars()
                 .take(180)
@@ -3539,7 +3608,8 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
     } else {
         Some(false)
     };
-    if debrid_allowed && debrid_match == Some(true)
+    if debrid_allowed
+        && debrid_match == Some(true)
         && let Some(deb_item) = unrestrict_link_with_local_address(
             &eff_ctx.settings.debrid_provider,
             &eff_ctx.settings.debrid_api_key,
@@ -3548,9 +3618,10 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
             eff_ctx.local_address.as_deref(),
         )
         .await
-            && deb_item.status == "ready" {
-                return vec![deb_item];
-            }
+        && deb_item.status == "ready"
+    {
+        return vec![deb_item];
+    }
 
     // Step 15b: Universal `yt-dlp` fallback (skip definite dead codes & binary extensions)
     let probe_code = probe.as_ref().map(|p| p.status_code).unwrap_or(200);
@@ -3580,7 +3651,9 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
     if let Some(ref p) = probe {
         if p.status_code >= 400 {
             let can_verify = matches!(p.status_code, 401 | 403 | 429 | 503);
-            if can_verify && debrid_allowed && debrid_match.is_none()
+            if can_verify
+                && debrid_allowed
+                && debrid_match.is_none()
                 && let Some(deb_item) = unrestrict_link_with_local_address(
                     &eff_ctx.settings.debrid_provider,
                     &eff_ctx.settings.debrid_api_key,
@@ -3589,9 +3662,10 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
                     eff_ctx.local_address.as_deref(),
                 )
                 .await
-                    && deb_item.status == "ready" {
-                        return vec![deb_item];
-                    }
+                && deb_item.status == "ready"
+            {
+                return vec![deb_item];
+            }
             let msg = if can_verify {
                 format!(
                     "Server returned HTTP {} — click 'Verify in App' to authenticate or complete verification.",
@@ -3607,7 +3681,8 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
         }
 
         if p.is_html {
-            if debrid_allowed && debrid_match.is_none()
+            if debrid_allowed
+                && debrid_match.is_none()
                 && let Some(deb_item) = unrestrict_link_with_local_address(
                     &eff_ctx.settings.debrid_provider,
                     &eff_ctx.settings.debrid_api_key,
@@ -3616,9 +3691,10 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
                     eff_ctx.local_address.as_deref(),
                 )
                 .await
-                    && deb_item.status == "ready" {
-                        return vec![deb_item];
-                    }
+                && deb_item.status == "ready"
+            {
+                return vec![deb_item];
+            }
             if !path_lower.ends_with(".html")
                 && !path_lower.ends_with(".htm")
                 && !path_lower.ends_with(".xhtml")
@@ -3646,7 +3722,10 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
     item.engine = "http".into();
     item.category = infer_category(
         &fallback_name,
-        probe.as_ref().map(|p| p.content_type.as_str()).unwrap_or(""),
+        probe
+            .as_ref()
+            .map(|p| p.content_type.as_str())
+            .unwrap_or(""),
     );
     item.formats = vec!["best".into()];
     item.selected_format = "best".into();
@@ -3701,9 +3780,11 @@ mod tests {
     #[test]
     fn extract_urls_handles_base64_hxxps_patterns_dedup_malformed_and_magnets() {
         let b64_https = B64_STD.encode("https://cdn.example.org/pack.7z");
-        let b64_mag = B64_STD.encode("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let b64_mag =
+            B64_STD.encode("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         let b64_ftps = B64_STD.encode("ftps://files.example.org/pub/readme.txt");
-        let mag_brackets = "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&dn=Show[01-03]";
+        let mag_brackets =
+            "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&dn=Show[01-03]";
 
         let raw = format!(
             "Links:\n\
@@ -3721,22 +3802,34 @@ mod tests {
         assert!(urls.contains(&"https://mirror.example.com/ep03.mkv".to_string()));
         // Deduplicated
         assert_eq!(
-            urls.iter().filter(|u| *u == "https://mirror.example.com/ep02.mkv").count(),
+            urls.iter()
+                .filter(|u| *u == "https://mirror.example.com/ep02.mkv")
+                .count(),
             1
         );
         // Malformed bracketed URL skipped without crashing
         assert!(!urls.iter().any(|u| u.contains("[not-ip]")));
         // Balanced parens preserved
-        assert!(urls.contains(&"https://en.wikipedia.org/wiki/Python_(programming_language)".to_string()));
+        assert!(
+            urls.contains(
+                &"https://en.wikipedia.org/wiki/Python_(programming_language)".to_string()
+            )
+        );
         // Base64 URLs decoded (https, magnet, ftps)
         assert!(urls.contains(&"https://cdn.example.org/pack.7z".to_string()));
-        assert!(urls.contains(&"magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()));
+        assert!(
+            urls.contains(
+                &"magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()
+            )
+        );
         assert!(urls.contains(&"ftps://files.example.org/pub/readme.txt".to_string()));
         // Magnet brackets NOT expanded
         assert!(urls.contains(&mag_brackets.to_string()));
         // Query-embedded base64 did NOT duplicate into an extra standalone entry beyond the standalone one
         assert_eq!(
-            urls.iter().filter(|u| *u == "https://cdn.example.org/pack.7z").count(),
+            urls.iter()
+                .filter(|u| *u == "https://cdn.example.org/pack.7z")
+                .count(),
             1
         );
     }
@@ -3744,18 +3837,24 @@ mod tests {
     #[test]
     fn unwrap_static_redirects_unwraps_known_and_blocks_ssrf() {
         assert_eq!(
-            unwrap_static_redirects("https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Ffile.zip"),
+            unwrap_static_redirects(
+                "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Ffile.zip"
+            ),
             "https://example.com/file.zip"
         );
         assert_eq!(
-            unwrap_static_redirects("https://l.facebook.com/l.php?u=https%3A%2F%2Fcdn.example.org%2Fa.rar"),
+            unwrap_static_redirects(
+                "https://l.facebook.com/l.php?u=https%3A%2F%2Fcdn.example.org%2Fa.rar"
+            ),
             "https://cdn.example.org/a.rar"
         );
         // Remote -> internal SSRF blocked!
-        assert!(unwrap_static_redirects_checked(
-            "https://www.google.com/url?q=http%3A%2F%2F127.0.0.1%3A8080%2Fadmin"
-        )
-        .is_err());
+        assert!(
+            unwrap_static_redirects_checked(
+                "https://www.google.com/url?q=http%3A%2F%2F127.0.0.1%3A8080%2Fadmin"
+            )
+            .is_err()
+        );
         assert!(unwrap_static_redirects_checked(
             "https://l.facebook.com/l.php?u=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F"
         )
@@ -3806,12 +3905,30 @@ mod tests {
 
     #[test]
     fn host_speed_classification_tiers() {
-        assert_eq!(classify_host_speed("https://rapidgator.net/file/1", true, "http"), (0, "debrid"));
-        assert_eq!(classify_host_speed("https://gofile.io/d/abc", false, "http"), (1, "fast"));
-        assert_eq!(classify_host_speed("https://files.catbox.moe/abc.png", false, "http"), (1, "fast"));
-        assert_eq!(classify_host_speed("https://bunkr.si/f/xyz", false, "http"), (1, "fast"));
-        assert_eq!(classify_host_speed("https://example.com/file.zip", false, "http"), (2, "standard"));
-        assert_eq!(classify_host_speed("https://rapidgator.net/file/1", false, "http"), (3, "throttled"));
+        assert_eq!(
+            classify_host_speed("https://rapidgator.net/file/1", true, "http"),
+            (0, "debrid")
+        );
+        assert_eq!(
+            classify_host_speed("https://gofile.io/d/abc", false, "http"),
+            (1, "fast")
+        );
+        assert_eq!(
+            classify_host_speed("https://files.catbox.moe/abc.png", false, "http"),
+            (1, "fast")
+        );
+        assert_eq!(
+            classify_host_speed("https://bunkr.si/f/xyz", false, "http"),
+            (1, "fast")
+        );
+        assert_eq!(
+            classify_host_speed("https://example.com/file.zip", false, "http"),
+            (2, "standard")
+        );
+        assert_eq!(
+            classify_host_speed("https://rapidgator.net/file/1", false, "http"),
+            (3, "throttled")
+        );
     }
 
     #[test]
@@ -3843,7 +3960,10 @@ mod tests {
         assert_eq!(vstreams.len(), 3);
         assert_eq!(astreams.len(), 2);
 
-        let mut item = GrabbedItem::ready("https://youtu.be/dQw4w9WgXcQ".into(), "Sample 4K Clip.mp4".into());
+        let mut item = GrabbedItem::ready(
+            "https://youtu.be/dQw4w9WgXcQ".into(),
+            "Sample 4K Clip.mp4".into(),
+        );
         item.engine = "ytdlp".into();
         item.duration = 100;
         item.media_streams = vstreams;
@@ -3885,7 +4005,10 @@ mod tests {
         assert!(swapped.len() <= 215);
         assert!(swapped.ends_with(".webm"));
         // Preserves dotted titles when suffix is not a media ext
-        assert_eq!(replace_media_ext("v2.0.1 Release", ".mp4"), "v2.0.1 Release.mp4");
+        assert_eq!(
+            replace_media_ext("v2.0.1 Release", ".mp4"),
+            "v2.0.1 Release.mp4"
+        );
     }
 
     #[test]
@@ -3985,12 +4108,15 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        use crate::bencode::{bencode, BencodeValue};
+        use crate::bencode::{BencodeValue, bencode};
 
         // Build a minimal valid .torrent payload
         let mut info = BTreeMap::new();
         info.insert(b"length".to_vec(), BencodeValue::Int(4096));
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"distro.iso".to_vec()));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"distro.iso".to_vec()),
+        );
         info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xAB; 20]));
         let mut root = BTreeMap::new();
@@ -4068,7 +4194,9 @@ mod tests {
         // Helper unit check
         assert!(build_torrent_fetch_headers("").is_empty());
         assert_eq!(
-            build_torrent_fetch_headers("sid=ok").get("Cookie").map(String::as_str),
+            build_torrent_fetch_headers("sid=ok")
+                .get("Cookie")
+                .map(String::as_str),
             Some("sid=ok")
         );
 
@@ -4084,7 +4212,10 @@ mod tests {
     #[test]
     fn expand_url_pattern_caps_bracket_groups_at_eight_against_quadratic_dos() {
         let ok_eight = format!("https://cdn.example/{}.bin", "[1-1]".repeat(8));
-        assert_eq!(expand_url_pattern(&ok_eight, 200), vec!["https://cdn.example/11111111.bin"]);
+        assert_eq!(
+            expand_url_pattern(&ok_eight, 200),
+            vec!["https://cdn.example/11111111.bin"]
+        );
 
         // 9 groups (and massive repeated [1-1] payload) must bail out immediately without expanding
         let nine = format!("https://cdn.example/{}.bin", "[1-1]".repeat(9));
@@ -4113,7 +4244,9 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(
-            !args.iter().any(|a| a.contains("s3cr3t") || a.contains("alice") || a == "--proxy"),
+            !args
+                .iter()
+                .any(|a| a.contains("s3cr3t") || a.contains("alice") || a == "--proxy"),
             "proxy URL/credentials must NEVER appear in yt-dlp argv: {args:?}"
         );
         let guard = guard_opt.expect("proxied yt-dlp command must create temp config guard");
@@ -4349,21 +4482,17 @@ mod tests {
     fn extract_static_query_redirect_preserves_signed_url_encoding_and_handles_double_encoded() {
         // Single-encoded signed S3/CDN URL with %2B, %26, %23, and %25 MUST NOT be double-decoded
         let signed = "https://s3.amazonaws.com/bucket/file.zip?X-Amz-Signature=abc%2Bdef&k=1%262&h=a%23b&p=100%25";
-        let single_enc = percent_encoding::utf8_percent_encode(
-            signed,
-            percent_encoding::NON_ALPHANUMERIC,
-        )
-        .to_string();
+        let single_enc =
+            percent_encoding::utf8_percent_encode(signed, percent_encoding::NON_ALPHANUMERIC)
+                .to_string();
         let fb_redir = format!("https://l.facebook.com/l.php?u={single_enc}");
         assert_eq!(unwrap_static_redirects(&fb_redir), signed);
 
         // Uppercase scheme single-encoded signed URL also preserves percent-escapes intact
         let upper_signed = "HTTPS://cdn.example.com/dl/file.bin?sig=x%2By&n=a%26b%23c%25d";
-        let upper_single_enc = percent_encoding::utf8_percent_encode(
-            upper_signed,
-            percent_encoding::NON_ALPHANUMERIC,
-        )
-        .to_string();
+        let upper_single_enc =
+            percent_encoding::utf8_percent_encode(upper_signed, percent_encoding::NON_ALPHANUMERIC)
+                .to_string();
         let google_upper = format!("https://www.google.com/url?q={upper_single_enc}");
         assert_eq!(unwrap_static_redirects(&google_upper), upper_signed);
 
@@ -4375,14 +4504,16 @@ mod tests {
         );
 
         // Double-encoded uppercase scheme also unwraps cleanly
-        let double_enc_upper = "https://l.facebook.com/l.php?u=HTTPS%253A%252F%252Fcdn.example.com%252Ffile.iso";
+        let double_enc_upper =
+            "https://l.facebook.com/l.php?u=HTTPS%253A%252F%252Fcdn.example.com%252Ffile.iso";
         assert_eq!(
             unwrap_static_redirects(double_enc_upper),
             "HTTPS://cdn.example.com/file.iso"
         );
 
         // Double-encoded SSRF target still fails closed
-        let double_enc_ssrf = "https://www.google.com/url?q=http%253A%252F%252F127.0.0.1%253A8080%252Fsecret";
+        let double_enc_ssrf =
+            "https://www.google.com/url?q=http%253A%252F%252F127.0.0.1%253A8080%252Fsecret";
         assert!(matches!(
             unwrap_static_redirects_checked(double_enc_ssrf),
             Err(ResolverError::BlockedInternal(_))
@@ -4390,11 +4521,9 @@ mod tests {
 
         // Base64 redirect target still unwraps cleanly
         let b64_target = B64_STD.encode("https://cdn.example.com/b64/file.bin?sig=a%2Bb");
-        let b64_enc = percent_encoding::utf8_percent_encode(
-            &b64_target,
-            percent_encoding::NON_ALPHANUMERIC,
-        )
-        .to_string();
+        let b64_enc =
+            percent_encoding::utf8_percent_encode(&b64_target, percent_encoding::NON_ALPHANUMERIC)
+                .to_string();
         let b64_redir = format!("https://out.reddit.com/r?url={b64_enc}");
         assert_eq!(
             unwrap_static_redirects(&b64_redir),
@@ -4441,7 +4570,9 @@ mod tests {
                         "/tor.torrent" => {
                             "HTTP/1.1 302 Found\r\nLocation: https://third-party.example/real.torrent\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         }
-                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        _ => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
                     };
                     let _ = sock.write_all(resp.as_bytes()).await;
                 });
@@ -4478,7 +4609,11 @@ mod tests {
         let yt_items = analyze_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ", &ctx).await;
         assert_eq!(yt_items.len(), 1);
         assert_eq!(yt_items[0].status, "error");
-        assert!(yt_items[0].error.contains("Always-Proxy"), "got: {}", yt_items[0].error);
+        assert!(
+            yt_items[0].error.contains("Always-Proxy"),
+            "got: {}",
+            yt_items[0].error
+        );
 
         // 3. Step 7 MEGA fails closed with Always-Proxy error
         let mega_items = analyze_url("https://mega.nz/file/abcdefgh#1234567890", &ctx).await;
@@ -4535,8 +4670,7 @@ mod tests {
 
         // 8. Step 7 MEGA fails closed even when mega.nz is excluded in Proxy Hosts Filter
         //    but g.api.mega.co.nz (MEGA_API_URL) still requires a proxy!
-        let only_mega_api: crate::ProxyRequiredCheck =
-            Arc::new(|u| u.contains("g.api.mega.co.nz"));
+        let only_mega_api: crate::ProxyRequiredCheck = Arc::new(|u| u.contains("g.api.mega.co.nz"));
         let ctx_mega_api_only = ResolverContext {
             proxy_url: None,
             allow_magnet_cache: false,
@@ -4561,7 +4695,12 @@ mod tests {
     #[tokio::test]
     async fn multibyte_utf8_input_never_panics_in_analyze_data_uri_or_analyze_url() {
         // Multi-byte UTF-8 inputs whose byte offset 5 falls mid-codepoint (must NEVER panic!)
-        for input in ["äöü🔥abc", "äöü🔥", "🔥äöüdata:text/plain,x", "日本語テスト"] {
+        for input in [
+            "äöü🔥abc",
+            "äöü🔥",
+            "🔥äöüdata:text/plain,x",
+            "日本語テスト",
+        ] {
             let data_items = analyze_data_uri(input);
             assert_eq!(data_items.len(), 1);
             assert_eq!(data_items[0].engine, "data");
@@ -4584,7 +4723,8 @@ mod tests {
     fn ytdlp_stages_0600_temp_cookies_copy_maps_firefox_forks_and_cleans_up() {
         let dir = tempfile::tempdir().unwrap();
         let orig_cookies = dir.path().join("cookies.txt");
-        let original_body = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tSECRET\n";
+        let original_body =
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tSECRET\n";
         std::fs::write(&orig_cookies, original_body).unwrap();
 
         let mut ctx = ResolverContext::default();
@@ -4607,12 +4747,19 @@ mod tests {
             staged_path, orig_cookies,
             "yt-dlp must receive staged temp copy, NEVER the original cookies.txt path"
         );
-        assert_eq!(std::fs::read_to_string(&staged_path).unwrap(), original_body);
+        assert_eq!(
+            std::fs::read_to_string(&staged_path).unwrap(),
+            original_body
+        );
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&staged_path).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(&staged_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600, "staged cookies.txt copy must be mode 0o600");
         }
 
@@ -4627,17 +4774,28 @@ mod tests {
             "expected staged --cookies path in {args:?}"
         );
         assert!(
-            !args.iter().any(|a| a == orig_cookies.to_string_lossy().as_ref()),
+            !args
+                .iter()
+                .any(|a| a == orig_cookies.to_string_lossy().as_ref()),
             "original cookies.txt path must never be passed directly to yt-dlp"
         );
 
         // Simulated yt-dlp mutation of staged copy never touches original cookies.txt
         std::fs::write(&staged_path, "MUTATED_BY_YTDLP").unwrap();
-        assert_eq!(std::fs::read_to_string(&orig_cookies).unwrap(), original_body);
+        assert_eq!(
+            std::fs::read_to_string(&orig_cookies).unwrap(),
+            original_body
+        );
 
         drop(guard);
-        assert!(!staged_path.exists(), "Drop must delete staged temp cookies file");
-        assert!(orig_cookies.exists(), "Original cookies.txt must remain intact");
+        assert!(
+            !staged_path.exists(),
+            "Drop must delete staged temp cookies file"
+        );
+        assert!(
+            orig_cookies.exists(),
+            "Original cookies.txt must remain intact"
+        );
 
         // LibreWolf & Waterfox profile mapping -> firefox:<profile_dir>
         let lw_root = dir.path().join("librewolf");
@@ -4645,16 +4803,18 @@ mod tests {
         std::fs::create_dir_all(&prof_dir).unwrap();
         std::fs::write(prof_dir.join("cookies.sqlite"), b"sqlite-stub").unwrap();
 
-        let mapped_lw = resolve_ytdlp_browser_arg_with_roots("librewolf", std::slice::from_ref(&lw_root))
-            .expect("librewolf profile must resolve");
+        let mapped_lw =
+            resolve_ytdlp_browser_arg_with_roots("librewolf", std::slice::from_ref(&lw_root))
+                .expect("librewolf profile must resolve");
         assert_eq!(mapped_lw, format!("firefox:{}", prof_dir.to_string_lossy()));
 
         let wf_root = dir.path().join("Waterfox");
         let wf_prof = wf_root.join("Profiles").join("xyz.default-release");
         std::fs::create_dir_all(&wf_prof).unwrap();
         std::fs::write(wf_prof.join("cookies.sqlite"), b"sqlite-stub").unwrap();
-        let mapped_wf = resolve_ytdlp_browser_arg_with_roots("waterfox", std::slice::from_ref(&wf_root))
-            .expect("waterfox Profiles/ subdir must resolve");
+        let mapped_wf =
+            resolve_ytdlp_browser_arg_with_roots("waterfox", std::slice::from_ref(&wf_root))
+                .expect("waterfox Profiles/ subdir must resolve");
         assert_eq!(mapped_wf, format!("firefox:{}", wf_prof.to_string_lossy()));
 
         // Missing fork profile returns None (never passes invalid "librewolf" / "waterfox")
@@ -4760,15 +4920,7 @@ mod tests {
     #[test]
     fn cookies_browser_allowlist_rejects_injection_and_unknown_tokens() {
         for good in [
-            "firefox",
-            "Chrome",
-            "CHROMIUM",
-            "brave",
-            "edge",
-            "opera",
-            "vivaldi",
-            "safari",
-            "whale",
+            "firefox", "Chrome", "CHROMIUM", "brave", "edge", "opera", "vivaldi", "safari", "whale",
         ] {
             assert_eq!(
                 resolve_ytdlp_browser_arg_with_roots(good, &[]),

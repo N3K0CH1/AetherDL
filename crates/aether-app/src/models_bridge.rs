@@ -14,8 +14,8 @@ use aether_core::models::{
     ProxySummary, ProxyUiStatus, UpdateItemRow,
 };
 use aether_core::quotas::{HostQuotaCard, QuotaSnapshot};
-use aether_i18n::{Translator, SUPPORTED_LANGUAGES};
 use aether_engine::{expand_url_pattern, is_file_host};
+use aether_i18n::{SUPPORTED_LANGUAGES, Translator};
 use chrono::{DateTime, Local};
 use slint::{ModelRc, SharedString, VecModel};
 
@@ -191,9 +191,7 @@ pub fn format_media_duration(secs: u64) -> String {
 pub fn engine_display_label(item: &DownloadItem, tr: Translator) -> String {
     match item.engine.as_str() {
         "http" => {
-            if item.quality_label == "Debrid Direct"
-                || item.package_name.starts_with("Debrid (")
-            {
+            if item.quality_label == "Debrid Direct" || item.package_name.starts_with("Debrid (") {
                 tr.t_or("engine.debrid_multichunk", "Debrid Multi-Chunk")
             } else if item.supports_range || item.chunks.len() > 1 {
                 tr.t_or("engine.http_multichunk", "Multi-Chunk HTTP")
@@ -203,8 +201,14 @@ pub fn engine_display_label(item: &DownloadItem, tr: Translator) -> String {
         }
         "torrent" => {
             if item.quality_label.to_ascii_lowercase().contains("rpc")
-                || item.quality_label.to_ascii_lowercase().contains("qbittorrent")
-                || item.quality_label.to_ascii_lowercase().contains("transmission")
+                || item
+                    .quality_label
+                    .to_ascii_lowercase()
+                    .contains("qbittorrent")
+                || item
+                    .quality_label
+                    .to_ascii_lowercase()
+                    .contains("transmission")
                 || item.quality_label.to_ascii_lowercase().contains("aria2")
             {
                 tr.t_or("engine.torrent_rpc", "BitTorrent RPC Engine")
@@ -447,7 +451,10 @@ pub fn download_item_to_row(
         if item.status == DownloadStatus::Seeding || item.upload_bps <= 0.5 {
             format!("{swarm_short} • {ratio_str}")
         } else {
-            format!("{swarm_short} • ↑ {} • {ratio_str}", format_speed(item.upload_bps))
+            format!(
+                "{swarm_short} • ↑ {} • {ratio_str}",
+                format_speed(item.upload_bps)
+            )
         }
     } else {
         String::new()
@@ -745,15 +752,16 @@ fn grabbed_item_to_row(
         meta_parts.push(format!("{} kbps", g.bitrate_kbps));
     }
 
-    let custom_dir = if !g.save_dir.trim().is_empty() && g.save_dir.trim() != default_download_dir.trim() {
-        Path::new(g.save_dir.trim())
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| g.save_dir.trim().to_string())
-    } else {
-        String::new()
-    };
+    let custom_dir =
+        if !g.save_dir.trim().is_empty() && g.save_dir.trim() != default_download_dir.trim() {
+            Path::new(g.save_dir.trim())
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| g.save_dir.trim().to_string())
+        } else {
+            String::new()
+        };
 
     let ui_speed_tier = match g.speed_tier.as_str() {
         "throttled" => "slow",
@@ -767,11 +775,7 @@ fn grabbed_item_to_row(
         .iter()
         .map(SharedString::from)
         .collect();
-    let codecs_vec: Vec<SharedString> = g
-        .available_codecs
-        .iter()
-        .map(SharedString::from)
-        .collect();
+    let codecs_vec: Vec<SharedString> = g.available_codecs.iter().map(SharedString::from).collect();
 
     let (thumbnail, has_thumbnail) = if !g.thumbnail.is_empty()
         && let Some(img) = thumbnails.get(&g.thumbnail)
@@ -953,7 +957,10 @@ fn host_quota_card_to_row(
         tr.fmt_or(
             "quotas.direct_cooling",
             "Direct: {time}",
-            &[("time", &format_duration_short(card.direct_remaining_seconds))],
+            &[(
+                "time",
+                &format_duration_short(card.direct_remaining_seconds),
+            )],
         )
     } else if is_cooling || !is_global_cap {
         tr.t_or("quotas.direct_ready", "Direct: Ready")
@@ -1079,9 +1086,7 @@ pub fn update_item_to_row(u: &UpdateItemRow, tr: Translator) -> UpdateRow {
             tr.t_or("updater.tool_update_available", "Update Available"),
             "amber",
         ),
-        "missing" | "not_installed" => {
-            (tr.t_or("updater.tool_missing", "Not Installed"), "amber")
-        }
+        "missing" | "not_installed" => (tr.t_or("updater.tool_missing", "Not Installed"), "amber"),
         "bundled" => (tr.t_or("updater.bundled_chip", "Bundled"), "emerald"),
         "error" => (tr.t_or("updater.check_failed", "Check failed"), "rose"),
         other => (other.to_string(), "neutral"),
@@ -1244,11 +1249,12 @@ pub fn settings_to_slint(s: &AppSettings) -> SettingsState {
     } else {
         "none"
     };
-    let ui_capture_browser = if SETTINGS_CAPTURE_BROWSER_OPTIONS.contains(&s.capture_browser.as_str()) {
-        s.capture_browser.as_str()
-    } else {
-        "auto"
-    };
+    let ui_capture_browser =
+        if SETTINGS_CAPTURE_BROWSER_OPTIONS.contains(&s.capture_browser.as_str()) {
+            s.capture_browser.as_str()
+        } else {
+            "auto"
+        };
     let ui_seed_ratio = if s.torrent_seed_ratio >= 999.0 {
         "unlimited".to_string()
     } else if s.torrent_seed_ratio <= 0.0 {
@@ -1407,21 +1413,125 @@ pub fn build_command_palette_items(
     };
 
     // 1. Navigation (5) — marks current active view with checkmark
-    push("nav.downloads", &g_nav, tr.t_or("nav.downloads", "Downloads"), "Ctrl+1", active_view == "downloads", "", "queue view active transfers");
-    push("nav.grabber", &g_nav, tr.t_or("nav.grabber", "LinkGrabber"), "Ctrl+2", active_view == "grabber", "", "staging links analyze");
-    push("nav.history", &g_nav, tr.t_or("nav.history", "Completed"), "Ctrl+3", active_view == "history", "", "history finished done");
-    push("nav.quotas", &g_nav, tr.t_or("nav.quotas", "Host Quotas"), "Ctrl+4", active_view == "quotas", "", "limits cooldown mega filehost");
-    push("nav.settings", &g_nav, tr.t_or("nav.settings", "Settings"), "Ctrl+,", active_view == "settings", "", "preferences options config");
+    push(
+        "nav.downloads",
+        &g_nav,
+        tr.t_or("nav.downloads", "Downloads"),
+        "Ctrl+1",
+        active_view == "downloads",
+        "",
+        "queue view active transfers",
+    );
+    push(
+        "nav.grabber",
+        &g_nav,
+        tr.t_or("nav.grabber", "LinkGrabber"),
+        "Ctrl+2",
+        active_view == "grabber",
+        "",
+        "staging links analyze",
+    );
+    push(
+        "nav.history",
+        &g_nav,
+        tr.t_or("nav.history", "Completed"),
+        "Ctrl+3",
+        active_view == "history",
+        "",
+        "history finished done",
+    );
+    push(
+        "nav.quotas",
+        &g_nav,
+        tr.t_or("nav.quotas", "Host Quotas"),
+        "Ctrl+4",
+        active_view == "quotas",
+        "",
+        "limits cooldown mega filehost",
+    );
+    push(
+        "nav.settings",
+        &g_nav,
+        tr.t_or("nav.settings", "Settings"),
+        "Ctrl+,",
+        active_view == "settings",
+        "",
+        "preferences options config",
+    );
 
     // 2. Transfers (8)
-    push("tx.paste_grab", &g_tx, tr.t_or("menu.file.paste_grab", "Paste & Analyze Clipboard"), "Ctrl+Shift+V", false, "", "clipboard url grab");
-    push("tx.add_links", &g_tx, tr.t_or("menu.file.add_links", "Add Links"), "Ctrl+N", false, "", "omnibar new download url");
-    push("tx.import", &g_tx, tr.t_or("menu.file.import", "Import Links or .torrent…"), "Ctrl+I", false, "", "file txt torrent magnet");
-    push("tx.batch", &g_tx, tr.t_or("menu.tools.batch_gen", "Batch Link Pattern Generator…"), "Ctrl+B", false, "", "pattern range sequence [01-10]");
-    push("tx.start_all", &g_tx, tr.t_or("menu.downloads.start_all", "Start / Resume All"), "F5", false, "", "resume queue begin");
-    push("tx.pause_all", &g_tx, tr.t_or("menu.downloads.pause_all", "Pause All"), "F6", false, "", "stop suspend queue");
-    push("tx.clear_done", &g_tx, tr.t_or("menu.downloads.clear_completed", "Clear Completed"), "", false, "", "clean remove finished history");
-    push("tx.open_dir", &g_tx, tr.t_or("menu.file.open_dir", "Open Downloads Folder"), "Ctrl+O", false, "", "folder directory explorer files");
+    push(
+        "tx.paste_grab",
+        &g_tx,
+        tr.t_or("menu.file.paste_grab", "Paste & Analyze Clipboard"),
+        "Ctrl+Shift+V",
+        false,
+        "",
+        "clipboard url grab",
+    );
+    push(
+        "tx.add_links",
+        &g_tx,
+        tr.t_or("menu.file.add_links", "Add Links"),
+        "Ctrl+N",
+        false,
+        "",
+        "omnibar new download url",
+    );
+    push(
+        "tx.import",
+        &g_tx,
+        tr.t_or("menu.file.import", "Import Links or .torrent…"),
+        "Ctrl+I",
+        false,
+        "",
+        "file txt torrent magnet",
+    );
+    push(
+        "tx.batch",
+        &g_tx,
+        tr.t_or("menu.tools.batch_gen", "Batch Link Pattern Generator…"),
+        "Ctrl+B",
+        false,
+        "",
+        "pattern range sequence [01-10]",
+    );
+    push(
+        "tx.start_all",
+        &g_tx,
+        tr.t_or("menu.downloads.start_all", "Start / Resume All"),
+        "F5",
+        false,
+        "",
+        "resume queue begin",
+    );
+    push(
+        "tx.pause_all",
+        &g_tx,
+        tr.t_or("menu.downloads.pause_all", "Pause All"),
+        "F6",
+        false,
+        "",
+        "stop suspend queue",
+    );
+    push(
+        "tx.clear_done",
+        &g_tx,
+        tr.t_or("menu.downloads.clear_completed", "Clear Completed"),
+        "",
+        false,
+        "",
+        "clean remove finished history",
+    );
+    push(
+        "tx.open_dir",
+        &g_tx,
+        tr.t_or("menu.file.open_dir", "Open Downloads Folder"),
+        "Ctrl+O",
+        false,
+        "",
+        "folder directory explorer files",
+    );
 
     // 3. Proxies & Capture (7: 3 Proxy Modes + 4 Actions)
     push(
@@ -1454,10 +1564,45 @@ pub fn build_command_palette_items(
         "",
         "proxy mode off direct only disable",
     );
-    push("proxy.configure", &g_proxy, tr.t_or("cmd.item.open_proxies", "Configure Proxies & IP Rotation"), "", false, "", "tor socks5 vpn mullvad ip rotate");
-    push("proxy.scan_local", &g_proxy, tr.t_or("cmd.item.scan_local_proxies", "Scan Local VPN & System Proxies"), "", false, "", "discover clash warp v2ray");
-    push("proxy.test_all", &g_proxy, tr.t_or("cmd.item.test_proxies", "Test All Configured Proxies"), "", false, "", "health latency check ip");
-    push("cap.open", &g_proxy, tr.t_or("menu.tools.capture", "Built-in Browser Capture…"), "", false, "", "cloudflare turnstile captcha chromium verify");
+    push(
+        "proxy.configure",
+        &g_proxy,
+        tr.t_or("cmd.item.open_proxies", "Configure Proxies & IP Rotation"),
+        "",
+        false,
+        "",
+        "tor socks5 vpn mullvad ip rotate",
+    );
+    push(
+        "proxy.scan_local",
+        &g_proxy,
+        tr.t_or(
+            "cmd.item.scan_local_proxies",
+            "Scan Local VPN & System Proxies",
+        ),
+        "",
+        false,
+        "",
+        "discover clash warp v2ray",
+    );
+    push(
+        "proxy.test_all",
+        &g_proxy,
+        tr.t_or("cmd.item.test_proxies", "Test All Configured Proxies"),
+        "",
+        false,
+        "",
+        "health latency check ip",
+    );
+    push(
+        "cap.open",
+        &g_proxy,
+        tr.t_or("menu.tools.capture", "Built-in Browser Capture…"),
+        "",
+        false,
+        "",
+        "cloudflare turnstile captcha chromium verify",
+    );
 
     // 4. Interface & Tools (6)
     let theme_badge = if settings.theme == "dark" {
@@ -1465,21 +1610,89 @@ pub fn build_command_palette_items(
     } else {
         tr.t_or("theme.light_short", "Light")
     };
-    push("ui.toggle_theme", &g_ui, tr.t_or("menu.view.toggle_theme", "Switch Dark / Light Theme"), "Ctrl+T", false, &theme_badge, "obsidian pearl appearance mode");
-    push("ui.focus_mode", &g_ui, tr.t_or("menu.view.focus_mode", "Focus Mode"), "F", false, "", "focus zen aquarium full orb distraction");
-    push("ui.high_contrast", &g_ui, tr.t_or("menu.view.high_contrast", "High Contrast Mode"), "", settings.high_contrast, "", "high contrast aaa accessibility hc");
-    push("ui.toggle_clipboard", &g_ui, tr.t_or("menu.grabber.clipboard", "Clipboard Monitor"), "Ctrl+M", settings.clipboard_monitor, "", "watch auto copy capture");
-    push("ui.toggle_speed_graph", &g_ui, tr.t_or("menu.view.speed_graph", "Show Live Speed Graph"), "", settings.show_speed_graph, "", "sparkline throughput chart");
-    push("ui.engines", &g_ui, tr.t_or("menu.tools.engines", "Inspect Active Engines…"), "", false, "", "yt-dlp ffmpeg librqbit mega");
-    push("ui.updater", &g_ui, tr.t_or("menu.tools.updater", "Package & Engine Updater…"), "", false, "", "updates release version github");
-    push("ui.shortcuts", &g_ui, tr.t_or("menu.help.shortcuts", "Keyboard Shortcuts"), "?", false, "", "hotkeys keybindings help");
+    push(
+        "ui.toggle_theme",
+        &g_ui,
+        tr.t_or("menu.view.toggle_theme", "Switch Dark / Light Theme"),
+        "Ctrl+T",
+        false,
+        &theme_badge,
+        "obsidian pearl appearance mode",
+    );
+    push(
+        "ui.focus_mode",
+        &g_ui,
+        tr.t_or("menu.view.focus_mode", "Focus Mode"),
+        "F",
+        false,
+        "",
+        "focus zen aquarium full orb distraction",
+    );
+    push(
+        "ui.high_contrast",
+        &g_ui,
+        tr.t_or("menu.view.high_contrast", "High Contrast Mode"),
+        "",
+        settings.high_contrast,
+        "",
+        "high contrast aaa accessibility hc",
+    );
+    push(
+        "ui.toggle_clipboard",
+        &g_ui,
+        tr.t_or("menu.grabber.clipboard", "Clipboard Monitor"),
+        "Ctrl+M",
+        settings.clipboard_monitor,
+        "",
+        "watch auto copy capture",
+    );
+    push(
+        "ui.toggle_speed_graph",
+        &g_ui,
+        tr.t_or("menu.view.speed_graph", "Show Live Speed Graph"),
+        "",
+        settings.show_speed_graph,
+        "",
+        "sparkline throughput chart",
+    );
+    push(
+        "ui.engines",
+        &g_ui,
+        tr.t_or("menu.tools.engines", "Inspect Active Engines…"),
+        "",
+        false,
+        "",
+        "yt-dlp ffmpeg librqbit mega",
+    );
+    push(
+        "ui.updater",
+        &g_ui,
+        tr.t_or("menu.tools.updater", "Package & Engine Updater…"),
+        "",
+        false,
+        "",
+        "updates release version github",
+    );
+    push(
+        "ui.shortcuts",
+        &g_ui,
+        tr.t_or("menu.help.shortcuts", "Keyboard Shortcuts"),
+        "?",
+        false,
+        "",
+        "hotkeys keybindings help",
+    );
 
     // 5. Language (13: Auto + all 12 supported languages)
     let auto_label = tr.t_or("settings.language.auto", "Auto (System Language)");
     push(
         "lang.auto",
         &g_lang,
-        tr.fmt_or("cmd.item.switch_lang", "Language: {label}", &[("label", &auto_label)]),
+        tr.fmt_or(
+            "cmd.item.switch_lang",
+            "Language: {label}",
+            &[("label", &auto_label)],
+        ),
         "",
         settings.language == "auto",
         "AUTO",
@@ -1488,7 +1701,11 @@ pub fn build_command_palette_items(
     for (code, native_name) in SUPPORTED_LANGUAGES {
         let id = format!("lang.{code}");
         let badge = code.to_ascii_uppercase();
-        let title = tr.fmt_or("cmd.item.switch_lang", "Language: {label}", &[("label", native_name)]);
+        let title = tr.fmt_or(
+            "cmd.item.switch_lang",
+            "Language: {label}",
+            &[("label", native_name)],
+        );
         let eng_hint = match *code {
             "en" => "english",
             "de" => "german deutsch",
@@ -1534,29 +1751,89 @@ pub fn build_shortcuts_rows(tr: Translator) -> Vec<ShortcutRow> {
         // 1. Navigation
         ("Ctrl+K", "cmd.trigger_label", "Command Palette"),
         ("Ctrl+N", "shortcuts.row.omnibar", "Focus Omnibar"),
-        ("Ctrl+Shift+V", "shortcuts.row.paste_grab", "Paste & Grab Clipboard"),
-        ("Ctrl+Shift+Enter", "shortcuts.row.instant_dl", "Instant Download Now"),
-        ("Ctrl+B", "shortcuts.row.batch_gen", "Batch Pattern Generator"),
-        ("Ctrl+I", "shortcuts.row.import_links", "Import Link List or .torrent"),
-        ("Ctrl+F / /", "shortcuts.row.search", "Focus Search in Active View"),
-        ("Ctrl+1..5", "shortcuts.row.switch_views", "Switch Views (Downloads / Grabber / Universe / Quotas / Settings)"),
+        (
+            "Ctrl+Shift+V",
+            "shortcuts.row.paste_grab",
+            "Paste & Grab Clipboard",
+        ),
+        (
+            "Ctrl+Shift+Enter",
+            "shortcuts.row.instant_dl",
+            "Instant Download Now",
+        ),
+        (
+            "Ctrl+B",
+            "shortcuts.row.batch_gen",
+            "Batch Pattern Generator",
+        ),
+        (
+            "Ctrl+I",
+            "shortcuts.row.import_links",
+            "Import Link List or .torrent",
+        ),
+        (
+            "Ctrl+F / /",
+            "shortcuts.row.search",
+            "Focus Search in Active View",
+        ),
+        (
+            "Ctrl+1..5",
+            "shortcuts.row.switch_views",
+            "Switch Views (Downloads / Grabber / Universe / Quotas / Settings)",
+        ),
         ("F", "shortcuts.row.focus_mode", "Toggle Focus Mode"),
-        ("H", "shortcuts.row.toggle_horizon", "Collapse / Expand Aether Core Horizon"),
+        (
+            "H",
+            "shortcuts.row.toggle_horizon",
+            "Collapse / Expand Aether Core Horizon",
+        ),
         ("Ctrl+O", "shortcuts.row.open_dir", "Open Downloads Folder"),
         ("Ctrl+,", "shortcuts.row.open_settings", "Open Settings"),
         // 2. Transfers
-        ("↑ / ↓ / Enter", "shortcuts.row.list_nav", "Navigate & Open List Items"),
-        ("Space / Delete", "shortcuts.row.list_actions", "Toggle Select or Pause/Remove Focused Item"),
-        ("Ctrl+A", "shortcuts.row.select_all", "Select All Visible Items"),
+        (
+            "↑ / ↓ / Enter",
+            "shortcuts.row.list_nav",
+            "Navigate & Open List Items",
+        ),
+        (
+            "Space / Delete",
+            "shortcuts.row.list_actions",
+            "Toggle Select or Pause/Remove Focused Item",
+        ),
+        (
+            "Ctrl+A",
+            "shortcuts.row.select_all",
+            "Select All Visible Items",
+        ),
         ("F5", "shortcuts.row.start_all", "Start / Resume All"),
         ("F6", "shortcuts.row.pause_all", "Pause All Downloads"),
-        ("Ctrl+Enter", "shortcuts.row.grabber_send", "Send Selected in LinkGrabber"),
-        ("Ctrl+M", "shortcuts.row.toggle_clip", "Toggle Clipboard Monitor"),
+        (
+            "Ctrl+Enter",
+            "shortcuts.row.grabber_send",
+            "Send Selected in LinkGrabber",
+        ),
+        (
+            "Ctrl+M",
+            "shortcuts.row.toggle_clip",
+            "Toggle Clipboard Monitor",
+        ),
         // 3. Interface & Appearance
-        ("Ctrl+T", "shortcuts.row.toggle_theme", "Switch Dark / Light Theme"),
-        ("Shift+Click", "shortcuts.row.skip_confirm", "Skip Active Remove Confirmation"),
+        (
+            "Ctrl+T",
+            "shortcuts.row.toggle_theme",
+            "Switch Dark / Light Theme",
+        ),
+        (
+            "Shift+Click",
+            "shortcuts.row.skip_confirm",
+            "Skip Active Remove Confirmation",
+        ),
         ("?", "shortcuts.row.shortcuts", "Show Keyboard Shortcuts"),
-        ("Esc", "shortcuts.row.dismiss", "Dismiss Modal / Popover / Inspector"),
+        (
+            "Esc",
+            "shortcuts.row.dismiss",
+            "Dismiss Modal / Popover / Inspector",
+        ),
         ("Ctrl+Q", "shortcuts.row.quit", "Quit AetherDL"),
     ];
 
@@ -1568,7 +1845,13 @@ pub fn build_shortcuts_rows(tr: Translator) -> Vec<ShortcutRow> {
         .collect()
 }
 
-fn ctx_item(id: &str, label: String, shortcut: &str, is_danger: bool, checked: bool) -> ContextMenuItem {
+fn ctx_item(
+    id: &str,
+    label: String,
+    shortcut: &str,
+    is_danger: bool,
+    checked: bool,
+) -> ContextMenuItem {
     ContextMenuItem {
         id: SharedString::from(id),
         label: SharedString::from(label),
@@ -1600,32 +1883,110 @@ pub fn build_context_menu_for_download(
 
     match item.status {
         DownloadStatus::Downloading => {
-            items.push(ctx_item("pause", tr.t_or("ctx.pause_transfer", "Pause Transfer"), "", false, false));
+            items.push(ctx_item(
+                "pause",
+                tr.t_or("ctx.pause_transfer", "Pause Transfer"),
+                "",
+                false,
+                false,
+            ));
         }
         DownloadStatus::Seeding => {
-            items.push(ctx_item("stop_seeding", tr.t_or("dl.card.stop_seeding", "Stop Seeding"), "", false, false));
+            items.push(ctx_item(
+                "stop_seeding",
+                tr.t_or("dl.card.stop_seeding", "Stop Seeding"),
+                "",
+                false,
+                false,
+            ));
         }
         DownloadStatus::Paused => {
-            items.push(ctx_item("resume", tr.t_or("ctx.resume_transfer", "Resume Transfer"), "", false, false));
-            items.push(ctx_item("force_start", tr.t_or("ctx.force_start", "Force Start Immediately"), "", false, false));
+            items.push(ctx_item(
+                "resume",
+                tr.t_or("ctx.resume_transfer", "Resume Transfer"),
+                "",
+                false,
+                false,
+            ));
+            items.push(ctx_item(
+                "force_start",
+                tr.t_or("ctx.force_start", "Force Start Immediately"),
+                "",
+                false,
+                false,
+            ));
         }
         DownloadStatus::Queued => {
-            items.push(ctx_item("move_up", tr.t_or("dl.move_up", "Move Up"), "", false, false));
-            items.push(ctx_item("move_down", tr.t_or("dl.move_down", "Move Down"), "", false, false));
-            items.push(ctx_item("move_top", tr.t_or("ctx.move_top", "Move to Top of Queue"), "", false, false));
-            items.push(ctx_item("force_start", tr.t_or("ctx.force_start", "Force Start Immediately"), "", false, false));
-            items.push(ctx_item("pause", tr.t_or("ctx.pause_transfer", "Pause Transfer"), "", false, false));
+            items.push(ctx_item(
+                "move_up",
+                tr.t_or("dl.move_up", "Move Up"),
+                "",
+                false,
+                false,
+            ));
+            items.push(ctx_item(
+                "move_down",
+                tr.t_or("dl.move_down", "Move Down"),
+                "",
+                false,
+                false,
+            ));
+            items.push(ctx_item(
+                "move_top",
+                tr.t_or("ctx.move_top", "Move to Top of Queue"),
+                "",
+                false,
+                false,
+            ));
+            items.push(ctx_item(
+                "force_start",
+                tr.t_or("ctx.force_start", "Force Start Immediately"),
+                "",
+                false,
+                false,
+            ));
+            items.push(ctx_item(
+                "pause",
+                tr.t_or("ctx.pause_transfer", "Pause Transfer"),
+                "",
+                false,
+                false,
+            ));
         }
         DownloadStatus::Failed => {
-            items.push(ctx_item("retry", tr.t_or("ctx.retry_transfer", "Retry Transfer"), "", false, false));
+            items.push(ctx_item(
+                "retry",
+                tr.t_or("ctx.retry_transfer", "Retry Transfer"),
+                "",
+                false,
+                false,
+            ));
             if can_verify_download(item) {
-                items.push(ctx_item("verify", tr.t_or("dl.card.verify_in_app", "Verify in App"), "", false, false));
+                items.push(ctx_item(
+                    "verify",
+                    tr.t_or("dl.card.verify_in_app", "Verify in App"),
+                    "",
+                    false,
+                    false,
+                ));
             }
         }
         DownloadStatus::Completed => {
-            items.push(ctx_item("open_file", tr.t_or("inspector.open_file", "Open File"), "", false, false));
+            items.push(ctx_item(
+                "open_file",
+                tr.t_or("inspector.open_file", "Open File"),
+                "",
+                false,
+                false,
+            ));
             if !item.extracted_dir.trim().is_empty() {
-                items.push(ctx_item("open_extracted", tr.t_or("dl.card.open_extracted", "Open Extracted Folder"), "", false, false));
+                items.push(ctx_item(
+                    "open_extracted",
+                    tr.t_or("dl.card.open_extracted", "Open Extracted Folder"),
+                    "",
+                    false,
+                    false,
+                ));
             }
         }
         DownloadStatus::Extracting => {}
@@ -1653,10 +2014,34 @@ pub fn build_context_menu_for_download(
         false,
         false,
     ));
-    items.push(ctx_item("open_folder", tr.t_or("inspector.show_folder", "Show in Folder"), "", false, false));
-    items.push(ctx_item("copy_url", tr.t_or("ctx.copy_source_url", "Copy Source URL"), "", false, false));
-    items.push(ctx_item("copy_path", tr.t_or("inspector.copy_path", "Copy Path"), "", false, false));
-    items.push(ctx_item("redownload", tr.t_or("ctx.redownload_copy", "Re-download Copy"), "", false, false));
+    items.push(ctx_item(
+        "open_folder",
+        tr.t_or("inspector.show_folder", "Show in Folder"),
+        "",
+        false,
+        false,
+    ));
+    items.push(ctx_item(
+        "copy_url",
+        tr.t_or("ctx.copy_source_url", "Copy Source URL"),
+        "",
+        false,
+        false,
+    ));
+    items.push(ctx_item(
+        "copy_path",
+        tr.t_or("inspector.copy_path", "Copy Path"),
+        "",
+        false,
+        false,
+    ));
+    items.push(ctx_item(
+        "redownload",
+        tr.t_or("ctx.redownload_copy", "Re-download Copy"),
+        "",
+        false,
+        false,
+    ));
 
     push_ctx_sep(&mut items);
     items.push(ctx_item(
@@ -1717,10 +2102,28 @@ pub fn build_context_menu_for_grabber_item(
 ) -> Vec<ContextMenuItem> {
     let mut items = Vec::new();
     if item.status == "error" {
-        items.push(ctx_item("grab_retry", tr.t_or("ctx.retry_transfer", "Retry Transfer"), "", false, false));
-        items.push(ctx_item("grab_verify", tr.t_or("dl.card.verify_in_app", "Verify in App"), "", false, false));
+        items.push(ctx_item(
+            "grab_retry",
+            tr.t_or("ctx.retry_transfer", "Retry Transfer"),
+            "",
+            false,
+            false,
+        ));
+        items.push(ctx_item(
+            "grab_verify",
+            tr.t_or("dl.card.verify_in_app", "Verify in App"),
+            "",
+            false,
+            false,
+        ));
         if item.can_open_browser {
-            items.push(ctx_item("grab_open_browser", tr.t_or("grabber.card.browser_btn", "Browser"), "", false, false));
+            items.push(ctx_item(
+                "grab_open_browser",
+                tr.t_or("grabber.card.browser_btn", "Browser"),
+                "",
+                false,
+                false,
+            ));
         }
     } else {
         items.push(ctx_item(
@@ -1734,12 +2137,36 @@ pub fn build_context_menu_for_grabber_item(
             false,
             item.selected,
         ));
-        items.push(ctx_item("grab_start", tr.t_or("omnibar.download_now", "Download Now"), "", false, false));
-        items.push(ctx_item("grab_set_folder", tr.t_or("ctx.set_save_folder", "Set Save Folder…"), "", false, false));
+        items.push(ctx_item(
+            "grab_start",
+            tr.t_or("omnibar.download_now", "Download Now"),
+            "",
+            false,
+            false,
+        ));
+        items.push(ctx_item(
+            "grab_set_folder",
+            tr.t_or("ctx.set_save_folder", "Set Save Folder…"),
+            "",
+            false,
+            false,
+        ));
     }
     push_ctx_sep(&mut items);
-    items.push(ctx_item("grab_copy_url", tr.t_or("ctx.copy_url", "Copy URL"), "", false, false));
-    items.push(ctx_item("grab_remove", tr.t_or("ctx.remove_grabber", "Remove from LinkGrabber"), "", true, false));
+    items.push(ctx_item(
+        "grab_copy_url",
+        tr.t_or("ctx.copy_url", "Copy URL"),
+        "",
+        false,
+        false,
+    ));
+    items.push(ctx_item(
+        "grab_remove",
+        tr.t_or("ctx.remove_grabber", "Remove from LinkGrabber"),
+        "",
+        true,
+        false,
+    ));
     items
 }
 
@@ -1766,19 +2193,49 @@ pub fn build_context_menu_for_package(
     }
 
     let mut menu = Vec::new();
-    menu.push(ctx_item("pkg_start", tr.t_or("ctx.pkg_download_now", "Download Package Now"), "", false, false));
-    menu.push(ctx_item("pkg_set_folder", tr.t_or("ctx.pkg_set_folder", "Set Package Folder…"), "", false, false));
+    menu.push(ctx_item(
+        "pkg_start",
+        tr.t_or("ctx.pkg_download_now", "Download Package Now"),
+        "",
+        false,
+        false,
+    ));
+    menu.push(ctx_item(
+        "pkg_set_folder",
+        tr.t_or("ctx.pkg_set_folder", "Set Package Folder…"),
+        "",
+        false,
+        false,
+    ));
     if selected_count < ready_count || selected_count > 0 {
         push_ctx_sep(&mut menu);
         if selected_count < ready_count {
-            menu.push(ctx_item("pkg_select_all", tr.t_or("ctx.pkg_select_all", "Select All in Package"), "", false, false));
+            menu.push(ctx_item(
+                "pkg_select_all",
+                tr.t_or("ctx.pkg_select_all", "Select All in Package"),
+                "",
+                false,
+                false,
+            ));
         }
         if selected_count > 0 {
-            menu.push(ctx_item("pkg_deselect_all", tr.t_or("ctx.pkg_deselect_all", "Deselect All in Package"), "", false, false));
+            menu.push(ctx_item(
+                "pkg_deselect_all",
+                tr.t_or("ctx.pkg_deselect_all", "Deselect All in Package"),
+                "",
+                false,
+                false,
+            ));
         }
     }
     push_ctx_sep(&mut menu);
-    menu.push(ctx_item("pkg_remove", tr.t_or("ctx.pkg_remove", "Remove Package"), "", true, false));
+    menu.push(ctx_item(
+        "pkg_remove",
+        tr.t_or("ctx.pkg_remove", "Remove Package"),
+        "",
+        true,
+        false,
+    ));
     menu
 }
 
@@ -2125,15 +2582,24 @@ mod tests {
         );
 
         // Focus Mode and High Contrast toggles are discoverable in Command Palette
-        let focus_row = all.iter().find(|c| c.id.as_str() == "ui.focus_mode").unwrap();
+        let focus_row = all
+            .iter()
+            .find(|c| c.id.as_str() == "ui.focus_mode")
+            .unwrap();
         assert_eq!(focus_row.shortcut.as_str(), "F");
-        let hc_row = all.iter().find(|c| c.id.as_str() == "ui.high_contrast").unwrap();
+        let hc_row = all
+            .iter()
+            .find(|c| c.id.as_str() == "ui.high_contrast")
+            .unwrap();
         assert!(hc_row.active);
 
         // Current active view must be marked active
         let quotas_row = all.iter().find(|c| c.id.as_str() == "nav.quotas").unwrap();
         assert!(quotas_row.active);
-        let dl_row = all.iter().find(|c| c.id.as_str() == "nav.downloads").unwrap();
+        let dl_row = all
+            .iter()
+            .find(|c| c.id.as_str() == "nav.downloads")
+            .unwrap();
         assert!(!dl_row.active);
 
         // All 3 Proxy Modes exist with active checkmark on current mode
@@ -2154,7 +2620,8 @@ mod tests {
         assert!(!mode_off.active);
 
         // Verify all 12 supported languages + Auto exist and Deutsch is marked active
-        let lang_cmds: Vec<&CommandRow> = all.iter().filter(|c| c.id.starts_with("lang.")).collect();
+        let lang_cmds: Vec<&CommandRow> =
+            all.iter().filter(|c| c.id.starts_with("lang.")).collect();
         assert_eq!(lang_cmds.len(), 13);
         for (code, _) in SUPPORTED_LANGUAGES {
             let expected_id = format!("lang.{code}");
@@ -2163,9 +2630,15 @@ mod tests {
                 "Missing language command {expected_id}"
             );
         }
-        let de_row = lang_cmds.iter().find(|c| c.id.as_str() == "lang.de").unwrap();
+        let de_row = lang_cmds
+            .iter()
+            .find(|c| c.id.as_str() == "lang.de")
+            .unwrap();
         assert!(de_row.active);
-        let en_row = lang_cmds.iter().find(|c| c.id.as_str() == "lang.en").unwrap();
+        let en_row = lang_cmds
+            .iter()
+            .find(|c| c.id.as_str() == "lang.en")
+            .unwrap();
         assert!(!en_row.active);
 
         // Fuzzy subsequence & token search
@@ -2211,7 +2684,12 @@ mod tests {
                 0
             } else if matches!(
                 k,
-                "F5" | "F6" | "Ctrl+Enter" | "Ctrl+M" | "↑ / ↓ / Enter" | "Space / Delete" | "Ctrl+A"
+                "F5" | "F6"
+                    | "Ctrl+Enter"
+                    | "Ctrl+M"
+                    | "↑ / ↓ / Enter"
+                    | "Space / Delete"
+                    | "Ctrl+A"
             ) {
                 1
             } else {
@@ -2258,8 +2736,8 @@ mod tests {
         }
         // Vivid category tile bright gradient starts (`vivid-a`) & dark ends (`vivid-b`) behind white glyph (>= 4.5:1 AA)
         for stop in [
-            0xbe185d, 0x7e22ce, 0x6d28d9, 0x0e7490, 0xb45309, 0x047857, 0x475569,
-            0x9d174d, 0x6b21a8, 0x4c1d95, 0x155e75, 0x92400e, 0x065f46, 0x1e293b,
+            0xbe185d, 0x7e22ce, 0x6d28d9, 0x0e7490, 0xb45309, 0x047857, 0x475569, 0x9d174d,
+            0x6b21a8, 0x4c1d95, 0x155e75, 0x92400e, 0x065f46, 0x1e293b,
         ] {
             assert!(
                 wcag_contrast_ratio(stop, 0xffffff) >= 4.5,
@@ -2295,7 +2773,13 @@ mod tests {
                 "Torrent option {opt} missing from VALID_TORRENT_ENGINES"
             );
         }
-        for req in ["native", "qbittorrent", "transmission", "rtorrent", "aria2c"] {
+        for req in [
+            "native",
+            "qbittorrent",
+            "transmission",
+            "rtorrent",
+            "aria2c",
+        ] {
             assert!(SETTINGS_TORRENT_OPTIONS.contains(&req));
         }
 
@@ -2307,7 +2791,17 @@ mod tests {
                 "Cookie browser option {opt} missing from VALID_COOKIES_BROWSERS"
             );
         }
-        for req in ["firefox", "librewolf", "waterfox", "chrome", "chromium", "brave", "edge", "vivaldi", "opera"] {
+        for req in [
+            "firefox",
+            "librewolf",
+            "waterfox",
+            "chrome",
+            "chromium",
+            "brave",
+            "edge",
+            "vivaldi",
+            "opera",
+        ] {
             assert!(SETTINGS_COOKIES_OPTIONS.contains(&req));
         }
 
@@ -2335,7 +2829,10 @@ mod tests {
     fn route_label_cleaning_and_context_menu_safety() {
         assert_eq!(clean_route_label("Via: Mullvad DE"), "Mullvad DE");
         assert_eq!(clean_route_label("Via: Via: Mullvad DE"), "Mullvad DE");
-        assert_eq!(clean_route_label("  via : Local Tor (9050) "), "Local Tor (9050)");
+        assert_eq!(
+            clean_route_label("  via : Local Tor (9050) "),
+            "Local Tor (9050)"
+        );
         assert_eq!(clean_route_label("Mullvad NL"), "Mullvad NL");
 
         // Download context menu must never contain unconfirmed delete_file
@@ -2354,7 +2851,12 @@ mod tests {
 
         // Stage context menu exposes all 4 expected actions
         let stage = build_context_menu_for_stage(tr);
-        for expected in ["stage_paste_grab", "stage_paste_instant", "stage_batch", "stage_import"] {
+        for expected in [
+            "stage_paste_grab",
+            "stage_paste_instant",
+            "stage_batch",
+            "stage_import",
+        ] {
             assert!(
                 stage.iter().any(|m| m.id.as_str() == expected),
                 "Missing stage context menu action {expected}"
@@ -2444,7 +2946,10 @@ mod tests {
         // Localized German search matches translated titles (including v3 spectrum/high contrast)
         let de = Translator::new("de");
         let de_title = de.t_or("settings.appearance.title", "Erscheinungsbild");
-        let first_word = de_title.split_whitespace().next().unwrap_or("Erscheinungsbild");
+        let first_word = de_title
+            .split_whitespace()
+            .next()
+            .unwrap_or("Erscheinungsbild");
         assert!(
             compute_settings_search_matches(first_word, de).appearance,
             "Localized German query '{first_word}' should match Appearance card"
@@ -2456,13 +2961,19 @@ mod tests {
             "Localized German High Contrast query '{first_hc}' should match Appearance card"
         );
         let de_spec_title = de.t_or("settings.spectrum.title", "Energiespektrum");
-        let first_spec = de_spec_title.split_whitespace().next().unwrap_or("Energiespektrum");
+        let first_spec = de_spec_title
+            .split_whitespace()
+            .next()
+            .unwrap_or("Energiespektrum");
         assert!(
             compute_settings_search_matches(first_spec, de).appearance,
             "Localized German Spectrum query '{first_spec}' should match Appearance card"
         );
         let de_storage_title = de.t_or("settings.storage.title", "Speicher");
-        let first_storage = de_storage_title.split_whitespace().next().unwrap_or("Speicher");
+        let first_storage = de_storage_title
+            .split_whitespace()
+            .next()
+            .unwrap_or("Speicher");
         assert!(
             compute_settings_search_matches(first_storage, de).storage,
             "Localized German query '{first_storage}' should match Storage card"
@@ -2484,8 +2995,18 @@ mod tests {
         item.eta_seconds = 90;
         item.supports_range = true;
         item.chunks = vec![
-            ChunkState { id: 0, start: 0, end: 499, current: 500 },
-            ChunkState { id: 1, start: 500, end: 999, current: 500 },
+            ChunkState {
+                id: 0,
+                start: 0,
+                end: 499,
+                current: 500,
+            },
+            ChunkState {
+                id: 1,
+                start: 500,
+                end: 999,
+                current: 500,
+            },
         ];
 
         let row = download_item_to_row(&item, Some(&item.id), false, false, None, None, 1000.0, tr);
@@ -2499,7 +3020,12 @@ mod tests {
         for (eng, range, qual, expected) in [
             ("http", false, "Original", "HTTP Stream"),
             ("http", true, "Debrid Direct", "Debrid Multi-Chunk"),
-            ("torrent", true, "BitTorrent", "Native BitTorrent (librqbit)"),
+            (
+                "torrent",
+                true,
+                "BitTorrent",
+                "Native BitTorrent (librqbit)",
+            ),
             ("torrent", true, "qBittorrent RPC", "BitTorrent RPC Engine"),
             ("mega", true, "MEGA Encrypted", "Native MEGA AES-CTR"),
             ("ytdlp", false, "1080p", "yt-dlp Media Engine"),
@@ -2615,7 +3141,8 @@ mod tests {
         let items = vec![g1, g2, solo];
 
         // Expanded: 1 header + 2 children + 1 flat solo = 4 rows
-        let rows_exp = grabbed_items_to_rows(&items, &HashSet::new(), "", "/dl", &empty_thumbs, None, tr);
+        let rows_exp =
+            grabbed_items_to_rows(&items, &HashSet::new(), "", "/dl", &empty_thumbs, None, tr);
         assert_eq!(rows_exp.len(), 4);
         assert!(rows_exp[0].is_pkg_header);
         assert_eq!(rows_exp[0].pkg_count, 2);
@@ -2629,7 +3156,8 @@ mod tests {
         // Collapsed: 1 header + 1 flat solo = 2 rows
         let mut collapsed = HashSet::new();
         collapsed.insert("ReleasePack".to_string());
-        let rows_col = grabbed_items_to_rows(&items, &collapsed, "", "/dl", &empty_thumbs, None, tr);
+        let rows_col =
+            grabbed_items_to_rows(&items, &collapsed, "", "/dl", &empty_thumbs, None, tr);
         assert_eq!(rows_col.len(), 2);
         assert!(rows_col[0].is_pkg_header);
         assert!(rows_col[0].pkg_collapsed);
@@ -2650,7 +3178,15 @@ mod tests {
         g2.package_name = "OverflowPack".into();
         g2.size_bytes = half_plus;
 
-        let rows = grabbed_items_to_rows(&[g1, g2], &HashSet::new(), "", "/dl", &empty_thumbs, None, tr);
+        let rows = grabbed_items_to_rows(
+            &[g1, g2],
+            &HashSet::new(),
+            "",
+            "/dl",
+            &empty_thumbs,
+            None,
+            tr,
+        );
         assert_eq!(rows.len(), 3);
         assert!(rows[0].is_pkg_header);
         let expected_max = format_bytes(u64::MAX);
@@ -2666,7 +3202,15 @@ mod tests {
         let tr = Translator::new("en");
         let rows = build_shortcuts_rows(tr);
         let keys: Vec<&str> = rows.iter().map(|r| r.keys.as_str()).collect();
-        for expected in ["Ctrl+1..5", "F", "H", "↑ / ↓ / Enter", "Space / Delete", "Ctrl+A", "?"] {
+        for expected in [
+            "Ctrl+1..5",
+            "F",
+            "H",
+            "↑ / ↓ / Enter",
+            "Space / Delete",
+            "Ctrl+A",
+            "?",
+        ] {
             assert!(
                 keys.contains(&expected),
                 "Shortcuts modal must document '{expected}'"
@@ -2674,7 +3218,11 @@ mod tests {
         }
         let h_row = rows.iter().find(|r| r.keys.as_str() == "H").unwrap();
         assert!(
-            h_row.description.as_str().to_lowercase().contains("horizon"),
+            h_row
+                .description
+                .as_str()
+                .to_lowercase()
+                .contains("horizon"),
             "H shortcut must describe Aether Core Horizon, got: {}",
             h_row.description
         );
@@ -2723,13 +3271,22 @@ mod tests {
         let tr = Translator::new("en");
 
         // 1. Extracting download (no primary status actions) must not start with a separator
-        let mut dl = DownloadItem::new("https://a.test/arch.zip".into(), "arch.zip".into(), "/dl".into());
+        let mut dl = DownloadItem::new(
+            "https://a.test/arch.zip".into(),
+            "arch.zip".into(),
+            "/dl".into(),
+        );
         dl.status = DownloadStatus::Extracting;
         let dl_menu = build_context_menu_for_download(&dl, false, tr);
         assert!(!dl_menu.is_empty());
-        assert!(!dl_menu[0].is_separator, "Extracting context menu must not start with separator");
         assert!(
-            !dl_menu.windows(2).any(|w| w[0].is_separator && w[1].is_separator),
+            !dl_menu[0].is_separator,
+            "Extracting context menu must not start with separator"
+        );
+        assert!(
+            !dl_menu
+                .windows(2)
+                .any(|w| w[0].is_separator && w[1].is_separator),
             "Download context menu must never contain consecutive separators"
         );
 
@@ -2739,9 +3296,14 @@ mod tests {
         err_g.package_name = "BrokenPkg".into();
         let pkg_menu = build_context_menu_for_package("BrokenPkg", &[err_g], tr);
         assert!(!pkg_menu.is_empty());
-        assert!(!pkg_menu[0].is_separator, "Error-only package context menu must not start with separator");
         assert!(
-            !pkg_menu.windows(2).any(|w| w[0].is_separator && w[1].is_separator),
+            !pkg_menu[0].is_separator,
+            "Error-only package context menu must not start with separator"
+        );
+        assert!(
+            !pkg_menu
+                .windows(2)
+                .any(|w| w[0].is_separator && w[1].is_separator),
             "Package context menu must never contain consecutive separators"
         );
     }

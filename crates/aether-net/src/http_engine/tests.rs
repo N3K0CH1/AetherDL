@@ -3,10 +3,10 @@
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
 use super::*;
-use std::sync::atomic::AtomicUsize;
 use aether_core::fs_io::compute_file_sha256;
 use aether_core::security::is_loopback_url;
 use sha2::{Digest, Sha256};
+use std::sync::atomic::AtomicUsize;
 use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -42,7 +42,11 @@ async fn spawn_mock_http(cfg: MockServerCfg) -> (String, Arc<AtomicUsize>, Arc<A
                 if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
                     return;
                 }
-                let method = req_line.split_whitespace().next().unwrap_or("GET").to_string();
+                let method = req_line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("GET")
+                    .to_string();
                 let mut headers = HashMap::new();
                 loop {
                     let mut line = String::new();
@@ -93,46 +97,52 @@ async fn spawn_mock_http(cfg: MockServerCfg) -> (String, Arc<AtomicUsize>, Arc<A
                     .map(|ir| !cfg.etag.is_empty() && ir.trim() != cfg.etag.trim())
                     .unwrap_or(false);
 
-                if cfg.support_range && !if_range_mismatch
-                    && let Some(range_val) = headers.get("range") {
-                        range_c.fetch_add(1, Ordering::SeqCst);
-                        if let Some(spec) = range_val.strip_prefix("bytes=") {
-                            let (s_str, e_str) = spec.split_once('-').unwrap_or((spec, ""));
-                            let start: usize = s_str.parse().unwrap_or(0);
-                            let end: usize = if e_str.is_empty() {
-                                total.saturating_sub(1)
-                            } else {
-                                e_str.parse::<usize>().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))
-                            };
-                            if start >= total {
-                                let resp = format!(
-                                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                );
-                                let _ = sock.write_all(resp.as_bytes()).await;
-                                return;
-                            }
-                            let slice = &cfg.payload[start..=end];
+                if cfg.support_range
+                    && !if_range_mismatch
+                    && let Some(range_val) = headers.get("range")
+                {
+                    range_c.fetch_add(1, Ordering::SeqCst);
+                    if let Some(spec) = range_val.strip_prefix("bytes=") {
+                        let (s_str, e_str) = spec.split_once('-').unwrap_or((spec, ""));
+                        let start: usize = s_str.parse().unwrap_or(0);
+                        let end: usize = if e_str.is_empty() {
+                            total.saturating_sub(1)
+                        } else {
+                            e_str
+                                .parse::<usize>()
+                                .unwrap_or(total.saturating_sub(1))
+                                .min(total.saturating_sub(1))
+                        };
+                        if start >= total {
                             let resp = format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n{ar_hdr}{etag_hdr}{cd_hdr}Content-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                slice.len()
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             );
                             let _ = sock.write_all(resp.as_bytes()).await;
-                            if method != "HEAD" {
-                                if start == 0 && cfg.delay_chunk0_ms > 0 {
-                                    // Drip chunk 0 slowly so fast peers trigger straggler bisection!
-                                    for part in slice.chunks(64 * 1024) {
-                                        if sock.write_all(part).await.is_err() {
-                                            break;
-                                        }
-                                        tokio::time::sleep(Duration::from_millis(cfg.delay_chunk0_ms)).await;
-                                    }
-                                } else {
-                                    let _ = sock.write_all(slice).await;
-                                }
-                            }
                             return;
                         }
+                        let slice = &cfg.payload[start..=end];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n{ar_hdr}{etag_hdr}{cd_hdr}Content-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        if method != "HEAD" {
+                            if start == 0 && cfg.delay_chunk0_ms > 0 {
+                                // Drip chunk 0 slowly so fast peers trigger straggler bisection!
+                                for part in slice.chunks(64 * 1024) {
+                                    if sock.write_all(part).await.is_err() {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(cfg.delay_chunk0_ms))
+                                        .await;
+                                }
+                            } else {
+                                let _ = sock.write_all(slice).await;
+                            }
+                        }
+                        return;
                     }
+                }
 
                 // Full 200 OK
                 let resp = format!(
@@ -155,11 +165,17 @@ async fn spawn_mock_http(cfg: MockServerCfg) -> (String, Arc<AtomicUsize>, Arc<A
         }
     });
 
-    (format!("http://127.0.0.1:{port}/file.bin"), total_reqs, range_reqs)
+    (
+        format!("http://127.0.0.1:{port}/file.bin"),
+        total_reqs,
+        range_reqs,
+    )
 }
 
 fn make_payload(size: usize) -> (Vec<u8>, String) {
-    let data: Vec<u8> = (0..size).map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8).collect();
+    let data: Vec<u8> = (0..size)
+        .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8)
+        .collect();
     let hash = hex::encode(Sha256::digest(&data));
     (data, hash)
 }
@@ -216,8 +232,14 @@ async fn mode_b_stream_first_splits_mid_stream_with_byte_exact_sha256() {
     }));
 
     let out = download_http(opts).await.unwrap();
-    assert!(verdict_ok.load(Ordering::SeqCst), "pre-intercept verdict must fire true");
-    assert!(out.used_stream_first_split, "Stream-First should have split mid-stream");
+    assert!(
+        verdict_ok.load(Ordering::SeqCst),
+        "pre-intercept verdict must fire true"
+    );
+    assert!(
+        out.used_stream_first_split,
+        "Stream-First should have split mid-stream"
+    );
     assert_eq!(out.filename, "renamed_sf.bin");
     assert!(range_reqs.load(Ordering::SeqCst) >= 1);
     assert!(total_reqs.load(Ordering::SeqCst) >= 2);
@@ -455,7 +477,11 @@ async fn mode_a_416_triggers_clean_restart_and_completes() {
 
     let out = download_http(opts).await.unwrap();
     assert_eq!(compute_file_sha256(&out.final_path).unwrap(), expected_sha);
-    assert_eq!(caps.get_cap(&["127.0.0.1"]), None, "416 must not lower host cap");
+    assert_eq!(
+        caps.get_cap(&["127.0.0.1"]),
+        None,
+        "416 must not lower host cap"
+    );
 }
 
 #[tokio::test]
@@ -505,10 +531,12 @@ async fn mode_c_chunked_206_uses_content_range_total_fallback() {
 #[tokio::test]
 async fn mode_c_content_range_and_content_length_overflow_returns_err_without_panic() {
     // Direct unit verification of all 3 checked_add overflow sites
-    assert!(compute_single_stream_range_len(0, Some(u64::MAX))
-        .unwrap_err()
-        .to_string()
-        .contains("Invalid Content-Range/Content-Length overflow"));
+    assert!(
+        compute_single_stream_range_len(0, Some(u64::MAX))
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid Content-Range/Content-Length overflow")
+    );
     assert!(
         compute_single_stream_expected_total(true, 10, u64::MAX - 5, None, None)
             .unwrap_err()
@@ -922,7 +950,11 @@ async fn mode_c_fresh_206_rejects_nonzero_start_and_malformed_content_range() {
         );
         assert_eq!(*verdict.lock(), Some(false));
         assert!(!dir.path().join(format!("bad206_{idx}.bin")).exists());
-        assert!(!dir.path().join(format!("bad206_{idx}.bin.aetherpart")).exists());
+        assert!(
+            !dir.path()
+                .join(format!("bad206_{idx}.bin.aetherpart"))
+                .exists()
+        );
     }
 }
 
@@ -937,7 +969,10 @@ async fn mode_b_206_uses_content_range_total_and_rejects_nonzero_or_missing_cont
         resolve_stream_first_total_bytes(206, 1000, Some("bytes 0-999/*")).unwrap(),
         0
     );
-    assert_eq!(resolve_stream_first_total_bytes(200, 1000, None).unwrap(), 1000);
+    assert_eq!(
+        resolve_stream_first_total_bytes(200, 1000, None).unwrap(),
+        1000
+    );
     assert!(resolve_stream_first_total_bytes(206, 1000, Some("bytes 100-1099/5000")).is_err());
     assert!(resolve_stream_first_total_bytes(206, 1000, None).is_err());
     assert!(resolve_stream_first_total_bytes(206, 1000, Some("invalid")).is_err());
@@ -1008,12 +1043,9 @@ async fn mode_b_206_uses_content_range_total_and_rejects_nonzero_or_missing_cont
     assert_eq!(compute_file_sha256(&out.final_path).unwrap(), expected_sha);
 
     // 2. Live Mode B 206 with non-zero cr_start MUST be rejected before writing offset 0
-    for (idx, cr_hdr) in [
-        Some("Content-Range: bytes 100-1099/5000\r\n"),
-        None,
-    ]
-    .into_iter()
-    .enumerate()
+    for (idx, cr_hdr) in [Some("Content-Range: bytes 100-1099/5000\r\n"), None]
+        .into_iter()
+        .enumerate()
     {
         let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bad_port = bad_listener.local_addr().unwrap().port();
@@ -1059,16 +1091,29 @@ async fn mode_b_206_uses_content_range_total_and_rejects_nonzero_or_missing_cont
         );
         assert_eq!(*verdict.lock(), Some(false));
         assert!(!dir.path().join(format!("bad_modeb_{idx}.bin")).exists());
-        assert!(!dir.path().join(format!("bad_modeb_{idx}.bin.aetherpart")).exists());
+        assert!(
+            !dir.path()
+                .join(format!("bad_modeb_{idx}.bin.aetherpart"))
+                .exists()
+        );
     }
 }
 
 #[tokio::test]
 async fn mode_b_and_mode_c_reject_non_200_206_statuses_and_preserve_part_file() {
     for (status_code, status_line) in [
-        (204u16, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
-        (302u16, "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-        (304u16, "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"),
+        (
+            204u16,
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+        ),
+        (
+            302u16,
+            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ),
+        (
+            304u16,
+            "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n",
+        ),
     ] {
         // 1. Mode B (Stream-First): must reject without firing positive verdict or creating files
         let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1112,8 +1157,18 @@ async fn mode_b_and_mode_c_reject_non_200_206_statuses_and_preserve_part_file() 
             vec![false],
             "Mode B must emit negative pre-intercept verdict on HTTP {status_code}"
         );
-        assert!(!dir_b.path().join(format!("modeb_{status_code}.bin")).exists());
-        assert!(!dir_b.path().join(format!("modeb_{status_code}.bin.aetherpart")).exists());
+        assert!(
+            !dir_b
+                .path()
+                .join(format!("modeb_{status_code}.bin"))
+                .exists()
+        );
+        assert!(
+            !dir_b
+                .path()
+                .join(format!("modeb_{status_code}.bin.aetherpart"))
+                .exists()
+        );
 
         // 2. Mode C (Single-Stream resume): must reject and NEVER unlink/truncate existing .aetherpart
         let listener_c = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1274,10 +1329,7 @@ async fn mode_b_cross_origin_redirect_strips_credentials_on_probe_workers_and_ha
         same_hdrs.get("Proxy-Authorization").map(String::as_str),
         Some("Basic cHJveHk6cHc=")
     );
-    assert_eq!(
-        same_hdrs.get("Cookie").map(String::as_str),
-        Some("fresh=2")
-    );
+    assert_eq!(same_hdrs.get("Cookie").map(String::as_str), Some("fresh=2"));
     assert_eq!(
         same_hdrs
             .keys()
@@ -1293,7 +1345,11 @@ async fn mode_b_cross_origin_redirect_strips_credentials_on_probe_workers_and_ha
         &raw_extra,
         "",
     );
-    assert!(!same_no_cookie.keys().any(|k| k.eq_ignore_ascii_case("cookie")));
+    assert!(
+        !same_no_cookie
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("cookie"))
+    );
 
     // Cross-origin or unparseable URL: strips Authorization, Proxy-Authorization, Sec-Fetch-Site, Cookie
     for (u0, u1) in [
@@ -1302,11 +1358,21 @@ async fn mode_b_cross_origin_redirect_strips_credentials_on_probe_workers_and_ha
         ("not a url", "not a url"),
     ] {
         let cross = build_post_redirect_headers(u0, u1, &raw_extra, "");
-        assert!(!cross.keys().any(|k| k.eq_ignore_ascii_case("authorization")));
-        assert!(!cross
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("proxy-authorization")));
-        assert!(!cross.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-site")));
+        assert!(
+            !cross
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("authorization"))
+        );
+        assert!(
+            !cross
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("proxy-authorization"))
+        );
+        assert!(
+            !cross
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("sec-fetch-site"))
+        );
         assert!(!cross.keys().any(|k| k.eq_ignore_ascii_case("cookie")));
         assert_eq!(cross.get("X-Trace").map(String::as_str), Some("ok"));
     }
@@ -1384,10 +1450,7 @@ async fn mode_b_cross_origin_redirect_strips_credentials_on_probe_workers_and_ha
                         let spec = range_val.strip_prefix("bytes=").unwrap_or("0-");
                         let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
                         let start: usize = s_str.parse().unwrap_or(0);
-                        let end: usize = e_str
-                            .parse()
-                            .unwrap_or(total - 1)
-                            .min(total - 1);
+                        let end: usize = e_str.parse().unwrap_or(total - 1).min(total - 1);
                         let slice = &split_p[start..=end];
                         let resp = format!(
                             "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1482,7 +1545,10 @@ async fn mode_b_cross_origin_redirect_strips_credentials_on_probe_workers_and_ha
     let dir = tempdir().unwrap();
     let mut sensitive_headers = HashMap::new();
     sensitive_headers.insert("Authorization".into(), "Bearer super-secret-token".into());
-    sensitive_headers.insert("Proxy-Authorization".into(), "Basic cHJveHk6c2VjcmV0".into());
+    sensitive_headers.insert(
+        "Proxy-Authorization".into(),
+        "Basic cHJveHk6c2VjcmV0".into(),
+    );
     sensitive_headers.insert("cookie".into(), "origin_sid=secret_cookie".into());
     sensitive_headers.insert("Referer".into(), format!("http://{host_a}:{port_a}/page"));
     sensitive_headers.insert("Sec-Fetch-Site".into(), "same-origin".into());
@@ -1504,7 +1570,10 @@ async fn mode_b_cross_origin_redirect_strips_credentials_on_probe_workers_and_ha
         out_split.used_stream_first_split,
         "Mode B must perform dynamic split"
     );
-    assert_eq!(compute_file_sha256(&out_split.final_path).unwrap(), split_sha);
+    assert_eq!(
+        compute_file_sha256(&out_split.final_path).unwrap(),
+        split_sha
+    );
 
     // Download B: triggers Mode B -> StreamFirstHandoff::SingleStream
     let mut opts_single = HttpDownloadOptions::simple(
@@ -1567,8 +1636,7 @@ async fn mode_b_cross_origin_redirect_strips_credentials_on_probe_workers_and_ha
 }
 
 #[tokio::test]
-async fn mode_a_resume_html_gate_runs_before_200_206_downshift_and_preserves_part_and_host_caps()
-{
+async fn mode_a_resume_html_gate_runs_before_200_206_downshift_and_preserves_part_and_host_caps() {
     let total: u64 = 2 * 1024 * 1024;
     let sentinel: Vec<u8> = (0..total as usize)
         .map(|i| ((i.wrapping_mul(17) ^ 0x5A) & 0xFF) as u8)
@@ -1695,7 +1763,9 @@ async fn download_http_blocks_remote_origin_to_internal_target_and_fires_negativ
         while let Ok((mut sock, _)) = secret_listener.accept().await {
             hits_srv.fetch_add(1, Ordering::SeqCst);
             let _ = sock
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET")
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET",
+                )
                 .await;
         }
     });
@@ -1710,11 +1780,8 @@ async fn download_http_blocks_remote_origin_to_internal_target_and_fires_negativ
         let verdicts = Arc::new(Mutex::new(Vec::<(bool, String)>::new()));
         let v_cb = verdicts.clone();
 
-        let mut opts = HttpDownloadOptions::simple(
-            target_url.clone(),
-            nested_save.clone(),
-            "secret.bin",
-        );
+        let mut opts =
+            HttpDownloadOptions::simple(target_url.clone(), nested_save.clone(), "secret.bin");
         opts.orig_url = "https://remote.example/f".into();
         opts.on_preintercept = Some(Arc::new(move |ok, msg| {
             v_cb.lock().push((ok, msg.to_string()));
@@ -1726,7 +1793,11 @@ async fn download_http_blocks_remote_origin_to_internal_target_and_fires_negativ
             "expected permanent HTTP 403 for {target_url}, got: {err:?}"
         );
         let recorded = verdicts.lock().clone();
-        assert_eq!(recorded.len(), 1, "expected exactly 1 verdict for {target_url}");
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected exactly 1 verdict for {target_url}"
+        );
         assert!(!recorded[0].0, "verdict must be negative for {target_url}");
         assert!(
             !nested_save.exists(),
@@ -1776,7 +1847,9 @@ async fn on_refresh_url_returning_internal_ip_is_blocked_in_modes_a_b_and_c() {
         while let Ok((mut sock, _)) = secret_listener.accept().await {
             hits_srv.fetch_add(1, Ordering::SeqCst);
             let _ = sock
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET")
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET",
+                )
                 .await;
         }
     });
@@ -1880,23 +1953,26 @@ fn validate_refreshed_http_url_blocks_remote_cur_to_internal_even_with_internal_
     );
 
     // Legitimate internal -> internal and remote -> remote refreshes remain allowed
-    assert!(validate_refreshed_http_url(
-        "http://127.0.0.1:8080/a",
-        "http://127.0.0.1:8080/a",
-        "http://127.0.0.1:8080/b",
-    )
-    .is_ok());
-    assert!(validate_refreshed_http_url(
-        "http://127.0.0.1:8080/a",
-        "https://cdn.example.com/b",
-        "https://cdn2.example.com/c",
-    )
-    .is_ok());
+    assert!(
+        validate_refreshed_http_url(
+            "http://127.0.0.1:8080/a",
+            "http://127.0.0.1:8080/a",
+            "http://127.0.0.1:8080/b",
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_refreshed_http_url(
+            "http://127.0.0.1:8080/a",
+            "https://cdn.example.com/b",
+            "https://cdn2.example.com/c",
+        )
+        .is_ok()
+    );
 }
 
 #[tokio::test]
-async fn download_http_redirect_hop_guard_blocks_initial_url_redirects_and_refresh_across_modes()
-{
+async fn download_http_redirect_hop_guard_blocks_initial_url_redirects_and_refresh_across_modes() {
     // A. Initial URL rejected by redirect_hop_guard BEFORE creating dirs/files/sockets
     {
         let dir = tempdir().unwrap();
@@ -1927,7 +2003,10 @@ async fn download_http_redirect_hop_guard_blocks_initial_url_redirects_and_refre
         );
         let recorded = verdicts.lock().clone();
         assert_eq!(recorded.len(), 1);
-        assert!(!recorded[0].0, "verdict must be negative on guarded initial URL");
+        assert!(
+            !recorded[0].0,
+            "verdict must be negative on guarded initial URL"
+        );
         assert!(
             !nested_save.exists(),
             "save_dir must not be created when initial URL fails redirect_hop_guard"
@@ -1946,7 +2025,11 @@ async fn download_http_redirect_hop_guard_blocks_initial_url_redirects_and_refre
                 if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
                     return;
                 }
-                let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
                 let mut has_range = false;
                 loop {
                     let mut line = String::new();
@@ -2246,9 +2329,9 @@ async fn mode_b_and_mode_c_rebuild_client_on_loopback_to_remote_refresh() {
             })
         }));
 
-        let out = download_http(opts)
-            .await
-            .unwrap_or_else(|e| panic!("{mode_name}: expected proxied refresh to succeed, got: {e:?}"));
+        let out = download_http(opts).await.unwrap_or_else(|e| {
+            panic!("{mode_name}: expected proxied refresh to succeed, got: {e:?}")
+        });
         assert_eq!(fs::read(&out.final_path).unwrap(), b"PROXIED_REFRESH_OK");
         assert_eq!(
             proxy_hits.load(Ordering::SeqCst),
@@ -2404,7 +2487,7 @@ fn mode_b_collect_stream_first_errors_prioritizes_conn0_and_worker_fatal_errors(
 
 #[tokio::test]
 async fn mode_b_dynamic_worker_classifies_509_quota429_404_410_html_and_proxied_407_without_mode_a_handoff()
-{
+ {
     const TOTAL: usize = 2 * 1024 * 1024;
     // With max_chunks=3, tail_size = (TOTAL / 3).max(128 KiB) = 699_050; last_start = 1_398_102.
     const TAIL_START: usize = TOTAL - (TOTAL / 3);
@@ -2502,9 +2585,7 @@ async fn mode_b_dynamic_worker_classifies_509_quota429_404_410_html_and_proxied_
         let hit = mid_hits.fetch_add(1, Ordering::SeqCst) + 1;
         if path == "/case_410_refresh" {
             let _ = sock
-                .write_all(
-                    b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
+                .write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
             return;
         }
@@ -2561,7 +2642,11 @@ async fn mode_b_dynamic_worker_classifies_509_quota429_404_410_html_and_proxied_
                 if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
                     return;
                 }
-                let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
                 let mut range_hdr = None;
                 loop {
                     let mut line = String::new();
@@ -2716,9 +2801,9 @@ async fn mode_b_dynamic_worker_classifies_509_quota429_404_410_html_and_proxied_
                 Some((format!("http://127.0.0.1:{port}/fresh"), HashMap::new()))
             })
         }));
-        let out = download_http(opts)
-            .await
-            .expect("Mode B dynamic 410 with refresh callback should hand off to Mode A and recover");
+        let out = download_http(opts).await.expect(
+            "Mode B dynamic 410 with refresh callback should hand off to Mode A and recover",
+        );
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
         assert_eq!(fs::read(&out.final_path).unwrap(), *payload);
     }
@@ -3308,8 +3393,8 @@ async fn mode_b_pause_during_send_returns_paused_without_positive_verdict() {
 
 #[tokio::test]
 async fn gzip_encoded_file_and_cloudflare_challenge_are_transparently_decompressed() {
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use std::io::Write as _;
 
     let plain_payload: Vec<u8> = (0..180_000usize)
@@ -3561,7 +3646,10 @@ async fn mode_a_opens_independent_tcp_sockets_per_worker() {
                 let spec = range_hdr.strip_prefix("bytes=").unwrap_or("0-0");
                 let (s_s, e_s) = spec.split_once('-').unwrap_or(("0", "0"));
                 let start: usize = s_s.parse().unwrap_or(0);
-                let end: usize = e_s.parse().unwrap_or(payload.len() - 1).min(payload.len() - 1);
+                let end: usize = e_s
+                    .parse()
+                    .unwrap_or(payload.len() - 1)
+                    .min(payload.len() - 1);
                 let slice = &payload[start..=end];
                 let resp = format!(
                     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3646,7 +3734,10 @@ async fn mode_a_straggler_stall_timeout_yields_to_healthy_peer_and_persists_bise
                 let spec = range_hdr.strip_prefix("bytes=").unwrap_or("0-0");
                 let (s_s, e_s) = spec.split_once('-').unwrap_or(("0", "0"));
                 let start: usize = s_s.parse().unwrap_or(0);
-                let end: usize = e_s.parse().unwrap_or(payload.len() - 1).min(payload.len() - 1);
+                let end: usize = e_s
+                    .parse()
+                    .unwrap_or(payload.len() - 1)
+                    .min(payload.len() - 1);
                 let slice = &payload[start..=end];
                 let resp = format!(
                     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3698,8 +3789,8 @@ async fn mode_a_straggler_stall_timeout_yields_to_healthy_peer_and_persists_bise
 
 #[tokio::test]
 async fn single_stream_resume_restarts_cleanly_when_server_returns_encoded_206() {
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use std::io::Write as _;
 
     let plain: Vec<u8> = (0..128 * 1024).map(|i| ((i * 31) % 251) as u8).collect();
@@ -3863,7 +3954,10 @@ async fn stream_first_keeps_brotli_response_unranged_and_decompresses_cleanly() 
     opts.host_caps = Some(Arc::new(RuntimeHostCapTable::new()));
 
     let out = download_http(opts).await.unwrap();
-    assert!(!out.used_multi_chunk, "encoded Brotli stream must stay single-stream");
+    assert!(
+        !out.used_multi_chunk,
+        "encoded Brotli stream must stay single-stream"
+    );
     assert_eq!(compute_file_sha256(&out.final_path).unwrap(), expected_sha);
     assert_eq!(
         ranged_requests.load(Ordering::SeqCst),
@@ -3886,8 +3980,8 @@ fn stream_first_open_ended_206_content_range_star_returns_unknown_total() {
 
 #[tokio::test]
 async fn mode_a_force_compressed_206_downshifts_cleanly_to_single_stream() {
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use std::io::Write as _;
 
     // >2 MiB payload so Mode A multi-chunk starts with 4 workers.
@@ -4051,8 +4145,10 @@ async fn cross_origin_redirect_with_416_recovers_cleanly_to_byte_exact_file() {
 async fn mode_a_and_mode_c_strong_etag_mutation_on_206_triggers_clean_restart() {
     // Two distinct 1.2 MiB versions of the same file with identical length but different strong ETags
     let total = 1_200_000usize;
-    let payload_v1: Arc<Vec<u8>> = Arc::new((0..total).map(|i| ((i * 7 + 1) % 251) as u8).collect());
-    let payload_v2: Arc<Vec<u8>> = Arc::new((0..total).map(|i| ((i * 19 + 5) % 251) as u8).collect());
+    let payload_v1: Arc<Vec<u8>> =
+        Arc::new((0..total).map(|i| ((i * 7 + 1) % 251) as u8).collect());
+    let payload_v2: Arc<Vec<u8>> =
+        Arc::new((0..total).map(|i| ((i * 19 + 5) % 251) as u8).collect());
     let sha_v2 = hex::encode(Sha256::digest(&*payload_v2));
 
     // Mode A server: very first Range request gets v1 (`"v1"`), all subsequent requests get v2 (`"v2"`).
@@ -4170,8 +4266,8 @@ async fn mode_a_and_mode_c_strong_etag_mutation_on_206_triggers_clean_restart() 
 
 #[tokio::test]
 async fn mode_b_rejects_compressed_206_probe_and_detects_tail_zip_encryption() {
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use std::io::Write as _;
 
     // Build a > 1.2 MiB ZIP archive whose FIRST entry is an unencrypted stored file (> 1.1 MiB,
@@ -4295,8 +4391,8 @@ async fn mode_b_rejects_compressed_206_probe_and_detects_tail_zip_encryption() {
 
 #[tokio::test]
 async fn mode_c_http_decompression_bomb_aborts_on_first_attempt_without_retry() {
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use std::io::Write as _;
 
     // 40 MiB of zeros compresses to ~40 KiB (~1024x -> exceeds 32 MiB floor + 1024x limit at 44 MiB!)
@@ -4470,8 +4566,14 @@ fn http_last_modified_mismatch_compares_http_dates_and_falls_back_to_strings() {
         "Thu, 22 Oct 2015 07:28:00 GMT"
     ));
     // Empty side never mismatches
-    assert!(!http_last_modified_mismatch("", "Wed, 21 Oct 2015 07:28:00 GMT"));
-    assert!(!http_last_modified_mismatch("Wed, 21 Oct 2015 07:28:00 GMT", ""));
+    assert!(!http_last_modified_mismatch(
+        "",
+        "Wed, 21 Oct 2015 07:28:00 GMT"
+    ));
+    assert!(!http_last_modified_mismatch(
+        "Wed, 21 Oct 2015 07:28:00 GMT",
+        ""
+    ));
     // Non-HTTP-date fallback to trimmed string equality
     assert!(!http_last_modified_mismatch(" 2026-01-01 ", "2026-01-01"));
     assert!(http_last_modified_mismatch("2026-01-01", "2026-01-02"));
@@ -4740,7 +4842,10 @@ async fn last_modified_mismatch_on_http_206_triggers_clean_restart_across_all_th
         opts.supports_range = false;
         opts.total_bytes = 0; // Forces Mode B (Stream-First)
         let out = download_http(opts).await.unwrap();
-        assert!(probe_seen.load(Ordering::Acquire), "expected Stream-First tail probe");
+        assert!(
+            probe_seen.load(Ordering::Acquire),
+            "expected Stream-First tail probe"
+        );
         assert!(
             !out.used_stream_first_split,
             "Stream-First probe MUST reject split when Last-Modified mismatches on HTTP 206"
@@ -4787,14 +4892,16 @@ async fn throttled_token_bucket_resets_stall_timer_and_does_not_falsely_stall() 
     // 2.5 MiB/s with 2 workers -> ~800ms total download across many throttled sleeps > 200ms!
     opts.limiter = Arc::new(TokenBucketLimiter::new(2_500_000));
 
-    let out = download_http(opts).await.expect("throttled multi-chunk must NOT falsely stall");
+    let out = download_http(opts)
+        .await
+        .expect("throttled multi-chunk must NOT falsely stall");
     assert_eq!(fs::read(&out.final_path).unwrap(), *payload);
 }
 
 #[tokio::test]
 async fn http_decompression_bomb_discards_buffered_bytes_in_single_stream_and_stream_first() {
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
 
     // 40 MiB of zeros compresses to ~40 KiB (~1000x > DEFAULT_DECOMPRESS_RATIO_FLOOR_BYTES=32MiB
     // and > 1024x? Let's use 48 MiB -> ~48 KiB -> > 1024x and > 32 MiB floor!).
@@ -4969,7 +5076,11 @@ async fn strong_etag_downgrade_or_omission_on_206_enforces_last_modified_across_
 
         let dir = tempdir().unwrap();
         let fname = format!("etag_downgrade_c_{case_label}.bin");
-        fs::write(dir.path().join(format!("{fname}.aetherpart")), &v1[..16 * 1024]).unwrap();
+        fs::write(
+            dir.path().join(format!("{fname}.aetherpart")),
+            &v1[..16 * 1024],
+        )
+        .unwrap();
 
         let mut opts = HttpDownloadOptions::simple(
             format!("http://127.0.0.1:{port}/file"),
@@ -5169,7 +5280,10 @@ async fn strong_etag_downgrade_or_omission_on_206_enforces_last_modified_across_
         opts.supports_range = false;
         opts.total_bytes = 0; // Forces Mode B (Stream-First)
         let out = download_http(opts).await.unwrap();
-        assert!(probe_seen.load(Ordering::Acquire), "expected Stream-First tail probe");
+        assert!(
+            probe_seen.load(Ordering::Acquire),
+            "expected Stream-First tail probe"
+        );
         assert!(
             !out.used_stream_first_split,
             "Stream-First probe MUST reject split when 206 omits ETag and mismatches Last-Modified"

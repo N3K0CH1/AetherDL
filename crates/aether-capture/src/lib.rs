@@ -22,20 +22,21 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 
 pub use aether_core::models::{CaptureActivity, CaptureBrowserOption, RouteSpec};
-pub use cdp::{validate_cdp_ws_url, CdpClient, CdpEvent};
+pub use cdp::{CdpClient, CdpEvent, validate_cdp_ws_url};
 pub use chromium::{CaptureSessionManager, CaptureSessionRequest};
 pub use cookies::{
-    capture_cookies_path, clear_browser_cookie_cache, clear_capture_cookies, cookie_header_for_url,
-    detect_cookie_browsers, load_browser_cookies, load_capture_cookies, parse_netscape_cookies,
-    save_capture_cookies, write_netscape_cookies_file, CookieBrowserInfo, StoredCookie,
+    CookieBrowserInfo, StoredCookie, capture_cookies_path, clear_browser_cookie_cache,
+    clear_capture_cookies, cookie_header_for_url, detect_cookie_browsers, load_browser_cookies,
+    load_capture_cookies, parse_netscape_cookies, save_capture_cookies,
+    write_netscape_cookies_file,
 };
 pub use policy::{
-    detect_capture_browsers, is_ad_or_tracker_url, is_allowed_subframe_download,
-    is_binary_download_response, is_preintercept_bypassed, mark_preintercept_bypass,
-    offscreen_window_xy, pick_capture_browser, resolve_chromium_capture_root, same_host_family,
-    sanitize_flow_probe_result, validate_capture_target_url, CaptureBrowserDetection,
-    CaptureBrowserKind, CaptureBrowserSpec, FlowProbeState, SanitizedFlowProbe,
-    CDP_BLOCKED_AD_URL_PATTERNS,
+    CDP_BLOCKED_AD_URL_PATTERNS, CaptureBrowserDetection, CaptureBrowserKind, CaptureBrowserSpec,
+    FlowProbeState, SanitizedFlowProbe, detect_capture_browsers, is_ad_or_tracker_url,
+    is_allowed_subframe_download, is_binary_download_response, is_preintercept_bypassed,
+    mark_preintercept_bypass, offscreen_window_xy, pick_capture_browser,
+    resolve_chromium_capture_root, same_host_family, sanitize_flow_probe_result,
+    validate_capture_target_url,
 };
 
 /// Structured errors returned by browser capture, CDP transport, and cookie extraction.
@@ -76,18 +77,11 @@ impl From<anyhow::Error> for CaptureError {
 pub(crate) fn redact_headers_for_debug(
     headers: &HashMap<String, String>,
 ) -> BTreeMap<&str, &'static str> {
-    headers
-        .keys()
-        .map(|k| (k.as_str(), "<redacted>"))
-        .collect()
+    headers.keys().map(|k| (k.as_str(), "<redacted>")).collect()
 }
 
 pub(crate) fn redact_secret_str(raw: &str) -> &'static str {
-    if raw.is_empty() {
-        ""
-    } else {
-        "<redacted>"
-    }
+    if raw.is_empty() { "" } else { "<redacted>" }
 }
 
 pub(crate) fn redact_proxy_url_for_debug(raw: &str) -> String {
@@ -104,10 +98,7 @@ pub(crate) fn redact_proxy_url_for_debug(raw: &str) -> String {
             } else {
                 host.to_string()
             };
-            let port_part = parsed
-                .port()
-                .map(|p| format!(":{p}"))
-                .unwrap_or_default();
+            let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
             if has_creds {
                 return format!("{scheme}://<redacted>@{host_fmt}{port_part}");
             }
@@ -401,9 +392,7 @@ impl fmt::Debug for CaptureEvent {
                 .field("wait_seconds", wait_seconds)
                 .field("message", message)
                 .finish(),
-            Self::UnwrappedUrl { url } => {
-                f.debug_struct("UnwrappedUrl").field("url", url).finish()
-            }
+            Self::UnwrappedUrl { url } => f.debug_struct("UnwrappedUrl").field("url", url).finish(),
             Self::Completed(res) => f.debug_tuple("Completed").field(res).finish(),
             Self::Cancelled => f.write_str("Cancelled"),
             Self::Error(e) => f.debug_tuple("Error").field(e).finish(),
@@ -417,12 +406,10 @@ pub mod js_assets {
 
     pub const PRELUDE_TOKEN: &str = "/* __AETHER_CAP_PRELUDE__ */";
 
-    pub const DOMAIN_GATE_PRELUDE_JS: &str =
-        include_str!("../assets/js/domain_gate_prelude.js");
+    pub const DOMAIN_GATE_PRELUDE_JS: &str = include_str!("../assets/js/domain_gate_prelude.js");
     pub const CMP_HIDE_CSS: &str = include_str!("../assets/js/cmp_hide.css");
     pub const CMP_AUTO_REJECT_RAW_JS: &str = include_str!("../assets/js/cmp_auto_reject.js");
-    pub const ANTI_OVERLAY_GUARD_RAW_JS: &str =
-        include_str!("../assets/js/anti_overlay_guard.js");
+    pub const ANTI_OVERLAY_GUARD_RAW_JS: &str = include_str!("../assets/js/anti_overlay_guard.js");
     pub const FLOW_ASSISTANT_PROBE_RAW_JS: &str =
         include_str!("../assets/js/flow_assistant_probe.js");
     pub const HIDDEN_PROBE_RAW_JS: &str = include_str!("../assets/js/hidden_probe.js");
@@ -449,8 +436,7 @@ pub mod js_assets {
     pub fn build_cmp_css_injector_js(css_text: &str) -> String {
         let sel_json = serde_json::to_string(HUMAN_GATE_CSS_SELECTOR)
             .expect("static selector serializes to JSON");
-        let css_json =
-            serde_json::to_string(css_text).expect("static CSS text serializes to JSON");
+        let css_json = serde_json::to_string(css_text).expect("static CSS text serializes to JSON");
         format!(
             "(() => {{\n\
               const injectCmpCss = () => {{\n\
@@ -720,10 +706,7 @@ mod tests {
             "checkHiddenFormAncestorDialogsSafe",
             "checkDetailsNameGroupSafe",
         ] {
-            assert!(
-                hidden.contains(sym),
-                "hidden_probe.js must include `{sym}`"
-            );
+            assert!(hidden.contains(sym), "hidden_probe.js must include `{sym}`");
         }
         assert!(
             !hidden.contains(".shadowRoot")
@@ -764,10 +747,7 @@ mod tests {
             "_nativeFormPropGetters",
             "_cmpIsNotDisplayHidden",
         ] {
-            assert!(
-                cmp.contains(sym),
-                "cmp_auto_reject.js must include `{sym}`"
-            );
+            assert!(cmp.contains(sym), "cmp_auto_reject.js must include `{sym}`");
         }
         assert!(
             !cmp.contains("document.querySelector(")
@@ -783,9 +763,15 @@ mod tests {
         use std::path::Path;
         use std::process::Command;
 
+        let in_ci = std::env::var_os("CI").is_some();
         match Command::new("node").arg("--version").output() {
             Ok(out) if out.status.success() => {}
             Ok(out) => {
+                assert!(
+                    !in_ci,
+                    "Node.js is required in CI for the capture JS security suite (node --version exited with {})",
+                    out.status
+                );
                 eprintln!(
                     "skipping Node.js JS security suite (node --version exited with {})",
                     out.status
@@ -793,6 +779,10 @@ mod tests {
                 return;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                assert!(
+                    !in_ci,
+                    "Node.js is required in CI for the capture JS security suite (`node` not found in PATH)"
+                );
                 eprintln!("skipping Node.js JS security suite (`node` not found in PATH)");
                 return;
             }

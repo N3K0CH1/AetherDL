@@ -54,12 +54,7 @@ impl AetherEngine {
             && (item.resolved_url.is_empty()
                 || (item.resolved_url == item.url && is_file_host(&item.url)));
         if needs_resolve && is_file_host(&item.url) {
-            let ctx = self.build_resolver_context(
-                settings,
-                route,
-                loaded_cookie.clone(),
-                true,
-            );
+            let ctx = self.build_resolver_context(settings, route, loaded_cookie.clone(), true);
             match resolve_file_host(&item.url, &ctx).await {
                 Ok(Some(resolved_items)) => {
                     if let Some(best) = resolved_items.iter().find(|g| g.status == "ready") {
@@ -295,38 +290,34 @@ impl AetherEngine {
             })
         };
 
-        let on_refresh_url: Option<RefreshUrlCallback> =
-            if !is_captured && is_file_host(&item.url) {
-                let eng = Arc::clone(self);
-                let orig = item.url.clone();
-                let route_clone = route.clone();
-                let settings_clone = settings.clone();
-                Some(Arc::new(move || {
-                    let eng = Arc::clone(&eng);
-                    let orig = orig.clone();
-                    let route_clone = route_clone.clone();
-                    let settings_clone = settings_clone.clone();
-                    Box::pin(async move {
-                        let ck = eng
-                            .load_cookie_header_for_url(&orig, false, &settings_clone)
-                            .await;
-                        let ctx = eng.build_resolver_context(
-                            &settings_clone,
-                            &route_clone,
-                            ck,
-                            false,
-                        );
-                        if let Ok(Some(items)) = resolve_file_host(&orig, &ctx).await
-                            && let Some(ready) = items.into_iter().find(|g| g.status == "ready")
-                                && !ready.resolved_url.is_empty() {
-                                    return Some((ready.resolved_url, ready.extra_headers));
-                                }
-                        None
-                    })
-                }))
-            } else {
-                None
-            };
+        let on_refresh_url: Option<RefreshUrlCallback> = if !is_captured && is_file_host(&item.url)
+        {
+            let eng = Arc::clone(self);
+            let orig = item.url.clone();
+            let route_clone = route.clone();
+            let settings_clone = settings.clone();
+            Some(Arc::new(move || {
+                let eng = Arc::clone(&eng);
+                let orig = orig.clone();
+                let route_clone = route_clone.clone();
+                let settings_clone = settings_clone.clone();
+                Box::pin(async move {
+                    let ck = eng
+                        .load_cookie_header_for_url(&orig, false, &settings_clone)
+                        .await;
+                    let ctx = eng.build_resolver_context(&settings_clone, &route_clone, ck, false);
+                    if let Ok(Some(items)) = resolve_file_host(&orig, &ctx).await
+                        && let Some(ready) = items.into_iter().find(|g| g.status == "ready")
+                        && !ready.resolved_url.is_empty()
+                    {
+                        return Some((ready.resolved_url, ready.extra_headers));
+                    }
+                    None
+                })
+            }))
+        } else {
+            None
+        };
 
         // Guard against filename collisions with any OTHER tracked download in the same
         // directory BEFORE inspecting or unlinking `.aetherpart`. If another download owns
@@ -422,22 +413,24 @@ impl AetherEngine {
             }
         }
 
-        let redirect_hop_guard: Option<aether_net::RedirectHopGuardCallback> =
-            if settings.proxy_mode.eq_ignore_ascii_case("always_proxy") && route.proxy_url.is_none()
-            {
-                let bypass_debrid = settings.proxy_bypass_debrid;
-                Some(Arc::new(move |hop: &str| {
-                    if is_loopback_url(hop) || (bypass_debrid && is_debrid_cdn_url(hop)) {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "Always Use Proxy Pool blocked unproxied redirect hop to {hop}"
-                        ))
-                    }
-                }))
-            } else {
-                None
-            };
+        let redirect_hop_guard: Option<aether_net::RedirectHopGuardCallback> = if settings
+            .proxy_mode
+            .eq_ignore_ascii_case("always_proxy")
+            && route.proxy_url.is_none()
+        {
+            let bypass_debrid = settings.proxy_bypass_debrid;
+            Some(Arc::new(move |hop: &str| {
+                if is_loopback_url(hop) || (bypass_debrid && is_debrid_cdn_url(hop)) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Always Use Proxy Pool blocked unproxied redirect hop to {hop}"
+                    ))
+                }
+            }))
+        } else {
+            None
+        };
 
         let opts = HttpDownloadOptions {
             download_id: download_id.to_string(),
@@ -511,5 +504,4 @@ impl AetherEngine {
         )?;
         Ok(outcome.final_path)
     }
-
 }

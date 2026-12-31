@@ -150,7 +150,10 @@ impl AetherEngine {
                 }
                 if cand.is_direct
                     && !host_key.is_empty()
-                    && self.quotas.is_route_cooling(host_key, &cand.route_id).is_some()
+                    && self
+                        .quotas
+                        .is_route_cooling(host_key, &cand.route_id)
+                        .is_some()
                 {
                     return false;
                 }
@@ -205,7 +208,12 @@ impl AetherEngine {
         }
     }
 
-    pub(super) fn safe_reconnect_eligible(&self, settings: &AppSettings, host_key: &str, url: &str) -> bool {
+    pub(super) fn safe_reconnect_eligible(
+        &self,
+        settings: &AppSettings,
+        host_key: &str,
+        url: &str,
+    ) -> bool {
         settings.reconnect_enabled
             && !settings.reconnect_command.trim().is_empty()
             && !settings.proxy_mode.eq_ignore_ascii_case("always_proxy")
@@ -330,7 +338,10 @@ impl AetherEngine {
             let shutting_down = self.shutting_down.load(Ordering::Acquire);
             if let Some(it) = map.get_mut(download_id) {
                 if !self.is_current_worker(download_id, run_id)
-                    || matches!(it.status, DownloadStatus::Completed | DownloadStatus::Queued)
+                    || matches!(
+                        it.status,
+                        DownloadStatus::Completed | DownloadStatus::Queued
+                    )
                     || (it.status == DownloadStatus::Extracting && shutting_down)
                 {
                     return;
@@ -354,19 +365,11 @@ impl AetherEngine {
                         h1
                     }
                 };
-                let (routes, fail_closed) = Self::effective_quota_routes_for_item(
-                    &settings,
-                    &all_candidates,
-                    it,
-                    &eff_hk,
-                );
+                let (routes, fail_closed) =
+                    Self::effective_quota_routes_for_item(&settings, &all_candidates, it, &eff_hk);
                 let earliest = if !eff_hk.is_empty() && !fail_closed && !routes.is_empty() {
                     let e = self.quotas.get_earliest_cooldown(&eff_hk, &routes);
-                    if e > 0.0 {
-                        e
-                    } else {
-                        fallback_reset_ts
-                    }
+                    if e > 0.0 { e } else { fallback_reset_ts }
                 } else {
                     fallback_reset_ts
                 };
@@ -399,7 +402,10 @@ impl AetherEngine {
             let shutting_down = self.shutting_down.load(Ordering::Acquire);
             if let Some(it) = map.get_mut(download_id) {
                 if !self.is_current_worker(download_id, run_id)
-                    || matches!(it.status, DownloadStatus::Completed | DownloadStatus::Queued)
+                    || matches!(
+                        it.status,
+                        DownloadStatus::Completed | DownloadStatus::Queued
+                    )
                     || (it.status == DownloadStatus::Extracting && shutting_down)
                 {
                     return;
@@ -420,7 +426,12 @@ impl AetherEngine {
     }
 
     #[cfg(test)]
-    pub(super) fn mark_item_failed_if_current(&self, download_id: &str, run_id: u64, err_msg: &str) {
+    pub(super) fn mark_item_failed_if_current(
+        &self,
+        download_id: &str,
+        run_id: u64,
+        err_msg: &str,
+    ) {
         self.mark_item_failed_if_current_ex(download_id, run_id, err_msg, false);
     }
 
@@ -438,9 +449,7 @@ impl AetherEngine {
                 if !self.is_current_worker(download_id, run_id)
                     || matches!(
                         it.status,
-                        DownloadStatus::Completed
-                            | DownloadStatus::Queued
-                            | DownloadStatus::Paused
+                        DownloadStatus::Completed | DownloadStatus::Queued | DownloadStatus::Paused
                     )
                     || (it.status == DownloadStatus::Extracting && shutting_down)
                 {

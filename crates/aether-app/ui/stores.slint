@@ -136,6 +136,7 @@ export global SettingsStore {
     callback set-chunks-per-download(int);
     callback set-speed-limit-kbps(int);
     callback set-speed-limit-text(string);
+    pure callback is-invalid-uint(string, int, int, bool) -> bool;
     callback set-quota-auto-resume(bool);
     callback add-archive-password(string);
     callback remove-archive-password(string);

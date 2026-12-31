@@ -2,6 +2,30 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.2.4] — 2026-12-31
+
+### External Audit Remediation, Pre-Intercept Handoff, BitTorrent Concurrency, Process-Group & CI Hardening (776 Rust Tests + 303 JS Security Assertions)
+
+#### Engine Pre-Intercept, BitTorrent Concurrency & Process-Tree Teardown (`aether-engine`, `aether-resolvers`, `aether-core`)
+- **Complete Pre-Intercept Verdict Delivery on All Terminal Worker Outcomes (`worker/mod.rs`):**
+  - Drained pending `preintercept_txs` senders on `Ok(())` worker exits (such as HTTP 509 / quota pauses via `pause_item_on_quota()` and pre-check early exits) after `ActiveTaskGuard` drops, ensuring Chromium's pre-intercept waiter always receives a prompt `Rejected`/`SlotContention`/`Claimed` verdict instead of hanging until timeout.
+- **Native BitTorrent Remove Generation Guard & Shared DHT Eviction (`torrent_native.rs`):**
+  - Re-verified exact `Arc<ManagedTorrent>` and `Arc<AtomicU64>` (`op_epoch`) pointer identity under `op_lock` in `NativeTorrentManager::remove()` so a stale concurrent `remove()` can never delete a replacement torrent re-added with the same ID/session (nor its disk files).
+  - Unified lazy `ensure_session_for_privacy()` and `sync_dht()` onto a shared `maybe_restart_public_session_for_dht()` helper that records all evicted public GIDs in `evicted_gids` and guards against concurrent public `inflight_infohashes` (while excluding the caller's own single reservation).
+- **Unix PGID-Only Teardown on Wrapper Exit-0 (`platform.rs`):**
+  - Updated `ChildProcessTreeGuard::clear_pid_keep_job()` to switch Unix guards into PGID-only signaling (`kill(-pgid, ...)`) so surviving browser descendants are cleanly terminated after a wrapper exits 0 without ever signaling a recycled leader PID directly, while preserving Windows Win32 Job Object safety without retaining reaped wrapper PIDs.
+
+#### Deflate Decoding, UI Focus, Settings Validation & Installer/CI Hardening (`aether-net`, `aether-app`, `scripts/*`, `.github/workflows/ci.yml`)
+- **Bounded Header-Aware Raw-Deflate Fallback (`client.rs`):**
+  - Added an RFC 1950 2-byte zlib header check before feeding `ZlibDecoder` and preserved `initial_buf` across probe-cap-crossing chunks (`probe_overflowed` guard) so split or oversized raw-deflate streams decode losslessly while keeping worst-case probe memory strictly bounded.
+- **Non-Disruptive Toast Dismissal, Legal Viewer Focus & Consistent Settings Integer Validation (`app.slint`, `overlays.slint`, `controller/{overlays,settings}.rs`, `settings/{left,right}_column.slint`):**
+  - Added `restore-key-focus-from-toast()` so dismissing a toast only returns focus to `key-scope` when no text input, inline LinkGrabber rename, or modal is active.
+  - Focused `legal-txt` directly on mount when opening the License/Notice document viewer inside About (keeping `Escape` step-back intact via wrapping `key-scope`).
+  - Backed all 5 Settings unsigned-integer validators with `SettingsStore.is-invalid-uint` (`trimmed.parse::<u64>()`), aligning frontend validation 100% with the Rust setters (accepting `01`, `+1`, and padded integers while rejecting decimals, scientific notation, negatives, and out-of-range values).
+- **Linux Installer PID Identity Checks & Tag-Gated CI (`scripts/build-release.sh`, `.github/workflows/ci.yml`):**
+  - Verified `flock` or `/proc/$pid` UID + `*/aether-dl` exe identity before trusting `instance.json` PIDs in `uninstall.sh` and the `.run` self-update wait loop.
+  - Added `tags: ["v*"]`, `cargo fmt --all -- --check`, `p7zip-full`, and explicit Node.js capture JS security suite steps to `ci.yml`, tightened CI enforcement for `node`/`7z` tests, and strengthened MediaFire, gzip HTTP probe, `TorrentSession`, and capture JS regression tests (**776 Rust tests + 303 JS security assertions**).
+
 ## [3.2.3] — 2026-12-29
 
 ### Full-Codebase + Visual Audit Polish Pass (36 Fixes · 771 Rust Tests + 303 JS Security Assertions · 9,684 i18n Strings)

@@ -115,11 +115,11 @@ pub struct CoreSatellite {
 /// A single completed transfer rendered as a star in the Universe Constellation Star Map.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UniverseStar {
-    pub x: f32,          // normalized 0.05..0.95
-    pub y: f32,          // normalized 0.10..0.90
-    pub size: f32,       // 0.3..1.0 (log bytes)
+    pub x: f32,    // normalized 0.05..0.95
+    pub y: f32,    // normalized 0.10..0.90
+    pub size: f32, // 0.3..1.0 (log bytes)
     pub rgb: [f32; 3],
-    pub cluster: u32,    // month/package cluster id for constellation lines
+    pub cluster: u32, // month/package cluster id for constellation lines
     pub highlighted: bool,
     pub dimmed: bool,
     pub is_record: bool,
@@ -204,22 +204,22 @@ pub struct VisualSceneState {
     pub active_downloads: u32,
 
     /// Spring-smoothed visual channels
-    pub speed_norm: f32,        // 0.0 (idle) .. 1.0 (fast ~150 MB/s) .. 1.35 (overdrive)
-    pub peak_norm: f32,         // normalized personal record line on waveform
-    pub record_flare: f32,      // 0..1 Champagne Gold flare on Core + atmosphere
-    pub frost_amount: f32,      // 0..1 crystalline freeze tint when paused all
-    pub focus_blend: f32,       // 0..1 Focus Mode zoom blend
-    pub dark_blend: f32,        // 0..1 smooth Porcelain Light <-> Obsidian Dark GPU crossfade
-    pub has_error: bool,        // true when any download, grabber link, or error toast indicates failure
-    pub error_blend: f32,       // 0..1 smooth crimson failure tint & frantic Orb agitation
-    pub error_agitation: f32,   // 0..1 kinetic Orb darting amplitude (decays smoothly to 0 before idle-freeze)
-    pub orb_center: [f32; 2],   // live normalized [0..1] top-left UI center of the active Aether Core Orb
-    pub starmap_active: bool,      // true while Universe Star Map sky is open (keeps 60fps cosmos alive)
-    pub starmap_aspect: f32,       // logical display aspect ratio (width / height) of the Universe sky panel
-    pub starmap_logical_h: f32,    // live logical height (px) for exact corner radius SDF matching
-    pub waveform_aspect: f32,      // live logical aspect ratio (width / height) of the active waveform viewport
+    pub speed_norm: f32, // 0.0 (idle) .. 1.0 (fast ~150 MB/s) .. 1.35 (overdrive)
+    pub peak_norm: f32,              // normalized personal record line on waveform
+    pub record_flare: f32,           // 0..1 Champagne Gold flare on Core + atmosphere
+    pub frost_amount: f32,           // 0..1 crystalline freeze tint when paused all
+    pub focus_blend: f32,            // 0..1 Focus Mode zoom blend
+    pub dark_blend: f32,             // 0..1 smooth Porcelain Light <-> Obsidian Dark GPU crossfade
+    pub has_error: bool, // true when any download, grabber link, or error toast indicates failure
+    pub error_blend: f32, // 0..1 smooth crimson failure tint & frantic Orb agitation
+    pub error_agitation: f32, // 0..1 kinetic Orb darting amplitude (decays smoothly to 0 before idle-freeze)
+    pub orb_center: [f32; 2], // live normalized [0..1] top-left UI center of the active Aether Core Orb
+    pub starmap_active: bool, // true while Universe Star Map sky is open (keeps 60fps cosmos alive)
+    pub starmap_aspect: f32, // logical display aspect ratio (width / height) of the Universe sky panel
+    pub starmap_logical_h: f32, // live logical height (px) for exact corner radius SDF matching
+    pub waveform_aspect: f32, // live logical aspect ratio (width / height) of the active waveform viewport
     pub starmap_cursor_uv: [f32; 2], // widget-local [0..1] cursor inside Star Map sky, or [-1, -1] when outside
-    pub cursor_parallax: [f32; 2], // -1..1 spring-damped cursor offset
+    pub cursor_parallax: [f32; 2],   // -1..1 spring-damped cursor offset
 
     pub satellites: Arc<[CoreSatellite]>,
     pub speed_samples: [f32; 60], // fixed stack array (bytes/sec) — zero heap alloc at 60 Hz
@@ -347,7 +347,11 @@ pub fn pack_speed_samples_f64(src: &[f64]) -> [f32; 60] {
     for (i, dst) in out.iter_mut().enumerate() {
         let idx = if n == 60 { i } else { (i * n) / 60 };
         let v = src[idx.min(n - 1)];
-        *dst = if v.is_finite() && v > 0.0 { v as f32 } else { 0.0 };
+        *dst = if v.is_finite() && v > 0.0 {
+            v as f32
+        } else {
+            0.0
+        };
     }
     out
 }
@@ -470,7 +474,8 @@ impl MotionEngine {
     }
 
     pub fn set_dragging(&mut self, dragging: bool) {
-        self.drag_spring.set_target(if dragging { 1.0 } else { 0.0 });
+        self.drag_spring
+            .set_target(if dragging { 1.0 } else { 0.0 });
         if dragging {
             self.idle_secs = 0.0;
         }
@@ -825,8 +830,14 @@ mod tests {
         for _ in 0..90 {
             max_snappy = max_snappy.max(snappy.step(1.0 / 60.0));
         }
-        assert!(snappy.is_settled(), "snappy spring should settle in <= 1.5s");
-        assert!((0.99..1.18).contains(&max_snappy), "snappy overshoot {max_snappy}");
+        assert!(
+            snappy.is_settled(),
+            "snappy spring should settle in <= 1.5s"
+        );
+        assert!(
+            (0.99..1.18).contains(&max_snappy),
+            "snappy overshoot {max_snappy}"
+        );
 
         let mut bouncy = Spring::new(0.0, SpringPreset::Bouncy);
         bouncy.set_target(1.0);
@@ -835,7 +846,10 @@ mod tests {
             max_bouncy = max_bouncy.max(bouncy.step(1.0 / 60.0));
         }
         assert!(bouncy.is_settled(), "bouncy spring should settle in <= 2s");
-        assert!((1.08..1.45).contains(&max_bouncy), "bouncy overshoot {max_bouncy}");
+        assert!(
+            (1.08..1.45).contains(&max_bouncy),
+            "bouncy overshoot {max_bouncy}"
+        );
     }
 
     #[test]
@@ -866,11 +880,17 @@ mod tests {
         for _ in 0..240 {
             eng.tick(1.0 / 60.0);
         }
-        assert!(eng.is_idle_frozen(), "idle engine must freeze for <0.5% CPU");
+        assert!(
+            eng.is_idle_frozen(),
+            "idle engine must freeze for <0.5% CPU"
+        );
 
         // Opening Universe Star Map wakes animation at 60fps; switching theme crossfades smoothly
         eng.set_starmap_view(true, 6.0);
-        assert!(!eng.is_idle_frozen(), "active Universe Star Map should animate smoothly");
+        assert!(
+            !eng.is_idle_frozen(),
+            "active Universe Star Map should animate smoothly"
+        );
         eng.set_dark_mode(false);
         for _ in 0..10 {
             eng.tick(1.0 / 60.0);
@@ -886,7 +906,10 @@ mod tests {
         eng.set_orb_center([0.135, 0.242]);
         assert_eq!(eng.scene.orb_center, [0.135, 0.242]);
         eng.set_error_alert(true);
-        assert!(!eng.is_idle_frozen(), "failure alert must keep agitated Orb animated");
+        assert!(
+            !eng.is_idle_frozen(),
+            "failure alert must keep agitated Orb animated"
+        );
         for _ in 0..45 {
             eng.tick(1.0 / 60.0);
         }
@@ -981,7 +1004,10 @@ mod tests {
     fn motion_engine_effects_tier_zero_redraws_while_springs_settle() {
         let mut eng = MotionEngine::new();
         eng.scene.effects_tier = 0;
-        assert!(eng.is_idle_frozen(), "settled idle tier-0 engine starts frozen");
+        assert!(
+            eng.is_idle_frozen(),
+            "settled idle tier-0 engine starts frozen"
+        );
 
         // Theme crossfade spring wakes redraws even under effects_tier == 0
         eng.set_dark_mode(false);

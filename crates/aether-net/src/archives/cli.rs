@@ -90,7 +90,8 @@ pub(super) fn recv_drain_bounded(
         Err(_) => {
             // A leaked grandchild kept the pipe FD open past child exit — terminate its tree!
             guard.terminate();
-            rx.recv_timeout(Duration::from_millis(500)).unwrap_or_default()
+            rx.recv_timeout(Duration::from_millis(500))
+                .unwrap_or_default()
         }
     }
 }
@@ -209,10 +210,7 @@ pub(super) fn run_cli_with_pipes(
                 };
                 let safe_err = scrub_error(raw_err);
                 let snippet: String = safe_err.chars().take(350).collect();
-                let tool = program
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
+                let tool = program.file_name().unwrap_or_default().to_string_lossy();
                 return Err(ArchiveError::Failed(format!(
                     "{tool} failed (exit {:?}): {snippet}",
                     status.code()
@@ -322,7 +320,10 @@ pub(super) fn strip_posix_acl_suffix(tok: &str) -> &str {
 pub(super) fn is_strict_posix_mode(tok: &str) -> bool {
     let b = strip_posix_acl_suffix(tok).as_bytes();
     b.len() == 10
-        && matches!(b[0], b'-' | b'd' | b'l' | b'b' | b'c' | b'p' | b's' | b'h' | b'?')
+        && matches!(
+            b[0],
+            b'-' | b'd' | b'l' | b'b' | b'c' | b'p' | b's' | b'h' | b'?'
+        )
         && is_strict_posix_mode_chars(&b[1..10])
 }
 
@@ -338,8 +339,19 @@ pub(super) fn is_strict_win32_flags(tok: &str) -> bool {
         && tok.bytes().all(|b| {
             matches!(
                 b,
-                b'D' | b'R' | b'S' | b'H' | b'A' | b'L' | b'N' | b'C' | b'I' | b'E' | b'O'
-                    | b'T' | b'X' | b'.'
+                b'D' | b'R'
+                    | b'S'
+                    | b'H'
+                    | b'A'
+                    | b'L'
+                    | b'N'
+                    | b'C'
+                    | b'I'
+                    | b'E'
+                    | b'O'
+                    | b'T'
+                    | b'X'
+                    | b'.'
             )
         })
 }
@@ -532,8 +544,7 @@ pub(super) fn is_valid_archive_timestamp(val: &str, allow_empty: bool) -> bool {
     }
     v.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
         && v.bytes().all(|b| {
-            b.is_ascii_digit()
-                || matches!(b, b'-' | b':' | b'.' | b',' | b' ' | b'T' | b'Z' | b'+')
+            b.is_ascii_digit() || matches!(b, b'-' | b':' | b'.' | b',' | b' ' | b'T' | b'Z' | b'+')
         })
 }
 
@@ -569,7 +580,10 @@ pub(super) fn is_valid_7z_hex_or_addr(val: &str) -> bool {
     !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub(super) fn validate_unrar_header_line(trimmed: &str, allow_banner: bool) -> Result<bool, ArchiveError> {
+pub(super) fn validate_unrar_header_line(
+    trimmed: &str,
+    allow_banner: bool,
+) -> Result<bool, ArchiveError> {
     if allow_banner && trimmed.starts_with("UNRAR ") {
         if trimmed.bytes().any(|b| b < 0x20 && b != b'\t')
             || has_path_traversal_dotdot(trimmed)
@@ -845,7 +859,9 @@ pub(super) fn validate_7z_slt_listing(
         match key {
             "Path" => {
                 if val.is_empty() {
-                    return Err(ArchiveError::UnsafePath("Empty 7z entry path rejected".into()));
+                    return Err(ArchiveError::UnsafePath(
+                        "Empty 7z entry path rejected".into(),
+                    ));
                 }
                 entry_count = entry_count.saturating_add(1);
                 if entry_count > MAX_ARCHIVE_ENTRIES {
@@ -921,9 +937,8 @@ pub(super) fn validate_7z_slt_listing(
                     } else {
                         cur_unpack_size = Some(parsed);
                     }
-                    let projected = total_size.saturating_add(
-                        cur_size.unwrap_or(0).max(cur_unpack_size.unwrap_or(0)),
-                    );
+                    let projected = total_size
+                        .saturating_add(cur_size.unwrap_or(0).max(cur_unpack_size.unwrap_or(0)));
                     if budget.exceeds_limit(projected, None) {
                         return Err(ArchiveError::ArchiveBomb(format!(
                             "7z listing exceeded safe expansion limit ({} cumulative bytes declared from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
@@ -933,12 +948,31 @@ pub(super) fn validate_7z_slt_listing(
                     }
                 }
             }
-            "Packed Size" | "Offset" | "Volume Index" | "Physical Size"
-            | "Headers Size" | "Block" | "Blocks" | "Volumes" | "Links" | "iNode"
-            | "Num Blocks" | "Streams" | "Total Physical Size" | "Tail Size"
-            | "Embedded Stub Size" | "Virtual Size" | "Cluster Size" | "Sector Size"
-            | "User ID" | "Group ID" | "Position" | "Alternate Streams"
-            | "Alternate Streams Size" | "Stream ID" | "Total Size"
+            "Packed Size"
+            | "Offset"
+            | "Volume Index"
+            | "Physical Size"
+            | "Headers Size"
+            | "Block"
+            | "Blocks"
+            | "Volumes"
+            | "Links"
+            | "iNode"
+            | "Num Blocks"
+            | "Streams"
+            | "Total Physical Size"
+            | "Tail Size"
+            | "Embedded Stub Size"
+            | "Virtual Size"
+            | "Cluster Size"
+            | "Sector Size"
+            | "User ID"
+            | "Group ID"
+            | "Position"
+            | "Alternate Streams"
+            | "Alternate Streams Size"
+            | "Stream ID"
+            | "Total Size"
             | "Free Space" => {
                 let v = val.trim();
                 if !v.is_empty() && !v.bytes().all(|b| b.is_ascii_digit()) {
@@ -1074,7 +1108,9 @@ pub(super) fn validate_unrar_vt_listing(
             if let Some(rest) = trimmed.strip_prefix("Name:") {
                 let name = rest.strip_prefix(' ').unwrap_or(rest);
                 if name.is_empty() {
-                    return Err(ArchiveError::UnsafePath("Empty RAR entry name rejected".into()));
+                    return Err(ArchiveError::UnsafePath(
+                        "Empty RAR entry name rejected".into(),
+                    ));
                 }
                 entry_count = entry_count.saturating_add(1);
                 if entry_count > MAX_ARCHIVE_ENTRIES {
@@ -1272,9 +1308,9 @@ pub(super) fn validate_unrar_vt_listing(
                 if v.contains("..")
                     || v.contains('/')
                     || v.contains('\\')
-                    || !v
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b','))
+                    || !v.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b',')
+                    })
                 {
                     return Err(ArchiveError::UnsafePath(format!(
                         "Malformed RAR Flags field rejected: {line_no_cr}"
@@ -1290,7 +1326,8 @@ pub(super) fn validate_unrar_vt_listing(
                 }
             }
             "attributes"
-                if is_unsafe_archive_attrs(raw_val) || !is_valid_unrar_attributes_syntax(raw_val) =>
+                if is_unsafe_archive_attrs(raw_val)
+                    || !is_valid_unrar_attributes_syntax(raw_val) =>
             {
                 return Err(ArchiveError::UnsafePath(format!(
                     "RAR symlink/reparse or malformed attributes rejected: {}",
@@ -1363,8 +1400,8 @@ pub(super) fn validate_unzip_zipinfo_listing(
                 "ZIP listing exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
             )));
         }
-        let unsafe_dos_type = is_zipinfo_dos_mode(first_tok)
-            && !matches!(first_tok.as_bytes()[0], b'-' | b'd');
+        let unsafe_dos_type =
+            is_zipinfo_dos_mode(first_tok) && !matches!(first_tok.as_bytes()[0], b'-' | b'd');
         if unsafe_dos_type || is_unsafe_archive_attrs(first_tok) {
             return Err(ArchiveError::UnsafePath(format!(
                 "ZIP symlink/special entry rejected: {line}"
@@ -1479,10 +1516,7 @@ pub(super) fn validate_bsdtar_listing(
             let size_ok = is_digits(size_tok);
             let time_or_year = ptoks[ptoks.len() - 1];
             let time_ok = if let Some((hh, mm)) = time_or_year.split_once(':') {
-                (1..=2).contains(&hh.len())
-                    && mm.len() == 2
-                    && is_digits(hh)
-                    && is_digits(mm)
+                (1..=2).contains(&hh.len()) && mm.len() == 2 && is_digits(hh) && is_digits(mm)
             } else {
                 time_or_year.len() >= 4 && is_digits(time_or_year)
             };
@@ -1652,7 +1686,11 @@ pub(super) fn run_unrar_cli(
     run_extractor_cli(bin, &args, password, cancel)
 }
 
-pub(super) fn build_bsdtar_extract_args(safe_src: &str, dest_dir: &Path, password: &str) -> Vec<String> {
+pub(super) fn build_bsdtar_extract_args(
+    safe_src: &str,
+    dest_dir: &Path,
+    password: &str,
+) -> Vec<String> {
     let mut args = Vec::new();
     if !password.is_empty() {
         // Single-argument `--passphrase=<pw>` prevents leading-dash passwords from being parsed as options.
@@ -1700,7 +1738,11 @@ pub(super) fn has_unzip_glob_wildcards(path_str: &str) -> bool {
     path_str.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
 }
 
-pub(super) fn build_unzip_extract_args(safe_src: &str, dest_dir: &Path, password: &str) -> Vec<String> {
+pub(super) fn build_unzip_extract_args(
+    safe_src: &str,
+    dest_dir: &Path,
+    password: &str,
+) -> Vec<String> {
     // Always pass `-P <password>` (even when empty) so Info-ZIP `unzip` NEVER opens `/dev/tty` to prompt!
     vec![
         "-o".into(),
@@ -1741,4 +1783,3 @@ pub(super) fn run_unzip_cli(
     let args = build_unzip_extract_args(&safe_src, dest_dir, password);
     run_extractor_cli(bin, &args, password, cancel)
 }
-

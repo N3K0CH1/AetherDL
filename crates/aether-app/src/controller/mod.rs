@@ -21,28 +21,28 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use aether_engine::CaptureActivity;
+use aether_core::APP_VERSION;
 use aether_core::models::{
-    new_short_id, AppSettings, DownloadItem, DownloadStatus, EngineStatusRow, ProxySummary,
-    ProxyUiStatus,
+    AppSettings, DownloadItem, DownloadStatus, EngineStatusRow, ProxySummary, ProxyUiStatus,
+    new_short_id,
 };
 use aether_core::platform::{open_external_url, open_path};
-use aether_core::APP_VERSION;
+use aether_engine::CaptureActivity;
 use aether_engine::{AetherEngine, EngineEvent, EngineSnapshot, GrabberSnapshot};
 use aether_i18n::Translator;
 use parking_lot::Mutex;
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use tokio::runtime::Handle as TokioHandle;
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{debug, warn};
 
 use crate::clipboard::ClipboardHandle;
-use crate::gpu_renderer::{borrowed_gl_image, GpuSharedState};
+use crate::gpu_renderer::{GpuSharedState, borrowed_gl_image};
 use crate::i18n_sync::{apply_translations, apply_tray_translations};
 use crate::models_bridge::{
     build_command_palette_items, build_context_menu_for_stage, build_shortcuts_rows,
@@ -50,13 +50,13 @@ use crate::models_bridge::{
     format_speed, proxy_ui_to_row, quota_snapshot_to_rows, settings_to_slint,
 };
 use crate::motion::{
-    category_rgb, pack_speed_samples_f64, CoreSatellite, MotionEngine, UniverseStar,
+    CoreSatellite, MotionEngine, UniverseStar, category_rgb, pack_speed_samples_f64,
 };
 use crate::software_canvas::{render_core_software, render_starmap_software};
 use crate::sparkline::render_sparkline_styled;
-use crate::taskbar::{update_dock_progress, TaskbarState};
+use crate::taskbar::{TaskbarState, update_dock_progress};
 use crate::{
-    AppTray, AppWindow, ChunkBarData, DownloadRow, GrabberStore, GrabbedRow, OverlayStore,
+    AppTray, AppWindow, ChunkBarData, DownloadRow, GrabbedRow, GrabberStore, OverlayStore,
     QuotaRow, QuotasStore, SettingsStore, Theme, ToastRow, Tr,
 };
 
@@ -284,8 +284,7 @@ impl UiState {
         self.armed
             .get(&key)
             .map(|e| {
-                e.armed
-                    && (expected_target.is_none() || e.target_id.as_deref() == expected_target)
+                e.armed && (expected_target.is_none() || e.target_id.as_deref() == expected_target)
             })
             .unwrap_or(false)
     }
@@ -782,7 +781,15 @@ impl UiController {
         let last_tick = Rc::new(RefCell::new(Instant::now()));
         let gpu_cache = Rc::new(RefCell::new(MotionGpuTexCache::default()));
         let sw_counter = Rc::new(RefCell::new(0u32));
-        let last_visual_key = Rc::new(RefCell::new((true, false, 0u32, 2u32, false, (0u32, 0u32), 0u32)));
+        let last_visual_key = Rc::new(RefCell::new((
+            true,
+            false,
+            0u32,
+            2u32,
+            false,
+            (0u32, 0u32),
+            0u32,
+        )));
         let last_failure_count = Rc::new(RefCell::new(0i32));
 
         // Seed initial software Core & StarMap immediately so frame 0 is never blank
@@ -862,7 +869,11 @@ impl UiController {
                     accent_idx,
                     tier,
                     starmap_open,
-                    if starmap_open { (sm_phys_w, sm_phys_h) } else { (0, 0) },
+                    if starmap_open {
+                        (sm_phys_w, sm_phys_h)
+                    } else {
+                        (0, 0)
+                    },
                     (waveform_aspect * 10.0).round() as u32,
                 );
                 let vis_changed = {
@@ -949,7 +960,12 @@ impl UiController {
                     m.tick(dt);
                     let now_frozen = m.is_idle_frozen();
                     let dirty = m.take_scene_dirty();
-                    (m.scene.clone(), now_frozen, dirty, !was_frozen && now_frozen)
+                    (
+                        m.scene.clone(),
+                        now_frozen,
+                        dirty,
+                        !was_frozen && now_frozen,
+                    )
                 };
                 let needs_frame = vis_changed || scene_dirty || settled_this_tick;
 
@@ -1056,7 +1072,11 @@ impl UiController {
                             w.set_core_image(render_core_software(&scene_snap, 256));
                             if starmap_open {
                                 let (sw_w, sw_h) = software_starmap_dims(sm_phys_w, sm_phys_h);
-                                w.set_starmap_image(render_starmap_software(&scene_snap, sw_w, sw_h));
+                                w.set_starmap_image(render_starmap_software(
+                                    &scene_snap,
+                                    sw_w,
+                                    sw_h,
+                                ));
                             }
                         }
                     }
@@ -1220,7 +1240,8 @@ impl UiController {
             let ec = st.toasts.iter().filter(|t| t.kind == "error").count() as i32;
             (ins, ec)
         };
-        self.cached_err_toast_count.store(err_cnt, Ordering::Relaxed);
+        self.cached_err_toast_count
+            .store(err_cnt, Ordering::Relaxed);
 
         let ctrl = Arc::clone(self);
         let _ = slint::invoke_from_event_loop(move || {
@@ -1240,7 +1261,9 @@ impl UiController {
                     let ec = st.toasts.iter().filter(|t| t.kind == "error").count() as i32;
                     (st.toasts.len() != before, ec)
                 };
-                ctrl_dismiss.cached_err_toast_count.store(err_cnt, Ordering::Relaxed);
+                ctrl_dismiss
+                    .cached_err_toast_count
+                    .store(err_cnt, Ordering::Relaxed);
                 if removed {
                     let c = Arc::clone(&ctrl_dismiss);
                     let _ = slint::invoke_from_event_loop(move || {
@@ -1254,11 +1277,7 @@ impl UiController {
     }
 
     /// Arm a 2-click destructive action with an automatic 4-second disarm timer.
-    pub(super) fn arm_confirmation(
-        self: &Arc<Self>,
-        key: ConfirmKey,
-        target_id: Option<String>,
-    ) {
+    pub(super) fn arm_confirmation(self: &Arc<Self>, key: ConfirmKey, target_id: Option<String>) {
         let tok = self.state.lock().arm(key.clone(), target_id);
         let ctrl = Arc::clone(self);
         self.rt.spawn(async move {
@@ -1403,12 +1422,18 @@ impl UiController {
             EngineEvent::GrabberUpdated(grab) => {
                 let (wake_for_err, next_err_i32) = {
                     let mut st = self.state.lock();
-                    let prev_err = st.last_grabber.items.iter().filter(|g| g.status == "error").count();
+                    let prev_err = st
+                        .last_grabber
+                        .items
+                        .iter()
+                        .filter(|g| g.status == "error")
+                        .count();
                     let next_err = grab.items.iter().filter(|g| g.status == "error").count();
                     st.last_grabber = grab;
                     (next_err != prev_err || next_err > 0, next_err as i32)
                 };
-                self.cached_grab_err_count.store(next_err_i32, Ordering::Relaxed);
+                self.cached_grab_err_count
+                    .store(next_err_i32, Ordering::Relaxed);
                 if wake_for_err {
                     self.motion.lock().wake();
                     self.wake_motion_timer();
@@ -1821,7 +1846,8 @@ impl UiController {
                 .collect();
             (r, ec)
         };
-        self.cached_err_toast_count.store(err_cnt, Ordering::Relaxed);
+        self.cached_err_toast_count
+            .store(err_cnt, Ordering::Relaxed);
         window
             .global::<OverlayStore>()
             .set_toasts(ModelRc::new(VecModel::from(rows)));
@@ -1944,7 +1970,9 @@ impl UiController {
             let mut any_queued = false;
             for d in &snap.downloads {
                 match d.status {
-                    DownloadStatus::Downloading | DownloadStatus::Seeding | DownloadStatus::Extracting => {
+                    DownloadStatus::Downloading
+                    | DownloadStatus::Seeding
+                    | DownloadStatus::Extracting => {
                         has_active = true;
                         sum_tot = sum_tot.saturating_add(d.total_bytes);
                         sum_done = sum_done.saturating_add(d.downloaded_bytes.min(d.total_bytes));
@@ -1952,12 +1980,14 @@ impl UiController {
                     DownloadStatus::Failed => {
                         any_error = true;
                         inactive_tot = inactive_tot.saturating_add(d.total_bytes);
-                        inactive_done = inactive_done.saturating_add(d.downloaded_bytes.min(d.total_bytes));
+                        inactive_done =
+                            inactive_done.saturating_add(d.downloaded_bytes.min(d.total_bytes));
                     }
                     DownloadStatus::Paused => {
                         any_paused = true;
                         inactive_tot = inactive_tot.saturating_add(d.total_bytes);
-                        inactive_done = inactive_done.saturating_add(d.downloaded_bytes.min(d.total_bytes));
+                        inactive_done =
+                            inactive_done.saturating_add(d.downloaded_bytes.min(d.total_bytes));
                     }
                     DownloadStatus::Queued => {
                         any_queued = true;
@@ -1988,7 +2018,13 @@ impl UiController {
         };
         self.update_tray_tooltip(active_count, total_speed_bps, tr);
         #[cfg(target_os = "linux")]
-        update_dock_progress(&self.rt, None, dock_state, dock_progress, active_count as u32);
+        update_dock_progress(
+            &self.rt,
+            None,
+            dock_state,
+            dock_progress,
+            active_count as u32,
+        );
         #[cfg(not(target_os = "linux"))]
         let _ = (dock_state, dock_progress);
     }
@@ -2228,7 +2264,8 @@ impl UiController {
                             0.35
                         };
                         let prog = if d.total_bytes > 0 {
-                            (d.downloaded_bytes as f64 / d.total_bytes as f64).clamp(0.0, 1.0) as f32
+                            (d.downloaded_bytes as f64 / d.total_bytes as f64).clamp(0.0, 1.0)
+                                as f32
                         } else {
                             0.0
                         };
@@ -2263,7 +2300,10 @@ impl UiController {
                         completed_vol = completed_vol.saturating_add(sz);
                         biggest = biggest.max(sz);
                         let ts = d.completed_at.unwrap_or(d.created_at);
-                        if newest_comp.as_ref().is_none_or(|(prev_ts, _, _)| ts > *prev_ts) {
+                        if newest_comp
+                            .as_ref()
+                            .is_none_or(|(prev_ts, _, _)| ts > *prev_ts)
+                        {
                             newest_comp = Some((ts, d.id.clone(), category_rgb(&d.category)));
                         }
                     }
@@ -2390,7 +2430,9 @@ impl UiController {
                             let model = cell.borrow();
                             let m_ref = model.as_ref()?;
                             let idx = (0..m_ref.row_count()).find(|&i| {
-                                m_ref.row_data(i).is_some_and(|r| r.id.as_str() == target_id)
+                                m_ref
+                                    .row_data(i)
+                                    .is_some_and(|r| r.id.as_str() == target_id)
                             })?;
                             Some((0.38 + (idx.min(5) as f32) * 0.105).clamp(0.36, 0.88))
                         })
@@ -2443,7 +2485,11 @@ impl UiController {
                     "Protected · {n} ready",
                     &[("n", &proxy_summary.healthy_proxies.to_string())],
                 ),
-                if proxy_summary.healthy_proxies > 0 { "emerald" } else { "amber" },
+                if proxy_summary.healthy_proxies > 0 {
+                    "emerald"
+                } else {
+                    "amber"
+                },
             ),
             "auto_rotate" => (
                 tr.fmt_or(
@@ -2451,7 +2497,11 @@ impl UiController {
                     "Auto-Route · {n}",
                     &[("n", &proxy_summary.healthy_proxies.to_string())],
                 ),
-                if proxy_summary.healthy_proxies > 0 { "indigo" } else { "neutral" },
+                if proxy_summary.healthy_proxies > 0 {
+                    "indigo"
+                } else {
+                    "neutral"
+                },
             ),
             _ => (tr.t_or("titlebar.route_direct", "Direct"), "neutral"),
         };
@@ -2460,7 +2510,11 @@ impl UiController {
 
         // Live Window Title Progress (deduplicated so OS titlebar isn't churned every 500ms)
         let live_title = if has_active {
-            format!("{}% · {} — AetherDL", (agg_progress * 100.0).round() as u32, speed_txt)
+            format!(
+                "{}% · {} — AetherDL",
+                (agg_progress * 100.0).round() as u32,
+                speed_txt
+            )
         } else {
             "AetherDL".to_string()
         };
@@ -2502,7 +2556,13 @@ impl UiController {
         } else {
             (TaskbarState::Idle, 0.0)
         };
-        update_dock_progress(&self.rt, win_hwnd, dock_state, dock_progress, active_count as u32);
+        update_dock_progress(
+            &self.rt,
+            win_hwnd,
+            dock_state,
+            dock_progress,
+            active_count as u32,
+        );
 
         if let Some(samples) = sparkline_samples_opt {
             let gpu_active = self.gpu_shared.lock().active_gpu;
@@ -2577,20 +2637,19 @@ impl UiController {
         };
 
         // Plain provider name — `app.slint` renders a crisp bolt VectorIcon next to it.
-        let debrid_txt = if settings.debrid_provider != "none"
-            && !settings.debrid_api_key.trim().is_empty()
-        {
-            match settings.debrid_provider.as_str() {
-                "alldebrid" => "AllDebrid".to_string(),
-                "realdebrid" => "Real-Debrid".to_string(),
-                "torbox" => "TorBox".to_string(),
-                "debridlink" => "Debrid-Link".to_string(),
-                "premiumize" => "Premiumize".to_string(),
-                other => other.to_string(),
-            }
-        } else {
-            String::new()
-        };
+        let debrid_txt =
+            if settings.debrid_provider != "none" && !settings.debrid_api_key.trim().is_empty() {
+                match settings.debrid_provider.as_str() {
+                    "alldebrid" => "AllDebrid".to_string(),
+                    "realdebrid" => "Real-Debrid".to_string(),
+                    "torbox" => "TorBox".to_string(),
+                    "debridlink" => "Debrid-Link".to_string(),
+                    "premiumize" => "Premiumize".to_string(),
+                    other => other.to_string(),
+                }
+            } else {
+                String::new()
+            };
 
         let cooldown_txt = if active_cooldowns > 0 {
             tr.fmt_or(
@@ -2795,7 +2854,11 @@ impl UiController {
                     c.push_toast(
                         "warning",
                         tr.t_or("common.unavailable", "Unavailable"),
-                        tr.fmt_or("toast.folder_unavailable", "Could not open {path}", &[("path", &p)]),
+                        tr.fmt_or(
+                            "toast.folder_unavailable",
+                            "Could not open {path}",
+                            &[("path", &p)],
+                        ),
                         false,
                         "",
                         "",
@@ -3453,10 +3516,9 @@ pub(super) fn build_universe_stars(
         }
         let cluster_idx = (stars.len() / 5) as u32;
         let sz = d.total_bytes.max(d.downloaded_bytes);
-        let h = d
-            .id
-            .bytes()
-            .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+        let h =
+            d.id.bytes()
+                .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
         let nx = 0.08 + ((h % 840) as f32 / 1000.0);
         let ny = 0.14 + (((h / 13) % 620) as f32 / 1000.0);
         let log_sz = ((sz.max(1024) as f64).log10() as f32 - 3.0) / 7.5;
@@ -3969,13 +4031,7 @@ pub(super) fn sync_quota_rows_in_place(
     model: &VecModel<QuotaRow>,
     new_rows: Vec<QuotaRow>,
 ) -> bool {
-    sync_rows_in_place(
-        model,
-        new_rows,
-        |r| r.host.clone(),
-        quota_row_eq,
-        |_, _| {},
-    )
+    sync_rows_in_place(model, new_rows, |r| r.host.clone(), quota_row_eq, |_, _| {})
 }
 
 /// Inclusive range of IDs between `anchor` and `target` in `ordered_ids`.
@@ -4053,7 +4109,10 @@ pub(super) fn resolve_sha256_completion_ui(
     }
     if let Some(digest) = digest_ok {
         if still_selected && !digest.is_empty() && item.sha256 == digest {
-            (Some(compute_sha_verify_state(digest, expected_sha256)), false)
+            (
+                Some(compute_sha_verify_state(digest, expected_sha256)),
+                false,
+            )
         } else {
             (None, false)
         }

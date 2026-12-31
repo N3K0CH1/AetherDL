@@ -9,25 +9,25 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use aether_core::models::GrabbedItem;
 use aether_core::quotas::host_key_from_url;
 use aether_core::security::{
     is_valid_remote_api_host, is_valid_remote_http_url, sanitize_filename,
 };
-use aether_core::models::GrabbedItem;
-use aether_net::client::{detect_captcha_or_challenge, filename_from_url};
 use aether_net::DEFAULT_USER_AGENT;
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use aether_net::client::{detect_captcha_or_challenge, filename_from_url};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
 use scraper::{Html, Selector};
 use serde_json::Value;
 use url::Url;
 
 use crate::{
-    browser_headers, build_initial_jar, build_resolver_client, check_html_cooldown,
-    fetch_html_or_direct, finalize_probed_headers, make_direct_item, make_error_item,
-    probe_resolved_direct, redact_err_for_ctx, resolve_generic_direct, resolve_relative_url,
-    scoped_cookie_header, send_get_single, try_read_bounded_text, ResolverContext, ResolverError,
-    MAX_RESOLVER_HTML_BYTES,
+    MAX_RESOLVER_HTML_BYTES, ResolverContext, ResolverError, browser_headers, build_initial_jar,
+    build_resolver_client, check_html_cooldown, fetch_html_or_direct, finalize_probed_headers,
+    make_direct_item, make_error_item, probe_resolved_direct, redact_err_for_ctx,
+    resolve_generic_direct, resolve_relative_url, scoped_cookie_header, send_get_single,
+    try_read_bounded_text,
 };
 
 fn json_u64(v: Option<&Value>) -> u64 {
@@ -56,45 +56,50 @@ fn blocked_item(url: &str, pkg: &str) -> GrabbedItem {
 pub fn parse_gdrive_confirm_html(html_text: &str, page_url: &str) -> Option<String> {
     let doc = Html::parse_document(html_text);
     if let Ok(form_sel) = Selector::parse("form#download-form")
-        && let Some(form) = doc.select(&form_sel).next() {
-            let action = form
-                .value()
-                .attr("action")
-                .and_then(|a| resolve_relative_url(page_url, a))
-                .unwrap_or_else(|| page_url.to_string());
-            let mut params = Vec::new();
-            if let Ok(inp_sel) = Selector::parse("input") {
-                for inp in form.select(&inp_sel) {
-                    if let (Some(name), Some(val)) =
-                        (inp.value().attr("name"), inp.value().attr("value"))
-                        && !name.is_empty() {
-                            params.push(format!(
-                                "{}={}",
-                                utf8_percent_encode(name, NON_ALPHANUMERIC),
-                                utf8_percent_encode(val, NON_ALPHANUMERIC)
-                            ));
-                        }
+        && let Some(form) = doc.select(&form_sel).next()
+    {
+        let action = form
+            .value()
+            .attr("action")
+            .and_then(|a| resolve_relative_url(page_url, a))
+            .unwrap_or_else(|| page_url.to_string());
+        let mut params = Vec::new();
+        if let Ok(inp_sel) = Selector::parse("input") {
+            for inp in form.select(&inp_sel) {
+                if let (Some(name), Some(val)) =
+                    (inp.value().attr("name"), inp.value().attr("value"))
+                    && !name.is_empty()
+                {
+                    params.push(format!(
+                        "{}={}",
+                        utf8_percent_encode(name, NON_ALPHANUMERIC),
+                        utf8_percent_encode(val, NON_ALPHANUMERIC)
+                    ));
                 }
             }
-            if !params.is_empty() {
-                let sep = if action.contains('?') { '&' } else { '?' };
-                return Some(format!("{action}{sep}{}", params.join("&")));
-            }
         }
+        if !params.is_empty() {
+            let sep = if action.contains('?') { '&' } else { '?' };
+            return Some(format!("{action}{sep}{}", params.join("&")));
+        }
+    }
 
     if let Ok(sel) = Selector::parse("a#uc-download-link")
         && let Some(link) = doc.select(&sel).next()
-            && let Some(href) = link.value().attr("href")
-                && let Some(joined) = resolve_relative_url(page_url, href) {
-                    return Some(joined);
-                }
+        && let Some(href) = link.value().attr("href")
+        && let Some(joined) = resolve_relative_url(page_url, href)
+    {
+        return Some(joined);
+    }
     if let Ok(a_sel) = Selector::parse("a[href]") {
         for cand in doc.select(&a_sel) {
             if let Some(href) = cand.value().attr("href")
-                && href.contains("export=download") && href.contains("confirm=")
-                    && let Some(joined) = resolve_relative_url(page_url, href) {
-                        return Some(joined);
-                    }
+                && href.contains("export=download")
+                && href.contains("confirm=")
+                && let Some(joined) = resolve_relative_url(page_url, href)
+            {
+                return Some(joined);
+            }
         }
     }
     None
@@ -195,9 +200,8 @@ pub async fn resolve_gdrive(
         return Ok(Vec::new());
     };
 
-    let direct = format!(
-        "https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t"
-    );
+    let direct =
+        format!("https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t");
     let uc_url = format!("https://drive.google.com/uc?export=download&id={fid}&confirm=t");
     resolve_gdrive_inner(url, &direct, &uc_url, ctx).await
 }
@@ -445,9 +449,10 @@ pub async fn resolve_onedrive(
         let client = build_resolver_client(url, ctx, 12)?;
         let mut hdrs = HashMap::new();
         if let Some(ref ck) = ctx.cookie_header
-            && !ck.trim().is_empty() {
-                hdrs.insert("Cookie".into(), ck.clone());
-            }
+            && !ck.trim().is_empty()
+        {
+            hdrs.insert("Cookie".into(), ck.clone());
+        }
         match probe_resolved_direct(&client, url, url, &hdrs, ctx).await {
             Ok(p_short) => {
                 if !p_short.resolved_cookie_header.trim().is_empty() {
@@ -482,12 +487,15 @@ pub async fn resolve_onedrive(
     }
 
     if let Ok(mut p_dir) = Url::parse(&direct)
-        && p_dir.host_str().unwrap_or("").eq_ignore_ascii_case("onedrive.live.com")
-            && !p_dir.query().unwrap_or("").contains("download=1")
-        {
-            p_dir.query_pairs_mut().append_pair("download", "1");
-            direct = p_dir.to_string();
-        }
+        && p_dir
+            .host_str()
+            .unwrap_or("")
+            .eq_ignore_ascii_case("onedrive.live.com")
+        && !p_dir.query().unwrap_or("").contains("download=1")
+    {
+        p_dir.query_pairs_mut().append_pair("download", "1");
+        direct = p_dir.to_string();
+    }
 
     match resolve_generic_direct(&direct, "OneDrive", url, &extra_hdrs, ctx).await {
         Ok(Some(item)) => Ok(vec![item]),
@@ -497,7 +505,10 @@ pub async fn resolve_onedrive(
         Err(e) => Ok(vec![make_error_item(
             url,
             "OneDrive",
-            &format!("OneDrive error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+            &format!(
+                "OneDrive error: {}",
+                redact_err_for_ctx(&e.to_string(), ctx)
+            ),
             Some(true),
         )]),
     }
@@ -724,7 +735,10 @@ pub fn parse_pcloud_json(payload: &Value, url: &str, fallback_name: &str) -> Vec
             .unwrap_or_else(|| {
                 format!(
                     "pCloud API error {}",
-                    payload.get("result").map(|v| v.to_string()).unwrap_or_default()
+                    payload
+                        .get("result")
+                        .map(|v| v.to_string())
+                        .unwrap_or_default()
                 )
             });
         return vec![make_error_item(url, "pCloud", &err, None)];
@@ -813,8 +827,9 @@ pub(crate) fn extract_pcloud_metadata_name(html: &str) -> Option<String> {
         {
             return Some(name.to_string());
         }
-        let name_re = META_NAME_RE
-            .get_or_init(|| Regex::new(r#""metadata"\s*:\s*\{[^{}]*"name"\s*:\s*"([^"]+)""#).unwrap());
+        let name_re = META_NAME_RE.get_or_init(|| {
+            Regex::new(r#""metadata"\s*:\s*\{[^{}]*"name"\s*:\s*"([^"]+)""#).unwrap()
+        });
         if let Some(c) = name_re.captures(&html[m.start()..limit]) {
             let n = c[1].trim();
             if !n.is_empty() {
@@ -848,9 +863,11 @@ pub async fn resolve_pcloud(
             .filter(|s| !s.is_empty())
             .collect();
         if let Some(&tail) = segs.last()
-            && !tail.eq_ignore_ascii_case("show") && !tail.eq_ignore_ascii_case("publink") {
-                code = tail.to_string();
-            }
+            && !tail.eq_ignore_ascii_case("show")
+            && !tail.eq_ignore_ascii_case("publink")
+        {
+            code = tail.to_string();
+        }
     }
 
     let client = build_resolver_client(url, ctx, 15)?;
@@ -930,9 +947,10 @@ pub async fn resolve_pcloud(
                 api_host = "eapi.pcloud.com";
             }
             if code.is_empty()
-                && let Some((_, v)) = eff_p.query_pairs().find(|(k, _)| k == "code") {
-                    code = v.into_owned();
-                }
+                && let Some((_, v)) = eff_p.query_pairs().find(|(k, _)| k == "code")
+            {
+                code = v.into_owned();
+            }
         }
         if res.status_code == 200 {
             if code.is_empty() {
@@ -1027,11 +1045,7 @@ pub async fn resolve_pcloud(
 // ── 6. SwissTransfer ───────────────────────────────────────────────────────────────────────
 
 /// Parse a SwissTransfer `/api/links/{uuid}` payload with `is_valid_remote_api_host` and `fid` traversal guard.
-pub fn parse_swisstransfer_json(
-    payload: &Value,
-    link_uuid: &str,
-    _url: &str,
-) -> Vec<GrabbedItem> {
+pub fn parse_swisstransfer_json(payload: &Value, link_uuid: &str, _url: &str) -> Vec<GrabbedItem> {
     let data = if payload.get("data").is_some_and(Value::is_object) {
         payload.get("data").unwrap()
     } else {
@@ -1203,9 +1217,10 @@ fn extract_generic_download_button(html_text: &str, eff_url: &str) -> Option<Str
         };
         if let Some(el) = doc.select(&sel).next()
             && let Some(href) = el.value().attr("href")
-                && let Some(joined) = resolve_relative_url(eff_url, href) {
-                    return Some(joined);
-                }
+            && let Some(joined) = resolve_relative_url(eff_url, href)
+        {
+            return Some(joined);
+        }
     }
     None
 }
@@ -1256,11 +1271,7 @@ pub async fn resolve_box_or_mailru_or_viking(
     }
     let hkey = {
         let hk = host_key_from_url(url);
-        if hk.is_empty() {
-            host.to_string()
-        } else {
-            hk
-        }
+        if hk.is_empty() { host.to_string() } else { hk }
     };
     if let Some(cd) = check_html_cooldown(&res.html, &hkey, host, ctx.raise_on_cooldown)? {
         return Ok(vec![make_error_item(url, host, &cd, Some(true))]);
@@ -1310,10 +1321,8 @@ pub async fn resolve_box_or_mailru_or_viking(
 
     // Box
     if host.contains("box.com") {
-        let fid_re =
-            BOX_FID_RE.get_or_init(|| Regex::new(r#""typedID"\s*:\s*"f_(\d+)""#).unwrap());
-        let sname_re =
-            BOX_SNAME_RE.get_or_init(|| Regex::new(r"/s/([a-zA-Z0-9]+)").unwrap());
+        let fid_re = BOX_FID_RE.get_or_init(|| Regex::new(r#""typedID"\s*:\s*"f_(\d+)""#).unwrap());
+        let sname_re = BOX_SNAME_RE.get_or_init(|| Regex::new(r"/s/([a-zA-Z0-9]+)").unwrap());
         if let (Some(c_fid), Some(c_sn), Ok(parsed)) = (
             fid_re.captures(&res.html),
             sname_re.captures(url),
@@ -1497,18 +1506,34 @@ mod tests {
     #[test]
     fn gdrive_confirm_form_and_pcloud_swisstransfer_ssrf_guards() {
         let ghtml = r#"<form id="download-form" action="https://drive.usercontent.google.com/download"><input name="id" value="FILE1"><input name="confirm" value="t"><input name="uuid" value="U99"></form>"#;
-        let confirmed = parse_gdrive_confirm_html(ghtml, "https://drive.google.com/uc?id=FILE1").unwrap();
+        let confirmed =
+            parse_gdrive_confirm_html(ghtml, "https://drive.google.com/uc?id=FILE1").unwrap();
         assert!(confirmed.contains("id=FILE1"));
         assert!(confirmed.contains("confirm=t"));
         assert!(confirmed.contains("uuid=U99"));
 
         // pCloud rejects internal API host
-        let evil_pcloud = serde_json::json!({"result": 0, "hosts": ["127.0.0.1"], "path": "/secret"});
-        assert!(parse_pcloud_json(&evil_pcloud, "https://u.pcloud.link/publink/show?code=abc", "").is_empty());
+        let evil_pcloud =
+            serde_json::json!({"result": 0, "hosts": ["127.0.0.1"], "path": "/secret"});
+        assert!(
+            parse_pcloud_json(
+                &evil_pcloud,
+                "https://u.pcloud.link/publink/show?code=abc",
+                ""
+            )
+            .is_empty()
+        );
         let ok_pcloud = serde_json::json!({"result": 0, "hosts": ["vc409.pcloud.com"], "path": "/dl/archive.zip"});
-        let p_items = parse_pcloud_json(&ok_pcloud, "https://u.pcloud.link/publink/show?code=abc", "");
+        let p_items = parse_pcloud_json(
+            &ok_pcloud,
+            "https://u.pcloud.link/publink/show?code=abc",
+            "",
+        );
         assert_eq!(p_items.len(), 1);
-        assert_eq!(p_items[0].resolved_url, "https://vc409.pcloud.com/dl/archive.zip");
+        assert_eq!(
+            p_items[0].resolved_url,
+            "https://vc409.pcloud.com/dl/archive.zip"
+        );
 
         // SwissTransfer rejects path traversal fid and internal downloadHost
         let st_evil = serde_json::json!({
@@ -1523,7 +1548,11 @@ mod tests {
                 }
             }
         });
-        let st_items = parse_swisstransfer_json(&st_evil, "uuid-1234", "https://www.swisstransfer.com/d/uuid-1234");
+        let st_items = parse_swisstransfer_json(
+            &st_evil,
+            "uuid-1234",
+            "https://www.swisstransfer.com/d/uuid-1234",
+        );
         assert_eq!(st_items.len(), 1);
         assert_eq!(st_items[0].filename, "good.zip");
         assert_eq!(st_items[0].size_bytes, 2048);
@@ -1534,14 +1563,31 @@ mod tests {
                 "container": {"files": [{"UUID": "good-123", "fileName": "a.bin"}]}
             }
         });
-        assert!(parse_swisstransfer_json(&st_ssrf, "uuid-1234", "https://www.swisstransfer.com/d/uuid-1234").is_empty());
+        assert!(
+            parse_swisstransfer_json(
+                &st_ssrf,
+                "uuid-1234",
+                "https://www.swisstransfer.com/d/uuid-1234"
+            )
+            .is_empty()
+        );
 
         // Nextcloud marker check
         assert_eq!(
-            parse_nextcloud_html("<body data-requesttoken='xyz'>Nextcloud</body>", "https://cloud.example.com/s/AbCdEfGh12").as_deref(),
+            parse_nextcloud_html(
+                "<body data-requesttoken='xyz'>Nextcloud</body>",
+                "https://cloud.example.com/s/AbCdEfGh12"
+            )
+            .as_deref(),
             Some("https://cloud.example.com/s/AbCdEfGh12/download")
         );
-        assert!(parse_nextcloud_html("<html><body>Not a cloud share</body></html>", "https://cloud.example.com/s/AbCdEfGh12").is_none());
+        assert!(
+            parse_nextcloud_html(
+                "<html><body>Not a cloud share</body></html>",
+                "https://cloud.example.com/s/AbCdEfGh12"
+            )
+            .is_none()
+        );
     }
 
     #[tokio::test]
@@ -1627,7 +1673,11 @@ mod tests {
                     if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
                         return;
                     }
-                    let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let path = req_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).await.unwrap_or(0) == 0

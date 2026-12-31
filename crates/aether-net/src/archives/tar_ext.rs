@@ -123,7 +123,12 @@ pub(super) fn safe_extract_tar_reader<R: Read>(
 ) -> Result<(), ArchiveError> {
     let mut archive = tar::Archive::new(reader);
     let entries = archive.entries().map_err(|e| {
-        map_tar_reader_io_err(e, "Failed to read TAR entries", &bomb_tripped, &cancel_tripped)
+        map_tar_reader_io_err(
+            e,
+            "Failed to read TAR entries",
+            &bomb_tripped,
+            &cancel_tripped,
+        )
     })?;
     let mut copy_buf = vec![0u8; 256 * 1024];
     let mut entry_count: usize = 0;
@@ -190,8 +195,7 @@ pub(super) fn safe_extract_tar_reader<R: Read>(
             || size >= 4 * 1024 * 1024
             || bytes_since_space_check.saturating_add(size) >= 16 * 1024 * 1024
         {
-            ensure_disk_space(dest_dir, size, None)
-                .map_err(ArchiveError::InsufficientDiskSpace)?;
+            ensure_disk_space(dest_dir, size, None).map_err(ArchiveError::InsufficientDiskSpace)?;
             bytes_since_space_check = 0;
         }
         bytes_since_space_check = bytes_since_space_check.saturating_add(size.max(4096));
@@ -381,4 +385,3 @@ pub(super) fn safe_extract_tar(
     let archive_disk_size = file.metadata().map(|m| m.len()).unwrap_or(0);
     safe_extract_tar_from_reader(file, &name, archive_disk_size, dest_dir, cancel, budget)
 }
-

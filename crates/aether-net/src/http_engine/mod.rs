@@ -32,32 +32,33 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
-    ensure_disk_space, is_enospc, part_path, pread_at, reserve_unique_target_filename,
-    safe_replace_async, safe_unlink_async, win_long_fs_path, ReservedTargetGuard,
+    ReservedTargetGuard, ensure_disk_space, is_enospc, part_path, pread_at,
+    reserve_unique_target_filename, safe_replace_async, safe_unlink_async, win_long_fs_path,
 };
 use aether_core::models::{ChunkState, RouteSpec};
 use aether_core::proxy::is_debrid_cdn_url;
 use aether_core::security::sanitize_filename;
-use futures::future::BoxFuture;
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use url::Url;
 
 use crate::archives::detect_archive_encryption;
 use crate::client::{
-    decompress_bytes_bounded_chain, detect_captcha_or_challenge, get_or_build_http_client,
-    origin_referer, parse_content_encoding_chain_lossy, same_normalized_origin, HttpClientConfig,
+    HttpClientConfig, decompress_bytes_bounded_chain, detect_captcha_or_challenge,
+    get_or_build_http_client, origin_referer, parse_content_encoding_chain_lossy,
+    same_normalized_origin,
 };
 use crate::limiter::TokenBucketLimiter;
 use crate::{
-    host_matches_token, CancelToken, NetError, NetResult, CHUNK_THRESHOLD_BYTES, MAX_CHUNKS,
-    SINGLE_CONNECTION_HOSTS,
+    CHUNK_THRESHOLD_BYTES, CancelToken, MAX_CHUNKS, NetError, NetResult, SINGLE_CONNECTION_HOSTS,
+    host_matches_token,
 };
 
 use multi_chunk::execute_multi_chunk_with_stepdown;
 use single_stream::run_single_stream_http;
-use stream_first::{run_stream_first_http, StreamFirstHandoff};
+use stream_first::{StreamFirstHandoff, run_stream_first_http};
 
 #[cfg(test)]
 use single_stream::{compute_single_stream_expected_total, compute_single_stream_range_len};
@@ -532,7 +533,10 @@ pub(crate) fn http_last_modified_mismatch(expected: &str, actual: &str) -> bool 
     if exp.is_empty() || act.is_empty() {
         return false;
     }
-    match (httpdate::parse_http_date(exp), httpdate::parse_http_date(act)) {
+    match (
+        httpdate::parse_http_date(exp),
+        httpdate::parse_http_date(act),
+    ) {
         (Ok(t1), Ok(t2)) => t1 != t2,
         _ => exp != act,
     }
@@ -565,7 +569,11 @@ pub(crate) fn is_strict_single_conn_host(opts: &HttpDownloadOptions, cur_url: &s
     false
 }
 
-pub(crate) fn chunks_valid_for_file(chunks: &[ChunkState], total_bytes: u64, file_size: u64) -> bool {
+pub(crate) fn chunks_valid_for_file(
+    chunks: &[ChunkState],
+    total_bytes: u64,
+    file_size: u64,
+) -> bool {
     if chunks.is_empty() || total_bytes == 0 || file_size != total_bytes {
         return false;
     }
@@ -701,9 +709,7 @@ pub(crate) fn fire_verdict(
             true
         }
     };
-    if should_fire
-        && let Some(f) = cb
-    {
+    if should_fire && let Some(f) = cb {
         f(ok, reason);
     }
 }
@@ -1036,7 +1042,10 @@ pub(crate) fn make_worker_http1_client(
     get_or_build_http_client(&cfg)
 }
 
-pub(crate) fn validate_http_target_against_origin(origin_url: &str, target_url: &str) -> NetResult<()> {
+pub(crate) fn validate_http_target_against_origin(
+    origin_url: &str,
+    target_url: &str,
+) -> NetResult<()> {
     let effective_origin = if origin_url.trim().is_empty() {
         target_url
     } else {
@@ -1117,9 +1126,7 @@ pub(crate) fn resolve_stream_first_fatal_or_stop(
     cancel_requested: bool,
     pause_requested: bool,
 ) -> Option<NetError> {
-    if !cancel_requested
-        && let Some(fatal) = take_highest_priority_http_error(errs)
-    {
+    if !cancel_requested && let Some(fatal) = take_highest_priority_http_error(errs) {
         return Some(fatal);
     }
     if cancel_requested {

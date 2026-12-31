@@ -5,15 +5,15 @@
 //! Window lifecycle, frameless drag/resize, persisted geometry restore/debounce,
 //! system tray integration, and OS bring-to-front handling.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aether_core::models::AppSettings;
 use slint::winit_030::WinitWindowAccessor;
 use slint::{CloseRequestResponse, ComponentHandle, Image, LogicalSize, PhysicalPosition};
 
-use super::{PendingWindowGeometry, UiController, ACTIVE_TRAY};
+use super::{ACTIVE_TRAY, PendingWindowGeometry, UiController};
 use crate::{AppTray, AppWindow, Theme};
 
 const MIN_WINDOW_WIDTH: u32 = 860;
@@ -350,7 +350,12 @@ impl UiController {
                 };
                 (g.width, g.height, nx, ny)
             } else {
-                (cur.window_width, cur.window_height, cur.window_x, cur.window_y)
+                (
+                    cur.window_width,
+                    cur.window_height,
+                    cur.window_x,
+                    cur.window_y,
+                )
             };
             let _ = eng.save_window_geometry(x, y, w, h, g.maximized);
         });

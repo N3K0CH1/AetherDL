@@ -78,9 +78,9 @@ pub fn attach_child_to_kill_on_close_job(pid: u32) -> bool {
     {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
         };
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
@@ -144,6 +144,8 @@ pub fn attach_child_to_kill_on_close_job(pid: u32) -> bool {
 pub struct ChildProcessTreeGuard {
     pid: u32,
     disarmed: bool,
+    #[cfg(unix)]
+    pgid_only: bool,
     #[cfg(windows)]
     job: Option<isize>,
 }
@@ -155,6 +157,8 @@ impl ChildProcessTreeGuard {
             return Self {
                 pid: 0,
                 disarmed: true,
+                #[cfg(unix)]
+                pgid_only: false,
                 #[cfg(windows)]
                 job: None,
             };
@@ -163,9 +167,9 @@ impl ChildProcessTreeGuard {
         let job = {
             use windows_sys::Win32::Foundation::CloseHandle;
             use windows_sys::Win32::System::JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
             };
             use windows_sys::Win32::System::Threading::{
                 OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
@@ -206,21 +210,39 @@ impl ChildProcessTreeGuard {
         Self {
             pid,
             disarmed: false,
+            #[cfg(unix)]
+            pgid_only: false,
             #[cfg(windows)]
             job,
         }
     }
 
     pub fn pid(&self) -> u32 {
+        #[cfg(unix)]
+        if self.pgid_only {
+            return 0;
+        }
         self.pid
     }
 
-    /// Clear the tracked raw PID after the direct child process has already been reaped
-    /// (e.g. a launcher stub like Windows Opera `launcher.exe` exiting 0), while keeping
-    /// the per-child Win32 Job Object active so descendants are still terminated safely
-    /// without ever risking `kill_process_tree` on a recycled OS PID.
+    /// Clear the tracked direct-child PID after the direct child process has already been
+    /// reaped (e.g. a launcher stub like Windows Opera `launcher.exe` or a Unix wrapper script
+    /// exiting 0), while preserving safe descendant teardown without risking PID-reuse kills:
+    /// - On Windows, zeroes `self.pid` and keeps any attached per-child Win32 Job Object active
+    ///   (never retaining a reaped wrapper PID for `taskkill /PID`).
+    /// - On Unix, switches to PGID-only signaling (`kill(-pgid, ...)`) so surviving descendants
+    ///   in the child's process group are still terminated without signaling the reaped leader PID.
     pub fn clear_pid_keep_job(&mut self) {
-        self.pid = 0;
+        #[cfg(windows)]
+        {
+            self.pid = 0;
+        }
+        #[cfg(unix)]
+        {
+            if self.pid != 0 {
+                self.pgid_only = true;
+            }
+        }
     }
 
     /// Synchronously terminate the child and all of its descendants.
@@ -240,6 +262,18 @@ impl ChildProcessTreeGuard {
                 return;
             }
         }
+        #[cfg(unix)]
+        {
+            let pgid_only = std::mem::take(&mut self.pgid_only);
+            if pid != 0 {
+                if pgid_only {
+                    kill_process_group_only(pid);
+                } else {
+                    kill_process_tree(pid);
+                }
+            }
+        }
+        #[cfg(not(unix))]
         if pid != 0 {
             kill_process_tree(pid);
         }
@@ -262,6 +296,18 @@ impl ChildProcessTreeGuard {
                 return;
             }
         }
+        #[cfg(unix)]
+        {
+            let pgid_only = std::mem::take(&mut self.pgid_only);
+            if pid != 0 {
+                if pgid_only {
+                    kill_process_group_only_async(pid).await;
+                } else {
+                    kill_process_tree_async(pid).await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
         if pid != 0 {
             kill_process_tree_async(pid).await;
         }
@@ -293,6 +339,11 @@ impl Drop for ChildProcessTreeGuard {
             }
         }
         if !self.disarmed && self.pid != 0 {
+            #[cfg(unix)]
+            if self.pgid_only {
+                kill_process_group_only(self.pid);
+                return;
+            }
             kill_process_tree(self.pid);
         }
     }
@@ -545,8 +596,8 @@ pub fn read_windows_pe_file_version(path: &Path) -> Option<String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FFI_SIGNATURE,
-        VS_FIXEDFILEINFO,
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FFI_SIGNATURE, VS_FIXEDFILEINFO,
+        VerQueryValueW,
     };
 
     let wide: Vec<u16> = win_long_fs_path(path)
@@ -610,7 +661,7 @@ pub fn read_windows_pe_file_version(_path: &Path) -> Option<String> {
 mod linux_dbus {
     use std::collections::HashMap;
     use std::future::Future;
-    use std::sync::{mpsc as std_mpsc, OnceLock};
+    use std::sync::{OnceLock, mpsc as std_mpsc};
     use std::time::{Duration, Instant};
 
     use tokio::sync::mpsc;
@@ -657,11 +708,7 @@ mod linux_dbus {
                 let spawned = std::thread::Builder::new()
                     .name("aether-dbus".into())
                     .spawn(move || run_dbus_actor(rx));
-                if spawned.is_ok() {
-                    Some(tx)
-                } else {
-                    None
-                }
+                if spawned.is_ok() { Some(tx) } else { None }
             })
             .as_ref()
     }
@@ -1134,9 +1181,11 @@ pub fn reveal_in_file_manager(path: &Path) -> bool {
     {
         use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
         use windows_sys::Win32::System::Com::{
-            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
         };
-        use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+        use windows_sys::Win32::UI::Shell::{
+            ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems,
+        };
 
         let target = clean.to_string_lossy().replace('/', r"\");
         let wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1246,8 +1295,8 @@ pub fn register_windows_aumid() {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::ERROR_SUCCESS;
         use windows_sys::Win32::System::Registry::{
-            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY,
-            HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+            HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+            RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
         };
         use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
@@ -1291,10 +1340,7 @@ pub fn register_windows_aumid() {
             };
             set_reg_sz("DisplayName", APP_NAME);
 
-            let wicon_name: Vec<u16> = "IconUri"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let wicon_name: Vec<u16> = "IconUri".encode_utf16().chain(std::iter::once(0)).collect();
             let icon_candidate = env::current_exe()
                 .ok()
                 .and_then(|exe_path| find_windows_aumid_icon(&exe_path));
@@ -1544,7 +1590,7 @@ pub fn send_desktop_notification(title: &str, body: &str) {
 mod win_sleep {
     use std::sync::{Condvar, Mutex, OnceLock};
     use windows_sys::Win32::System::Power::{
-        SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
     };
 
     struct PowerThreadState {
@@ -1825,6 +1871,59 @@ fn has_live_linux_pgid_member(target_pgid: libc::pid_t) -> bool {
     false
 }
 
+#[cfg(unix)]
+fn unix_group_alive(raw_pgid: libc::pid_t) -> bool {
+    let pgid_alive = unsafe { libc::kill(-raw_pgid, 0) == 0 };
+    #[cfg(target_os = "linux")]
+    if pgid_alive {
+        return has_live_linux_pgid_member(raw_pgid);
+    }
+    pgid_alive
+}
+
+/// Signal ONLY the Unix process group `-pgid` (never `+pgid`), safe after a group-leader
+/// wrapper process has exited and been reaped while descendants still occupy that PGID.
+#[cfg(unix)]
+fn kill_process_group_only(pgid: u32) {
+    if !is_safe_kill_target_pid(pgid) {
+        return;
+    }
+    let raw_pgid = pgid as libc::pid_t;
+    unsafe {
+        let _ = libc::kill(-raw_pgid, libc::SIGTERM);
+    }
+    for _ in 0..12 {
+        if !unix_group_alive(raw_pgid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    unsafe {
+        let _ = libc::kill(-raw_pgid, libc::SIGKILL);
+    }
+}
+
+/// Async counterpart of [`kill_process_group_only`].
+#[cfg(unix)]
+async fn kill_process_group_only_async(pgid: u32) {
+    if !is_safe_kill_target_pid(pgid) {
+        return;
+    }
+    let raw_pgid = pgid as libc::pid_t;
+    unsafe {
+        let _ = libc::kill(-raw_pgid, libc::SIGTERM);
+    }
+    for _ in 0..12 {
+        if !unix_group_alive(raw_pgid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    unsafe {
+        let _ = libc::kill(-raw_pgid, libc::SIGKILL);
+    }
+}
+
 /// Kill a spawned child process and its descendant process group safely across Linux & Windows.
 /// Guards against `pid <= 1`, signed overflow (`pid > i32::MAX`), and self-termination.
 pub fn kill_process_tree(pid: u32) {
@@ -1921,8 +2020,8 @@ pub fn bring_hwnd_to_foreground(hwnd: isize) {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-            SetForegroundWindow, ShowWindow, SW_RESTORE,
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE,
+            SetForegroundWindow, ShowWindow,
         };
 
         let target = hwnd as HWND;
@@ -2024,8 +2123,7 @@ fn compute_ipc_ack(token: &str, nonce: &str) -> String {
     format!("OK:{}", hex::encode(hasher.finalize()))
 }
 
-static PENDING_ACTIVATION_TOKEN: parking_lot::Mutex<Option<String>> =
-    parking_lot::Mutex::new(None);
+static PENDING_ACTIVATION_TOKEN: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 /// Retrieve and clear the latest forwarded Wayland `XDG_ACTIVATION_TOKEN`, if any.
 pub fn take_pending_activation_token() -> Option<String> {
@@ -2284,7 +2382,10 @@ impl SingleInstanceGuard {
     /// Attempt to become the primary instance. If another instance is already running,
     /// forwards `args` + caller `cwd` to it and returns `Ok(None)`.
     /// Returns `Err(...)` if another instance holds the lock but fails to accept IPC handoff.
-    pub fn acquire_or_forward<F>(args: &[String], on_remote_args: F) -> std::io::Result<Option<Self>>
+    pub fn acquire_or_forward<F>(
+        args: &[String],
+        on_remote_args: F,
+    ) -> std::io::Result<Option<Self>>
     where
         F: Fn(Vec<String>) + Send + Sync + 'static,
     {
@@ -2499,9 +2600,9 @@ fn acquire_windows_app_mutex() -> std::io::Result<WindowsMutexResult> {
         (h, err)
     };
     match classify_win_mutex_result(handle.is_null(), last_err) {
-        MutexAcquireOutcome::Primary => Ok(WindowsMutexResult::Primary(WinMutexHandle(
-            handle as isize,
-        ))),
+        MutexAcquireOutcome::Primary => {
+            Ok(WindowsMutexResult::Primary(WinMutexHandle(handle as isize)))
+        }
         MutexAcquireOutcome::AlreadyExists => {
             if !handle.is_null() {
                 // SAFETY: closing duplicate handle to an already-existing mutex owned by the primary instance.
@@ -2529,7 +2630,7 @@ pub fn bind_exclusive_loopback_with_backlog(backlog: i32) -> std::io::Result<Tcp
     {
         use std::os::windows::io::AsRawSocket;
         use windows_sys::Win32::Networking::WinSock::{
-            setsockopt, SOCKET_ERROR, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+            SO_EXCLUSIVEADDRUSE, SOCKET_ERROR, SOL_SOCKET, setsockopt,
         };
         let opt: i32 = 1;
         // SAFETY: `sock` is a valid WinSock TCP socket and `opt` points to a 4-byte `i32`.
@@ -2733,10 +2834,67 @@ mod tests {
 
     #[tokio::test]
     async fn kill_process_tree_async_guards_invalid_and_self_pids() {
-        kill_process_tree_async(0).await;
-        kill_process_tree_async(1).await;
-        kill_process_tree_async(u32::MAX).await;
-        kill_process_tree_async(std::process::id()).await;
+        let self_pid = std::process::id();
+        for invalid in [0, 1, u32::MAX, self_pid] {
+            assert!(!is_safe_kill_target_pid(invalid));
+            kill_process_tree_async(invalid).await;
+        }
+        // Verify guarded no-ops left our own process alive and unharmed
+        assert_eq!(std::process::id(), self_pid);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_pid_keep_job_unix_preserves_pgid_cleanup_after_wrapper_exits_zero() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}' && exit 0",
+            pid_file.display()
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]).process_group(0);
+        let mut child = cmd.spawn().expect("spawn unix wrapper");
+        let wrapper_pid = child.id();
+        let mut guard = ChildProcessTreeGuard::attach(wrapper_pid);
+
+        // Wait for the wrapper to exit 0 and be reaped while its `sleep 30` descendant survives
+        let status = child.wait().expect("reap wrapper");
+        assert!(status.success());
+
+        // Wait briefly for the grandchild PID file to appear
+        let mut gc_pid = 0u32;
+        for _ in 0..40 {
+            if let Ok(txt) = std::fs::read_to_string(&pid_file)
+                && let Ok(p) = txt.trim().parse::<u32>()
+                && p > 1
+            {
+                gc_pid = p;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(gc_pid > 1, "expected grandchild sleep PID in pid file");
+        assert!(
+            unix_group_alive(wrapper_pid as libc::pid_t),
+            "grandchild must still be alive in wrapper PGID before terminate()"
+        );
+
+        // Clearing raw PID on Unix must keep PGID-only teardown active
+        guard.clear_pid_keep_job();
+        assert_eq!(
+            guard.pid(),
+            0,
+            "pid() must report 0 after clear_pid_keep_job()"
+        );
+        guard.terminate();
+
+        assert!(
+            !unix_group_alive(wrapper_pid as libc::pid_t),
+            "PGID-only terminate() must kill surviving grandchild after wrapper exited 0"
+        );
     }
 
     #[test]
@@ -2797,7 +2955,11 @@ mod tests {
         // Wrong token or wrong PID MUST NOT delete someone else's instance.json
         remove_instance_meta_if_owned(&meta_path, std::process::id(), "wrong-token");
         assert!(meta_path.exists());
-        remove_instance_meta_if_owned(&meta_path, std::process::id().wrapping_add(1), "tok-owner-1");
+        remove_instance_meta_if_owned(
+            &meta_path,
+            std::process::id().wrapping_add(1),
+            "tok-owner-1",
+        );
         assert!(meta_path.exists());
 
         // Matching (pid, token) removes it cleanly
@@ -3099,7 +3261,9 @@ mod tests {
 
         assert!(has_windows_executable_ext(Path::new("C:/bin/ffmpeg.exe")));
         assert!(has_windows_executable_ext(Path::new("C:/bin/TOOL.COM")));
-        assert!(!has_windows_executable_ext(Path::new("C:/msys64/usr/bin/ffmpeg")));
+        assert!(!has_windows_executable_ext(Path::new(
+            "C:/msys64/usr/bin/ffmpeg"
+        )));
         assert!(!has_windows_executable_ext(Path::new("C:/bin/script.sh")));
         assert!(!has_windows_executable_ext(Path::new("C:/bin/wrapper.bat")));
     }
@@ -3271,7 +3435,10 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        assert!(secondary.is_none(), "second instance must forward to live primary");
+        assert!(
+            secondary.is_none(),
+            "second instance must forward to live primary"
+        );
         assert!(
             t0.elapsed() < Duration::from_millis(250),
             "live handoff should succeed immediately without retry sleep"
@@ -3300,7 +3467,10 @@ mod tests {
         let fake_port = fake_listener.local_addr().unwrap().port();
         let fake_thread = std::thread::spawn(move || {
             // Serve two forged replies: bare `b"OK"` and wrong-digest 67-byte `OK:<zeros>`
-            for reply in [b"OK".as_slice(), format!("OK:{}", "0".repeat(64)).as_bytes()] {
+            for reply in [
+                b"OK".as_slice(),
+                format!("OK:{}", "0".repeat(64)).as_bytes(),
+            ] {
                 if let Ok((mut s, _)) = fake_listener.accept() {
                     let mut req = Vec::new();
                     let _ = s.read_to_end(&mut req);
@@ -3374,14 +3544,9 @@ mod tests {
     fn single_instance_stop_ipc_rejects_handoffs_while_holding_lock_until_drop() {
         let dir = tempfile::tempdir().unwrap();
         let meta_path = dir.path().join("instance.json");
-        let guard = SingleInstanceGuard::acquire_or_forward_in_dir(
-            dir.path(),
-            &[],
-            1,
-            |_| {},
-        )
-        .unwrap()
-        .expect("must become primary");
+        let guard = SingleInstanceGuard::acquire_or_forward_in_dir(dir.path(), &[], 1, |_| {})
+            .unwrap()
+            .expect("must become primary");
         assert!(meta_path.exists());
 
         // Stopping IPC removes instance.json and shuts down listener while lock stays held
@@ -3407,13 +3572,8 @@ mod tests {
 
         drop(guard);
         // Once dropped, a new primary acquires cleanly!
-        let next = SingleInstanceGuard::acquire_or_forward_in_dir(
-            dir.path(),
-            &[],
-            1,
-            |_| {},
-        )
-        .unwrap();
+        let next =
+            SingleInstanceGuard::acquire_or_forward_in_dir(dir.path(), &[], 1, |_| {}).unwrap();
         assert!(next.is_some());
     }
 }

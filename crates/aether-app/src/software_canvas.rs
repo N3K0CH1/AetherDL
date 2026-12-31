@@ -13,7 +13,7 @@ use tiny_skia::{
     RadialGradient, SpreadMode, Stroke, Transform,
 };
 
-use crate::motion::{adapt_rgb_for_light_mode, VisualSceneState};
+use crate::motion::{VisualSceneState, adapt_rgb_for_light_mode};
 
 fn f32_rgb(rgb: [f32; 3], alpha: f32) -> Color {
     Color::from_rgba(
@@ -156,9 +156,19 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
         let c_mid = if gold > 0.15 {
             Color::from_rgba8(245, 185, 66, if dark { 76 } else { 54 })
         } else if dark {
-            Color::from_rgba8(acc_b[0], acc_b[1], acc_b[2], (48.0 + 40.0 * speed.max(err * 0.8).min(1.0)) as u8)
+            Color::from_rgba8(
+                acc_b[0],
+                acc_b[1],
+                acc_b[2],
+                (48.0 + 40.0 * speed.max(err * 0.8).min(1.0)) as u8,
+            )
         } else {
-            Color::from_rgba8(acc_a[0], acc_a[1], acc_a[2], (34.0 + 26.0 * speed.max(err * 0.8).min(1.0)) as u8)
+            Color::from_rgba8(
+                acc_a[0],
+                acc_a[1],
+                acc_a[2],
+                (34.0 + 26.0 * speed.max(err * 0.8).min(1.0)) as u8,
+            )
         };
         if let Some(shader) = RadialGradient::new(
             Point::from_xy(orb_cx, orb_cy),
@@ -176,8 +186,18 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
             SpreadMode::Pad,
             Transform::identity(),
         ) {
-            let paint = Paint { shader, anti_alias: true, ..Paint::default() };
-            pm.fill_path(&bg_circle, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Paint::default()
+            };
+            pm.fill_path(
+                &bg_circle,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
@@ -193,7 +213,10 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
         pb.move_to(bez_cx + ang.cos() * r0, bez_cy + ang.sin() * r0);
         pb.line_to(bez_cx + ang.cos() * r1, bez_cy + ang.sin() * r1);
         if let Some(p) = pb.finish() {
-            let mut paint = Paint { anti_alias: true, ..Paint::default() };
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
             let alpha = if hc {
                 if major { 215 } else { 110 }
             } else if major {
@@ -206,7 +229,10 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
             } else {
                 Color::from_rgba8(30, 41, 59, alpha)
             });
-            let stroke = Stroke { width: if major { 1.6 } else { 1.0 }, ..Stroke::default() };
+            let stroke = Stroke {
+                width: if major { 1.6 } else { 1.0 },
+                ..Stroke::default()
+            };
             pm.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
         }
     }
@@ -219,7 +245,11 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
     };
     let steps = 48;
     let start_ang = -std::f32::consts::FRAC_PI_2
-        + if scene.capture_active { 0.0 } else { scene.time_secs * 0.35 };
+        + if scene.capture_active {
+            0.0
+        } else {
+            scene.time_secs * 0.35
+        };
     let mut arc_pb = PathBuilder::new();
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
@@ -233,7 +263,10 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
         }
     }
     if let Some(path) = arc_pb.finish() {
-        let mut paint = Paint { anti_alias: true, ..Paint::default() };
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
         paint.set_color(if !hc && gold > 0.15 {
             Color::from_rgba8(245, 185, 66, 240)
         } else if hc && err > 0.5 {
@@ -270,10 +303,16 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
         let ef = (scene.time_secs * 1.25).fract();
         let sonar_r = r * (1.14 + ef * 0.72);
         if let Some(sonar) = PathBuilder::from_circle(bez_cx, bez_cy, sonar_r) {
-            let mut paint = Paint { anti_alias: true, ..Paint::default() };
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
             let sonar_a = ((1.0 - ef) * err * scene.error_agitation.clamp(0.0, 1.0) * 185.0) as u8;
             paint.set_color(Color::from_rgba8(252, 72, 99, sonar_a));
-            let stroke = Stroke { width: 2.2, ..Stroke::default() };
+            let stroke = Stroke {
+                width: 2.2,
+                ..Stroke::default()
+            };
             pm.stroke_path(&sonar, &paint, &stroke, Transform::identity(), None);
         }
     }
@@ -328,11 +367,24 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
             SpreadMode::Pad,
             Transform::identity(),
         ) {
-            let paint = Paint { shader, anti_alias: true, ..Paint::default() };
-            pm.fill_path(&orb, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Paint::default()
+            };
+            pm.fill_path(
+                &orb,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
         // Crisp Fresnel rim
-        let mut rim_paint = Paint { anti_alias: true, ..Paint::default() };
+        let mut rim_paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
         rim_paint.set_color(if hc {
             if dark { Color::WHITE } else { Color::BLACK }
         } else if dark {
@@ -340,7 +392,10 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
         } else {
             Color::from_rgba8(255, 255, 255, 220)
         });
-        let rim_stroke = Stroke { width: if hc { 2.4 } else { 2.0 }, ..Stroke::default() };
+        let rim_stroke = Stroke {
+            width: if hc { 2.4 } else { 2.0 },
+            ..Stroke::default()
+        };
         pm.stroke_path(&orb, &rim_paint, &rim_stroke, Transform::identity(), None);
     }
 
@@ -373,23 +428,47 @@ pub fn render_core_software(scene: &VisualSceneState, size: u32) -> Image {
             fpb.move_to(sx, sy);
             fpb.quad_to(mx, my, orb_cx, orb_cy);
             if let Some(fp) = fpb.finish() {
-                let mut fp_paint = Paint { anti_alias: true, ..Paint::default() };
+                let mut fp_paint = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
                 fp_paint.set_color(f32_rgb(sat_rgb, if dark { 0.48 } else { 0.36 }));
-                let fstroke = Stroke { width: 1.4, line_cap: LineCap::Round, ..Stroke::default() };
+                let fstroke = Stroke {
+                    width: 1.4,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                };
                 pm.stroke_path(&fp, &fp_paint, &fstroke, Transform::identity(), None);
             }
         }
         // Extracting unfolding violet-emerald halo ring
-        if sat.extracting && let Some(ring) = PathBuilder::from_circle(sx, sy, sr * 1.85) {
-            let mut rpaint = Paint { anti_alias: true, ..Paint::default() };
+        if sat.extracting
+            && let Some(ring) = PathBuilder::from_circle(sx, sy, sr * 1.85)
+        {
+            let mut rpaint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
             rpaint.set_color(f32_rgb([0.204, 0.827, 0.600], 0.80));
-            let rstroke = Stroke { width: 1.5, ..Stroke::default() };
+            let rstroke = Stroke {
+                width: 1.5,
+                ..Stroke::default()
+            };
             pm.stroke_path(&ring, &rpaint, &rstroke, Transform::identity(), None);
         }
         if let Some(dot) = PathBuilder::from_circle(sx, sy, sr) {
-            let mut paint = Paint { anti_alias: true, ..Paint::default() };
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
             paint.set_color(f32_rgb(sat_rgb, 0.96));
-            pm.fill_path(&dot, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(
+                &dot,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
@@ -410,13 +489,22 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
     if let Some(rect) = tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32) {
         let bg_rect = PathBuilder::from_rect(rect);
         if hc {
-            let mut paint = Paint { anti_alias: false, ..Paint::default() };
+            let mut paint = Paint {
+                anti_alias: false,
+                ..Paint::default()
+            };
             paint.set_color(if dark {
                 Color::from_rgba8(0, 0, 0, 255)
             } else {
                 Color::from_rgba8(255, 255, 255, 255)
             });
-            pm.fill_path(&bg_rect, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(
+                &bg_rect,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         } else if let Some(grad) = LinearGradient::new(
             Point::from_xy(0.0, 0.0),
             Point::from_xy(w as f32, h as f32),
@@ -436,8 +524,18 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
             SpreadMode::Pad,
             Transform::identity(),
         ) {
-            let paint = Paint { shader: grad, anti_alias: false, ..Paint::default() };
-            pm.fill_path(&bg_rect, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+            let paint = Paint {
+                shader: grad,
+                anti_alias: false,
+                ..Paint::default()
+            };
+            pm.fill_path(
+                &bg_rect,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
@@ -457,7 +555,10 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
                 pb.move_to(ax, ay);
                 pb.line_to(bx, by);
                 if let Some(p) = pb.finish() {
-                    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+                    let mut paint = Paint {
+                        anti_alias: true,
+                        ..Paint::default()
+                    };
                     paint.set_color(if hc {
                         if dark {
                             Color::from_rgba8(255, 255, 255, 145)
@@ -485,10 +586,18 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
         let sx = star.x * w as f32;
         let sy = star.y * h as f32;
         let base_r = (1.6 + star.size * 3.0) * (h as f32 / 256.0);
-        let alpha = if star.dimmed { if hc { 0.35 } else { 0.22 } } else { 1.0 };
+        let alpha = if star.dimmed {
+            if hc { 0.35 } else { 0.22 }
+        } else {
+            1.0
+        };
         let rgb = if hc {
             if star.is_record {
-                if dark { [1.0, 0.88, 0.25] } else { [0.58, 0.34, 0.0] }
+                if dark {
+                    [1.0, 0.88, 0.25]
+                } else {
+                    [0.58, 0.34, 0.0]
+                }
             } else if dark {
                 [0.220, 0.741, 0.973]
             } else {
@@ -504,9 +613,21 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
             adapt_rgb_for_light_mode(star.rgb, if dark { 1.0 } else { 0.0 })
         };
         if !hc && let Some(halo) = PathBuilder::from_circle(sx, sy, base_r * 2.1) {
-            let mut paint = Paint { anti_alias: true, ..Paint::default() };
-            paint.set_color(f32_rgb(rgb, alpha * if star.highlighted { 0.36 } else { 0.16 }));
-            pm.fill_path(&halo, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            paint.set_color(f32_rgb(
+                rgb,
+                alpha * if star.highlighted { 0.36 } else { 0.16 },
+            ));
+            pm.fill_path(
+                &halo,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
         // Crisp 1px horizontal + vertical diffraction spikes
         let spike_len = base_r * if star.highlighted { 4.4 } else { 3.0 };
@@ -516,13 +637,24 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
         spb.move_to(sx, sy - spike_len);
         spb.line_to(sx, sy + spike_len);
         if let Some(sp) = spb.finish() {
-            let mut paint = Paint { anti_alias: true, ..Paint::default() };
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
             paint.set_color(f32_rgb(rgb, alpha * if hc { 0.95 } else { 0.65 }));
-            let stroke = Stroke { width: if hc { 1.3 } else { 1.0 }, line_cap: LineCap::Round, ..Stroke::default() };
+            let stroke = Stroke {
+                width: if hc { 1.3 } else { 1.0 },
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            };
             pm.stroke_path(&sp, &paint, &stroke, Transform::identity(), None);
         }
-        if let Some(core) = PathBuilder::from_circle(sx, sy, base_r * if hc { 1.05 } else { 0.85 }) {
-            let mut paint = Paint { anti_alias: true, ..Paint::default() };
+        if let Some(core) = PathBuilder::from_circle(sx, sy, base_r * if hc { 1.05 } else { 0.85 })
+        {
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
             paint.set_color(if hc {
                 if dark {
                     Color::from_rgba(1.0, 1.0, 1.0, alpha).unwrap_or(Color::WHITE)
@@ -540,7 +672,13 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
             } else {
                 f32_rgb(rgb, alpha)
             });
-            pm.fill_path(&core, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(
+                &core,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
@@ -589,8 +727,8 @@ pub fn render_starmap_software(scene: &VisualSceneState, width: u32, height: u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use crate::motion::{CoreSatellite, UniverseStar};
+    use std::sync::Arc;
 
     #[test]
     fn render_core_software_renders_dark_light_hc_error_and_satellites() {
@@ -627,7 +765,12 @@ mod tests {
             ]),
             ..Default::default()
         };
-        for (dark, hc, err) in [(true, false, 0.0), (false, false, 0.0), (true, true, 0.0), (true, false, 1.0)] {
+        for (dark, hc, err) in [
+            (true, false, 0.0),
+            (false, false, 0.0),
+            (true, true, 0.0),
+            (true, false, 1.0),
+        ] {
             scene.dark_mode = dark;
             scene.high_contrast = hc;
             scene.error_blend = err;
@@ -637,7 +780,10 @@ mod tests {
             assert_eq!(img.size().height, 128);
             let buf = img.to_rgba8_premultiplied().expect("premultiplied RGBA8");
             let lit = buf.as_slice().iter().filter(|p| p.a > 10).count();
-            assert!(lit > 1000, "core must draw visible pixels (dark={dark}, hc={hc}, err={err})");
+            assert!(
+                lit > 1000,
+                "core must draw visible pixels (dark={dark}, hc={hc}, err={err})"
+            );
         }
     }
 

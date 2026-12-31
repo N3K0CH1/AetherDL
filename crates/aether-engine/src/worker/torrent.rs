@@ -42,11 +42,8 @@ impl AetherEngine {
                 my_infohash = normalize_infohash_hex(&meta.info_hash);
             }
             if item.resolved_url.starts_with("torrent-b64://")
-                && let Ok(tf) = save_torrent_bytes_to_disk(
-                    &raw,
-                    my_infohash.as_deref().unwrap_or(""),
-                    false,
-                )
+                && let Ok(tf) =
+                    save_torrent_bytes_to_disk(&raw, my_infohash.as_deref().unwrap_or(""), false)
             {
                 let mut map = self.downloads.write();
                 if self.is_current_worker(download_id, run_id)
@@ -207,7 +204,10 @@ impl AetherEngine {
                 "Started BitTorrent transfer"
             );
             gid = new_gid;
-            self.coord.lock().torrent_gid_engines.insert(gid.clone(), kind);
+            self.coord
+                .lock()
+                .torrent_gid_engines
+                .insert(gid.clone(), kind);
             let mut persisted_gid = false;
             let removed_concurrently = {
                 let mut map = self.downloads.write();
@@ -406,9 +406,7 @@ impl AetherEngine {
                 stats.speed_bps as f64
             };
             let ul_bps = stats.upload_bps as f64;
-            let eta = if !seeding_now
-                && stats.total_bytes > stats.downloaded_bytes
-                && dl_bps > 1.0
+            let eta = if !seeding_now && stats.total_bytes > stats.downloaded_bytes && dl_bps > 1.0
             {
                 ((stats.total_bytes - stats.downloaded_bytes) as f64 / dl_bps) as u64
             } else {
@@ -569,5 +567,4 @@ impl AetherEngine {
             Ok(None)
         }
     }
-
 }

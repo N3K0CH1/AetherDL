@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -46,7 +47,8 @@ jobs:
             libx11-dev \
             libx11-xcb-dev \
             libgl1-mesa-dev \
-            libdbus-1-dev
+            libdbus-1-dev \
+            p7zip-full
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -59,9 +61,18 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Check formatting (cargo fmt)
+        run: |
+          cargo fmt --all -- --check
+
       - name: Check shell script syntax
         run: |
           bash -n run.sh install-desktop.sh scripts/build-release.sh
+
+      - name: Run capture JS security behavioral suite (Node.js)
+        run: |
+          node --version
+          node crates/aether-capture/tests/js_security_test.js
 
       - name: Run cargo clippy (workspace)
         run: |
@@ -121,6 +132,14 @@ jobs:
             throw "PowerShell syntax errors in scripts/build-windows.ps1"
           }
           Write-Host "PowerShell syntax OK: scripts/build-windows.ps1"
+
+      - name: Run capture JS security behavioral suite (Node.js)
+        shell: pwsh
+        run: |
+          node --version
+          if ($LASTEXITCODE -ne 0) { throw "Node.js is required for capture JS security tests" }
+          node crates/aether-capture/tests/js_security_test.js
+          if ($LASTEXITCODE -ne 0) { throw "Capture JS security behavioral suite failed" }
 
       - name: Configure LLVM/Clang for BoringSSL bindgen
         shell: pwsh

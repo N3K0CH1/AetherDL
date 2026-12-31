@@ -8,35 +8,35 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aether_core::models::{
-    infer_category, unix_now_f64, DownloadItem, DownloadStatus, GrabbedItem,
+    DownloadItem, DownloadStatus, GrabbedItem, infer_category, unix_now_f64,
 };
 use aether_core::proxy::is_debrid_cdn_url;
 use aether_core::quotas::host_key_from_url;
 use aether_core::security::sanitize_filename;
-use aether_resolvers::bencode::{parse_torrent_bytes, MAX_MAGNET_TORRENT_BYTES};
+use aether_resolvers::bencode::{MAX_MAGNET_TORRENT_BYTES, parse_torrent_bytes};
 use aether_resolvers::{
     analyze_url, classify_host_speed, extract_urls, resolve_grabbed_media_selection,
 };
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use parking_lot::Mutex;
 use tracing::warn;
 
-use crate::manager::{clean_route_label, AetherEngine, MAX_GRAB_CONCURRENCY};
 use crate::ImportBytesOutcome;
+use crate::manager::{AetherEngine, MAX_GRAB_CONCURRENCY, clean_route_label};
 
 const MAX_TEXT_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 const UNSUPPORTED_IMPORT_BINARY_EXTS: &[&str] = &[
     ".exe", ".msi", ".dll", ".so", ".dylib", ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz",
     ".txz", ".bz2", ".tbz2", ".zst", ".tzst", ".iso", ".img", ".dmg", ".pkg", ".deb", ".rpm",
-    ".apk", ".ipa", ".bin", ".run", ".jar", ".class", ".wasm", ".o", ".a", ".png", ".jpg",
-    ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico", ".tiff", ".psd", ".pdf", ".doc", ".docx",
-    ".xls", ".xlsx", ".ppt", ".pptx", ".mp4", ".mkv", ".webm", ".avi", ".mov", ".mp3", ".flac",
-    ".wav", ".ogg", ".opus", ".m4a",
+    ".apk", ".ipa", ".bin", ".run", ".jar", ".class", ".wasm", ".o", ".a", ".png", ".jpg", ".jpeg",
+    ".gif", ".webp", ".avif", ".bmp", ".ico", ".tiff", ".psd", ".pdf", ".doc", ".docx", ".xls",
+    ".xlsx", ".ppt", ".pptx", ".mp4", ".mkv", ".webm", ".avi", ".mov", ".mp3", ".flac", ".wav",
+    ".ogg", ".opus", ".m4a",
 ];
 
 struct SingleUrlAnalyzingGuard {
@@ -112,7 +112,11 @@ fn quality_label_for_grabbed(g: &GrabbedItem) -> String {
     "Original".into()
 }
 
-fn grabbed_to_download_item(g: &GrabbedItem, default_save_dir: &str, auto_extract: bool) -> DownloadItem {
+fn grabbed_to_download_item(
+    g: &GrabbedItem,
+    default_save_dir: &str,
+    auto_extract: bool,
+) -> DownloadItem {
     let save_dir = if g.save_dir.trim().is_empty() {
         default_save_dir.to_string()
     } else {
@@ -428,9 +432,8 @@ impl AetherEngine {
 
                     let mut analyzed_items: Vec<GrabbedItem> = match route_res {
                         Ok(route) => {
-                            let cookie_hdr = eng
-                                .load_cookie_header_for_url(&url, false, &settings)
-                                .await;
+                            let cookie_hdr =
+                                eng.load_cookie_header_for_url(&url, false, &settings).await;
                             let ctx =
                                 eng.build_resolver_context(&settings, &route, cookie_hdr, false);
                             let mut res = analyze_url(&url, &ctx).await;
@@ -440,7 +443,8 @@ impl AetherEngine {
                                 }
                                 if g.route_id.is_empty() || g.route_id == "direct" {
                                     g.route_id = route.route_id.clone();
-                                    g.route_label = clean_route_label(&route.route_id, &route.label);
+                                    g.route_label =
+                                        clean_route_label(&route.route_id, &route.label);
                                 }
                             }
                             res
@@ -478,8 +482,7 @@ impl AetherEngine {
                             let is_deb = deb_active
                                 && (g.package_name.starts_with("Debrid (")
                                     || is_debrid_cdn_url(&g.resolved_url));
-                            g.speed_tier =
-                                classify_host_speed(&g.url, is_deb, &g.engine).1.into();
+                            g.speed_tier = classify_host_speed(&g.url, is_deb, &g.engine).1.into();
                         }
                         if g.engine == "ytdlp" && g.status == "ready" {
                             if !settings.default_quality.is_empty() {
@@ -567,11 +570,7 @@ impl AetherEngine {
 
     /// Import raw bytes from a `.torrent` file (`<= 32 MiB`) or plain-text UTF-8/UTF-16
     /// link list (`<= 16 MiB`), rejecting unsupported binary formats and NUL-byte payloads.
-    pub fn import_file_bytes(
-        self: &Arc<Self>,
-        filename: &str,
-        bytes: &[u8],
-    ) -> ImportBytesOutcome {
+    pub fn import_file_bytes(self: &Arc<Self>, filename: &str, bytes: &[u8]) -> ImportBytesOutcome {
         if self.shutting_down.load(Ordering::Acquire) {
             return ImportBytesOutcome {
                 accepted_urls: 0,
@@ -676,9 +675,10 @@ impl AetherEngine {
         {
             let mut list = self.grabbed.write();
             if let Some(g) = list.iter_mut().find(|x| x.id == id)
-                && g.status != "error" {
-                    g.selected = selected;
-                }
+                && g.status != "error"
+            {
+                g.selected = selected;
+            }
         }
         self.emit_grabber_updated();
     }
@@ -693,8 +693,7 @@ impl AetherEngine {
         {
             let mut list = self.grabbed.write();
             for g in list.iter_mut() {
-                if target.contains(g.id.as_str()) && g.status != "error" && g.selected != selected
-                {
+                if target.contains(g.id.as_str()) && g.status != "error" && g.selected != selected {
                     g.selected = selected;
                     changed += 1;
                 }
@@ -880,7 +879,9 @@ impl AetherEngine {
                 let err_b = u8::from(b.status == "error");
                 err_a
                     .cmp(&err_b)
-                    .then_with(|| speed_tier_rank(&a.speed_tier).cmp(&speed_tier_rank(&b.speed_tier)))
+                    .then_with(|| {
+                        speed_tier_rank(&a.speed_tier).cmp(&speed_tier_rank(&b.speed_tier))
+                    })
                     .then_with(|| b.size_bytes.cmp(&a.size_bytes))
             });
         }
@@ -947,7 +948,9 @@ impl AetherEngine {
             return 0;
         }
         if self.runtime_handle().is_none() {
-            warn!("grabber_retry_item called without a Tokio runtime handle; keeping item in grabber");
+            warn!(
+                "grabber_retry_item called without a Tokio runtime handle; keeping item in grabber"
+            );
             return 0;
         }
         let target_url = {
@@ -979,7 +982,9 @@ impl AetherEngine {
             return 0;
         }
         if self.runtime_handle().is_none() {
-            warn!("grabber_retry_failed called without a Tokio runtime handle; keeping failed items in grabber");
+            warn!(
+                "grabber_retry_failed called without a Tokio runtime handle; keeping failed items in grabber"
+            );
             return 0;
         }
         let failed_urls: Vec<String> = {
@@ -1249,7 +1254,9 @@ mod tests {
             .map(|i| format!("https://example.invalid/item-{i}.bin"))
             .collect();
         let my_gen = engine.grab_generation.load(Ordering::Acquire);
-        engine.analyzing_count.fetch_add(urls.len(), Ordering::AcqRel);
+        engine
+            .analyzing_count
+            .fetch_add(urls.len(), Ordering::AcqRel);
         let q = GrabBatchQueue::new(Arc::clone(&engine), urls);
         let cancel_tok = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::new();
@@ -1300,18 +1307,7 @@ mod tests {
         engine.grabbed.write().push(g);
 
         for bad in [
-            "",
-            "   ",
-            ".",
-            "..",
-            "  ..  ",
-            "...",
-            ". .",
-            "/",
-            "\\",
-            "../..",
-            "./.",
-            ":zone",
+            "", "   ", ".", "..", "  ..  ", "...", ". .", "/", "\\", "../..", "./.", ":zone",
             ".:zone",
         ] {
             engine.grabber_rename("g-ren-1", bad);

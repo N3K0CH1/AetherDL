@@ -76,9 +76,11 @@ impl LocaleCatalog {
     fn get_table(&self, code: &str) -> Option<&HashMap<String, String>> {
         let idx = Self::index_of(code)?;
         let (_, raw) = LOCALE_SOURCES[idx];
-        Some(self.slots[idx].get_or_init(|| {
-            serde_json::from_str(raw).expect("embedded locale json must be valid")
-        }))
+        Some(
+            self.slots[idx].get_or_init(|| {
+                serde_json::from_str(raw).expect("embedded locale json must be valid")
+            }),
+        )
     }
 
     fn lookup(&self, lang: &str, key: &str) -> Option<&str> {
@@ -243,10 +245,7 @@ mod tests {
                 && let Some(end) = s[i + 1..].find('}')
             {
                 let token = &s[i + 1..i + 1 + end];
-                if !token.is_empty()
-                    && token
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                if !token.is_empty() && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 {
                     set.insert(token.to_string());
                     i += end + 2;
@@ -291,10 +290,12 @@ mod tests {
 
         // Verify every embedded locale source parses cleanly as a valid JSON object
         // of non-empty string values, and matches SUPPORTED_LANGUAGES 1-to-1.
-        let supported_codes: BTreeSet<&str> =
-            SUPPORTED_LANGUAGES.iter().map(|(c, _)| *c).collect();
+        let supported_codes: BTreeSet<&str> = SUPPORTED_LANGUAGES.iter().map(|(c, _)| *c).collect();
         let source_codes: BTreeSet<&str> = LOCALE_SOURCES.iter().map(|(c, _)| *c).collect();
-        assert_eq!(source_codes, supported_codes, "LOCALE_SOURCES code mismatch");
+        assert_eq!(
+            source_codes, supported_codes,
+            "LOCALE_SOURCES code mismatch"
+        );
 
         for (code, raw) in LOCALE_SOURCES {
             let val: serde_json::Value = serde_json::from_str(raw)
@@ -532,7 +533,10 @@ mod tests {
             "Hello {a} and {b} ({unknown}) {{a}} {unclosed {b}",
             &[("a", "{b}-{a}"), ("b", "SAFE")],
         );
-        assert_eq!(s3, "Hello {b}-{a} and SAFE ({unknown}) {{b}-{a}} {unclosed SAFE");
+        assert_eq!(
+            s3,
+            "Hello {b}-{a} and SAFE ({unknown}) {{b}-{a}} {unclosed SAFE"
+        );
 
         // Verify the 4 newly added keys resolve cleanly in `en` and another locale
         assert_eq!(

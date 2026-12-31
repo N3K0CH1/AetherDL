@@ -8,7 +8,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 
-use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use regex::Regex;
 use url::Url;
 
@@ -149,7 +149,10 @@ pub fn parse_legacy_ipv4(host: &str) -> Option<Ipv4Addr> {
                 return None;
             }
             u64::from_str_radix(hex_str, 16).ok()?
-        } else if part.len() > 1 && part.starts_with('0') && part.bytes().all(|b| b.is_ascii_digit()) {
+        } else if part.len() > 1
+            && part.starts_with('0')
+            && part.bytes().all(|b| b.is_ascii_digit())
+        {
             u64::from_str_radix(part, 8).ok()?
         } else if part.bytes().all(|b| b.is_ascii_digit()) {
             part.parse::<u64>().ok()?
@@ -335,11 +338,10 @@ pub fn is_loopback_host(raw_host: &str) -> bool {
 
 /// Return true if a hostname or IP literal resolves syntactically to any internal/private/metadata network.
 pub fn is_internal_host(raw_host: &str) -> bool {
-    if raw_host.chars().any(|c| {
-        c.is_control()
-            || c.is_whitespace()
-            || matches!(c, '/' | '\\' | '@' | '?' | '#')
-    }) {
+    if raw_host
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '@' | '?' | '#'))
+    {
         return true;
     }
     let host = normalize_host_dots(raw_host);
@@ -361,15 +363,13 @@ pub fn is_internal_host(raw_host: &str) -> bool {
 /// Extract the raw host string from a URL (handling unparsed legacy forms too).
 fn extract_raw_host(raw_url: &str) -> Option<String> {
     if let Ok(parsed) = Url::parse(raw_url)
-        && let Some(h) = parsed.host_str() {
-            return Some(h.to_string());
-        }
+        && let Some(h) = parsed.host_str()
+    {
+        return Some(h.to_string());
+    }
     // Fallback for exotic legacy forms that `url::Url` rejects or rewrites
     let after_scheme = raw_url.split_once("://")?.1;
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     let hostport = authority.rsplit('@').next().unwrap_or(authority);
     if hostport.starts_with('[') {
         let end = hostport.find(']')?;
@@ -401,12 +401,10 @@ pub fn validate_http_redirect(origin_url: &str, target_url: &str) -> Result<Url,
     let Some(host) = parsed.host_str() else {
         return Err("Blocked URL without hostname".into());
     };
-    let origin_internal = Url::parse(origin_url.trim())
-        .ok()
-        .is_some_and(|u| {
-            matches!(u.scheme().to_ascii_lowercase().as_str(), "http" | "https")
-                && u.host_str().is_some_and(is_internal_host)
-        });
+    let origin_internal = Url::parse(origin_url.trim()).ok().is_some_and(|u| {
+        matches!(u.scheme().to_ascii_lowercase().as_str(), "http" | "https")
+            && u.host_str().is_some_and(is_internal_host)
+    });
     if !origin_internal && is_internal_host(host) {
         return Err(format!(
             "Blocked redirect from remote origin to internal address ({host})"
@@ -429,7 +427,9 @@ pub fn is_valid_remote_http_url(raw_url: &str) -> bool {
 /// Validate a hostname returned by an untrusted remote API (e.g. pCloud, SwissTransfer).
 pub fn is_valid_remote_api_host(raw_host: &str) -> bool {
     if raw_host.is_empty()
-        || raw_host.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw_host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
         || raw_host.contains('/')
         || raw_host.contains('\\')
         || raw_host.contains('@')
@@ -469,11 +469,13 @@ pub fn redact_proxy_secrets(text: &str, extra_secrets: &[String]) -> String {
         Regex::new(r"(?i)([?&](?:apikey|api_key|token|passkey|authkey|torrent_pass|secret|password)=)([^&\s]+)")
             .unwrap()
     });
-    let torrent_b64 = TORRENT_B64_RE
-        .get_or_init(|| Regex::new(r"torrent-b64://[A-Za-z0-9+/=_-]+").unwrap());
+    let torrent_b64 =
+        TORRENT_B64_RE.get_or_init(|| Regex::new(r"torrent-b64://[A-Za-z0-9+/=_-]+").unwrap());
 
     let mut out = url_creds.replace_all(text, "${1}***@").into_owned();
-    out = host_port_up.replace_all(&out, "${1}:${2}:***:***").into_owned();
+    out = host_port_up
+        .replace_all(&out, "${1}:${2}:***:***")
+        .into_owned();
     out = auth_hdr.replace_all(&out, "${1}***").into_owned();
     out = query_secret.replace_all(&out, "${1}***").into_owned();
     out = torrent_b64
@@ -495,9 +497,11 @@ pub fn redact_proxy_secrets(text: &str, extra_secrets: &[String]) -> String {
             out = out.replace(&plus, "***");
         }
         if let Ok(decoded) = percent_decode_str(s).decode_utf8()
-            && decoded.len() >= 3 && decoded.as_ref() != s {
-                out = out.replace(decoded.as_ref(), "***");
-            }
+            && decoded.len() >= 3
+            && decoded.as_ref() != s
+        {
+            out = out.replace(decoded.as_ref(), "***");
+        }
     }
     out
 }
@@ -568,8 +572,16 @@ pub fn cookie_domain_matches(cookie_domain: &str, request_host: &str) -> bool {
 
 /// RFC 6265 cookie path matching.
 pub fn cookie_path_matches(cookie_path: &str, request_path: &str) -> bool {
-    let cp = if cookie_path.is_empty() { "/" } else { cookie_path };
-    let rp = if request_path.is_empty() { "/" } else { request_path };
+    let cp = if cookie_path.is_empty() {
+        "/"
+    } else {
+        cookie_path
+    };
+    let rp = if request_path.is_empty() {
+        "/"
+    } else {
+        request_path
+    };
     if rp == cp {
         return true;
     }
@@ -658,8 +670,8 @@ pub fn sanitize_filename(raw: &str) -> String {
         if is_bidi_or_bom_char(ch) {
             continue;
         }
-        let bad = ch.is_control()
-            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+        let bad =
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
         if bad {
             clean.push('_');
         } else {
@@ -793,7 +805,10 @@ mod tests {
         assert!(!clean.contains("alice"));
         assert!(!clean.contains("p@ss#123"));
         assert!(!clean.contains("ss#123"), "suffix after @ leaked: {clean}");
-        assert!(clean.contains("socks5h://***@10.0.0.5:1080"), "got: {clean}");
+        assert!(
+            clean.contains("socks5h://***@10.0.0.5:1080"),
+            "got: {clean}"
+        );
         assert!(!clean.contains("s3cr3t"));
         assert!(!clean.contains("MYKEY999"));
     }
@@ -806,21 +821,36 @@ mod tests {
         assert!(!cookie_domain_matches(".co.kr", "site.co.kr"));
         assert!(!cookie_domain_matches(".1.2.3.4", "1.2.3.4"));
         assert!(cookie_domain_matches("1.2.3.4", "1.2.3.4"));
-        assert!(!can_forward_cookies("https://example.com/a", "http://example.com/b"));
-        assert!(can_forward_cookies("https://dl.example.com/a", "https://cdn.example.com/b"));
+        assert!(!can_forward_cookies(
+            "https://example.com/a",
+            "http://example.com/b"
+        ));
+        assert!(can_forward_cookies(
+            "https://dl.example.com/a",
+            "https://cdn.example.com/b"
+        ));
     }
 
     #[test]
     fn longest_suffix_match_prevents_s3_shadowing_and_covers_shared_hosts() {
-        assert_eq!(registrable_domain("bucket1.s3.amazonaws.com"), "bucket1.s3.amazonaws.com");
-        assert_eq!(registrable_domain("bucket2.s3.amazonaws.com"), "bucket2.s3.amazonaws.com");
+        assert_eq!(
+            registrable_domain("bucket1.s3.amazonaws.com"),
+            "bucket1.s3.amazonaws.com"
+        );
+        assert_eq!(
+            registrable_domain("bucket2.s3.amazonaws.com"),
+            "bucket2.s3.amazonaws.com"
+        );
         assert_eq!(registrable_domain("s3.amazonaws.com"), "s3.amazonaws.com");
         assert!(is_public_suffix("s3.amazonaws.com"));
         assert!(!can_forward_cookies(
             "https://bucket1.s3.amazonaws.com/a",
             "https://bucket2.s3.amazonaws.com/b"
         ));
-        assert!(!cookie_domain_matches(".s3.amazonaws.com", "bucket1.s3.amazonaws.com"));
+        assert!(!cookie_domain_matches(
+            ".s3.amazonaws.com",
+            "bucket1.s3.amazonaws.com"
+        ));
 
         for suffix in [
             "com.ar",
@@ -846,7 +876,10 @@ mod tests {
                 "suffix {suffix} must reject broad cookie scope"
             );
             assert!(
-                !can_forward_cookies(&format!("https://{site_a}/1"), &format!("https://{site_b}/2")),
+                !can_forward_cookies(
+                    &format!("https://{site_a}/1"),
+                    &format!("https://{site_b}/2")
+                ),
                 "suffix {suffix} must isolate sibling tenants"
             );
         }
@@ -855,15 +888,21 @@ mod tests {
     #[test]
     fn idna_fullwidth_unicode_hosts_blocked_as_internal_and_loopback() {
         // Fullwidth metadata / internal / local hosts
-        assert!(is_internal_host("ｍｅｔａｄａｔａ.ｇｏｏｇｌｅ.ｉｎｔｅｒｎａｌ"));
+        assert!(is_internal_host(
+            "ｍｅｔａｄａｔａ.ｇｏｏｇｌｅ.ｉｎｔｅｒｎａｌ"
+        ));
         assert!(is_internal_host("ｍｅｔａｄａｔａ"));
         assert!(is_internal_host("svc.ｉｎｔｅｒｎａｌ"));
         assert!(is_internal_host("printer.ｌｏｃａｌ"));
         assert!(is_internal_host("１６９.２５４.１６９.２５４"));
 
         // Fullwidth loopback hosts
-        assert!(is_loopback_host("ｌｏｃａｌｈｏｓｔ.ｌｏｃａｌｄｏｍａｉｎ"));
-        assert!(is_internal_host("ｌｏｃａｌｈｏｓｔ.ｌｏｃａｌｄｏｍａｉｎ"));
+        assert!(is_loopback_host(
+            "ｌｏｃａｌｈｏｓｔ.ｌｏｃａｌｄｏｍａｉｎ"
+        ));
+        assert!(is_internal_host(
+            "ｌｏｃａｌｈｏｓｔ.ｌｏｃａｌｄｏｍａｉｎ"
+        ));
         assert!(is_loopback_host("ｓｕｂ.ｌｏｃａｌｈｏｓｔ"));
         assert!(is_loopback_host("１２７.０.０.１"));
         assert!(is_loopback_host("１２７.１"));
@@ -882,7 +921,10 @@ mod tests {
         assert_eq!(sanitize_filename("CON .txt"), "_CON .txt");
         assert_eq!(sanitize_filename("COM1   .tar.gz"), "_COM1   .tar.gz");
         assert_eq!(sanitize_filename("nul"), "_nul");
-        assert_eq!(sanitize_filename("payload.exe:Zone.Identifier"), "payload.exe");
+        assert_eq!(
+            sanitize_filename("payload.exe:Zone.Identifier"),
+            "payload.exe"
+        );
         let long_name = format!("{}.tar.gz", "a".repeat(300));
         let clamped = sanitize_filename(&long_name);
         assert!(clamped.len() <= 215);
@@ -898,7 +940,10 @@ mod tests {
 
     #[test]
     fn filename_sanitization_blocks_win32_devices_exposed_by_utf8_clamping() {
-        assert_eq!(sanitize_filename(&format!("CON{}x", " ".repeat(215))), "_CON");
+        assert_eq!(
+            sanitize_filename(&format!("CON{}x", " ".repeat(215))),
+            "_CON"
+        );
         assert_eq!(
             sanitize_filename(&format!("CONIN${}x.zip", " ".repeat(215))),
             "_CONIN$.zip"
@@ -988,7 +1033,10 @@ mod tests {
     #[test]
     fn sanitize_filename_strips_unicode_bidi_rlo_and_bom_spoofing_chars() {
         // Classic RLO extension spoofing: visually appears as "invoice_exe.pdf"
-        assert_eq!(sanitize_filename("invoice_\u{202E}fdp.exe"), "invoice_fdp.exe");
+        assert_eq!(
+            sanitize_filename("invoice_\u{202E}fdp.exe"),
+            "invoice_fdp.exe"
+        );
         // All Bidi override, embedding, isolate, mark, and BOM format characters stripped
         let all_bidi = "\u{FEFF}a\u{202A}b\u{202B}c\u{202C}d\u{202D}e\u{202E}f\u{2066}g\u{2067}h\u{2068}i\u{2069}j\u{200E}k\u{200F}l\u{061C}.txt";
         assert_eq!(sanitize_filename(all_bidi), "abcdefghijkl.txt");
@@ -1108,9 +1156,9 @@ mod tests {
     #[test]
     fn ssrf_classifier_blocks_ipv6_benchmark_documentation_and_discard_ranges() {
         for blocked in [
-            "http://[2001:2::1]/",          // RFC 5180 IPv6 benchmarking
-            "http://[2001:db8::1]/",        // RFC 3849 documentation
-            "http://[100::1]/",             // RFC 6666 discard-only
+            "http://[2001:2::1]/",            // RFC 5180 IPv6 benchmarking
+            "http://[2001:db8::1]/",          // RFC 3849 documentation
+            "http://[100::1]/",               // RFC 6666 discard-only
             "http://[64:ff9b:1::127.0.0.1]/", // RFC 8215 local-use NAT64
         ] {
             assert!(

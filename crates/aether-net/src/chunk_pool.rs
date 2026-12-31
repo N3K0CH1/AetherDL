@@ -9,8 +9,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{is_enospc, pwrite_all};
@@ -19,7 +19,7 @@ use parking_lot::{Condvar, Mutex};
 use tokio::sync::Notify;
 
 use crate::limiter::SpeedMeter;
-use crate::{NetError, NetResult, DYNAMIC_SPLIT_MIN_BYTES, MAX_TOTAL_CHUNKS};
+use crate::{DYNAMIC_SPLIT_MIN_BYTES, MAX_TOTAL_CHUNKS, NetError, NetResult};
 
 struct PoolInner {
     chunks: Vec<ChunkState>,
@@ -141,9 +141,7 @@ impl ChunkPoolCoordinator {
     /// Inspect current chunk `(start, end, current)`.
     pub fn chunk_bounds(&self, chunk_idx: usize) -> Option<(u64, u64, u64)> {
         let g = self.inner.lock();
-        g.chunks
-            .get(chunk_idx)
-            .map(|c| (c.start, c.end, c.current))
+        g.chunks.get(chunk_idx).map(|c| (c.start, c.end, c.current))
     }
 
     /// Return current `end` inclusive bound of `chunk_idx`.
@@ -260,7 +258,10 @@ impl ChunkPoolCoordinator {
         let pos0 = g.chunks[0]
             .current
             .max(g.in_flight_end.get(&0).copied().unwrap_or(0));
-        if total_bytes == 0 || last_start >= total_bytes || pos0 >= last_start.saturating_sub(min_margin_bytes) {
+        if total_bytes == 0
+            || last_start >= total_bytes
+            || pos0 >= last_start.saturating_sub(min_margin_bytes)
+        {
             return None;
         }
 
@@ -674,8 +675,11 @@ impl ChunkPoolCoordinator {
         // Priority 1: Stall rescue (post-first-byte >= min_stall_secs OR pre-first-byte >= 2*min_stall_secs).
         // After >= 4s of stall (or pre-first-byte stall), lower minimum rescue floor to 16 KiB.
         let eff_stall_s = g.min_stall_secs;
-        let pre_first_stall_s =
-            (eff_stall_s * 2.0).max(if eff_stall_s >= 2.0 { 4.0 } else { eff_stall_s * 2.0 });
+        let pre_first_stall_s = (eff_stall_s * 2.0).max(if eff_stall_s >= 2.0 {
+            4.0
+        } else {
+            eff_stall_s * 2.0
+        });
         let stalled_min_normal = (64 * 1024u64).min(g.min_split_bytes.max(2));
         let stalled_min_deep = (16 * 1024u64).min(g.min_split_bytes.max(2));
 
@@ -915,14 +919,15 @@ impl ChunkPoolCoordinator {
                     return (Some(idx), None, 0);
                 }
                 if can_bisect()
-                    && let Some(new_idx) = Self::bisect_largest_locked(&mut g, Instant::now()) {
-                        self.bisect_version.fetch_add(1, Ordering::Release);
-                        g.claimed.insert(worker_id, new_idx);
-                        g.chunk_claimed_ts.insert(new_idx, Instant::now());
-                        let snap = g.chunks.clone();
-                        let done: u64 = snap.iter().map(ChunkState::downloaded_bytes).sum();
-                        return (Some(new_idx), Some(snap), done);
-                    }
+                    && let Some(new_idx) = Self::bisect_largest_locked(&mut g, Instant::now())
+                {
+                    self.bisect_version.fetch_add(1, Ordering::Release);
+                    g.claimed.insert(worker_id, new_idx);
+                    g.chunk_claimed_ts.insert(new_idx, Instant::now());
+                    let snap = g.chunks.clone();
+                    let done: u64 = snap.iter().map(ChunkState::downloaded_bytes).sum();
+                    return (Some(new_idx), Some(snap), done);
+                }
                 if !g.claimed.is_empty() && can_wait_for_peers {
                     // Register waiter BEFORE releasing `inner` lock so no concurrent notify_all() is missed!
                     notified.as_mut().enable();
@@ -974,14 +979,15 @@ impl ChunkPoolCoordinator {
                 return (Some(idx), None, 0);
             }
             if can_bisect()
-                && let Some(new_idx) = Self::bisect_largest_locked(&mut g, Instant::now()) {
-                    self.bisect_version.fetch_add(1, Ordering::Release);
-                    g.claimed.insert(worker_id, new_idx);
-                    g.chunk_claimed_ts.insert(new_idx, Instant::now());
-                    let snap = g.chunks.clone();
-                    let done: u64 = snap.iter().map(ChunkState::downloaded_bytes).sum();
-                    return (Some(new_idx), Some(snap), done);
-                }
+                && let Some(new_idx) = Self::bisect_largest_locked(&mut g, Instant::now())
+            {
+                self.bisect_version.fetch_add(1, Ordering::Release);
+                g.claimed.insert(worker_id, new_idx);
+                g.chunk_claimed_ts.insert(new_idx, Instant::now());
+                let snap = g.chunks.clone();
+                let done: u64 = snap.iter().map(ChunkState::downloaded_bytes).sum();
+                return (Some(new_idx), Some(snap), done);
+            }
             if !g.claimed.is_empty() && can_wait_for_peers {
                 self.cond.wait_for(&mut g, Duration::from_millis(400));
                 continue;
@@ -1007,8 +1013,7 @@ impl ChunkPoolCoordinator {
     }
 }
 
-type InFlightWriteResult =
-    Result<(Vec<u8>, u64, u64, Instant, usize), (Vec<u8>, std::io::Error)>;
+type InFlightWriteResult = Result<(Vec<u8>, u64, u64, Instant, usize), (Vec<u8>, std::io::Error)>;
 
 struct InFlightChunkWrite {
     handle: tokio::task::JoinHandle<InFlightWriteResult>,
@@ -1119,7 +1124,11 @@ impl ChunkWritePipeline {
                 Err(NetError::Other(format!("Disk write error: {io_err}")))
             }
             Err(je) => {
-                self.coord.inner.lock().in_flight_end.remove(&self.chunk_idx);
+                self.coord
+                    .inner
+                    .lock()
+                    .in_flight_end
+                    .remove(&self.chunk_idx);
                 self.logical_pos = self.committed_pos;
                 self.failed = true;
                 Err(NetError::Other(format!(
@@ -1402,9 +1411,11 @@ mod tests {
         );
         // If Conn 0 already closed, dynamic split MUST fail atomically
         assert!(!coord.close_chunk0_dynamic_split());
-        assert!(coord
-            .try_register_dynamic_split(3 * 1024 * 1024, total, 4, 65536)
-            .is_none());
+        assert!(
+            coord
+                .try_register_dynamic_split(3 * 1024 * 1024, total, 4, 65536)
+                .is_none()
+        );
 
         // If Conn 0 has in_flight_end too close to last_start, split MUST fail atomically
         let coord2 = ChunkPoolCoordinator::new(
@@ -1418,9 +1429,11 @@ mod tests {
             [],
         );
         coord2.set_in_flight_for_test(0, 3 * 1024 * 1024 - 1024);
-        assert!(coord2
-            .try_register_dynamic_split(3 * 1024 * 1024, total, 4, 65536)
-            .is_none());
+        assert!(
+            coord2
+                .try_register_dynamic_split(3 * 1024 * 1024, total, 4, 65536)
+                .is_none()
+        );
 
         // Normal split succeeds once and reports active when Conn 0 closes afterwards
         let coord3 = ChunkPoolCoordinator::new(
@@ -1438,9 +1451,11 @@ mod tests {
             .expect("split should succeed");
         assert!(plan.snapshot.len() >= 2);
         // Second registration rejected
-        assert!(coord3
-            .try_register_dynamic_split(3 * 1024 * 1024, total, 4, 65536)
-            .is_none());
+        assert!(
+            coord3
+                .try_register_dynamic_split(3 * 1024 * 1024, total, 4, 65536)
+                .is_none()
+        );
         assert!(coord3.close_chunk0_dynamic_split());
     }
 
@@ -1462,10 +1477,16 @@ mod tests {
         ];
         // Chunk 0 is pending (not actively claimed); Chunk 1 is unclaimed!
         let coord = ChunkPoolCoordinator::new(chunks, [], [0]);
-        assert!(coord.try_bisect().is_none(), "Priority 3 must skip pending/unclaimed");
+        assert!(
+            coord.try_bisect().is_none(),
+            "Priority 3 must skip pending/unclaimed"
+        );
         coord.record_telemetry(0, 100.0, Instant::now());
         coord.record_telemetry(1, 100.0, Instant::now());
-        assert!(coord.try_bisect().is_none(), "Priority 2 must skip pending/unclaimed");
+        assert!(
+            coord.try_bisect().is_none(),
+            "Priority 2 must skip pending/unclaimed"
+        );
     }
 
     #[test]
@@ -1584,9 +1605,9 @@ mod tests {
         // Chunk 0 was 1 MiB/s 1.5s ago -> decayed eff_sp = 1 MiB/s * (0.5 / 1.5) = 341 KiB/s -> ETA = 1.5s > 1.0s!
         coord2.record_telemetry(0, 1024.0 * 1024.0, now - Duration::from_millis(1500));
         coord2.record_telemetry(1, 5.0 * 1024.0 * 1024.0, now);
-        let split_id = coord2
-            .try_bisect()
-            .expect("stale speed decay must trigger Priority 2 split on 512 KiB chunk with ETA > 1s");
+        let split_id = coord2.try_bisect().expect(
+            "stale speed decay must trigger Priority 2 split on 512 KiB chunk with ETA > 1s",
+        );
         assert_eq!(split_id, 2);
     }
 
@@ -1594,7 +1615,9 @@ mod tests {
     async fn chunk_write_pipeline_double_buffers_byte_exact_and_invokes_head_cb() {
         let dir = tempdir().unwrap();
         let p = dir.path().join("double_buf.bin");
-        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+        let payload: Vec<u8> = (0..(128 * 1024))
+            .map(|i| ((i * 29 + 3) % 251) as u8)
+            .collect();
         let file = Arc::new(
             OpenOptions::new()
                 .create(true)
@@ -1632,7 +1655,10 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let (final_pos, _, finished) = pipe.flush_all(&mut wbuf, None, Some(&mut cb)).await.unwrap();
+        let (final_pos, _, finished) = pipe
+            .flush_all(&mut wbuf, None, Some(&mut cb))
+            .await
+            .unwrap();
         assert!(finished);
         assert_eq!(final_pos, payload.len() as u64);
         assert_eq!(head_seen, &payload[..8192]);
@@ -1640,7 +1666,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chunk_write_pipeline_after_in_flight_error_clears_wbuf_and_never_writes_batch2_at_zero() {
+    async fn chunk_write_pipeline_after_in_flight_error_clears_wbuf_and_never_writes_batch2_at_zero()
+     {
         let dir = tempdir().unwrap();
 
         // 1. Transient in-flight write failure on a WRITABLE file (e.g. ENOSPC on Batch 1 then
@@ -1722,12 +1749,17 @@ mod tests {
                 }),
             )
             .await
-            .expect("flush_all after failed pipeline must return Ok((committed_pos, cur_end, false))");
+            .expect(
+                "flush_all after failed pipeline must return Ok((committed_pos, cur_end, false))",
+            );
         assert_eq!(flush_pos, 0);
         assert_eq!(flush_end, 16 * 1024 - 1);
         assert!(!flush_done);
         assert!(wbuf.is_empty(), "flush_all must clear wbuf when failed");
-        assert!(!cb_called, "flush_all must not invoke on_written when failed");
+        assert!(
+            !cb_called,
+            "flush_all must not invoke on_written when failed"
+        );
         assert_eq!(coord.total_downloaded(), 0);
         assert!(
             std::fs::read(&p_writable).unwrap().is_empty(),
@@ -1736,10 +1768,11 @@ mod tests {
 
         // Subsequent submit_and_drain on a failed pipeline must also clear wbuf and error out.
         wbuf.extend_from_slice(b"BATCH3_MUST_NOT_WRITE");
-        assert!(pipe
-            .submit_and_drain::<fn(u64, &[u8])>(&mut wbuf, None, None)
-            .await
-            .is_err());
+        assert!(
+            pipe.submit_and_drain::<fn(u64, &[u8])>(&mut wbuf, None, None)
+                .await
+                .is_err()
+        );
         assert!(wbuf.is_empty());
         assert!(std::fs::read(&p_writable).unwrap().is_empty());
 
@@ -1783,7 +1816,9 @@ mod tests {
         let (ro_pos, _, ro_done) = pipe_ro
             .flush_all::<fn(u64, &[u8])>(&mut wbuf_ro, None, None)
             .await
-            .expect("flush_all after failed pwrite_all must short-circuit without attempting disk I/O");
+            .expect(
+                "flush_all after failed pwrite_all must short-circuit without attempting disk I/O",
+            );
         assert_eq!(ro_pos, 0);
         assert!(!ro_done);
         assert!(wbuf_ro.is_empty());

@@ -10,23 +10,23 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use aes::Aes128;
 use aether_core::fs_io::compute_file_sha256;
 use aether_core::models::RouteSpec;
+use aether_net::NetError;
 use aether_net::archives::{
-    detect_archive_file_encryption, extract_archive, ArchiveError, ExtractOptions,
+    ArchiveError, ExtractOptions, detect_archive_file_encryption, extract_archive,
 };
-use aether_net::client::{probe_http, send_with_redirects, build_http_client, HttpClientConfig};
-use aether_net::http_engine::{download_http, HttpDownloadOptions, RuntimeHostCapTable};
+use aether_net::client::{HttpClientConfig, build_http_client, probe_http, send_with_redirects};
+use aether_net::http_engine::{HttpDownloadOptions, RuntimeHostCapTable, download_http};
 use aether_net::limiter::TokenBucketLimiter;
 use aether_net::mega::{
-    compute_mega_file_mac, make_ctr_keystream, make_mega_raw_key, mega_b64encode,
-    resolve_mega_url, split_file_key, stream_mega_file, MegaDownloadOptions,
+    MegaDownloadOptions, compute_mega_file_mac, make_ctr_keystream, make_mega_raw_key,
+    mega_b64encode, resolve_mega_url, split_file_key, stream_mega_file,
 };
-use aether_net::NetError;
-use aes::Aes128;
 use cipher::{BlockModeEncrypt, KeyIvInit};
 use http::Method;
 use parking_lot::Mutex;
@@ -157,7 +157,10 @@ async fn send_with_redirects_blocks_unsupported_scheme_and_excess_hops() {
         None,
     )
     .await;
-    assert!(matches!(err_scheme, Err(NetError::PermanentHttp { status: 403, .. })));
+    assert!(matches!(
+        err_scheme,
+        Err(NetError::PermanentHttp { status: 403, .. })
+    ));
 
     let err_loop = send_with_redirects(
         &client,
@@ -407,29 +410,30 @@ async fn mega_parallel_streaming_decryption_and_509_contiguous_prefix_truncation
 
                 // GET /blob with Range
                 if let Some(rv) = hdrs.get("range")
-                    && let Some(spec) = rv.strip_prefix("bytes=") {
-                        let (s_s, e_s) = spec.split_once('-').unwrap_or((spec, ""));
-                        let start: usize = s_s.parse().unwrap_or(0);
-                        let end: usize = if e_s.is_empty() {
-                            ct.len() - 1
-                        } else {
-                            e_s.parse().unwrap_or(ct.len() - 1).min(ct.len() - 1)
-                        };
-                        if f509.load(Ordering::SeqCst) && start > 0 {
-                            let resp = "HTTP/1.1 509 Bandwidth Limit Exceeded\r\nX-MEGA-Time-Left: 180\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                            let _ = sock.write_all(resp.as_bytes()).await;
-                            return;
-                        }
-                        let slice = &ct[start..=end];
-                        let resp = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            ct.len(),
-                            slice.len()
-                        );
+                    && let Some(spec) = rv.strip_prefix("bytes=")
+                {
+                    let (s_s, e_s) = spec.split_once('-').unwrap_or((spec, ""));
+                    let start: usize = s_s.parse().unwrap_or(0);
+                    let end: usize = if e_s.is_empty() {
+                        ct.len() - 1
+                    } else {
+                        e_s.parse().unwrap_or(ct.len() - 1).min(ct.len() - 1)
+                    };
+                    if f509.load(Ordering::SeqCst) && start > 0 {
+                        let resp = "HTTP/1.1 509 Bandwidth Limit Exceeded\r\nX-MEGA-Time-Left: 180\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = sock.write_all(resp.as_bytes()).await;
-                        let _ = sock.write_all(slice).await;
                         return;
                     }
+                    let slice = &ct[start..=end];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ct.len(),
+                        slice.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                    return;
+                }
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     ct.len()
@@ -530,8 +534,8 @@ fn encrypted_zip_password_loop_and_bounded_nested_unwrap() {
     {
         let f = File::create(&enc_zip).unwrap();
         let mut zw = zip::ZipWriter::new(f);
-        let opts = SimpleFileOptions::default()
-            .with_aes_encryption(zip::AesMode::Aes256, "s3cr3t!");
+        let opts =
+            SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "s3cr3t!");
         zw.start_file("secret.txt", opts).unwrap();
         zw.write_all(b"decrypted-aes-zip-content").unwrap();
         zw.finish().unwrap();
@@ -581,7 +585,8 @@ fn encrypted_zip_password_loop_and_bounded_nested_unwrap() {
         let mut cur = std::io::Cursor::new(Vec::new());
         {
             let mut zw = zip::ZipWriter::new(&mut cur);
-            zw.start_file("leaf.txt", SimpleFileOptions::default()).unwrap();
+            zw.start_file("leaf.txt", SimpleFileOptions::default())
+                .unwrap();
             zw.write_all(b"nested-unwrap-ok").unwrap();
             zw.finish().unwrap();
         }
@@ -591,7 +596,8 @@ fn encrypted_zip_password_loop_and_bounded_nested_unwrap() {
     {
         let f = File::create(&outer_zip).unwrap();
         let mut zw = zip::ZipWriter::new(f);
-        zw.start_file("inner.zip", SimpleFileOptions::default()).unwrap();
+        zw.start_file("inner.zip", SimpleFileOptions::default())
+            .unwrap();
         zw.write_all(&inner_bytes).unwrap();
         zw.finish().unwrap();
     }
@@ -613,7 +619,7 @@ fn encrypted_zip_password_loop_and_bounded_nested_unwrap() {
 #[cfg(unix)]
 #[tokio::test]
 async fn ytdlp_adapter_parses_progress_and_supports_cooperative_cancel() {
-    use aether_net::adapters::{download_ytdlp, YtdlpOptions};
+    use aether_net::adapters::{YtdlpOptions, download_ytdlp};
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
@@ -720,7 +726,7 @@ async fn ytdlp_adapter_parses_progress_and_supports_cooperative_cancel() {
 #[cfg(unix)]
 #[tokio::test]
 async fn ytdlp_adapter_parses_stderr_progress_across_ticks_and_preserves_last_error() {
-    use aether_net::adapters::{download_ytdlp, YtdlpOptions};
+    use aether_net::adapters::{YtdlpOptions, download_ytdlp};
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempdir().unwrap();

@@ -21,7 +21,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use aether_core::models::{infer_category, AppSettings, GrabbedItem, RouteSpec};
+use aether_core::models::{AppSettings, GrabbedItem, RouteSpec, infer_category};
 use aether_core::proxy::normalize_proxy_url;
 use aether_core::quotas::host_key_from_url;
 use aether_core::security::{
@@ -29,18 +29,18 @@ use aether_core::security::{
     redact_proxy_secrets, registrable_domain, sanitize_filename, validate_http_redirect,
 };
 use aether_net::client::{
-    build_http_client, filename_from_url, map_wreq_error, parse_content_disposition,
-    parse_content_range, prepare_request_headers, probe_http_with_client_guarded,
-    send_with_redirects_guarded, HttpClientConfig, ManagedCookieJar, ProbeResult,
+    HttpClientConfig, ManagedCookieJar, ProbeResult, build_http_client, filename_from_url,
+    map_wreq_error, parse_content_disposition, parse_content_range, prepare_request_headers,
+    probe_http_with_client_guarded, send_with_redirects_guarded,
 };
-use aether_net::{NetError, DEFAULT_USER_AGENT};
+use aether_net::{DEFAULT_USER_AGENT, NetError};
 use futures::StreamExt;
-use http::header::{HeaderValue, CONTENT_TYPE};
+use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{Method, StatusCode};
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use thiserror::Error;
-use url::{form_urlencoded, Url};
+use url::{Url, form_urlencoded};
 
 pub use analyzer::{
     analyze_url, analyze_with_ytdlp, classify_host_speed, decode_adfly_ysmm, expand_url_pattern,
@@ -49,29 +49,29 @@ pub use analyzer::{
     unwrap_redirect_chain, unwrap_static_redirects, unwrap_static_redirects_checked,
 };
 pub use bencode::{
-    analyze_torrent_source, bdecode, bencode, enrich_magnet_trackers, fetch_magnet_torrent_bytes,
-    inject_trackers_into_torrent, is_raw_torrent_private, load_torrent_b64_from_resolved,
-    looks_like_private_magnet, normalize_infohash_hex, parse_magnet_url, parse_torrent_bytes,
-    save_torrent_bytes_to_disk, scrape_torrent_trackers, translate_logical_file_indices,
-    validate_magnet_uri, BencodeValue, MagnetInfo, TorrentFileEntry, TorrentMetadataInfo,
-    DEFAULT_PUBLIC_TRACKERS, MAX_BENCODE_DEPTH, MAX_MAGNET_TORRENT_BYTES,
+    BencodeValue, DEFAULT_PUBLIC_TRACKERS, MAX_BENCODE_DEPTH, MAX_MAGNET_TORRENT_BYTES, MagnetInfo,
+    TorrentFileEntry, TorrentMetadataInfo, analyze_torrent_source, bdecode, bencode,
+    enrich_magnet_trackers, fetch_magnet_torrent_bytes, inject_trackers_into_torrent,
+    is_raw_torrent_private, load_torrent_b64_from_resolved, looks_like_private_magnet,
+    normalize_infohash_hex, parse_magnet_url, parse_torrent_bytes, save_torrent_bytes_to_disk,
+    scrape_torrent_trackers, translate_logical_file_indices, validate_magnet_uri,
 };
 pub use debrid::{
-    get_provider_domains, get_provider_domains_with_local_address, invalidate_domain_cache,
-    is_debrid_only_host, is_debrid_supported_host, is_debrid_supported_host_with_local_address,
-    redact_debrid_secret, test_account, test_account_with_local_address, unrestrict_link,
-    unrestrict_link_with_local_address, DebridAccountStatus,
+    DebridAccountStatus, get_provider_domains, get_provider_domains_with_local_address,
+    invalidate_domain_cache, is_debrid_only_host, is_debrid_supported_host,
+    is_debrid_supported_host_with_local_address, redact_debrid_secret, test_account,
+    test_account_with_local_address, unrestrict_link, unrestrict_link_with_local_address,
 };
 pub use direct_code::resolve_file_host;
 pub use torrent_native::{
-    NativeTorrentConfig, NativeTorrentManager, TorrentLiveStats, NATIVE_ENCRYPTION_UNSUPPORTED_ERR,
-};
-pub use torrent_rpc::{
-    detect_torrent_engines, Aria2Rpc, QBittorrentRpc, TorrentEngineKind, TorrentManager,
-    TorrentSession, TorrentSessionManager, TransmissionRpc,
+    NATIVE_ENCRYPTION_UNSUPPORTED_ERR, NativeTorrentConfig, NativeTorrentManager, TorrentLiveStats,
 };
 #[cfg(unix)]
 pub use torrent_rpc::RtorrentScgi;
+pub use torrent_rpc::{
+    Aria2Rpc, QBittorrentRpc, TorrentEngineKind, TorrentManager, TorrentSession,
+    TorrentSessionManager, TransmissionRpc, detect_torrent_engines,
+};
 
 /// Maximum HTML bytes read by any filehoster/cloud resolver or deep page scraper (4 MiB).
 pub const MAX_RESOLVER_HTML_BYTES: usize = 4 * 1024 * 1024;
@@ -350,14 +350,26 @@ pub struct ResolverContext {
 impl fmt::Debug for ResolverContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolverContext")
-            .field("proxy_url", &self.proxy_url.as_deref().map(|p| redact_proxy_secrets(p, &[])))
+            .field(
+                "proxy_url",
+                &self
+                    .proxy_url
+                    .as_deref()
+                    .map(|p| redact_proxy_secrets(p, &[])),
+            )
             .field("local_address", &self.local_address)
-            .field("has_cookie_header", &self.cookie_header.as_ref().is_some_and(|c| !c.is_empty()))
+            .field(
+                "has_cookie_header",
+                &self.cookie_header.as_ref().is_some_and(|c| !c.is_empty()),
+            )
             .field("allow_direct_ftp", &self.allow_direct_ftp)
             .field("allow_magnet_cache", &self.allow_magnet_cache)
             .field("debrid_only", &self.debrid_only)
             .field("raise_on_cooldown", &self.raise_on_cooldown)
-            .field("has_proxy_required_check", &self.proxy_required_check.is_some())
+            .field(
+                "has_proxy_required_check",
+                &self.proxy_required_check.is_some(),
+            )
             .finish()
     }
 }
@@ -545,7 +557,8 @@ pub fn parse_host_cooldown_seconds(html_or_text: &str, is_1fichier: bool) -> Opt
         return None;
     }
 
-    let script_re = SCRIPT_RE.get_or_init(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script>").unwrap());
+    let script_re =
+        SCRIPT_RE.get_or_init(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script>").unwrap());
     let style_re = STYLE_RE.get_or_init(|| Regex::new(r"(?is)<style\b[^>]*>.*?</style>").unwrap());
     let block_re = BLOCK_TAG_RE.get_or_init(|| {
         Regex::new(r"(?i)</?(?:div|p|br|li|tr|td|th|h[1-6]|title|section|article|header|footer|table|form|blockquote|alert)\b[^>]*>").unwrap()
@@ -628,16 +641,11 @@ pub fn parse_host_cooldown_seconds(html_or_text: &str, is_1fichier: bool) -> Opt
                 }
             }
         }
-        if (total_s >= 15 || (total_s > 0 && has_strong_ctx))
-            && total_s > best_secs {
-                best_secs = total_s;
-            }
+        if (total_s >= 15 || (total_s > 0 && has_strong_ctx)) && total_s > best_secs {
+            best_secs = total_s;
+        }
     }
-    if best_secs > 0 {
-        Some(best_secs)
-    } else {
-        None
-    }
+    if best_secs > 0 { Some(best_secs) } else { None }
 }
 
 pub(crate) fn has_strong_cooldown_context(text: &str) -> bool {
@@ -684,15 +692,17 @@ pub fn is_viking_mirror(host: &str) -> bool {
 
 pub fn is_bunkr_or_cyberdrop(host: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(?i)(?:^|\.)(?:bunkrr?|cyberdrop)\.[a-z]{2,}$").unwrap());
+    let re =
+        RE.get_or_init(|| Regex::new(r"(?i)(?:^|\.)(?:bunkrr?|cyberdrop)\.[a-z]{2,}$").unwrap());
     re.is_match(host)
 }
 
 pub fn looks_like_nextcloud_url(parsed: &Url) -> bool {
     static PATH_RE: OnceLock<Regex> = OnceLock::new();
     static HOST_RE: OnceLock<Regex> = OnceLock::new();
-    let path_re = PATH_RE
-        .get_or_init(|| Regex::new(r"^/(?:index\.php/)?s/[A-Za-z0-9]{8,}(?:/download)?/?$").unwrap());
+    let path_re = PATH_RE.get_or_init(|| {
+        Regex::new(r"^/(?:index\.php/)?s/[A-Za-z0-9]{8,}(?:/download)?/?$").unwrap()
+    });
     let host_re = HOST_RE.get_or_init(|| {
         Regex::new(r"(?i)(?:^|[.-])(?:nextcloud|owncloud|cloud|drive|files|share|nc)(?:[.-]|$)")
             .unwrap()
@@ -702,7 +712,8 @@ pub fn looks_like_nextcloud_url(parsed: &Url) -> bool {
         return false;
     }
     let low_path = path.to_ascii_lowercase();
-    if low_path.starts_with("/index.php/s/") || low_path.trim_end_matches('/').ends_with("/download")
+    if low_path.starts_with("/index.php/s/")
+        || low_path.trim_end_matches('/').ends_with("/download")
     {
         return true;
     }
@@ -735,14 +746,85 @@ pub fn is_file_host(url: &str) -> bool {
 /// Return true if a URL path ends with a direct downloadable file extension.
 pub fn is_direct_extension(raw_url: &str) -> bool {
     const DIRECT_EXTS: &[&str] = &[
-        ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2", ".zst",
-        ".tzst", ".lz4", ".cab", ".iso", ".img", ".dmg", ".pkg", ".exe", ".msi", ".appimage",
-        ".deb", ".rpm", ".apk", ".ipa", ".bin", ".run", ".jar", ".pdf", ".epub", ".mobi", ".azw3",
-        ".djvu", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp",
-        ".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".wmv", ".m4v", ".ts", ".m2ts", ".mpg",
-        ".mpeg", ".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".wma", ".png", ".jpg",
-        ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".tiff", ".tif", ".psd", ".torrent", ".csv",
-        ".txt", ".001", ".r00", ".z01", ".part1.rar",
+        ".zip",
+        ".rar",
+        ".7z",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".xz",
+        ".txz",
+        ".bz2",
+        ".tbz2",
+        ".zst",
+        ".tzst",
+        ".lz4",
+        ".cab",
+        ".iso",
+        ".img",
+        ".dmg",
+        ".pkg",
+        ".exe",
+        ".msi",
+        ".appimage",
+        ".deb",
+        ".rpm",
+        ".apk",
+        ".ipa",
+        ".bin",
+        ".run",
+        ".jar",
+        ".pdf",
+        ".epub",
+        ".mobi",
+        ".azw3",
+        ".djvu",
+        ".doc",
+        ".docx",
+        ".xls",
+        ".xlsx",
+        ".ppt",
+        ".pptx",
+        ".odt",
+        ".ods",
+        ".odp",
+        ".mp4",
+        ".mkv",
+        ".webm",
+        ".avi",
+        ".mov",
+        ".flv",
+        ".wmv",
+        ".m4v",
+        ".ts",
+        ".m2ts",
+        ".mpg",
+        ".mpeg",
+        ".mp3",
+        ".flac",
+        ".wav",
+        ".ogg",
+        ".opus",
+        ".m4a",
+        ".aac",
+        ".wma",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".avif",
+        ".bmp",
+        ".tiff",
+        ".tif",
+        ".psd",
+        ".torrent",
+        ".csv",
+        ".txt",
+        ".001",
+        ".r00",
+        ".z01",
+        ".part1.rar",
     ];
     let Ok(parsed) = Url::parse(raw_url) else {
         return false;
@@ -764,31 +846,32 @@ pub fn html_unescape(raw: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'&'
             && let Some(rel_semi) = raw[i..].find(';')
-                && rel_semi <= 12 {
-                    let entity = &raw[i + 1..i + rel_semi];
-                    let replacement = match entity {
-                        "amp" => Some('&'),
-                        "lt" => Some('<'),
-                        "gt" => Some('>'),
-                        "quot" => Some('"'),
-                        "apos" => Some('\''),
-                        "nbsp" => Some(' '),
-                        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                            u32::from_str_radix(&entity[2..], 16)
-                                .ok()
-                                .and_then(char::from_u32)
-                        }
-                        _ if entity.starts_with('#') => {
-                            entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                        }
-                        _ => None,
-                    };
-                    if let Some(ch) = replacement {
-                        out.push(ch);
-                        i += rel_semi + 1;
-                        continue;
-                    }
+            && rel_semi <= 12
+        {
+            let entity = &raw[i + 1..i + rel_semi];
+            let replacement = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
                 }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = replacement {
+                out.push(ch);
+                i += rel_semi + 1;
+                continue;
+            }
+        }
         let ch = raw[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
@@ -798,7 +881,10 @@ pub fn html_unescape(raw: &str) -> String {
 
 /// Return true for a forbidden public -> loopback/internal SSRF transition.
 pub fn is_remote_to_internal(src_url: &str, dst_url: &str) -> bool {
-    !src_url.is_empty() && !dst_url.is_empty() && !is_internal_url(src_url) && is_internal_url(dst_url)
+    !src_url.is_empty()
+        && !dst_url.is_empty()
+        && !is_internal_url(src_url)
+        && is_internal_url(dst_url)
 }
 
 /// Return true when two URLs are same-site or belong to a known hoster CDN alias group.
@@ -872,7 +958,12 @@ pub(crate) fn strip_https_referer_on_http_target(
 ) {
     let target_is_http = Url::parse(target_url.trim())
         .map(|u| u.scheme().eq_ignore_ascii_case("http"))
-        .unwrap_or_else(|_| target_url.trim().to_ascii_lowercase().starts_with("http://"));
+        .unwrap_or_else(|_| {
+            target_url
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("http://")
+        });
     let ref_keys: Vec<String> = headers
         .keys()
         .filter(|k| k.eq_ignore_ascii_case("referer"))
@@ -1050,21 +1141,24 @@ pub(crate) fn build_resolver_client(
 pub(crate) fn build_initial_jar(ctx: &ResolverContext, origin_url: &str) -> ManagedCookieJar {
     let mut jar = ManagedCookieJar::new();
     if let Some(ref ck) = ctx.cookie_header
-        && !ck.trim().is_empty() {
-            jar.absorb_cookie_header(ck, origin_url);
-        }
+        && !ck.trim().is_empty()
+    {
+        jar.absorb_cookie_header(ck, origin_url);
+    }
     jar
 }
 
 pub(crate) fn map_net_err(err: NetError) -> ResolverError {
     match err {
         NetError::ProxyRequired(msg) => ResolverError::ProxyRequired(msg),
-        NetError::PermanentHttp { status: 403, message }
-            if message.starts_with("Blocked ")
-                || message.contains("SSRF blocked:")
-                || message.contains("Blocked redirect")
-                || message.contains("Blocked DNS")
-                || message.contains("internal") =>
+        NetError::PermanentHttp {
+            status: 403,
+            message,
+        } if message.starts_with("Blocked ")
+            || message.contains("SSRF blocked:")
+            || message.contains("Blocked redirect")
+            || message.contains("Blocked DNS")
+            || message.contains("internal") =>
         {
             ResolverError::BlockedInternal(message)
         }
@@ -1093,9 +1187,10 @@ pub(crate) fn redact_err_for_ctx(msg: &str, ctx: &ResolverContext) -> String {
     let mut secrets = Vec::new();
     if let Some(ref pu) = ctx.proxy_url
         && let Ok(parsed) = Url::parse(pu)
-            && let Some(pw) = parsed.password() {
-                secrets.push(pw.to_string());
-            }
+        && let Some(pw) = parsed.password()
+    {
+        secrets.push(pw.to_string());
+    }
     if !ctx.settings.debrid_api_key.is_empty() {
         secrets.push(ctx.settings.debrid_api_key.clone());
     }
@@ -1167,10 +1262,7 @@ pub(crate) fn make_error_item(
 }
 
 /// Replace any resolver output steering a remote origin at a loopback/internal address with an error item.
-pub(crate) fn guard_resolved_items(
-    origin_url: &str,
-    items: Vec<GrabbedItem>,
-) -> Vec<GrabbedItem> {
+pub(crate) fn guard_resolved_items(origin_url: &str, items: Vec<GrabbedItem>) -> Vec<GrabbedItem> {
     if origin_url.is_empty() || is_internal_url(origin_url) {
         return items;
     }
@@ -1207,7 +1299,10 @@ pub(crate) fn is_attachment_disposition(cdisp: &str) -> bool {
         .eq_ignore_ascii_case("attachment")
 }
 
-pub(crate) fn extract_direct_meta(resp: &wreq::Response, final_url: &str) -> (bool, bool, String, String, u64, bool) {
+pub(crate) fn extract_direct_meta(
+    resp: &wreq::Response,
+    final_url: &str,
+) -> (bool, bool, String, String, u64, bool) {
     let hdrs = resp.headers();
     let ctype = hdrs
         .get(http::header::CONTENT_TYPE)
@@ -1242,13 +1337,20 @@ pub(crate) fn extract_direct_meta(resp: &wreq::Response, final_url: &str) -> (bo
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
     }
-    let supports_range =
-        status < 400 && (accept_ranges.contains("bytes") || (status == 206 && !content_range.is_empty()));
+    let supports_range = status < 400
+        && (accept_ranges.contains("bytes") || (status == 206 && !content_range.is_empty()));
     let is_attachment = is_attachment_disposition(cdisp);
     let is_html = ctype == "text/html" || ctype == "application/xhtml+xml";
-    let filename = parse_content_disposition(cdisp)
-        .unwrap_or_else(|| filename_from_url(final_url, &ctype));
-    (is_html, is_attachment, ctype, filename, clen, supports_range)
+    let filename =
+        parse_content_disposition(cdisp).unwrap_or_else(|| filename_from_url(final_url, &ctype));
+    (
+        is_html,
+        is_attachment,
+        ctype,
+        filename,
+        clen,
+        supports_range,
+    )
 }
 
 pub(crate) async fn try_read_bounded_bytes(
@@ -1258,9 +1360,8 @@ pub(crate) async fn try_read_bounded_bytes(
     let mut out = Vec::with_capacity(max_bytes.min(16384));
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            ResolverError::Other(format!("HTTP response body stream error: {e}"))
-        })?;
+        let chunk = chunk_res
+            .map_err(|e| ResolverError::Other(format!("HTTP response body stream error: {e}")))?;
         let remaining = max_bytes.saturating_sub(out.len());
         if remaining == 0 {
             break;
@@ -1390,7 +1491,9 @@ pub(crate) async fn fetch_html_or_direct(
 
 async fn verify_dns_not_internal(url: &Url) -> Result<(), ResolverError> {
     let Some(host) = url.host_str() else {
-        return Err(ResolverError::BlockedInternal("URL missing hostname".into()));
+        return Err(ResolverError::BlockedInternal(
+            "URL missing hostname".into(),
+        ));
     };
     if host.parse::<IpAddr>().is_ok() {
         return Ok(());
@@ -1418,8 +1521,8 @@ pub(crate) async fn send_get_single(
     ctx: &ResolverContext,
     jar: &mut ManagedCookieJar,
 ) -> Result<wreq::Response, ResolverError> {
-    let parsed = validate_http_redirect(origin_url, target_url)
-        .map_err(ResolverError::BlockedInternal)?;
+    let parsed =
+        validate_http_redirect(origin_url, target_url).map_err(ResolverError::BlockedInternal)?;
     check_proxy_hop(ctx, origin_url, target_url)?;
     let has_valid_proxy = ctx
         .proxy_url
@@ -1458,8 +1561,8 @@ pub(crate) async fn send_post_form(
     ctx: &ResolverContext,
     jar: &mut ManagedCookieJar,
 ) -> Result<(wreq::Response, String), ResolverError> {
-    let parsed = validate_http_redirect(origin_url, target_url)
-        .map_err(ResolverError::BlockedInternal)?;
+    let parsed =
+        validate_http_redirect(origin_url, target_url).map_err(ResolverError::BlockedInternal)?;
     check_proxy_hop(ctx, origin_url, target_url)?;
     let has_valid_proxy = ctx
         .proxy_url
@@ -1502,43 +1605,42 @@ pub(crate) async fn send_post_form(
                 | StatusCode::SEE_OTHER
                 | StatusCode::TEMPORARY_REDIRECT
                 | StatusCode::PERMANENT_REDIRECT
-        )
-            && let Some(loc) = resp
-                .headers()
-                .get(http::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-            {
-                let next_url = parsed
-                    .join(loc.trim())
-                    .map_err(|e| ResolverError::Other(format!("Invalid redirect URL: {e}")))?
-                    .to_string();
-                validate_http_redirect(origin_url, &next_url)
-                    .map_err(ResolverError::BlockedInternal)?;
-                check_proxy_hop(ctx, origin_url, &next_url)?;
-                let mut next_hdrs = headers.clone();
-                if !can_forward_cookies(target_url, &next_url) {
-                    next_hdrs.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
-                }
-                strip_https_referer_on_http_target(&mut next_hdrs, &next_url);
-                let hop_guard = make_proxy_hop_guard_for(ctx, origin_url, target_url);
-                let rr = send_with_redirects_guarded(
-                    client,
-                    Method::GET,
-                    &next_url,
-                    &next_hdrs,
-                    false,
-                    ctx.proxy_url.as_deref(),
-                    Some(jar.clone()),
-                    hop_guard.as_deref(),
-                )
-                .await
-                .map_err(map_net_err)?;
-                check_proxy_hop(ctx, origin_url, &rr.final_url)?;
-                if !rr.resolved_cookie_header.is_empty() {
-                    jar.absorb_cookie_header(&rr.resolved_cookie_header, &rr.final_url);
-                }
-                return Ok((rr.response, rr.final_url));
+        ) && let Some(loc) = resp
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            let next_url = parsed
+                .join(loc.trim())
+                .map_err(|e| ResolverError::Other(format!("Invalid redirect URL: {e}")))?
+                .to_string();
+            validate_http_redirect(origin_url, &next_url)
+                .map_err(ResolverError::BlockedInternal)?;
+            check_proxy_hop(ctx, origin_url, &next_url)?;
+            let mut next_hdrs = headers.clone();
+            if !can_forward_cookies(target_url, &next_url) {
+                next_hdrs.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
             }
+            strip_https_referer_on_http_target(&mut next_hdrs, &next_url);
+            let hop_guard = make_proxy_hop_guard_for(ctx, origin_url, target_url);
+            let rr = send_with_redirects_guarded(
+                client,
+                Method::GET,
+                &next_url,
+                &next_hdrs,
+                false,
+                ctx.proxy_url.as_deref(),
+                Some(jar.clone()),
+                hop_guard.as_deref(),
+            )
+            .await
+            .map_err(map_net_err)?;
+            check_proxy_hop(ctx, origin_url, &rr.final_url)?;
+            if !rr.resolved_cookie_header.is_empty() {
+                jar.absorb_cookie_header(&rr.resolved_cookie_header, &rr.final_url);
+            }
+            return Ok((rr.response, rr.final_url));
+        }
     }
 
     Ok((resp, target_url.to_string()))
@@ -1594,7 +1696,11 @@ pub(crate) async fn resolve_generic_direct(
     let client = build_resolver_client(direct_url, ctx, 12)?;
     let mut hdrs = extra_headers.clone();
     // Never downgrade an `https://` Referer onto a plaintext `http://` target URL!
-    if direct_url.trim().to_ascii_lowercase().starts_with("http://") {
+    if direct_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("http://")
+    {
         hdrs.retain(|k, v| {
             !(k.eq_ignore_ascii_case("referer")
                 && v.trim().to_ascii_lowercase().starts_with("https://"))
@@ -1611,7 +1717,12 @@ pub(crate) async fn resolve_generic_direct(
     if !info.is_html && info.status_code < 400 {
         let mut out_hdrs = extra_headers.clone();
         out_hdrs.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
-        if info.final_url.trim().to_ascii_lowercase().starts_with("http://") {
+        if info
+            .final_url
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("http://")
+        {
             out_hdrs.retain(|k, v| {
                 !(k.eq_ignore_ascii_case("referer")
                     && v.trim().to_ascii_lowercase().starts_with("https://"))
@@ -1704,7 +1815,10 @@ mod tests {
         );
         // Script tags must be stripped
         assert_eq!(
-            parse_host_cooldown_seconds("<script>var msg = 'Please wait 30 minutes';</script><p>Ready</p>", false),
+            parse_host_cooldown_seconds(
+                "<script>var msg = 'Please wait 30 minutes';</script><p>Ready</p>",
+                false
+            ),
             None
         );
     }
@@ -1768,10 +1882,11 @@ mod tests {
         // Cross-site origin (localhost -> 127.0.0.1): cookie MUST NOT be attached
         let direct_url = format!("http://127.0.0.1:{port}/file.bin");
         let cross_origin = format!("http://localhost:{port}/page");
-        let item = resolve_generic_direct(&direct_url, "Test", &cross_origin, &HashMap::new(), &ctx)
-            .await
-            .unwrap()
-            .unwrap();
+        let item =
+            resolve_generic_direct(&direct_url, "Test", &cross_origin, &HashMap::new(), &ctx)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(item.status, "ready");
         assert!(
             seen_cookies.lock().is_empty(),
@@ -1781,10 +1896,11 @@ mod tests {
 
         // Same-site origin: cookie IS attached
         let same_origin = format!("http://127.0.0.1:{port}/page");
-        let item2 = resolve_generic_direct(&direct_url, "Test", &same_origin, &HashMap::new(), &ctx)
-            .await
-            .unwrap()
-            .unwrap();
+        let item2 =
+            resolve_generic_direct(&direct_url, "Test", &same_origin, &HashMap::new(), &ctx)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(item2.status, "ready");
         assert!(
             seen_cookies
@@ -1922,7 +2038,10 @@ mod tests {
         }
         let proxy_route = valid_ctx.checked_route_spec().unwrap();
         assert!(!proxy_route.is_direct);
-        assert_eq!(proxy_route.proxy_url.as_deref(), Some("http://127.0.0.1:8080/"));
+        assert_eq!(
+            proxy_route.proxy_url.as_deref(),
+            Some("http://127.0.0.1:8080/")
+        );
     }
 
     #[test]
@@ -2037,14 +2156,7 @@ mod tests {
         // 2. fetch_html_or_direct blocks 302 -> third-party.example BEFORE requesting it
         let mut jar = ManagedCookieJar::new();
         let err_fetch = fetch_html_or_direct(
-            &client,
-            &loop_url,
-            &loop_url,
-            "Test",
-            &empty,
-            &ctx,
-            &mut jar,
-            65536,
+            &client, &loop_url, &loop_url, "Test", &empty, &ctx, &mut jar, 65536,
         )
         .await
         .err()

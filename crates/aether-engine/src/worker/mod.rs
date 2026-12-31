@@ -9,54 +9,50 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use aether_capture::{
-    cookie_header_for_url, load_browser_cookies, load_capture_cookies,
-    policy::is_slot_contention_reason, PreInterceptVerdict as CapturePreInterceptVerdict,
+    PreInterceptVerdict as CapturePreInterceptVerdict, cookie_header_for_url, load_browser_cookies,
+    load_capture_cookies, policy::is_slot_contention_reason,
 };
-use aether_core::fs_io::{
-    ensure_disk_space, part_path, safe_unlink, win_long_fs_path,
-};
-use aether_core::models::{
-    unix_now_f64, AppSettings, DownloadItem, DownloadStatus, RouteSpec,
-};
-use aether_core::proxy::{base_proxy_id, is_debrid_cdn_url, DUAL_STACK_DIRECT_IDS};
+use aether_core::fs_io::{ensure_disk_space, part_path, safe_unlink, win_long_fs_path};
+use aether_core::models::{AppSettings, DownloadItem, DownloadStatus, RouteSpec, unix_now_f64};
+use aether_core::proxy::{DUAL_STACK_DIRECT_IDS, base_proxy_id, is_debrid_cdn_url};
 use aether_core::quotas::{host_key_from_url, is_ip_scoped_quota_host};
 use aether_core::security::{is_loopback_url, sanitize_filename};
 use aether_net::adapters::{
-    download_data_uri, download_ftp, download_ytdlp, FtpDownloadOptions, YtdlpOptions,
+    FtpDownloadOptions, YtdlpOptions, download_data_uri, download_ftp, download_ytdlp,
 };
 use aether_net::archives::{detect_archive_file_encryption, is_extractable_archive_name};
 use aether_net::http_engine::{
-    download_http, wait_or_cancel, EncryptionDetectedCallback, HttpDownloadOptions,
-    MetadataCallback, MetadataUpdate, PreInterceptVerdict, ProgressCallback, ProgressUpdate,
-    RefreshUrlCallback,
+    EncryptionDetectedCallback, HttpDownloadOptions, MetadataCallback, MetadataUpdate,
+    PreInterceptVerdict, ProgressCallback, ProgressUpdate, RefreshUrlCallback, download_http,
+    wait_or_cancel,
 };
-use aether_net::mega::{stream_mega_file, MegaDownloadOptions};
+use aether_net::mega::{MegaDownloadOptions, stream_mega_file};
 use aether_net::{CancelToken, NetError, NetResult, QUOTA_FLUSH_BYTES};
 use aether_resolvers::bencode::{
     load_torrent_b64_from_resolved, normalize_infohash_hex, parse_magnet_url, parse_torrent_bytes,
     save_torrent_bytes_to_disk,
 };
 use aether_resolvers::{
-    is_file_host, resolve_file_host, ResolverContext, ResolverError, TorrentEngineKind,
+    ResolverContext, ResolverError, TorrentEngineKind, is_file_host, resolve_file_host,
 };
 use base64::Engine as _;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-use crate::archives_ctrl::{path_has_extractable_archive, ExtractOutcome, PostExtractDecision};
+use crate::EngineEvent;
+use crate::archives_ctrl::{ExtractOutcome, PostExtractDecision, path_has_extractable_archive};
 use crate::coordinator::CoordinatorState;
 use crate::manager::{
-    clean_route_label, normalized_filename_key, normalized_save_dir_key,
-    normalized_save_dir_key_cached, safe_delete_contained_path, unique_filename_avoiding_set,
-    ActiveTaskGuard, AetherEngine, WorkerRegistration,
+    ActiveTaskGuard, AetherEngine, WorkerRegistration, clean_route_label, normalized_filename_key,
+    normalized_save_dir_key, normalized_save_dir_key_cached, safe_delete_contained_path,
+    unique_filename_avoiding_set,
 };
-use crate::EngineEvent;
 
 /// Maximum route failover hops per worker run (proxy rotation / dual-stack / rotating circuits).
 pub const MAX_ROUTE_FAILOVER_HOPS: usize = 8;
@@ -215,7 +211,7 @@ impl AetherEngine {
             .await
         };
 
-        let mut deferred_negative_verdict: Option<(
+        let mut deferred_preintercept_verdict: Option<(
             tokio::sync::oneshot::Sender<CapturePreInterceptVerdict>,
             CapturePreInterceptVerdict,
         )> = None;
@@ -243,7 +239,7 @@ impl AetherEngine {
                     {
                         let pending_tx = self.preintercept_txs.lock().remove(&download_id);
                         if let Some(tx) = pending_tx {
-                            deferred_negative_verdict = Some((
+                            deferred_preintercept_verdict = Some((
                                 tx,
                                 CapturePreInterceptVerdict::Rejected {
                                     reason: "Download cancelled".into(),
@@ -257,7 +253,7 @@ impl AetherEngine {
                     if self.is_current_worker(&download_id, run_id) {
                         let pending_tx = self.preintercept_txs.lock().remove(&download_id);
                         if let Some(tx) = pending_tx {
-                            deferred_negative_verdict = Some((
+                            deferred_preintercept_verdict = Some((
                                 tx,
                                 CapturePreInterceptVerdict::Rejected {
                                     reason: "Download paused".into(),
@@ -299,10 +295,48 @@ impl AetherEngine {
                             } else {
                                 CapturePreInterceptVerdict::Rejected { reason: msg }
                             };
-                            deferred_negative_verdict = Some((tx, verdict));
+                            deferred_preintercept_verdict = Some((tx, verdict));
                         }
                     }
                 }
+            }
+        } else if self.is_current_worker(&download_id, run_id)
+            || !self.downloads.read().contains_key(&download_id)
+        {
+            // Cover `Ok(())` terminal outcomes (e.g. HTTP 429/509 quota pause via
+            // `pause_item_on_quota`, or already-completed items) so Chromium's pre-intercept
+            // oneshot NEVER hangs until timeout when `on_preintercept(true)` did not fire.
+            let pending_tx = self.preintercept_txs.lock().remove(&download_id);
+            if let Some(tx) = pending_tx {
+                let verdict = {
+                    let map = self.downloads.read();
+                    match map.get(&download_id) {
+                        Some(it)
+                            if matches!(
+                                it.status,
+                                DownloadStatus::Completed | DownloadStatus::Extracting
+                            ) =>
+                        {
+                            CapturePreInterceptVerdict::Claimed
+                        }
+                        Some(it) => {
+                            let reason = if it.error.trim().is_empty() {
+                                format!("Download paused before claiming stream ({:?})", it.status)
+                            } else {
+                                it.error.clone()
+                            };
+                            if is_slot_contention_reason(&reason) {
+                                CapturePreInterceptVerdict::SlotContention { reason }
+                            } else {
+                                CapturePreInterceptVerdict::Rejected { reason }
+                            }
+                        }
+                        None => CapturePreInterceptVerdict::Rejected {
+                            reason: "Download removed".into(),
+                        },
+                    }
+                };
+                deferred_preintercept_verdict = Some((tx, verdict));
             }
         }
 
@@ -310,7 +344,7 @@ impl AetherEngine {
         task_guard.mark_finished();
         // Release worker maps & exit barrier BEFORE signaling Chromium or notifying the scheduler
         drop(task_guard);
-        if let Some((tx, verdict)) = deferred_negative_verdict {
+        if let Some((tx, verdict)) = deferred_preintercept_verdict {
             let _ = tx.send(verdict);
         }
         self.refresh_sleep_inhibitor();
@@ -402,8 +436,8 @@ impl AetherEngine {
             } else {
                 orig_url.clone()
             };
-            let is_debrid = cur_item.quality_label == "Debrid Direct"
-                || is_debrid_cdn_url(&cur_target_url);
+            let is_debrid =
+                cur_item.quality_label == "Debrid Direct" || is_debrid_cdn_url(&cur_target_url);
             let eff_hk = if !cur_item.host_key.is_empty() {
                 cur_item.host_key.clone()
             } else {
@@ -488,8 +522,8 @@ impl AetherEngine {
 
             let bytes_before = cur_item.downloaded_bytes;
             let hop_res: NetResult<Option<PathBuf>> = match engine.as_str() {
-                "http" => {
-                    self.execute_http_hop(
+                "http" => self
+                    .execute_http_hop(
                         download_id,
                         run_id,
                         &cur_item,
@@ -504,10 +538,9 @@ impl AetherEngine {
                         cancel_notify,
                     )
                     .await
-                    .map(Some)
-                }
-                "mega" => {
-                    self.execute_mega_hop(
+                    .map(Some),
+                "mega" => self
+                    .execute_mega_hop(
                         download_id,
                         run_id,
                         &cur_item,
@@ -519,10 +552,9 @@ impl AetherEngine {
                         cancel_notify,
                     )
                     .await
-                    .map(Some)
-                }
-                "ytdlp" => {
-                    self.execute_ytdlp_hop(
+                    .map(Some),
+                "ytdlp" => self
+                    .execute_ytdlp_hop(
                         download_id,
                         run_id,
                         &cur_item,
@@ -534,10 +566,9 @@ impl AetherEngine {
                         cancel_notify,
                     )
                     .await
-                    .map(Some)
-                }
-                "ftp" => {
-                    self.execute_ftp_hop(
+                    .map(Some),
+                "ftp" => self
+                    .execute_ftp_hop(
                         download_id,
                         run_id,
                         &cur_item,
@@ -547,17 +578,21 @@ impl AetherEngine {
                         cancel_notify,
                     )
                     .await
-                    .map(Some)
-                }
+                    .map(Some),
                 "data" => {
                     let u = orig_url.clone();
                     let sd = PathBuf::from(&cur_item.save_dir);
                     let fnm = cur_item.filename.clone();
                     let ct = Arc::clone(cancel_token);
-                    let p = tokio::task::spawn_blocking(move || download_data_uri(&u, &sd, &fnm, &ct))
-                        .await
-                        .map_err(|e| NetError::Other(format!("data-URI task panicked: {e}")))??;
-                    let sz = fs::metadata(win_long_fs_path(&p)).map(|m| m.len()).unwrap_or(0);
+                    let p =
+                        tokio::task::spawn_blocking(move || download_data_uri(&u, &sd, &fnm, &ct))
+                            .await
+                            .map_err(|e| {
+                                NetError::Other(format!("data-URI task panicked: {e}"))
+                            })??;
+                    let sz = fs::metadata(win_long_fs_path(&p))
+                        .map(|m| m.len())
+                        .unwrap_or(0);
                     let fname_final = p
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -644,7 +679,9 @@ impl AetherEngine {
                         }
                     }
                 }
-                other => Err(NetError::Other(format!("Unsupported download engine: {other}"))),
+                other => Err(NetError::Other(format!(
+                    "Unsupported download engine: {other}"
+                ))),
             };
 
             match hop_res {
@@ -915,8 +952,9 @@ impl AetherEngine {
                             && self.safe_reconnect_eligible(&settings, &lq.host_key, &orig_url)
                         {
                             reconnect_attempts += 1;
-                            let non_ip_locked = matches!(lq.host_key.as_str(), "mega" | "pixeldrain")
-                                || engine == "mega";
+                            let non_ip_locked =
+                                matches!(lq.host_key.as_str(), "mega" | "pixeldrain")
+                                    || engine == "mega";
                             if self
                                 .trigger_worker_reconnect(
                                     download_id,
@@ -980,9 +1018,7 @@ impl AetherEngine {
         ) {
             PostTransferAction::ProceedExtract => {}
             PostTransferAction::AlreadyCompleted { probe_encryption } => {
-                if probe_encryption
-                    && let Some(ref fp) = final_path
-                {
+                if probe_encryption && let Some(ref fp) = final_path {
                     self.probe_completed_archive_encryption(download_id, fp, cancel_token)
                         .await;
                 }
@@ -1026,18 +1062,14 @@ impl AetherEngine {
                 PostExtractDecision::DoneSilent => return Ok(()),
                 PostExtractDecision::Cancelled => return Err(NetError::Cancelled),
                 PostExtractDecision::RunExtract => {
-                    if !re_ran_extract
-                        && let Some(ref fp) = final_path
-                    {
+                    if !re_ran_extract && let Some(ref fp) = final_path {
                         re_ran_extract = true;
                         extract_outcome = match self
                             .maybe_extract_completed(download_id, run_id, fp, cancel_token)
                             .await
                         {
                             Ok(res) => res,
-                            Err(NetError::Paused)
-                                if self.shutting_down.load(Ordering::Acquire) =>
-                            {
+                            Err(NetError::Paused) if self.shutting_down.load(Ordering::Acquire) => {
                                 return Ok(());
                             }
                             Err(e) => return Err(e),
@@ -1214,11 +1246,7 @@ impl AetherEngine {
                         it.last_modified = lm;
                         changed = true;
                     }
-                    if changed {
-                        Some(it.clone())
-                    } else {
-                        None
-                    }
+                    if changed { Some(it.clone()) } else { None }
                 } else {
                     None
                 }
@@ -1246,7 +1274,8 @@ impl AetherEngine {
                 DownloadStatus::Completed | DownloadStatus::Extracting
             )
             && (self.is_current_worker(download_id, run_id)
-                || (self.is_io_owner(download_id, run_id) && self.coord.lock().has_worker(download_id)))
+                || (self.is_io_owner(download_id, run_id)
+                    && self.coord.lock().has_worker(download_id)))
     }
 
     /// Atomically commit post-promotion state (`Extracting` or `Completed`) under
@@ -1271,7 +1300,9 @@ impl AetherEngine {
             return PostTransferAction::Cancelled;
         }
 
-        let has_extractable = final_path.map(path_has_extractable_archive).unwrap_or(false);
+        let has_extractable = final_path
+            .map(path_has_extractable_archive)
+            .unwrap_or(false);
         let is_extractable_file = final_path.is_some_and(|p| {
             fs::symlink_metadata(win_long_fs_path(p))
                 .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
@@ -1450,7 +1481,6 @@ impl AetherEngine {
             });
         }
     }
-
 }
 
 pub(crate) fn merge_and_format_cookie_header(
@@ -1463,11 +1493,7 @@ pub(crate) fn merge_and_format_cookie_header(
         return None;
     }
     let hdr = cookie_header_for_url(&capture_cookies, target_url);
-    if hdr.is_empty() {
-        None
-    } else {
-        Some(hdr)
-    }
+    if hdr.is_empty() { None } else { Some(hdr) }
 }
 
 /// Ensure a path is strictly non-empty when building a path inside a directory.
@@ -1475,7 +1501,6 @@ pub(crate) fn merge_and_format_cookie_header(
 pub(crate) fn safe_join_child(parent: &Path, filename: &str) -> PathBuf {
     parent.join(sanitize_filename(filename))
 }
-
 
 mod adapters;
 mod http;

@@ -35,8 +35,8 @@ pub(super) fn safe_extract_7z(
     cancel: &Option<CancelToken>,
     budget: Option<ArchiveBudget>,
 ) -> Result<(), ArchiveError> {
-    let file = open_regular_file_nofollow(archive_path)
-        .map_err(|e| map_io_err(e, "Failed to open 7z"))?;
+    let file =
+        open_regular_file_nofollow(archive_path).map_err(|e| map_io_err(e, "Failed to open 7z"))?;
     safe_extract_7z_reader(file, dest_dir, password, cancel, budget)
 }
 
@@ -169,7 +169,9 @@ pub(super) fn safe_extract_7z_reader<R: Read + Seek>(
     if eff_budget.exceeds_limit(total_uncompressed, Some(archive_disk_size)) {
         return Err(ArchiveError::ArchiveBomb(format!(
             "7z archive exceeded safe expansion limit ({} cumulative bytes declared from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
-            eff_budget.prior_extracted_bytes.saturating_add(total_uncompressed),
+            eff_budget
+                .prior_extracted_bytes
+                .saturating_add(total_uncompressed),
             eff_budget.root_archive_disk_size
         )));
     }
@@ -178,7 +180,8 @@ pub(super) fn safe_extract_7z_reader<R: Read + Seek>(
 
     let cancel_err = Arc::new(AtomicBool::new(false));
     let cancel_err_cb = cancel_err.clone();
-    let unsafe_err: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
+    let unsafe_err: Arc<parking_lot::Mutex<Option<String>>> =
+        Arc::new(parking_lot::Mutex::new(None));
     let unsafe_err_cb = Arc::clone(&unsafe_err);
     let bomb_err: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
     let bomb_err_cb = Arc::clone(&bomb_err);
@@ -294,4 +297,3 @@ pub(super) fn safe_extract_7z_reader<R: Read + Seek>(
     };
     res.map_err(|e| map_7z_extract_error(e, active_entry_encrypted))
 }
-

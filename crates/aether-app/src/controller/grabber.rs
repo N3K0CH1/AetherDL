@@ -8,18 +8,20 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use aether_core::models::GrabbedItem;
 use aether_core::security::is_valid_remote_http_url;
-use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use slint::{
+    ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
+};
 
 use super::downloads::prune_keyboard_focus;
 use super::{
-    compute_shift_range, new_file_dialog, sync_grabbed_rows_in_place, ConfirmKey, CtxTarget,
-    UiController, GRABBER_MODEL,
+    ConfirmKey, CtxTarget, GRABBER_MODEL, UiController, compute_shift_range, new_file_dialog,
+    sync_grabbed_rows_in_place,
 };
 use crate::models_bridge::{
     build_context_menu_for_grabber_item, build_context_menu_for_package, format_bytes,
@@ -266,7 +268,10 @@ pub(super) fn select_thumbnail_urls_bounded(
 
 /// Return IDs of visible ready items (and whether all visible ready items are selected)
 /// for the current search filter.
-pub(super) fn visible_grabber_ready_ids(items: &[GrabbedItem], search: &str) -> (Vec<String>, bool) {
+pub(super) fn visible_grabber_ready_ids(
+    items: &[GrabbedItem],
+    search: &str,
+) -> (Vec<String>, bool) {
     let q = search.trim().to_ascii_lowercase();
     let visible_ready: Vec<&GrabbedItem> = items
         .iter()
@@ -300,9 +305,7 @@ impl UiController {
                 .last_grabber
                 .items
                 .iter()
-                .filter(|g| {
-                    g.status == "ready" && g.selected && grabber_item_matches_search(g, &q)
-                })
+                .filter(|g| g.status == "ready" && g.selected && grabber_item_matches_search(g, &q))
                 .fold(0u64, |acc, g| acc.saturating_add(g.size_bytes));
             (bytes, st.last_snapshot.disk_free_bytes)
         };
@@ -699,7 +702,8 @@ impl UiController {
             if search.is_empty() {
                 ctrl.engine.grabber_toggle_all(!all_sel);
             } else {
-                ctrl.engine.grabber_toggle_select_ids(&visible_ids, !all_sel);
+                ctrl.engine
+                    .grabber_toggle_select_ids(&visible_ids, !all_sel);
             }
         });
 
@@ -941,7 +945,8 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         gs.on_select_container(move |id, cont| {
-            ctrl.engine.grabber_set_container(id.as_str(), cont.as_str());
+            ctrl.engine
+                .grabber_set_container(id.as_str(), cont.as_str());
         });
 
         let ctrl = Arc::clone(self);

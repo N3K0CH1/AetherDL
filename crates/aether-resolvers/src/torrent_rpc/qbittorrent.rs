@@ -13,12 +13,12 @@ use std::time::{Duration, Instant};
 use aether_core::fs_io::safe_rmtree;
 use aether_core::platform::{attach_child_to_kill_on_close_job, configure_background_command};
 use aether_net::client::ManagedCookieJar;
-use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
-use http::header::{HeaderMap, HeaderValue, CONTENT_TYPE, COOKIE, ORIGIN, REFERER};
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use http::header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, ORIGIN, REFERER};
 use parking_lot::Mutex as SyncMutex;
 use pbkdf2::pbkdf2_hmac;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::Sha512;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -27,9 +27,9 @@ use crate::torrent_native::{NativeTorrentConfig, TorrentLiveStats};
 
 use super::{
     build_loopback_http_client, child_is_alive, create_private_dir_all, daemon_config_for_slot,
-    find_qbittorrent_binary, is_rpc_not_found_error, make_temp_daemon_dir,
-    pick_free_loopback_port, prepare_rpc_magnet_url, prepare_rpc_torrent_bytes, random_secret_hex,
-    remove_dir_async, stop_child, stop_child_async, write_private_file,
+    find_qbittorrent_binary, is_rpc_not_found_error, make_temp_daemon_dir, pick_free_loopback_port,
+    prepare_rpc_magnet_url, prepare_rpc_torrent_bytes, random_secret_hex, remove_dir_async,
+    stop_child, stop_child_async, write_private_file,
 };
 
 /// Encode a qBittorrent WebUI PBKDF2-HMAC-SHA512 digest (`@ByteArray(<b64_salt>:<b64_dk>)`).
@@ -38,7 +38,11 @@ pub fn qbittorrent_pbkdf2_hash(password: &str) -> String {
     rand::fill(&mut salt[..]);
     let mut dk = [0u8; 64];
     pbkdf2_hmac::<Sha512>(password.as_bytes(), &salt, 100_000, &mut dk);
-    format!("@ByteArray({}:{})", B64_STD.encode(salt), B64_STD.encode(dk))
+    format!(
+        "@ByteArray({}:{})",
+        B64_STD.encode(salt),
+        B64_STD.encode(dk)
+    )
 }
 
 fn build_multipart_torrent(
@@ -359,12 +363,7 @@ impl QBittorrentRpc {
             "lsd": want_dht,
         })
         .to_string();
-        match Self::post_form_locked(
-            st,
-            "/api/v2/app/setPreferences",
-            &[("json", &dht_json)],
-        )
-        .await
+        match Self::post_form_locked(st, "/api/v2/app/setPreferences", &[("json", &dht_json)]).await
         {
             Ok((code, _)) if code < 400 => {
                 st.allow_dht = want_dht;
@@ -381,7 +380,9 @@ impl QBittorrentRpc {
             }
             Err(e) => {
                 if st.allow_dht && !want_dht {
-                    Err(format!("Failed to disable qBittorrent DHT/PEX/LSD live: {e}"))
+                    Err(format!(
+                        "Failed to disable qBittorrent DHT/PEX/LSD live: {e}"
+                    ))
                 } else {
                     Ok(())
                 }
@@ -449,50 +450,55 @@ impl QBittorrentRpc {
 
         let pass_clone = pass.clone();
         let eff_require_encryption = eff_cfg.require_encryption;
-        let (child, tmp_dir) = tokio::task::spawn_blocking(move || -> Result<(Child, PathBuf), String> {
-            let pb_digest = qbittorrent_pbkdf2_hash(&pass_clone);
-            let tmp_dir = make_temp_daemon_dir(prefix)?;
-            let cfg_dir = tmp_dir.join("qBittorrent").join("config");
-            let qb_stem = qb_bin
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let cfg_text =
-                build_qbittorrent_conf(&eff_cfg, port, &pb_digest, qb_stem != "qbittorrent-nox");
+        let (child, tmp_dir) =
+            tokio::task::spawn_blocking(move || -> Result<(Child, PathBuf), String> {
+                let pb_digest = qbittorrent_pbkdf2_hash(&pass_clone);
+                let tmp_dir = make_temp_daemon_dir(prefix)?;
+                let cfg_dir = tmp_dir.join("qBittorrent").join("config");
+                let qb_stem = qb_bin
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let cfg_text = build_qbittorrent_conf(
+                    &eff_cfg,
+                    port,
+                    &pb_digest,
+                    qb_stem != "qbittorrent-nox",
+                );
 
-            let setup_res = (|| -> Result<Child, String> {
-                create_private_dir_all(&cfg_dir)?;
-                write_private_file(&cfg_dir.join("qBittorrent.conf"), cfg_text.as_bytes())?;
-                write_private_file(&cfg_dir.join("qBittorrent.ini"), cfg_text.as_bytes())?;
+                let setup_res = (|| -> Result<Child, String> {
+                    create_private_dir_all(&cfg_dir)?;
+                    write_private_file(&cfg_dir.join("qBittorrent.conf"), cfg_text.as_bytes())?;
+                    write_private_file(&cfg_dir.join("qBittorrent.ini"), cfg_text.as_bytes())?;
 
-                let mut cmd = Command::new(&qb_bin);
-                configure_background_command(&mut cmd);
-                cmd.arg(format!("--profile={}", tmp_dir.to_string_lossy()));
-                if qb_stem == "qbittorrent-nox" {
-                    cmd.arg(format!("--webui-port={port}"))
-                        .arg("--confirm-legal-notice");
-                } else {
-                    cmd.arg("--no-splash");
+                    let mut cmd = Command::new(&qb_bin);
+                    configure_background_command(&mut cmd);
+                    cmd.arg(format!("--profile={}", tmp_dir.to_string_lossy()));
+                    if qb_stem == "qbittorrent-nox" {
+                        cmd.arg(format!("--webui-port={port}"))
+                            .arg("--confirm-legal-notice");
+                    } else {
+                        cmd.arg("--no-splash");
+                    }
+                    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                    let child = cmd
+                        .spawn()
+                        .map_err(|e| format!("Failed to spawn qbittorrent: {e}"))?;
+                    let _ = attach_child_to_kill_on_close_job(child.id());
+                    Ok(child)
+                })();
+
+                match setup_res {
+                    Ok(c) => Ok((c, tmp_dir)),
+                    Err(e) => {
+                        let _ = safe_rmtree(&tmp_dir);
+                        Err(e)
+                    }
                 }
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-                let child = cmd
-                    .spawn()
-                    .map_err(|e| format!("Failed to spawn qbittorrent: {e}"))?;
-                let _ = attach_child_to_kill_on_close_job(child.id());
-                Ok(child)
-            })();
-
-            match setup_res {
-                Ok(c) => Ok((c, tmp_dir)),
-                Err(e) => {
-                    let _ = safe_rmtree(&tmp_dir);
-                    Err(e)
-                }
-            }
-        })
-        .await
-        .map_err(|e| format!("qBittorrent setup worker panicked: {e}"))??;
+            })
+            .await
+            .map_err(|e| format!("qBittorrent setup worker panicked: {e}"))??;
 
         st.proc = Some(child);
         st.port = port;
@@ -639,7 +645,12 @@ impl QBittorrentRpc {
     ) -> Result<String, String> {
         let parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
         let (payload, is_priv) = prepare_rpc_torrent_bytes(raw, cfg);
-        let qb_hash: String = parsed.info_hash.to_ascii_lowercase().chars().take(40).collect();
+        let qb_hash: String = parsed
+            .info_hash
+            .to_ascii_lowercase()
+            .chars()
+            .take(40)
+            .collect();
         let _slot_guard = self.reserve_slot(&qb_hash, is_priv)?;
         self.ensure_running_for(cfg, is_priv).await?;
         let save_str = save_dir.to_string_lossy().into_owned();
@@ -649,13 +660,8 @@ impl QBittorrentRpc {
             fields.push(("sequentialDownload", "true"));
             fields.push(("firstLastPiecePrio", "true"));
         }
-        let body = build_multipart_torrent(
-            &boundary,
-            &fields,
-            "torrents",
-            "download.torrent",
-            &payload,
-        );
+        let body =
+            build_multipart_torrent(&boundary, &fields, "torrents", "download.torrent", &payload);
 
         let mut st = self.slot_for(is_priv).lock().await;
         let url = format!("{}/api/v2/torrents/add", st.base_url);
@@ -690,7 +696,12 @@ impl QBittorrentRpc {
 
     pub async fn poll_stats(&self, gid: &str) -> Result<TorrentLiveStats, String> {
         let key = Self::normalize_gid(gid);
-        let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
+        let is_priv = self
+            .gid_is_private
+            .lock()
+            .get(&key)
+            .copied()
+            .unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
         let url = format!("{}/api/v2/torrents/info?hashes={key}", st.base_url);
         for attempt in 0..2 {
@@ -774,11 +785,19 @@ impl QBittorrentRpc {
 
     async fn post_v5_v4(&self, v5: &str, v4: &str, gid: &str) -> Result<(), String> {
         let key = Self::normalize_gid(gid);
-        let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
+        let is_priv = self
+            .gid_is_private
+            .lock()
+            .get(&key)
+            .copied()
+            .unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
-        let (code, txt) =
-            Self::post_form_locked(&mut st, &format!("/api/v2/torrents/{v5}"), &[("hashes", &key)])
-                .await?;
+        let (code, txt) = Self::post_form_locked(
+            &mut st,
+            &format!("/api/v2/torrents/{v5}"),
+            &[("hashes", &key)],
+        )
+        .await?;
         if code == 404 {
             let (code4, txt4) = Self::post_form_locked(
                 &mut st,
@@ -807,7 +826,12 @@ impl QBittorrentRpc {
 
     pub async fn remove(&self, gid: &str, delete_files: bool) -> Result<(), String> {
         let key = Self::normalize_gid(gid);
-        let is_priv = self.gid_is_private.lock().get(&key).copied().unwrap_or(false);
+        let is_priv = self
+            .gid_is_private
+            .lock()
+            .get(&key)
+            .copied()
+            .unwrap_or(false);
         let mut st = self.slot_for(is_priv).lock().await;
         let daemon_alive = if st.proc.is_some() {
             child_is_alive(&mut st.proc)

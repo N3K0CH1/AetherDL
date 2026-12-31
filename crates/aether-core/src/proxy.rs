@@ -8,23 +8,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use parking_lot::RwLock;
-use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
 use crate::database::Database;
 use crate::models::{
-    new_short_id, sanitize_route_label, unix_now_f64, AppSettings, ProxyEntry, ProxySummary,
-    ProxyUiStatus, RouteSpec,
+    AppSettings, ProxyEntry, ProxySummary, ProxyUiStatus, RouteSpec, new_short_id,
+    sanitize_route_label, unix_now_f64,
 };
-use crate::quotas::{host_key_from_url, is_ip_scoped_quota_host, QuotaTracker};
+use crate::quotas::{QuotaTracker, host_key_from_url, is_ip_scoped_quota_host};
 use crate::security::{
     constant_time_eq, is_internal_host, is_loopback_host, is_loopback_url, redact_proxy_secrets,
 };
@@ -126,7 +126,13 @@ pub fn parse_proxy_line(raw_line: &str) -> Option<ProxyEntry> {
             match parts.len() {
                 2 => {
                     let p: u16 = parts[1].parse().ok()?;
-                    ("http".to_string(), parts[0].to_string(), p, String::new(), String::new())
+                    (
+                        "http".to_string(),
+                        parts[0].to_string(),
+                        p,
+                        String::new(),
+                        String::new(),
+                    )
                 }
                 4 => {
                     let p: u16 = parts[1].parse().ok()?;
@@ -145,9 +151,9 @@ pub fn parse_proxy_line(raw_line: &str) -> Option<ProxyEntry> {
 
     if host.is_empty()
         || port == 0
-        || host
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '/' | '\\' | '@'))
+        || host.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '/' | '\\' | '@')
+        })
     {
         return None;
     }
@@ -158,9 +164,8 @@ pub fn parse_proxy_line(raw_line: &str) -> Option<ProxyEntry> {
         "socks4" | "socks4a" => "socks4a",
         _ => return None,
     };
-    let tor_isolate = norm_scheme == "socks5h"
-        && is_loopback_host(&host)
-        && matches!(port, 9050 | 9150);
+    let tor_isolate =
+        norm_scheme == "socks5h" && is_loopback_host(&host) && matches!(port, 9050 | 9150);
 
     Some(ProxyEntry {
         id: new_short_id(),
@@ -281,7 +286,10 @@ fn build_entry_proxy_parts(
     let url = if !user.is_empty() || !pass.is_empty() {
         let enc_u = utf8_percent_encode(&user, NON_ALPHANUMERIC).to_string();
         let enc_p = utf8_percent_encode(&pass, NON_ALPHANUMERIC).to_string();
-        format!("{}://{}:{}@{}:{}", entry.scheme, enc_u, enc_p, host_fmt, entry.port)
+        format!(
+            "{}://{}:{}@{}:{}",
+            entry.scheme, enc_u, enc_p, host_fmt, entry.port
+        )
     } else {
         format!("{}://{}:{}", entry.scheme, host_fmt, entry.port)
     };
@@ -289,7 +297,10 @@ fn build_entry_proxy_parts(
 }
 
 /// Build the concrete proxy URL for a `ProxyEntry`, applying Tor `IsolateSOCKSAuth` or `{session}` rotation.
-pub fn build_entry_proxy_url(entry: &ProxyEntry, session_token: Option<&str>) -> (String, String, String) {
+pub fn build_entry_proxy_url(
+    entry: &ProxyEntry,
+    session_token: Option<&str>,
+) -> (String, String, String) {
     let (url, _host, user, pass) = build_entry_proxy_parts(entry, session_token);
     (url, user, pass)
 }
@@ -299,10 +310,28 @@ pub fn preset_proxy(preset_id: &str) -> Option<ProxyEntry> {
     let (label, scheme, host, port, tor) = match preset_id {
         "tor_local" => ("Local Tor (9050)", "socks5h", "127.0.0.1", 9050, true),
         "socks5_local" => ("Local SOCKS5 (1080)", "socks5h", "127.0.0.1", 1080, false),
-        "mullvad_wg" => ("Mullvad WireGuard SOCKS5", "socks5h", "10.64.0.1", 1080, false),
+        "mullvad_wg" => (
+            "Mullvad WireGuard SOCKS5",
+            "socks5h",
+            "10.64.0.1",
+            1080,
+            false,
+        ),
         "clash_local" => ("Clash Mixed Proxy (7890)", "http", "127.0.0.1", 7890, false),
-        "v2ray_local" => ("v2rayN SOCKS5 (10808)", "socks5h", "127.0.0.1", 10808, false),
-        "warp_local" => ("Cloudflare WARP (40000)", "socks5h", "127.0.0.1", 40000, false),
+        "v2ray_local" => (
+            "v2rayN SOCKS5 (10808)",
+            "socks5h",
+            "127.0.0.1",
+            10808,
+            false,
+        ),
+        "warp_local" => (
+            "Cloudflare WARP (40000)",
+            "socks5h",
+            "127.0.0.1",
+            40000,
+            false,
+        ),
         _ => return None,
     };
     Some(ProxyEntry {
@@ -510,9 +539,10 @@ impl ProxyManager {
         let mut added = Vec::new();
         for line in text.lines() {
             if let Some(entry) = parse_proxy_line(line)
-                && self.add_or_skip_duplicate(entry.clone())? {
-                    added.push(entry);
-                }
+                && self.add_or_skip_duplicate(entry.clone())?
+            {
+                added.push(entry);
+            }
         }
         if !added.is_empty() {
             self.bump_gen();
@@ -700,8 +730,8 @@ impl ProxyManager {
         // 2. Debrid bypass (when enabled)
         let debrid_configured =
             settings.debrid_provider != "none" && !settings.debrid_api_key.trim().is_empty();
-        let is_debrid = quality_label == "Debrid Direct"
-            || (debrid_configured && is_debrid_cdn_url(url));
+        let is_debrid =
+            quality_label == "Debrid Direct" || (debrid_configured && is_debrid_cdn_url(url));
         if is_debrid && settings.proxy_bypass_debrid {
             return Ok(RouteSpec::direct());
         }
@@ -789,7 +819,9 @@ impl ProxyManager {
                 Some(t) => format!("{}#{t}", entry.id),
                 None => entry.id.clone(),
             };
-            self.lru_used.write().insert(entry.id.clone(), unix_now_f64());
+            self.lru_used
+                .write()
+                .insert(entry.id.clone(), unix_now_f64());
             RouteSpec {
                 route_id,
                 label: entry.display_label(),
@@ -811,7 +843,10 @@ impl ProxyManager {
             && let Some(pref) = preferred_route_id
         {
             let pref_base = base_proxy_id(pref);
-            let pref_session = pref.split_once('#').map(|(_, s)| s).filter(|s| !s.is_empty());
+            let pref_session = pref
+                .split_once('#')
+                .map(|(_, s)| s)
+                .filter(|s| !s.is_empty());
             if !pref_base.is_empty()
                 && !DUAL_STACK_DIRECT_IDS.contains(&pref_base)
                 && !excluded_routes.contains(pref_base)
@@ -852,7 +887,8 @@ impl ProxyManager {
                 Ok(make_proxy_spec(tier[idx], None))
             }
             "auto_rotate" => {
-                let direct_cooling = !hk.is_empty() && quotas.is_route_cooling(&hk, "direct").is_some();
+                let direct_cooling =
+                    !hk.is_empty() && quotas.is_route_cooling(&hk, "direct").is_some();
                 let filter_match = Self::matches_hosts_filter(settings, url, &hk);
 
                 // Use direct first if not excluded and not cooling
@@ -868,7 +904,10 @@ impl ProxyManager {
                 }
                 // Dual-stack direct failover: Happy Eyeballs RFC 8305 already prefers IPv6 on
                 // `direct`, so try `direct_ipv4` first to switch IP family on the very first hop.
-                if ip_scoped && settings.dual_stack_failover && self.dual_stack_ok.load(Ordering::Relaxed) {
+                if ip_scoped
+                    && settings.dual_stack_failover
+                    && self.dual_stack_ok.load(Ordering::Relaxed)
+                {
                     if !excluded_routes.contains("direct_ipv4")
                         && quotas.is_route_cooling(&hk, "direct_ipv4").is_none()
                     {
@@ -884,7 +923,8 @@ impl ProxyManager {
             }
             _ => {
                 // "off": Direct only, plus out-of-the-box Dual-Stack Direct Failover when enabled!
-                let direct_cooling = !hk.is_empty() && quotas.is_route_cooling(&hk, "direct").is_some();
+                let direct_cooling =
+                    !hk.is_empty() && quotas.is_route_cooling(&hk, "direct").is_some();
                 if (!direct_cooling && !excluded_routes.contains("direct")) || !ip_scoped {
                     return Ok(RouteSpec::direct());
                 }
@@ -1424,15 +1464,9 @@ where
     let u2c_eof_flag = Arc::clone(&u2c_eof);
     let u2c_notify = Arc::clone(&u2c_eof_notify);
     let u2c = async move {
-        let res = copy_half_with_shared_idle(
-            &mut ur,
-            &mut cw,
-            start,
-            &u2c_last,
-            idle_timeout,
-            None,
-        )
-        .await;
+        let res =
+            copy_half_with_shared_idle(&mut ur, &mut cw, start, &u2c_last, idle_timeout, None)
+                .await;
         if res.is_ok() {
             let _ = tokio::time::timeout(Duration::from_secs(2), cw.shutdown()).await;
             u2c_eof_flag.store(true, Ordering::Release);
@@ -1506,7 +1540,8 @@ impl LocalSocksHttpRelay {
 
         let auth_username = "aether".to_string();
         let auth_password = uuid::Uuid::new_v4().simple().to_string();
-        let expected_auth_b64 = base64_encode(format!("{auth_username}:{auth_password}").as_bytes());
+        let expected_auth_b64 =
+            base64_encode(format!("{auth_username}:{auth_password}").as_bytes());
         let listen_url = format!("http://127.0.0.1:{port}");
         let proxy_url = format!("http://{auth_username}:{auth_password}@127.0.0.1:{port}");
 
@@ -1628,8 +1663,7 @@ fn verify_proxy_auth_headers(headers: &[String], expected_b64: &str) -> bool {
 }
 
 fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let mut i = 0;
     while i < input.len() {
@@ -1659,7 +1693,9 @@ enum PlainHttpFramingError {
 }
 
 /// Parse single-request body framing (`Content-Length` / `Transfer-Encoding`) on plain-HTTP requests.
-fn parse_plain_http_request_body_len(headers: &[String]) -> std::result::Result<u64, PlainHttpFramingError> {
+fn parse_plain_http_request_body_len(
+    headers: &[String],
+) -> std::result::Result<u64, PlainHttpFramingError> {
     let mut has_te = false;
     let mut cl_val: Option<u64> = None;
 
@@ -1676,7 +1712,9 @@ fn parse_plain_http_request_body_len(headers: &[String]) -> std::result::Result<
                 if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(PlainHttpFramingError::BadRequest);
                 }
-                let parsed = t.parse::<u64>().map_err(|_| PlainHttpFramingError::BadRequest)?;
+                let parsed = t
+                    .parse::<u64>()
+                    .map_err(|_| PlainHttpFramingError::BadRequest)?;
                 if let Some(prev) = cl_val {
                     if prev != parsed {
                         return Err(PlainHttpFramingError::BadRequest);
@@ -1705,7 +1743,9 @@ fn should_strip_plain_http_req_header(h: &str) -> bool {
         return nl.starts_with("proxy-") || nl == "connection" || nl == "keep-alive";
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("proxy-") || lower.starts_with("connection:") || lower.starts_with("keep-alive:")
+    lower.starts_with("proxy-")
+        || lower.starts_with("connection:")
+        || lower.starts_with("keep-alive:")
 }
 
 fn should_strip_plain_http_resp_header(h: &str) -> bool {
@@ -1848,7 +1888,9 @@ where
                 let _ = client_w.shutdown().await;
                 return Ok(true);
             }
-            Err(RelayLineError::Timeout) => return Err(anyhow!("upstream response header timeout")),
+            Err(RelayLineError::Timeout) => {
+                return Err(anyhow!("upstream response header timeout"));
+            }
             Err(RelayLineError::Io(e)) => return Err(e.into()),
         };
         total_hdr_bytes = total_hdr_bytes.saturating_add(status_line.len());
@@ -1898,9 +1940,7 @@ where
                     resp_headers.push(h);
                 }
                 Ok(None) => {
-                    return Err(anyhow!(
-                        "upstream closed connection mid-response headers"
-                    ));
+                    return Err(anyhow!("upstream closed connection mid-response headers"));
                 }
                 Err(RelayLineError::LineTooLong) => {
                     drop(reader);
@@ -2003,7 +2043,8 @@ where
             let remaining = body_len - from_buf as u64;
             if remaining > 0 {
                 let mut limited = up_inner.take(remaining);
-                let _ = copy_with_idle_timeout(&mut limited, client_w, RELAY_BODY_IDLE_TIMEOUT).await;
+                let _ =
+                    copy_with_idle_timeout(&mut limited, client_w, RELAY_BODY_IDLE_TIMEOUT).await;
             }
         } else {
             if !buffered_body.is_empty() {
@@ -2016,10 +2057,7 @@ where
     Ok(true)
 }
 
-async fn handle_relay_client(
-    mut client: TcpStream,
-    cfg: &RelayUpstreamConfig,
-) -> Result<()> {
+async fn handle_relay_client(mut client: TcpStream, cfg: &RelayUpstreamConfig) -> Result<()> {
     let deadline = tokio::time::Instant::now() + RELAY_HEADER_TIMEOUT;
     let mut reader = BufReader::new(&mut client);
 
@@ -2039,12 +2077,32 @@ async fn handle_relay_client(
         Err(RelayLineError::Io(e)) => return Err(e.into()),
     };
     let req_trimmed = req_line.trim_end_matches("\r\n");
-    let has_bad_req_ctrl = req_trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+    let has_bad_req_ctrl = req_trimmed
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0);
     let parts: Vec<&str> = req_trimmed.split(' ').filter(|s| !s.is_empty()).collect();
     let method_valid = parts.first().is_some_and(|m| {
         !m.is_empty()
-            && m.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+            && m.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
     });
     let version_valid = parts
         .get(2)
@@ -2052,7 +2110,9 @@ async fn handle_relay_client(
     if has_bad_req_ctrl || parts.len() != 3 || !method_valid || !version_valid {
         drop(reader);
         let _ = client
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await;
         return Ok(());
     }
@@ -2085,7 +2145,9 @@ async fn handle_relay_client(
                     .unwrap_or(&h);
                 let trimmed_body = line_body.trim_start_matches([' ', '\t']);
                 let bad_hdr = trimmed_body.is_empty()
-                    || line_body.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                    || line_body
+                        .bytes()
+                        .any(|b| b == b'\r' || b == b'\n' || b == 0)
                     || match trimmed_body.split_once(':') {
                         Some((name, _)) => {
                             name.is_empty()
@@ -2093,8 +2155,20 @@ async fn handle_relay_client(
                                     !(b.is_ascii_alphanumeric()
                                         || matches!(
                                             b,
-                                            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+'
-                                                | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                                            b'!' | b'#'
+                                                | b'$'
+                                                | b'%'
+                                                | b'&'
+                                                | b'\''
+                                                | b'*'
+                                                | b'+'
+                                                | b'-'
+                                                | b'.'
+                                                | b'^'
+                                                | b'_'
+                                                | b'`'
+                                                | b'|'
+                                                | b'~'
                                         ))
                                 })
                         }
@@ -2141,13 +2215,17 @@ async fn handle_relay_client(
     if method.eq_ignore_ascii_case("CONNECT") {
         let Ok((dst_host, dst_port)) = parse_connect_host_port(target) else {
             let _ = client
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             return Ok(());
         };
         if is_loopback_host(&dst_host) || is_internal_host(&dst_host) {
             let _ = client
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             return Ok(());
         }
@@ -2177,28 +2255,37 @@ async fn handle_relay_client(
         if !buffered_tail.is_empty() {
             upstream.write_all(&buffered_tail).await?;
         }
-        let _ =
-            copy_bidirectional_with_idle_timeout(&mut client, &mut upstream, RELAY_BODY_IDLE_TIMEOUT)
-                .await;
+        let _ = copy_bidirectional_with_idle_timeout(
+            &mut client,
+            &mut upstream,
+            RELAY_BODY_IDLE_TIMEOUT,
+        )
+        .await;
     } else {
         // Plain HTTP forward request: strictly require `http://` scheme, enforce single-request
         // framing + `Connection: close` in both directions so Keep-Alive Request #2 credentials
         // (`Proxy-Authorization`) can NEVER leak upstream, and strip `[`/`]` for IPv6 SOCKS5.
         let Ok(parsed) = Url::parse(target) else {
             let _ = client
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             return Ok(());
         };
         if !parsed.scheme().eq_ignore_ascii_case("http") {
             let _ = client
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             return Ok(());
         }
         let Some(dst_host) = parsed.host_str().map(str::to_string) else {
             let _ = client
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             return Ok(());
         };
@@ -2209,7 +2296,9 @@ async fn handle_relay_client(
         let dst_port = parsed.port_or_known_default().unwrap_or(80);
         if is_loopback_host(connect_host) || is_internal_host(connect_host) {
             let _ = client
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             return Ok(());
         }
@@ -2309,12 +2398,17 @@ async fn handle_relay_client(
                     }
                     if remaining > 0 {
                         let mut limited = (&mut client_r).take(remaining);
-                        let copied =
-                            copy_with_idle_timeout(&mut limited, &mut up_w, RELAY_BODY_IDLE_TIMEOUT)
-                                .await?;
+                        let copied = copy_with_idle_timeout(
+                            &mut limited,
+                            &mut up_w,
+                            RELAY_BODY_IDLE_TIMEOUT,
+                        )
+                        .await?;
                         if copied < remaining {
                             let _ = up_w.shutdown().await;
-                            return Err(anyhow!("client closed before sending full Content-Length"));
+                            return Err(anyhow!(
+                                "client closed before sending full Content-Length"
+                            ));
                         }
                     }
                     // Do NOT call `up_w.shutdown()` on normal upload completion (breaks Tor SocksPort).
@@ -2432,7 +2526,9 @@ async fn socks5h_connect(
 ) -> Result<TcpStream> {
     tokio::time::timeout(
         RELAY_UPSTREAM_TIMEOUT,
-        socks5h_connect_inner(socks_host, socks_port, username, password, dst_host, dst_port),
+        socks5h_connect_inner(
+            socks_host, socks_port, username, password, dst_host, dst_port,
+        ),
     )
     .await
     .map_err(|_| anyhow!("SOCKS5 connect/handshake timeout"))?
@@ -2570,10 +2666,26 @@ mod tests {
             proxy_mode: "always_proxy".into(),
             ..Default::default()
         };
-        let res = pm.pick_route(&s, &qt, "https://example.com/a.bin", "", "", &HashSet::new(), None);
+        let res = pm.pick_route(
+            &s,
+            &qt,
+            "https://example.com/a.bin",
+            "",
+            "",
+            &HashSet::new(),
+            None,
+        );
         assert!(res.is_err());
         // Loopback still bypasses
-        let lb = pm.pick_route(&s, &qt, "http://127.0.0.1:8080/", "", "", &HashSet::new(), None);
+        let lb = pm.pick_route(
+            &s,
+            &qt,
+            "http://127.0.0.1:8080/",
+            "",
+            "",
+            &HashSet::new(),
+            None,
+        );
         assert!(lb.unwrap().is_direct);
     }
 
@@ -2583,8 +2695,13 @@ mod tests {
             .await
             .unwrap();
         assert!(relay.proxy_url.starts_with("http://aether:"));
-        assert!(relay.proxy_url.contains(&format!("@127.0.0.1:{}", relay.port)));
-        let auth_b64 = base64_encode(format!("{}:{}", relay.auth_username, relay.auth_password).as_bytes());
+        assert!(
+            relay
+                .proxy_url
+                .contains(&format!("@127.0.0.1:{}", relay.port))
+        );
+        let auth_b64 =
+            base64_encode(format!("{}:{}", relay.auth_username, relay.auth_password).as_bytes());
 
         // 1. Missing Proxy-Authorization -> 407 Proxy Authentication Required
         let mut cli = TcpStream::connect(("127.0.0.1", relay.port)).await.unwrap();
@@ -2595,7 +2712,10 @@ mod tests {
         let n = cli.read(&mut resp).await.unwrap();
         let s = String::from_utf8_lossy(&resp[..n]);
         assert!(s.contains("407 Proxy Authentication Required"), "got: {s}");
-        assert!(s.contains("Proxy-Authenticate: Basic realm=\"AetherDL\""), "got: {s}");
+        assert!(
+            s.contains("Proxy-Authenticate: Basic realm=\"AetherDL\""),
+            "got: {s}"
+        );
 
         // 2. Wrong Proxy-Authorization -> 407
         let mut cli = TcpStream::connect(("127.0.0.1", relay.port)).await.unwrap();
@@ -2624,7 +2744,10 @@ mod tests {
             cli.write_all(req.as_bytes()).await.unwrap();
             let n = cli.read(&mut resp).await.unwrap();
             let s = String::from_utf8_lossy(&resp[..n]);
-            assert!(s.contains("400 Bad Request"), "expected 400 for {bad_uri}, got: {s}");
+            assert!(
+                s.contains("400 Bad Request"),
+                "expected 400 for {bad_uri}, got: {s}"
+            );
         }
 
         // 5. > 128 headers -> 431 Request Header Fields Too Large
@@ -2639,7 +2762,10 @@ mod tests {
         cli.write_all(req.as_bytes()).await.unwrap();
         let n = cli.read(&mut resp).await.unwrap();
         let s = String::from_utf8_lossy(&resp[..n]);
-        assert!(s.contains("431 Request Header Fields Too Large"), "got: {s}");
+        assert!(
+            s.contains("431 Request Header Fields Too Large"),
+            "got: {s}"
+        );
 
         // 6. Single header line > 8 KiB -> 431
         let mut cli = TcpStream::connect(("127.0.0.1", relay.port)).await.unwrap();
@@ -2650,7 +2776,10 @@ mod tests {
         let _ = cli.write_all(big_hdr.as_bytes()).await;
         let n = cli.read(&mut resp).await.unwrap();
         let s = String::from_utf8_lossy(&resp[..n]);
-        assert!(s.contains("431 Request Header Fields Too Large"), "got: {s}");
+        assert!(
+            s.contains("431 Request Header Fields Too Large"),
+            "got: {s}"
+        );
 
         // 7. Plain-HTTP forwarding strips Proxy-Authorization before sending upstream over SOCKS5
         let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2674,7 +2803,9 @@ mod tests {
                             let mut rest = vec![0u8; dlen[0] as usize + 2];
                             let _ = s.read_exact(&mut rest).await;
                         }
-                        let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                        let _ = s
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
                         let mut buf = [0u8; 2048];
                         if let Ok(rn) = s.read(&mut buf).await {
                             *upstream_req_srv.lock() =
@@ -2696,10 +2827,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let auth2 = base64_encode(
-            format!("{}:{}", relay2.auth_username, relay2.auth_password).as_bytes(),
-        );
-        let mut cli = TcpStream::connect(("127.0.0.1", relay2.port)).await.unwrap();
+        let auth2 =
+            base64_encode(format!("{}:{}", relay2.auth_username, relay2.auth_password).as_bytes());
+        let mut cli = TcpStream::connect(("127.0.0.1", relay2.port))
+            .await
+            .unwrap();
         let req = format!(
             "GET http://example.com/hello HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {auth2}\r\nX-Keep: yes\r\n\r\n"
         );
@@ -2708,10 +2840,15 @@ mod tests {
         let s = String::from_utf8_lossy(&resp[..n]);
         assert!(s.contains("200 OK"), "got: {s}");
         let forwarded = upstream_req.lock().clone();
-        assert!(forwarded.starts_with("GET /hello HTTP/1.1\r\n"), "got: {forwarded}");
+        assert!(
+            forwarded.starts_with("GET /hello HTTP/1.1\r\n"),
+            "got: {forwarded}"
+        );
         assert!(forwarded.contains("X-Keep: yes"), "got: {forwarded}");
         assert!(
-            !forwarded.to_ascii_lowercase().contains("proxy-authorization"),
+            !forwarded
+                .to_ascii_lowercase()
+                .contains("proxy-authorization"),
             "Proxy-Authorization must be stripped before forwarding: {forwarded}"
         );
     }
@@ -2735,7 +2872,15 @@ mod tests {
             ..Default::default()
         };
         let r_off = pm
-            .pick_route(&s_off, &qt, "https://example.com/f.bin", "", "", &HashSet::new(), Some(&sticky))
+            .pick_route(
+                &s_off,
+                &qt,
+                "https://example.com/f.bin",
+                "",
+                "",
+                &HashSet::new(),
+                Some(&sticky),
+            )
             .unwrap();
         assert!(r_off.is_direct, "proxy_mode=off must stay direct");
 
@@ -2745,7 +2890,15 @@ mod tests {
             ..Default::default()
         };
         let r_on = pm
-            .pick_route(&s_on, &qt, "https://example.com/f.bin", "", "", &HashSet::new(), Some(&sticky))
+            .pick_route(
+                &s_on,
+                &qt,
+                "https://example.com/f.bin",
+                "",
+                "",
+                &HashSet::new(),
+                Some(&sticky),
+            )
             .unwrap();
         assert!(!r_on.is_direct);
         assert_eq!(r_on.route_id, sticky);
@@ -2755,7 +2908,15 @@ mod tests {
         // Cooled-down sticky rotating route MUST be rejected so a fresh rotating session is minted!
         qt.set_cooldown("mega", 60.0, "test cooldown", true, &sticky);
         let r_cool = pm
-            .pick_route(&s_on, &qt, "https://mega.nz/file/abc", "mega", "", &HashSet::new(), Some(&sticky))
+            .pick_route(
+                &s_on,
+                &qt,
+                "https://mega.nz/file/abc",
+                "mega",
+                "",
+                &HashSet::new(),
+                Some(&sticky),
+            )
             .unwrap();
         assert!(!r_cool.is_direct);
         assert_ne!(
@@ -2767,10 +2928,16 @@ mod tests {
         // candidate_route_ids MUST exclude proxy IDs when proxy_mode == "off"
         let cands_off = pm.candidate_route_ids(&s_off);
         assert!(cands_off.contains(&"direct".to_string()));
-        assert!(!cands_off.contains(&tor_id), "proxy_mode=off must exclude proxy IDs: {cands_off:?}");
+        assert!(
+            !cands_off.contains(&tor_id),
+            "proxy_mode=off must exclude proxy IDs: {cands_off:?}"
+        );
 
         let cands_on = pm.candidate_route_ids(&s_on);
-        assert!(cands_on.contains(&tor_id), "proxy_mode=always_proxy must include proxy IDs");
+        assert!(
+            cands_on.contains(&tor_id),
+            "proxy_mode=always_proxy must include proxy IDs"
+        );
         assert!(!cands_on.contains(&"direct".to_string()));
     }
 
@@ -2836,7 +3003,8 @@ mod tests {
                             Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break None,
                             Ok(Ok(n)) => {
                                 all_req.extend_from_slice(&buf[..n]);
-                                if let Some(pos) = all_req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                if let Some(pos) = all_req.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
                                     break Some(pos + 4);
                                 }
                             }
@@ -2893,9 +3061,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let auth_b64 = base64_encode(
-            format!("{}:{}", relay.auth_username, relay.auth_password).as_bytes(),
-        );
+        let auth_b64 =
+            base64_encode(format!("{}:{}", relay.auth_username, relay.auth_password).as_bytes());
 
         // 1. Pipelined GET Request #1 + Request #2 with leading whitespace headers:
         //    - leading-whitespace Proxy-Authorization / Connection / Keep-Alive MUST be stripped
@@ -2922,7 +3089,9 @@ mod tests {
         let resp_s = String::from_utf8_lossy(&full_resp);
         assert!(resp_s.starts_with("HTTP/1.1 200 OK\r\n"), "got: {resp_s}");
         assert!(
-            resp_s.to_ascii_lowercase().contains("connection: close\r\n"),
+            resp_s
+                .to_ascii_lowercase()
+                .contains("connection: close\r\n"),
             "response must inject Connection: close: {resp_s}"
         );
         assert!(
@@ -2937,9 +3106,18 @@ mod tests {
         let fwd1_low = fwd1.to_ascii_lowercase();
         assert!(fwd1.starts_with("GET /first HTTP/1.1\r\n"), "got: {fwd1}");
         assert!(fwd1_low.contains("connection: close\r\n"), "got: {fwd1}");
-        assert!(!fwd1_low.contains("proxy-authorization"), "leaked cred: {fwd1}");
-        assert!(!fwd1_low.contains("keep-alive"), "leaked keep-alive: {fwd1}");
-        assert!(!fwd1.contains("/second"), "Request #2 leaked upstream: {fwd1}");
+        assert!(
+            !fwd1_low.contains("proxy-authorization"),
+            "leaked cred: {fwd1}"
+        );
+        assert!(
+            !fwd1_low.contains("keep-alive"),
+            "leaked keep-alive: {fwd1}"
+        );
+        assert!(
+            !fwd1.contains("/second"),
+            "Request #2 leaked upstream: {fwd1}"
+        );
 
         // 2. POST with Content-Length: 5 + pipelined Request #2: upstream receives ONLY "hello" + EOF
         let mut cli2 = TcpStream::connect(("127.0.0.1", relay.port)).await.unwrap();
@@ -2962,8 +3140,14 @@ mod tests {
         let cap2 = captured.lock().clone();
         assert_eq!(cap2.len(), 2);
         let (_, _, ref fwd2) = cap2[1];
-        assert!(fwd2.ends_with("\r\n\r\nhello"), "body framing failed: {fwd2}");
-        assert!(!fwd2.contains("/leaked"), "Request #2 leaked after POST body: {fwd2}");
+        assert!(
+            fwd2.ends_with("\r\n\r\nhello"),
+            "body framing failed: {fwd2}"
+        );
+        assert!(
+            !fwd2.contains("/leaked"),
+            "Request #2 leaked after POST body: {fwd2}"
+        );
         assert!(!fwd2.to_ascii_lowercase().contains("proxy-authorization"));
 
         // 3. Transfer-Encoding: chunked on plain HTTP -> 501 Not Implemented (never reaches upstream)
@@ -3156,9 +3340,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let auth_b64 = base64_encode(
-            format!("{}:{}", relay.auth_username, relay.auth_password).as_bytes(),
-        );
+        let auth_b64 =
+            base64_encode(format!("{}:{}", relay.auth_username, relay.auth_password).as_bytes());
 
         // (a1) Tor-compatible plain GET (body_len == 0): must NOT half-close upstream before response
         let mut cli_get = TcpStream::connect(("127.0.0.1", relay.port)).await.unwrap();
@@ -3290,7 +3473,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn relay_upstream_response_arms_timeout_only_after_upload_done_and_delivers_early_responses()
-    {
+     {
         let short_timeout = Duration::from_millis(80);
 
         // 1. Slow upload (> 3x timeout) with 100 Continue while upload is still pending:
@@ -3313,7 +3496,9 @@ mod tests {
             });
 
             // Upstream sends interim 100 Continue immediately while upload is still running
-            up_w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+            up_w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .unwrap();
             let mut interim_buf = [0u8; 64];
             let n = tokio::time::timeout(Duration::from_secs(1), cli_r.read(&mut interim_buf))
                 .await
@@ -3370,7 +3555,10 @@ mod tests {
                 .unwrap();
             assert!(relay_task.await.unwrap().unwrap());
             let s = String::from_utf8_lossy(&resp);
-            assert!(s.contains("413 Payload Too Large") && s.ends_with("BIG"), "got: {s}");
+            assert!(
+                s.contains("413 Payload Too Large") && s.ends_with("BIG"),
+                "got: {s}"
+            );
         }
 
         // 3. Silent upstream: does NOT time out while upload_done_rx is pending,
@@ -3545,7 +3733,11 @@ mod tests {
                 Some(&cooled_circuit),
             )
             .expect("cooled sticky circuit must rotate to a fresh session");
-        assert!(picked_from_sticky.route_id.starts_with(&format!("{rot_id}#")));
+        assert!(
+            picked_from_sticky
+                .route_id
+                .starts_with(&format!("{rot_id}#"))
+        );
         assert_ne!(picked_from_sticky.route_id, cooled_circuit);
 
         // 2. Cooling the base ID (`rot_id`) excludes the rotating proxy completely:
@@ -3706,7 +3898,10 @@ mod tests {
         // After u2c EOF, even though `_cli_w_kept_open` is STILL open, relay exits in ~2s, NOT 120s!
         let t_after_eof = tokio::time::Instant::now();
         let res = relay_task.await.unwrap();
-        assert!(res.is_ok(), "expected clean exit after u2c EOF, got: {res:?}");
+        assert!(
+            res.is_ok(),
+            "expected clean exit after u2c EOF, got: {res:?}"
+        );
         assert!(
             t_after_eof.elapsed() < Duration::from_secs(10),
             "relay held connection too long after u2c EOF: {:?}",
@@ -3747,8 +3942,7 @@ mod tests {
         assert_eq!(p_lbl.label, "EU Edge");
 
         // URL-style proxy with `#` in password AND `@` in label
-        let p_url =
-            parse_proxy_line("socks5://alice:p#ss@10.64.0.1:1080 #ops@eu").unwrap();
+        let p_url = parse_proxy_line("socks5://alice:p#ss@10.64.0.1:1080 #ops@eu").unwrap();
         assert_eq!(p_url.password, "p#ss");
         assert_eq!(p_url.host, "10.64.0.1");
         assert_eq!(p_url.label, "ops@eu");
@@ -3941,7 +4135,11 @@ mod tests {
             .await;
         let elapsed = t0.elapsed();
 
-        assert_eq!(found.len(), 2, "expected only mixed + http proxies, got: {found:?}");
+        assert_eq!(
+            found.len(),
+            2,
+            "expected only mixed + http proxies, got: {found:?}"
+        );
         assert_eq!(found[0].id, "auto_clash_mixed");
         assert_eq!(found[0].scheme, "socks5h");
         assert_eq!(found[1].id, "auto_clash_http_only");
@@ -4042,10 +4240,17 @@ mod tests {
         assert!(pm.add_or_skip_duplicate(switched).unwrap());
 
         let ui = pm.get_ui_list();
-        assert_eq!(ui.len(), 1, "must NOT push a duplicate ID into ProxyManager");
+        assert_eq!(
+            ui.len(),
+            1,
+            "must NOT push a duplicate ID into ProxyManager"
+        );
         assert_eq!(ui[0].id, "auto_clash_7890");
         assert_eq!(ui[0].scheme, "socks5h");
-        assert_eq!(ui[0].priority, 42, "must preserve user priority on scheme update");
+        assert_eq!(
+            ui[0].priority, 42,
+            "must preserve user priority on scheme update"
+        );
         assert!(ui[0].enabled);
 
         // Toggling disables the single entry cleanly in memory and DB
@@ -4089,7 +4294,7 @@ mod tests {
 
     #[tokio::test]
     async fn copy_with_idle_timeout_handles_sub_250ms_timeout_and_relay_rejects_premature_header_eof()
-    {
+     {
         // 1. Sub-250ms idle timeout stays alive on an active stream sending bytes every 30ms.
         let (mut writer_end, mut reader_end) = tokio::io::duplex(256);
         let producer = tokio::spawn(async move {

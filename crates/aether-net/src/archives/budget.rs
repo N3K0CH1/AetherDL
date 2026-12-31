@@ -127,4 +127,3 @@ pub(super) fn is_decompressor_oom_or_mem_limit_msg(msg: &str) -> bool {
 pub(super) fn is_decompressor_oom_or_mem_limit_io(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::OutOfMemory || is_decompressor_oom_or_mem_limit_msg(&e.to_string())
 }
-

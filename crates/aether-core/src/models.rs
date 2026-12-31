@@ -116,8 +116,8 @@ pub fn infer_category(filename: &str, mime: &str) -> String {
 
     let ext = lower_name.rsplit('.').next().unwrap_or("");
     match ext {
-        "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv" | "m4v" | "ts" | "m2ts"
-        | "mpg" | "mpeg" | "ogv" => "video".into(),
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv" | "m4v" | "ts" | "m2ts" | "mpg"
+        | "mpeg" | "ogv" => "video".into(),
         "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "wma" | "aiff" | "alac" => {
             "audio".into()
         }
@@ -939,9 +939,10 @@ impl AppSettings {
         let mut s = Self::default();
         let get_str = |k: &str, cur: &mut String| {
             if let Some(v) = map.get(k)
-                && let Some(st) = v.as_str() {
-                    *cur = st.to_string();
-                }
+                && let Some(st) = v.as_str()
+            {
+                *cur = st.to_string();
+            }
         };
         let get_bool = |k: &str, cur: &mut bool| {
             if let Some(v) = map.get(k) {
@@ -971,9 +972,10 @@ impl AppSettings {
                         *cur = f as u64;
                     }
                 } else if let Some(st) = v.as_str()
-                    && let Ok(n) = st.trim().parse::<u64>() {
-                        *cur = n;
-                    }
+                    && let Ok(n) = st.trim().parse::<u64>()
+                {
+                    *cur = n;
+                }
             }
         };
         let get_u32 = |k: &str, cur: &mut u32| {
@@ -1030,7 +1032,10 @@ impl AppSettings {
         get_bool("premium_multi_chunk", &mut s.premium_multi_chunk);
         get_bool("quota_auto_resume", &mut s.quota_auto_resume);
         get_str("torrent_engine", &mut s.torrent_engine);
-        get_u64("torrent_upload_limit_kbps", &mut s.torrent_upload_limit_kbps);
+        get_u64(
+            "torrent_upload_limit_kbps",
+            &mut s.torrent_upload_limit_kbps,
+        );
         if let Some(v) = map.get("torrent_seed_ratio") {
             if let Some(f) = v.as_f64() {
                 if f.is_finite() && f >= 0.0 {
@@ -1038,9 +1043,11 @@ impl AppSettings {
                 }
             } else if let Some(st) = v.as_str()
                 && let Ok(f) = st.trim().parse::<f64>()
-                    && f.is_finite() && f >= 0.0 {
-                        s.torrent_seed_ratio = f;
-                    }
+                && f.is_finite()
+                && f >= 0.0
+            {
+                s.torrent_seed_ratio = f;
+            }
         }
         get_u32("torrent_seed_time_mins", &mut s.torrent_seed_time_mins);
         get_u32("torrent_max_peers", &mut s.torrent_max_peers);
@@ -1048,7 +1055,10 @@ impl AppSettings {
         get_u32("torrent_listen_port", &mut port_u32);
         s.torrent_listen_port = port_u32.clamp(1024, 65535) as u16;
         get_bool("torrent_enable_dht", &mut s.torrent_enable_dht);
-        get_bool("torrent_require_encryption", &mut s.torrent_require_encryption);
+        get_bool(
+            "torrent_require_encryption",
+            &mut s.torrent_require_encryption,
+        );
         get_bool("torrent_sequential", &mut s.torrent_sequential);
         get_bool("show_speed_graph", &mut s.show_speed_graph);
         get_bool("notifications", &mut s.notifications);
@@ -1058,11 +1068,17 @@ impl AppSettings {
         get_bool("proxy_capture_affinity", &mut s.proxy_capture_affinity);
         get_str("proxy_hosts_filter", &mut s.proxy_hosts_filter);
         get_bool("dual_stack_failover", &mut s.dual_stack_failover);
-        get_bool("auto_discover_local_proxies", &mut s.auto_discover_local_proxies);
+        get_bool(
+            "auto_discover_local_proxies",
+            &mut s.auto_discover_local_proxies,
+        );
         get_bool("capture_auto_advance", &mut s.capture_auto_advance);
         get_bool("reconnect_enabled", &mut s.reconnect_enabled);
         get_str("reconnect_command", &mut s.reconnect_command);
-        get_bool("reconnect_wait_for_active", &mut s.reconnect_wait_for_active);
+        get_bool(
+            "reconnect_wait_for_active",
+            &mut s.reconnect_wait_for_active,
+        );
         get_bool("close_to_tray", &mut s.close_to_tray);
         get_bool("minimize_to_tray", &mut s.minimize_to_tray);
         get_bool(
@@ -1505,7 +1521,9 @@ mod tests {
         let settings = AppSettings {
             debrid_api_key: "rd-super-secret-token-999".into(),
             archive_passwords: vec!["myArchiveSecret!".into()],
-            reconnect_command: "curl http://admin:router-secret-pw@192.168.1.1/reboot?apikey=router-api-secret".into(),
+            reconnect_command:
+                "curl http://admin:router-secret-pw@192.168.1.1/reboot?apikey=router-api-secret"
+                    .into(),
             ..Default::default()
         };
         let dbg_s = format!("{settings:?}");

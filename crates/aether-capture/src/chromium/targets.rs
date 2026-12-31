@@ -187,9 +187,9 @@ impl TargetRegistry {
 
     pub(super) fn is_grace_popup_expired(&self, tid: &str, now: Instant) -> bool {
         !tid.is_empty()
-            && self.slots.get(tid).is_some_and(|s| {
-                matches!(s.role, TargetRole::GracePopup { expires_at } if now >= expires_at)
-            })
+            && self.slots.get(tid).is_some_and(
+                |s| matches!(s.role, TargetRole::GracePopup { expires_at } if now >= expires_at),
+            )
     }
 
     #[cfg(test)]
@@ -575,7 +575,11 @@ impl TargetRegistry {
             }
             _ => (prev_attach.clone(), false, None),
         };
-        let eval_failures = if reset_failures { 0 } else { prev_eval_failures };
+        let eval_failures = if reset_failures {
+            0
+        } else {
+            prev_eval_failures
+        };
         let newly_configured = !prev_configured;
         let need_cfg_or_attach = if sid.is_some() {
             newly_configured || was_grace || prev_attach.session_id() != next_attach.session_id()
@@ -968,7 +972,8 @@ impl TargetRegistry {
                 stale.push(vt.clone());
             }
         }
-        self.slots.retain(|t, _| !primary.is_empty() && t == &primary);
+        self.slots
+            .retain(|t, _| !primary.is_empty() && t == &primary);
         self.visited_primaries.clear();
         if !primary.is_empty() {
             self.visited_primaries.insert(primary);
@@ -1012,7 +1017,10 @@ mod tests {
         assert!(!reg.mark_grace_popup("T1", exp, None).0);
         assert!(!reg.is_grace_popup_expired("T1", exp));
 
-        assert_eq!(reg.finish_primary_bind("T1", "S1".into(), tok1), (true, None));
+        assert_eq!(
+            reg.finish_primary_bind("T1", "S1".into(), tok1),
+            (true, None)
+        );
         assert_eq!(reg.primary_id(), "T1");
         assert_eq!(reg.primary_session(), "S1");
         assert!(reg.begin_primary_bind("T1").is_none());
@@ -1051,7 +1059,10 @@ mod tests {
         assert!(reg.is_demoted_primary("T1"));
         assert!(reg.is_allowed_page("T1"));
         assert!(reg.allowed_step_sessions().is_empty());
-        assert_eq!(reg.other_attached_step_targets("T2"), vec!["T1".to_string()]);
+        assert_eq!(
+            reg.other_attached_step_targets("T2"),
+            vec!["T1".to_string()]
+        );
 
         // Repeated targetInfoChanged on DemotedPrimary must not re-promote it to AllowedStep
         let (was_grace, need_cfg, _) = reg.promote_allowed_step("T1", None);
@@ -1135,7 +1146,10 @@ mod tests {
         assert_eq!(reg.eval_failures("T2"), 0);
 
         // finish_allowed_attach fails closed for removed targets
-        assert_eq!(reg.finish_allowed_attach("T-GONE", "S-GONE", tok2), (false, None));
+        assert_eq!(
+            reg.finish_allowed_attach("T-GONE", "S-GONE", tok2),
+            (false, None)
+        );
     }
 
     #[test]
@@ -1168,7 +1182,10 @@ mod tests {
         assert!(reg2.is_attaching_primary("T3"));
         reg2.finish_attaching_guard("T3", tok_b);
         assert!(!reg2.is_attaching_primary("T3"));
-        assert!(reg2.begin_primary_bind("T3").is_some(), "T3 must be re-bindable after guard clears Attaching");
+        assert!(
+            reg2.begin_primary_bind("T3").is_some(),
+            "T3 must be re-bindable after guard clears Attaching"
+        );
 
         // Case C: Failed attach error path also resets Attaching(tok_c) on promoted Primary
         let mut reg3 = TargetRegistry::new();
@@ -1179,7 +1196,10 @@ mod tests {
         };
         reg3.destroy_target("T1");
         assert!(reg3.is_attaching_primary("T4"));
-        assert!(reg3.clear_configured_and_detach_for_token("T4", tok_c).is_none());
+        assert!(
+            reg3.clear_configured_and_detach_for_token("T4", tok_c)
+                .is_none()
+        );
         assert!(!reg3.is_attaching_primary("T4"));
         assert!(!reg3.is_configured("T4"));
     }
@@ -1195,7 +1215,10 @@ mod tests {
             panic!("expected AttachNow");
         };
         let (_, _, _) = reg.promote_allowed_step("T2", Some("S2-LIVE"));
-        assert!(reg.clear_configured_and_detach_for_token("T2", tok1).is_none());
+        assert!(
+            reg.clear_configured_and_detach_for_token("T2", tok1)
+                .is_none()
+        );
         assert_eq!(
             reg.allowed_step_session("T2"),
             Some("S2-LIVE"),
@@ -1205,7 +1228,10 @@ mod tests {
         // 2. Detaching an Attaching target prevents stale finish_allowed_attach / finish_primary_bind
         //    from resurrecting the detached session
         reg.detach_session("T2", "S2-LIVE");
-        assert_eq!(reg.finish_allowed_attach("T2", "S2-STALE", tok1), (false, None));
+        assert_eq!(
+            reg.finish_allowed_attach("T2", "S2-STALE", tok1),
+            (false, None)
+        );
         assert!(reg.allowed_step_session("T2").is_none());
 
         // 3. begin_primary_bind returns prior non-primary flat session ID so caller can evict it

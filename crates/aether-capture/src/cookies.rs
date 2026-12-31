@@ -18,7 +18,7 @@ use aes::Aes128;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
-use cbc::cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use chrono::Utc;
 use hmac::Hmac;
 use parking_lot::Mutex;
@@ -40,8 +40,8 @@ use aether_core::security::{
     cookie_domain_matches, cookie_path_matches, normalize_host_dots, parse_legacy_ipv4,
 };
 
-use crate::policy::user_home_dir;
 use crate::CaptureError;
+use crate::policy::user_home_dir;
 
 pub const MAX_COOKIE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Upper bound on parsed cookie expiry timestamps (year 9999 UTC).
@@ -168,9 +168,8 @@ impl StoredCookie {
             return None;
         }
         let is_ipv6 = norm_dom.parse::<Ipv6Addr>().is_ok();
-        let is_ip = is_ipv6
-            || norm_dom.parse::<IpAddr>().is_ok()
-            || parse_legacy_ipv4(&norm_dom).is_some();
+        let is_ip =
+            is_ipv6 || norm_dom.parse::<IpAddr>().is_ok() || parse_legacy_ipv4(&norm_dom).is_some();
         let include_subdomains = if is_ip {
             false
         } else {
@@ -412,7 +411,10 @@ pub fn read_netscape_cookies_file(path: &Path) -> Result<Vec<StoredCookie>, Capt
         opts.custom_flags(libc::O_NOFOLLOW);
     }
     let file = opts.open(win_long_fs_path(path)).map_err(|e| {
-        CaptureError::Cookie(format!("cannot access cookies file {}: {e}", path.display()))
+        CaptureError::Cookie(format!(
+            "cannot access cookies file {}: {e}",
+            path.display()
+        ))
     })?;
     let meta = file.metadata().map_err(|e| {
         CaptureError::Cookie(format!("cannot stat cookies file {}: {e}", path.display()))
@@ -594,14 +596,15 @@ pub(crate) fn save_capture_cookies_at(
     let now = Utc::now().timestamp();
     let mut merged: HashMap<(String, String, String), StoredCookie> = HashMap::new();
     if path.is_file()
-        && let Ok(existing) = read_netscape_cookies_file(path) {
-            for c in existing {
-                if c.expires > 0 && c.expires < now {
-                    continue;
-                }
-                merged.insert((c.domain.clone(), c.path.clone(), c.name.clone()), c);
+        && let Ok(existing) = read_netscape_cookies_file(path)
+    {
+        for c in existing {
+            if c.expires > 0 && c.expires < now {
+                continue;
             }
+            merged.insert((c.domain.clone(), c.path.clone(), c.name.clone()), c);
         }
+    }
     for raw in cookies {
         let Some(clean) = raw.sanitized() else {
             continue;
@@ -721,7 +724,11 @@ const COOKIE_BROWSER_DEFS: &[CookieBrowserDef] = &[
         id: "edge",
         label: "Microsoft Edge",
         engine: BrowserEngine::Chromium,
-        keyring_services: &["Microsoft Edge Safe Storage", "edge", "Chromium Safe Storage"],
+        keyring_services: &[
+            "Microsoft Edge Safe Storage",
+            "edge",
+            "Chromium Safe Storage",
+        ],
         keyring_users: &["Microsoft Edge", "Chromium", "edge"],
         linux_secret_apps: &["edge", "microsoft-edge"],
         kwallet_entries: &[
@@ -875,10 +882,7 @@ fn candidate_browser_roots(browser_id: &str) -> Vec<PathBuf> {
                         .join("librewolf"),
                 );
                 out.push(home.join(".librewolf"));
-                out.push(
-                    var.join("io.gitlab.librewolf-community")
-                        .join(".librewolf"),
-                );
+                out.push(var.join("io.gitlab.librewolf-community").join(".librewolf"));
             }
             "waterfox" => {
                 out.push(home.join(".waterfox"));
@@ -930,7 +934,11 @@ fn candidate_browser_roots(browser_id: &str) -> Vec<PathBuf> {
             }
             "vivaldi" => {
                 out.push(cfg.join("vivaldi"));
-                out.push(var.join("com.vivaldi.Vivaldi").join("config").join("vivaldi"));
+                out.push(
+                    var.join("com.vivaldi.Vivaldi")
+                        .join("config")
+                        .join("vivaldi"),
+                );
             }
             "opera" => {
                 out.push(cfg.join("opera"));
@@ -982,15 +990,16 @@ fn find_cookie_dbs_under(root: &Path, engine: BrowserEngine) -> Vec<(PathBuf, u6
     for dir in probe_dirs {
         let cand = dir.join(target_name);
         if let Ok(meta) = fs::metadata(&cand)
-            && meta.is_file() {
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                found.push((cand, mtime));
-            }
+            && meta.is_file()
+        {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            found.push((cand, mtime));
+        }
     }
     found.sort_by_key(|a| std::cmp::Reverse(a.1));
     found
@@ -1006,9 +1015,10 @@ pub fn detect_cookie_browsers() -> Vec<CookieBrowserInfo> {
                 continue;
             }
             if let Some(top) = find_cookie_dbs_under(&root, def.engine).into_iter().next()
-                && best.as_ref().map(|b| top.1 > b.1).unwrap_or(true) {
-                    best = Some((root, top.1));
-                }
+                && best.as_ref().map(|b| top.1 > b.1).unwrap_or(true)
+            {
+                best = Some((root, top.1));
+            }
         }
         if let Some((profile_path, _)) = best {
             out.push(CookieBrowserInfo {
@@ -1465,7 +1475,7 @@ pub fn extract_local_state_dpapi_blob(local_state_json: &str) -> Option<Vec<u8>>
 #[cfg(windows)]
 fn dpapi_unprotect(dpapi_blob: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData};
 
     if dpapi_blob.is_empty() {
         return None;
@@ -1516,11 +1526,7 @@ fn load_windows_chromium_master_key(profile_root: &Path) -> Option<Zeroizing<Vec
     let text = fs::read_to_string(win_long_fs_path(&local_state)).ok()?;
     let dpapi_blob = extract_local_state_dpapi_blob(&text)?;
     let key = dpapi_unprotect(&dpapi_blob)?;
-    if key.len() == 32 {
-        Some(key)
-    } else {
-        None
-    }
+    if key.len() == 32 { Some(key) } else { None }
 }
 
 #[cfg(target_os = "linux")]
@@ -1629,10 +1635,7 @@ mod linux_secret {
         result
     }
 
-    async fn item_prefers_v2_schema(
-        conn: &zbus::Connection,
-        item_path: &OwnedObjectPath,
-    ) -> bool {
+    async fn item_prefers_v2_schema(conn: &zbus::Connection, item_path: &OwnedObjectPath) -> bool {
         let Ok(msg) = conn
             .call_method(
                 Some("org.freedesktop.secrets"),
@@ -2010,7 +2013,12 @@ where
             Some(String::new())
         } else if cfg!(windows) {
             if let Some(ref mk) = win_master_key {
-                decrypt_chromium_windows_gcm_value(&encrypted, mk.as_slice(), &host_key, meta_version)
+                decrypt_chromium_windows_gcm_value(
+                    &encrypted,
+                    mk.as_slice(),
+                    &host_key,
+                    meta_version,
+                )
             } else {
                 dpapi_unprotect(&encrypted).and_then(|b| String::from_utf8(b.to_vec()).ok())
             }
@@ -2157,7 +2165,10 @@ mod tests {
         assert_eq!(sid.value, "val extra_tab", "extra tab sanitized to space");
 
         let sess = cookies.iter().find(|c| c.name == "sess").unwrap();
-        assert_eq!(sess.expires, 0, "Infinity expiry clamped to session cookie 0");
+        assert_eq!(
+            sess.expires, 0,
+            "Infinity expiry clamped to session cookie 0"
+        );
 
         let nan_c = cookies.iter().find(|c| c.name == "nan_exp").unwrap();
         assert_eq!(nan_c.expires, 0);
@@ -2183,7 +2194,10 @@ mod tests {
 
         // Header builder enforces RFC 6265 and longest-path ordering
         let hdr = cookie_header_for_url_at(&cookies, "https://sub.example.com/app/file", now);
-        assert!(hdr.starts_with("sid=val extra_tab"), "longest path cookie first: {hdr}");
+        assert!(
+            hdr.starts_with("sid=val extra_tab"),
+            "longest path cookie first: {hdr}"
+        );
         assert!(!hdr.contains("sess="));
     }
 
@@ -2209,8 +2223,9 @@ mod tests {
             let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "cookies file must be mode 0o600");
         }
-        let loaded = load_browser_cookies("file", Some(&file), Some("https://cdn.filehost.test/dl/x"))
-            .unwrap();
+        let loaded =
+            load_browser_cookies("file", Some(&file), Some("https://cdn.filehost.test/dl/x"))
+                .unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "auth");
         assert_eq!(loaded[0].value, "tok123");
@@ -2308,10 +2323,7 @@ mod tests {
     #[test]
     fn firefox_profiles_subdir_discovery_finds_windows_style_profile_dbs() {
         let dir = tempdir().unwrap();
-        let prof_dir = dir
-            .path()
-            .join("Profiles")
-            .join("ab12cd34.default-release");
+        let prof_dir = dir.path().join("Profiles").join("ab12cd34.default-release");
         fs::create_dir_all(&prof_dir).unwrap();
         let db = prof_dir.join("cookies.sqlite");
         fs::write(&db, b"stub").unwrap();
@@ -2344,8 +2356,15 @@ mod tests {
         let snap_ff_db = snap_ff.path().join("cookies.sqlite");
         fs::copy(&ff_db, &snap_ff_db).unwrap();
         let ff_wal = PathBuf::from(format!("{}-wal", ff_db.display()));
-        assert!(ff_wal.is_file(), "WAL file must exist for uncheckpointed DB");
-        fs::copy(&ff_wal, PathBuf::from(format!("{}-wal", snap_ff_db.display()))).unwrap();
+        assert!(
+            ff_wal.is_file(),
+            "WAL file must exist for uncheckpointed DB"
+        );
+        fs::copy(
+            &ff_wal,
+            PathBuf::from(format!("{}-wal", snap_ff_db.display())),
+        )
+        .unwrap();
 
         let ff_cookies = read_firefox_cookies_db(&snap_ff_db).unwrap();
         assert_eq!(ff_cookies.len(), 1);
@@ -2372,7 +2391,11 @@ mod tests {
         fs::copy(&ch_db, &snap_ch_db).unwrap();
         let ch_wal = PathBuf::from(format!("{}-wal", ch_db.display()));
         assert!(ch_wal.is_file(), "Chromium WAL file must exist");
-        fs::copy(&ch_wal, PathBuf::from(format!("{}-wal", snap_ch_db.display()))).unwrap();
+        fs::copy(
+            &ch_wal,
+            PathBuf::from(format!("{}-wal", snap_ch_db.display())),
+        )
+        .unwrap();
 
         let chrome_def = COOKIE_BROWSER_DEFS
             .iter()
@@ -2399,7 +2422,10 @@ mod tests {
             same_site: None,
         };
         let dbg = format!("{ck:?}");
-        assert!(dbg.contains("session_id"), "cookie name should remain visible");
+        assert!(
+            dbg.contains("session_id"),
+            "cookie name should remain visible"
+        );
         assert!(dbg.contains("<redacted>"), "cookie value must be redacted");
         assert!(
             !dbg.contains("SUPER_SECRET_COOKIE_TOKEN_987654"),
@@ -2782,7 +2808,10 @@ mod tests {
 
         let mut ss_lax = base.clone();
         ss_lax.same_site = Some("LAX".into());
-        assert_eq!(ss_lax.sanitized().unwrap().same_site.as_deref(), Some("Lax"));
+        assert_eq!(
+            ss_lax.sanitized().unwrap().same_site.as_deref(),
+            Some("Lax")
+        );
 
         // Serde backward compatibility: JSON without same_site deserializes to None
         let legacy_json = serde_json::json!({

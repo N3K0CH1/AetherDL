@@ -15,16 +15,16 @@ use aether_core::fs_io::safe_rmtree;
 use aether_core::platform::{
     app_data_dir, attach_child_to_kill_on_close_job, configure_background_command, find_binary,
 };
-use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use http::header::CONTENT_TYPE;
 use parking_lot::Mutex as SyncMutex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::bencode::{
-    parse_torrent_bytes, translate_logical_file_indices, validate_magnet_uri,
-    DEFAULT_PUBLIC_TRACKERS,
+    DEFAULT_PUBLIC_TRACKERS, parse_torrent_bytes, translate_logical_file_indices,
+    validate_magnet_uri,
 };
 use crate::torrent_native::{NativeTorrentConfig, TorrentLiveStats};
 
@@ -450,8 +450,7 @@ impl Aria2Rpc {
         if !tracked_any {
             return false;
         }
-        let active_res =
-            Self::call_locked(st, "aria2.tellActive", vec![json!(["gid"])]).await;
+        let active_res = Self::call_locked(st, "aria2.tellActive", vec![json!(["gid"])]).await;
         let waiting_res = Self::call_locked(
             st,
             "aria2.tellWaiting",
@@ -631,41 +630,44 @@ impl Aria2Rpc {
 
         let cfg_owned = cfg.clone();
         let secret_c = secret.clone();
-        let (child, tmp_dir) = tokio::task::spawn_blocking(move || -> Result<(Child, PathBuf), String> {
-            let tmp_dir = make_temp_daemon_dir(prefix)?;
-            let setup_res = (|| -> Result<Child, String> {
-                if !effective_private && cfg_owned.enable_dht
-                    && let Some(parent) = aria2_public_dht_file_path().parent()
-                {
-                    create_private_dir_all(parent)?;
-                }
-                let conf_path = tmp_dir.join("aria2.conf");
-                // Security invariant: rpc-secret is stored strictly in 0o600 conf file, NEVER in argv!
-                let conf_text = build_aria2_conf(&cfg_owned, &secret_c);
-                write_private_file(&conf_path, conf_text.as_bytes())?;
+        let (child, tmp_dir) =
+            tokio::task::spawn_blocking(move || -> Result<(Child, PathBuf), String> {
+                let tmp_dir = make_temp_daemon_dir(prefix)?;
+                let setup_res = (|| -> Result<Child, String> {
+                    if !effective_private
+                        && cfg_owned.enable_dht
+                        && let Some(parent) = aria2_public_dht_file_path().parent()
+                    {
+                        create_private_dir_all(parent)?;
+                    }
+                    let conf_path = tmp_dir.join("aria2.conf");
+                    // Security invariant: rpc-secret is stored strictly in 0o600 conf file, NEVER in argv!
+                    let conf_text = build_aria2_conf(&cfg_owned, &secret_c);
+                    write_private_file(&conf_path, conf_text.as_bytes())?;
 
-                let args = build_aria2_launch_args(&conf_path, port, &cfg_owned, effective_private);
-                let mut cmd = Command::new(&aria_bin);
-                configure_background_command(&mut cmd);
-                cmd.args(args);
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-                let child = cmd
-                    .spawn()
-                    .map_err(|e| format!("Failed to spawn aria2c: {e}"))?;
-                let _ = attach_child_to_kill_on_close_job(child.id());
-                Ok(child)
-            })();
+                    let args =
+                        build_aria2_launch_args(&conf_path, port, &cfg_owned, effective_private);
+                    let mut cmd = Command::new(&aria_bin);
+                    configure_background_command(&mut cmd);
+                    cmd.args(args);
+                    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                    let child = cmd
+                        .spawn()
+                        .map_err(|e| format!("Failed to spawn aria2c: {e}"))?;
+                    let _ = attach_child_to_kill_on_close_job(child.id());
+                    Ok(child)
+                })();
 
-            match setup_res {
-                Ok(c) => Ok((c, tmp_dir)),
-                Err(e) => {
-                    let _ = safe_rmtree(&tmp_dir);
-                    Err(e)
+                match setup_res {
+                    Ok(c) => Ok((c, tmp_dir)),
+                    Err(e) => {
+                        let _ = safe_rmtree(&tmp_dir);
+                        Err(e)
+                    }
                 }
-            }
-        })
-        .await
-        .map_err(|e| format!("aria2c setup worker panicked: {e}"))??;
+            })
+            .await
+            .map_err(|e| format!("aria2c setup worker panicked: {e}"))??;
 
         st.proc = Some(child);
         st.rpc_url = format!("http://127.0.0.1:{port}/jsonrpc");
@@ -721,8 +723,7 @@ impl Aria2Rpc {
         let meta = validate_magnet_uri(magnet_url).map_err(|e| e.to_string())?;
         let clean_url = magnet_url.trim_matches(' ');
         let (target_url, is_priv) = prepare_rpc_magnet_url(clean_url, cfg);
-        let opts =
-            build_aria2_add_options_with_files(save_dir, cfg, is_priv, true, only_files)?;
+        let opts = build_aria2_add_options_with_files(save_dir, cfg, is_priv, true, only_files)?;
         let slot_guard = if let Some(ih) = crate::bencode::normalize_infohash_hex(&meta.info_hash) {
             self.reserve_infohash_slot(&ih, is_priv)?
         } else {
@@ -805,13 +806,25 @@ impl Aria2Rpc {
         let is_priv = self.is_gid_private(&orig_key, &active_gid);
         let st = self.slot_for(is_priv).lock().await;
         let keys = json!([
-            "gid", "status", "totalLength", "completedLength", "uploadLength",
-            "downloadSpeed", "uploadSpeed", "connections", "numSeeders",
-            "errorMessage", "bittorrent", "followedBy"
+            "gid",
+            "status",
+            "totalLength",
+            "completedLength",
+            "uploadLength",
+            "downloadSpeed",
+            "uploadSpeed",
+            "connections",
+            "numSeeders",
+            "errorMessage",
+            "bittorrent",
+            "followedBy"
         ]);
-        let mut v =
-            Self::call_locked(&st, "aria2.tellStatus", vec![json!(&active_gid), keys.clone()])
-                .await?;
+        let mut v = Self::call_locked(
+            &st,
+            "aria2.tellStatus",
+            vec![json!(&active_gid), keys.clone()],
+        )
+        .await?;
         // Follow magnet metadata -> payload GID transitions transparently (up to 4 hops)
         for _ in 0..4 {
             let next_gid = v
@@ -831,7 +844,9 @@ impl Aria2Rpc {
                     aliases.insert(orig_key.clone(), child_gid.clone());
                 }
             }
-            self.gid_is_private.lock().insert(child_gid.clone(), is_priv);
+            self.gid_is_private
+                .lock()
+                .insert(child_gid.clone(), is_priv);
             active_gid = child_gid;
             v = Self::call_locked(
                 &st,
@@ -943,7 +958,9 @@ impl Aria2Rpc {
                     aliases.insert(orig_key.clone(), child_gid.clone());
                 }
             }
-            self.gid_is_private.lock().insert(child_gid.clone(), is_priv);
+            self.gid_is_private
+                .lock()
+                .insert(child_gid.clone(), is_priv);
             cur = child_gid;
             chain.push(cur.clone());
         }
@@ -1030,7 +1047,8 @@ impl Aria2Rpc {
                 }
                 (None, Vec::new(), dead_chain)
             } else {
-                let (_active_gid, chain) = self.resolve_live_followed_by_chain(&st, gid, is_priv).await;
+                let (_active_gid, chain) =
+                    self.resolve_live_followed_by_chain(&st, gid, is_priv).await;
 
                 // Query `dir` + `files` BEFORE removing so we know the exact files to unlink.
                 let mut base_dir: Option<PathBuf> = None;

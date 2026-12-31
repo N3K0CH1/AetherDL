@@ -25,7 +25,7 @@ use aether_core::fs_io::{
     safe_rmtree, safe_unlink, win_long_fs_path,
 };
 use aether_core::platform::{
-    configure_background_command, find_binary, spawn_command_retry_busy, ChildProcessTreeGuard,
+    ChildProcessTreeGuard, configure_background_command, find_binary, spawn_command_retry_busy,
 };
 use aether_core::security::{
     is_win32_reserved_device_name, redact_proxy_secrets, sanitize_filename,
@@ -40,18 +40,8 @@ use uuid::Uuid;
 use crate::CancelToken;
 
 pub const ARCHIVE_SUFFIXES: &[&str] = &[
-    ".zip",
-    ".tar.gz",
-    ".tgz",
-    ".tar.xz",
-    ".txz",
-    ".tar.bz2",
-    ".tbz2",
-    ".tar.zst",
-    ".tzst",
-    ".tar",
-    ".7z",
-    ".rar",
+    ".zip", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst", ".tzst", ".tar",
+    ".7z", ".rar",
 ];
 
 /// Typed error returned by archive inspection and extraction routines.
@@ -379,8 +369,9 @@ pub fn detect_archive_encryption(
             let ex_len = read_u16_le(head_bytes, lfh_pos + 28)? as usize;
             let fn_end = lfh_pos.checked_add(30).and_then(|v| v.checked_add(fn_len));
             let is_dir_entry = fn_len > 0
-                && fn_end
-                    .is_some_and(|end| end <= head_bytes.len() && matches!(head_bytes[end - 1], b'/' | b'\\'));
+                && fn_end.is_some_and(|end| {
+                    end <= head_bytes.len() && matches!(head_bytes[end - 1], b'/' | b'\\')
+                });
             if !is_dir_entry {
                 seen_non_dir_lfh = true;
             }
@@ -450,9 +441,10 @@ pub fn detect_archive_encryption(
             }
             saw_cd = true;
             if let Some(cd_flags) = read_u16_le(scan_buf, idx + 8)
-                && (cd_flags & 0x0001) != 0 {
-                    return Some(true);
-                }
+                && (cd_flags & 0x0001) != 0
+            {
+                return Some(true);
+            }
             cd_pos = idx + 46;
         }
 
@@ -597,8 +589,8 @@ pub fn detect_archive_encryption(
                 if !is_dir {
                     saw_plain_file = true;
                 }
-                let Some(pack_size) = read_u32_le(head_bytes, pos + 7)
-                    .and_then(|v| usize::try_from(v).ok())
+                let Some(pack_size) =
+                    read_u32_le(head_bytes, pos + 7).and_then(|v| usize::try_from(v).ok())
                 else {
                     break;
                 };
@@ -614,8 +606,8 @@ pub fn detect_archive_encryption(
                 pos = next_pos;
             } else {
                 let add_size = if (head_flags & 0x8000) != 0 {
-                    let Some(sz) = read_u32_le(head_bytes, pos + 7)
-                        .and_then(|v| usize::try_from(v).ok())
+                    let Some(sz) =
+                        read_u32_le(head_bytes, pos + 7).and_then(|v| usize::try_from(v).ok())
                     else {
                         break;
                     };
@@ -915,11 +907,17 @@ pub fn strip_symlinks_in_tree(root: &Path) {
     }
 }
 
-fn merge_staged_tree(stage_dir: &Path, dest_dir: &Path, dest_root: &Path) -> Result<(), ArchiveError> {
+fn merge_staged_tree(
+    stage_dir: &Path,
+    dest_dir: &Path,
+    dest_root: &Path,
+) -> Result<(), ArchiveError> {
     fs::create_dir_all(win_long_fs_path(dest_dir))
         .map_err(|e| ArchiveError::Failed(format!("Failed to create target dir: {e}")))?;
-    let canon_root = fs::canonicalize(win_long_fs_path(dest_root)).unwrap_or_else(|_| dest_root.to_path_buf());
-    let canon_dest = fs::canonicalize(win_long_fs_path(dest_dir)).unwrap_or_else(|_| dest_dir.to_path_buf());
+    let canon_root =
+        fs::canonicalize(win_long_fs_path(dest_root)).unwrap_or_else(|_| dest_root.to_path_buf());
+    let canon_dest =
+        fs::canonicalize(win_long_fs_path(dest_dir)).unwrap_or_else(|_| dest_dir.to_path_buf());
     if !canon_dest.starts_with(&canon_root) {
         return Err(ArchiveError::UnsafePath(
             "Refusing to merge staged extraction outside destination directory".into(),
@@ -993,7 +991,6 @@ fn check_cancelled(cancel: &Option<CancelToken>) -> Result<(), ArchiveError> {
     }
 }
 
-
 mod budget;
 mod cli;
 mod sevenz_ext;
@@ -1008,7 +1005,7 @@ use split::*;
 use tar_ext::*;
 use zip_ext::*;
 
-pub use split::{join_byte_split_volumes, MultiVolumeReader};
+pub use split::{MultiVolumeReader, join_byte_split_volumes};
 
 // ── Public Safe Extraction Orchestrator ────────────────────────────────────────────────────
 
@@ -1022,7 +1019,12 @@ pub fn extract_archive(
     opts: &ExtractOptions,
 ) -> Result<Option<PathBuf>, ArchiveError> {
     let root_disk_size = measure_archive_set_disk_size(archive_path);
-    extract_archive_depth(archive_path, opts, 0, ArchiveBudget::for_archive(root_disk_size))
+    extract_archive_depth(
+        archive_path,
+        opts,
+        0,
+        ArchiveBudget::for_archive(root_disk_size),
+    )
 }
 
 fn extract_archive_depth(
@@ -1046,10 +1048,11 @@ fn extract_archive_depth(
         return Ok(None);
     }
     if let Some(split) = split_archive_info(&name)
-        && split.volume_number != 1 {
-            // Non-primary volume (.part0/.part2.rar, .000/.002, .r00/.s00, .z01/.z100) — extracted via volume 1
-            return Ok(None);
-        }
+        && split.volume_number != 1
+    {
+        // Non-primary volume (.part0/.part2.rar, .000/.002, .r00/.s00, .z01/.z100) — extracted via volume 1
+        return Ok(None);
+    }
 
     let parent = parent_dir_or_dot(archive_path)
         .ok_or_else(|| ArchiveError::Failed("Archive path has no parent directory".into()))?;
@@ -1095,7 +1098,9 @@ fn extract_archive_depth(
         let _ = safe_rmtree(&stage_dir);
         return Err(ArchiveError::ArchiveBomb(format!(
             "Archive extraction exceeded safe cumulative expansion limit ({} bytes from {}-byte root archive, max {MAX_ARCHIVE_EXPANSION_RATIO}x)",
-            budget.prior_extracted_bytes.saturating_add(layer_extracted_bytes),
+            budget
+                .prior_extracted_bytes
+                .saturating_add(layer_extracted_bytes),
             budget.root_archive_disk_size
         )));
     }
@@ -1115,40 +1120,42 @@ fn extract_archive_depth(
     promote_res?;
 
     // Bounded nested archive unwrap (depth < 2): e.g. outer.zip containing a single inner.tar.gz
-    if depth < 2 && long_final_dest.is_dir()
-        && let Ok(rd) = fs::read_dir(&long_final_dest) {
-            let entries: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    !p.file_name()
-                        .map(|n| n.to_string_lossy().starts_with(".__aether_"))
-                        .unwrap_or(false)
-                })
-                .collect();
-            if entries.len() == 1 {
-                let only = &entries[0];
-                let ok_inner = fs::symlink_metadata(win_long_fs_path(only))
-                    .map(|m| !m.file_type().is_symlink() && m.is_file())
-                    .unwrap_or(false);
-                if ok_inner {
-                    let in_name = only
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    if is_extractable_archive_name(&in_name) && split_archive_info(&in_name).is_none() {
-                        match extract_archive_depth(only, opts, depth + 1, next_budget) {
-                            Ok(_) => {}
-                            Err(e @ ArchiveError::Cancelled)
-                            | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                            | Err(e @ ArchiveError::UnsafePath(_))
-                            | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
-                            Err(_) => {}
-                        }
+    if depth < 2
+        && long_final_dest.is_dir()
+        && let Ok(rd) = fs::read_dir(&long_final_dest)
+    {
+        let entries: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                !p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with(".__aether_"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        if entries.len() == 1 {
+            let only = &entries[0];
+            let ok_inner = fs::symlink_metadata(win_long_fs_path(only))
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false);
+            if ok_inner {
+                let in_name = only
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if is_extractable_archive_name(&in_name) && split_archive_info(&in_name).is_none() {
+                    match extract_archive_depth(only, opts, depth + 1, next_budget) {
+                        Ok(_) => {}
+                        Err(e @ ArchiveError::Cancelled)
+                        | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                        | Err(e @ ArchiveError::UnsafePath(_))
+                        | Err(e @ ArchiveError::ArchiveBomb(_)) => return Err(e),
+                        Err(_) => {}
                     }
                 }
             }
         }
+    }
 
     Ok(Some(final_dest))
 }
@@ -1158,8 +1165,7 @@ fn reset_staging_dir(stage_dir: &Path) -> Result<(), ArchiveError> {
     if long_stage.exists() {
         let _ = safe_rmtree(stage_dir);
     }
-    fs::create_dir_all(&long_stage)
-        .map_err(|e| map_io_err(e, "Failed to create staging directory"))
+    fs::create_dir_all(&long_stage).map_err(|e| map_io_err(e, "Failed to create staging directory"))
 }
 
 fn clean_passwords(raw: &[String]) -> Vec<String> {
@@ -1296,7 +1302,14 @@ fn extract_tar_with_fallbacks(
     if let Some(bin) = find_bsdtar_bin() {
         check_cancelled(&opts.cancel_token)?;
         reset_staging_dir(stage_dir)?;
-        match run_bsdtar_cli(&bin, archive_path, stage_dir, "", &opts.cancel_token, budget) {
+        match run_bsdtar_cli(
+            &bin,
+            archive_path,
+            stage_dir,
+            "",
+            &opts.cancel_token,
+            budget,
+        ) {
             Ok(()) => return Ok(()),
             Err(e @ ArchiveError::Cancelled)
             | Err(e @ ArchiveError::InsufficientDiskSpace(_))
@@ -1312,7 +1325,14 @@ fn extract_tar_with_fallbacks(
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        match run_7z_cli(&bin, archive_path, stage_dir, "", &opts.cancel_token, budget) {
+        match run_7z_cli(
+            &bin,
+            archive_path,
+            stage_dir,
+            "",
+            &opts.cancel_token,
+            budget,
+        ) {
             Ok(()) => {
                 maybe_unpack_7z_staged_tar(stage_dir, &archive_name, opts, budget)?;
                 return Ok(());
@@ -1338,7 +1358,9 @@ fn extract_byte_split_zero_copy(
     let parent = parent_dir_or_dot(archive_path).unwrap_or_else(|| Path::new("."));
     let vols = collect_byte_split_volumes_with_width(parent, base_inner, num_width)?;
     if vols.is_empty() {
-        return Err(ArchiveError::Failed("No split volumes found to extract".into()));
+        return Err(ArchiveError::Failed(
+            "No split volumes found to extract".into(),
+        ));
     }
 
     let inner_low = base_inner.to_ascii_lowercase();
@@ -1597,7 +1619,9 @@ fn extract_byte_split_zero_copy(
     let Some(joined) =
         join_byte_split_volumes_with_width(parent, base_inner, num_width, &opts.cancel_token)?
     else {
-        return Err(ArchiveError::Failed("No split volumes found to join".into()));
+        return Err(ArchiveError::Failed(
+            "No split volumes found to join".into(),
+        ));
     };
     let _joined_guard = TempFileGuard(joined.clone());
     extract_into_staging(&joined, stage_dir, opts, budget)
@@ -1777,7 +1801,13 @@ fn extract_into_staging(
             if !has_winzip_vols {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
-                match safe_extract_zip(archive_path, stage_dir, pw, &opts.cancel_token, Some(budget)) {
+                match safe_extract_zip(
+                    archive_path,
+                    stage_dir,
+                    pw,
+                    &opts.cancel_token,
+                    Some(budget),
+                ) {
                     Ok(()) => return Ok(()),
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
@@ -1852,7 +1882,13 @@ fn extract_into_staging(
         for pw in &candidates {
             check_cancelled(&opts.cancel_token)?;
             reset_staging_dir(stage_dir)?;
-            match safe_extract_7z(archive_path, stage_dir, pw, &opts.cancel_token, Some(budget)) {
+            match safe_extract_7z(
+                archive_path,
+                stage_dir,
+                pw,
+                &opts.cancel_token,
+                Some(budget),
+            ) {
                 Ok(()) => return Ok(()),
                 Err(e @ ArchiveError::Cancelled)
                 | Err(e @ ArchiveError::InsufficientDiskSpace(_))
@@ -1970,7 +2006,9 @@ fn extract_into_staging(
         return Err(finalize_password_error(is_encrypted, &pwds, last_err));
     }
 
-    Err(ArchiveError::Failed(format!("Unsupported archive format: {name}")))
+    Err(ArchiveError::Failed(format!(
+        "Unsupported archive format: {name}"
+    )))
 }
 
 fn finalize_password_error(
@@ -2008,7 +2046,6 @@ fn finalize_password_error(
         last_err.unwrap_or_else(|| ArchiveError::Failed("Archive extraction failed".into()))
     }
 }
-
 
 #[cfg(test)]
 mod tests;

@@ -20,25 +20,23 @@ mod taskbar;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use aether_core::platform::{
-    normalize_cli_target, register_windows_aumid, SingleInstanceGuard,
-};
+use aether_core::platform::{SingleInstanceGuard, normalize_cli_target, register_windows_aumid};
 use aether_core::{APP_ID, APP_NAME, APP_VERSION};
 use aether_engine::AetherEngine;
-use aether_i18n::Translator;
 use aether_engine::extract_urls;
+use aether_i18n::Translator;
 use clap::Parser;
 use parking_lot::Mutex;
-use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
 use slint::ComponentHandle;
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 use tracing::{error, info, warn};
 
 use crate::clipboard::{ClipboardActor, ClipboardRunner};
-use crate::controller::{cleanup_tray, restore_window_geometry, UiController};
+use crate::controller::{UiController, cleanup_tray, restore_window_geometry};
 use crate::taskbar::cleanup_taskbar;
 
 /// Maximum byte size accepted when importing a dropped/CLI/dialog file (32 MiB + 1 byte sentinel).
@@ -110,10 +108,10 @@ fn attach_parent_console_if_cli_query(args: &[String]) {
 
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileType, FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE,
+        FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
     };
     use windows_sys::Win32::System::Console::{
-        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
     };
 
     unsafe {
@@ -143,7 +141,9 @@ fn init_slint_backend() {
         .backend_name("winit".into())
         .select()
     {
-        warn!("Primary winit GPU backend selection failed ({err}); falling back to software renderer");
+        warn!(
+            "Primary winit GPU backend selection failed ({err}); falling back to software renderer"
+        );
         let _ = slint::BackendSelector::new()
             .backend_name("winit".into())
             .renderer_name("software".into())
@@ -158,7 +158,10 @@ struct RemoteArgsSlot {
 
 /// Read up to `max_bytes` from a local regular file without allocating unbounded memory
 /// or blocking indefinitely on dropped directories, FIFOs, sockets, or device nodes.
-pub(crate) fn read_bounded_file_with_limit(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_bounded_file_with_limit(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
@@ -314,7 +317,11 @@ fn spawn_clipboard_monitor(ctrl: Arc<UiController>, runner: ClipboardRunner) {
     );
 }
 
-fn capture_window_geometry(slint_win: &slint::Window, ctrl: &Arc<UiController>, weak: &slint::Weak<AppWindow>) {
+fn capture_window_geometry(
+    slint_win: &slint::Window,
+    ctrl: &Arc<UiController>,
+    weak: &slint::Weak<AppWindow>,
+) {
     if ctrl.is_restoring_geometry() {
         return;
     }
@@ -590,9 +597,8 @@ fn main() {
     }));
     let remote_slot_cb = Arc::clone(&remote_slot);
 
-    let instance_guard = match SingleInstanceGuard::acquire_or_forward(
-        &positional_args,
-        move |forwarded_args| {
+    let instance_guard =
+        match SingleInstanceGuard::acquire_or_forward(&positional_args, move |forwarded_args| {
             let ctrl_opt = {
                 let mut slot = remote_slot_cb.lock();
                 if let Some(ref c) = slot.controller {
@@ -606,18 +612,17 @@ fn main() {
                 ctrl.show_and_focus_window();
                 ingest_targets(&ctrl, forwarded_args);
             }
-        },
-    ) {
-        Ok(Some(guard)) => guard,
-        Ok(None) => {
-            info!("Forwarded launch arguments to existing {APP_NAME} instance; exiting.");
-            return;
-        }
-        Err(e) => {
-            error!("Failed to initialize single-instance lock: {e}");
-            std::process::exit(1);
-        }
-    };
+        }) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                info!("Forwarded launch arguments to existing {APP_NAME} instance; exiting.");
+                return;
+            }
+            Err(e) => {
+                error!("Failed to initialize single-instance lock: {e}");
+                std::process::exit(1);
+            }
+        };
 
     // Build multi-threaded Tokio runtime and start AetherEngine
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -733,7 +738,7 @@ fn main() {
     // cleanly, and release instance.lock without racing runtime worker scheduling.
     #[cfg(unix)]
     let signal_task = {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         let (mut sigterm, mut sigint) = {
             let _guard = rt.enter();
             (
@@ -807,7 +812,10 @@ mod tests {
 
     #[test]
     fn cli_parser_handles_version_help_and_end_of_options() {
-        assert_eq!(parse_cli_args(["--version"]).unwrap(), CliAction::ShowVersion);
+        assert_eq!(
+            parse_cli_args(["--version"]).unwrap(),
+            CliAction::ShowVersion
+        );
         assert_eq!(parse_cli_args(["-V"]).unwrap(), CliAction::ShowVersion);
         assert!(matches!(
             parse_cli_args(["--help"]).unwrap(),
@@ -821,10 +829,7 @@ mod tests {
         // `--` stops option parsing so `--version` after `--` is treated as a positional file/arg
         assert_eq!(
             parse_cli_args(["--", "--version", "https://example.com/a.zip"]).unwrap(),
-            CliAction::Launch(vec![
-                "--version".into(),
-                "https://example.com/a.zip".into()
-            ])
+            CliAction::Launch(vec!["--version".into(), "https://example.com/a.zip".into()])
         );
 
         assert_eq!(
@@ -873,10 +878,8 @@ mod tests {
 
     #[test]
     fn panic_crash_log_writes_redacted_entry() {
-        let dir = std::env::temp_dir().join(format!(
-            "aether_panic_log_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("aether_panic_log_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let log_path = dir.join("crash.log");
         write_panic_crash_log(
@@ -886,7 +889,10 @@ mod tests {
         );
         let text = std::fs::read_to_string(&log_path).expect("crash.log must exist");
         assert!(text.contains("PANIC at src/main.rs:42:5"));
-        assert!(!text.contains("supersecret"), "secrets must be redacted from crash.log");
+        assert!(
+            !text.contains("supersecret"),
+            "secrets must be redacted from crash.log"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -895,7 +901,9 @@ mod tests {
         use slint::platform::software_renderer::{
             MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
         };
-        use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent as SlintEvent};
+        use slint::platform::{
+            Platform, PointerEventButton, WindowAdapter, WindowEvent as SlintEvent,
+        };
         use slint::{LogicalPosition, PhysicalSize};
         use std::cell::{Cell, RefCell};
         use std::rc::Rc;
@@ -981,12 +989,20 @@ mod tests {
         // 1. Plain single click on TitleBar spacer must not wedge subsequent clicks
         click(640.0, 30.0);
         click(1138.0, 32.0);
-        assert_eq!(theme_clicks.get(), 1, "Theme toggle must fire after TitleBar click");
+        assert_eq!(
+            theme_clicks.get(),
+            1,
+            "Theme toggle must fire after TitleBar click"
+        );
 
         // 2. Plain single click on Brand logo must not wedge subsequent clicks
         click(60.0, 30.0);
         click(1138.0, 32.0);
-        assert_eq!(theme_clicks.get(), 2, "Theme toggle must fire after Brand click");
+        assert_eq!(
+            theme_clicks.get(),
+            2,
+            "Theme toggle must fire after Brand click"
+        );
 
         // 3. TitleBar spacer drag without PointerReleased must NOT leave any TouchArea grabbing!
         drag_without_release(640.0, 30.0, 700.0, 54.0);
@@ -1009,7 +1025,11 @@ mod tests {
         // 5. Double-clicking TitleBar spacer must invoke toggle-maximize
         click(640.0, 30.0);
         click(640.0, 30.0);
-        assert_eq!(max_toggles.get(), 1, "Double-clicking TitleBar spacer must toggle maximize");
+        assert_eq!(
+            max_toggles.get(),
+            1,
+            "Double-clicking TitleBar spacer must toggle maximize"
+        );
 
         // 6. Clicking the 6px East border must not wedge input (handled natively by Window.resize-border-width)
         sw.dispatch_event(SlintEvent::PointerMoved {
@@ -1020,7 +1040,11 @@ mod tests {
             button: PointerEventButton::Left,
         });
         click(1138.0, 32.0);
-        assert_eq!(theme_clicks.get(), 4, "Theme toggle must fire after border press");
+        assert_eq!(
+            theme_clicks.get(),
+            4,
+            "Theme toggle must fire after border press"
+        );
 
         // 7. Focus Mode header drag without PointerReleased must NOT wedge Focus Mode buttons!
         app.set_focus_mode(true);

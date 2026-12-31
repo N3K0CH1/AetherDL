@@ -17,27 +17,27 @@ use aether_core::models::GrabbedItem;
 use aether_core::proxy::normalize_proxy_url;
 use aether_core::quotas::host_key_from_url;
 use aether_core::security::{is_valid_remote_http_url, sanitize_filename};
-use aether_net::client::{
-    detect_captcha_or_challenge, filename_from_url, map_wreq_error, ManagedCookieJar,
-};
 use aether_net::DEFAULT_USER_AGENT;
-use base64::engine::general_purpose::STANDARD as B64_STD;
+use aether_net::client::{
+    ManagedCookieJar, detect_captcha_or_challenge, filename_from_url, map_wreq_error,
+};
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use futures::stream::{self, StreamExt};
 use parking_lot::Mutex;
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
 use scraper::{Html, Selector};
 use serde_json::Value;
 use url::Url;
 
 use crate::{
-    browser_headers, build_initial_jar, build_resolver_client, check_html_cooldown,
-    check_proxy_hop, extract_direct_meta, fetch_html_or_direct, finalize_probed_headers,
-    format_wait_duration, has_strong_cooldown_context, html_unescape, make_direct_item,
-    make_error_item, map_net_err, parse_host_cooldown_seconds, probe_resolved_direct,
-    redact_err_for_ctx, resolve_relative_url, scoped_cookie_header, send_get_single,
-    send_post_form, try_read_bounded_text, ResolverContext, ResolverError, MAX_RESOLVER_HTML_BYTES,
+    MAX_RESOLVER_HTML_BYTES, ResolverContext, ResolverError, browser_headers, build_initial_jar,
+    build_resolver_client, check_html_cooldown, check_proxy_hop, extract_direct_meta,
+    fetch_html_or_direct, finalize_probed_headers, format_wait_duration,
+    has_strong_cooldown_context, html_unescape, make_direct_item, make_error_item, map_net_err,
+    parse_host_cooldown_seconds, probe_resolved_direct, redact_err_for_ctx, resolve_relative_url,
+    scoped_cookie_header, send_get_single, send_post_form, try_read_bounded_text,
 };
 
 fn json_u64(v: Option<&Value>) -> u64 {
@@ -96,15 +96,18 @@ pub fn parse_mediafire_html(html_text: &str, page_url: &str) -> Option<String> {
                 if h.starts_with("http://") || h.starts_with("https://") {
                     return Some(h.to_string());
                 }
-                if h.starts_with('/') && !h.starts_with("/?")
-                    && let Some(joined) = resolve_relative_url(page_url, h) {
-                        return Some(joined);
-                    }
+                if h.starts_with('/')
+                    && !h.starts_with("/?")
+                    && let Some(joined) = resolve_relative_url(page_url, h)
+                {
+                    return Some(joined);
+                }
             }
         }
     }
-    let re = FALLBACK_RE
-        .get_or_init(|| Regex::new(r#"https?://download\d*\.mediafire\.com/[^\s"'<>\\]+"#).unwrap());
+    let re = FALLBACK_RE.get_or_init(|| {
+        Regex::new(r#"https?://download\d*\.mediafire\.com/[^\s"'<>\\]+"#).unwrap()
+    });
     re.find(html_text).map(|m| m.as_str().to_string())
 }
 
@@ -137,7 +140,8 @@ async fn resolve_mediafire_file(
     if let Some(gate) = detect_captcha_or_challenge(&res.html, res.status_code) {
         return Ok(make_error_item(url, "MediaFire", &gate, Some(true)));
     }
-    if let Some(cd) = check_html_cooldown(&res.html, "mediafire", "MediaFire", ctx.raise_on_cooldown)?
+    if let Some(cd) =
+        check_html_cooldown(&res.html, "mediafire", "MediaFire", ctx.raise_on_cooldown)?
     {
         return Ok(make_error_item(url, "MediaFire", &cd, Some(true)));
     }
@@ -196,7 +200,10 @@ async fn resolve_mediafire_file(
         Err(e) => Ok(make_error_item(
             url,
             "MediaFire",
-            &format!("MediaFire probe failed: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+            &format!(
+                "MediaFire probe failed: {}",
+                redact_err_for_ctx(&e.to_string(), ctx)
+            ),
             Some(true),
         )),
     }
@@ -334,7 +341,10 @@ pub async fn resolve_mediafire(
         Err(e) => Ok(vec![make_error_item(
             url,
             "MediaFire",
-            &format!("MediaFire error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+            &format!(
+                "MediaFire error: {}",
+                redact_err_for_ctx(&e.to_string(), ctx)
+            ),
             Some(true),
         )]),
     }
@@ -383,9 +393,11 @@ async fn get_gofile_token(
         let mut guard = gofile_token_cache().lock();
         guard.retain(|_, (ts, _)| ts.elapsed() < GOFILE_TOKEN_TTL);
         if let Some((ts, tok)) = guard.get(&cache_key)
-            && !tok.is_empty() && ts.elapsed() < GOFILE_TOKEN_TTL {
-                return Ok(tok.clone());
-            }
+            && !tok.is_empty()
+            && ts.elapsed() < GOFILE_TOKEN_TTL
+        {
+            return Ok(tok.clone());
+        }
     }
 
     let accounts_url = "https://api.gofile.io/accounts";
@@ -402,7 +414,9 @@ async fn get_gofile_token(
         if let Some(gate) = detect_captcha_or_challenge(&body, status) {
             return Err(ResolverError::Other(gate));
         }
-        return Err(ResolverError::Other(format!("GoFile API returned HTTP {status}")));
+        return Err(ResolverError::Other(format!(
+            "GoFile API returned HTTP {status}"
+        )));
     };
     let token = val
         .pointer("/data/token")
@@ -411,19 +425,22 @@ async fn get_gofile_token(
         .trim()
         .to_string();
     if token.is_empty() {
-        return Err(ResolverError::Other("Could not acquire GoFile guest token".into()));
+        return Err(ResolverError::Other(
+            "Could not acquire GoFile guest token".into(),
+        ));
     }
 
     let mut guard = gofile_token_cache().lock();
     guard.retain(|_, (ts, _)| ts.elapsed() < GOFILE_TOKEN_TTL);
-    if !guard.contains_key(&cache_key) && guard.len() >= GOFILE_PROXY_CACHE_MAX
+    if !guard.contains_key(&cache_key)
+        && guard.len() >= GOFILE_PROXY_CACHE_MAX
         && let Some(oldest_key) = guard
             .iter()
             .min_by_key(|(_, (ts, _))| *ts)
             .map(|(k, _)| k.clone())
-        {
-            guard.remove(&oldest_key);
-        }
+    {
+        guard.remove(&oldest_key);
+    }
     guard.insert(cache_key, (Instant::now(), token.clone()));
     Ok(token)
 }
@@ -439,9 +456,10 @@ async fn get_gofile_wt(
         let guard = gofile_wt_cache().lock();
         if !force_refresh
             && let Some(ts) = guard.0
-                && ts.elapsed() < GOFILE_WT_TTL {
-                    return Ok(guard.1.clone());
-                }
+            && ts.elapsed() < GOFILE_WT_TTL
+        {
+            return Ok(guard.1.clone());
+        }
         guard.1.clone()
     };
 
@@ -455,15 +473,15 @@ async fn get_gofile_wt(
         && resp.status().as_u16() == 200
         && let Ok(txt) = try_read_bounded_text(resp, 256 * 1024).await
     {
-            let re = WT_RE
-                .get_or_init(|| Regex::new(r#"wt\s*[:=]\s*["']([A-Za-z0-9_-]{8,32})["']"#).unwrap());
-            if let Some(caps) = re.captures(&txt) {
-                let wt = caps[1].to_string();
-                let mut guard = gofile_wt_cache().lock();
-                *guard = (Some(Instant::now()), wt.clone());
-                return Ok(wt);
-            }
+        let re = WT_RE
+            .get_or_init(|| Regex::new(r#"wt\s*[:=]\s*["']([A-Za-z0-9_-]{8,32})["']"#).unwrap());
+        if let Some(caps) = re.captures(&txt) {
+            let wt = caps[1].to_string();
+            let mut guard = gofile_wt_cache().lock();
+            *guard = (Some(Instant::now()), wt.clone());
+            return Ok(wt);
         }
+    }
     Ok(fallback)
 }
 
@@ -500,9 +518,7 @@ pub fn parse_gofile_response(
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        if link.is_empty()
-            || link.chars().any(char::is_control)
-            || !is_valid_remote_http_url(link)
+        if link.is_empty() || link.chars().any(char::is_control) || !is_valid_remote_http_url(link)
         {
             continue;
         }
@@ -514,11 +530,7 @@ pub fn parse_gofile_response(
                 .unwrap_or(&filename_from_url(link, "")),
         );
         let size = json_u64(child.get("size"));
-        let child_id = child
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
+        let child_id = child.get("id").and_then(Value::as_str).unwrap_or("").trim();
         let item_url = if (entries.len() > 1 || force_fragment) && !child_id.is_empty() {
             format!("{page_url}#{child_id}")
         } else if entries.len() > 1 {
@@ -592,7 +604,14 @@ pub async fn resolve_gofile(
     let mut token = match get_gofile_token(&client, url, ctx, false).await {
         Ok(t) => t,
         Err(e @ ResolverError::ProxyRequired(_)) => return Err(e),
-        Err(e) => return Ok(vec![make_error_item(url, "GoFile", &e.to_string(), Some(true))]),
+        Err(e) => {
+            return Ok(vec![make_error_item(
+                url,
+                "GoFile",
+                &e.to_string(),
+                Some(true),
+            )]);
+        }
     };
     let mut wt = get_gofile_wt(&client, url, ctx, false).await?;
 
@@ -603,7 +622,9 @@ pub async fn resolve_gofile(
         let origin_s = url.to_string();
         async move {
             if !is_valid_gofile_cid(&cid) {
-                return Err(ResolverError::Other("Invalid GoFile content identifier".into()));
+                return Err(ResolverError::Other(
+                    "Invalid GoFile content identifier".into(),
+                ));
             }
             let endpoint = format!(
                 "https://api.gofile.io/contents/{}?wt={}",
@@ -652,18 +673,19 @@ pub async fn resolve_gofile(
         "error-notAuth" | "error-auth" | "error-token" | "error-wt" | "error-badRequest"
     ) || matches!(res_status, 401 | 403)
         || (res_json.is_none() && res_status >= 400))
-        && let Ok(new_tok) = get_gofile_token(&client, url, ctx, true).await {
-            token = new_tok;
-            wt = get_gofile_wt(&client, url, ctx, true).await?;
-            match fetch_contents(content_id.clone(), token.clone(), wt.clone()).await {
-                Ok((j2, s2)) => {
-                    res_json = j2;
-                    res_status = s2;
-                }
-                Err(e @ ResolverError::ProxyRequired(_)) => return Err(e),
-                Err(_) => {}
+        && let Ok(new_tok) = get_gofile_token(&client, url, ctx, true).await
+    {
+        token = new_tok;
+        wt = get_gofile_wt(&client, url, ctx, true).await?;
+        match fetch_contents(content_id.clone(), token.clone(), wt.clone()).await {
+            Ok((j2, s2)) => {
+                res_json = j2;
+                res_status = s2;
             }
+            Err(e @ ResolverError::ProxyRequired(_)) => return Err(e),
+            Err(_) => {}
         }
+    }
 
     let Some(root_json) = res_json else {
         return Ok(vec![make_error_item(
@@ -703,8 +725,12 @@ pub async fn resolve_gofile(
             .and_then(Value::as_str)
             .unwrap_or("GoFile"),
     );
-    let mut items =
-        parse_gofile_response(&root_json, &token, &clean_page_url, !wanted_child.is_empty());
+    let mut items = parse_gofile_response(
+        &root_json,
+        &token,
+        &clean_page_url,
+        !wanted_child.is_empty(),
+    );
 
     // BFS nested subfolders (depth <= 3, total files <= 200)
     let mut visited = HashSet::new();
@@ -808,7 +834,10 @@ pub async fn resolve_pixeldrain(
                 return Ok(vec![make_error_item(
                     url,
                     "Pixeldrain",
-                    &format!("Pixeldrain error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                    &format!(
+                        "Pixeldrain error: {}",
+                        redact_err_for_ctx(&e.to_string(), ctx)
+                    ),
                     Some(true),
                 )]);
             }
@@ -831,7 +860,10 @@ pub async fn resolve_pixeldrain(
                 return Ok(vec![make_error_item(
                     url,
                     "Pixeldrain",
-                    &format!("Pixeldrain error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                    &format!(
+                        "Pixeldrain error: {}",
+                        redact_err_for_ctx(&e.to_string(), ctx)
+                    ),
                     Some(true),
                 )]);
             }
@@ -860,14 +892,11 @@ pub async fn resolve_pixeldrain(
                 return Ok(vec![make_error_item(url, "Pixeldrain", &msg, Some(true))]);
             }
             if gate.is_none()
-                && let Some(cd) = check_html_cooldown(
-                    &body,
-                    "pixeldrain",
-                    "Pixeldrain",
-                    ctx.raise_on_cooldown,
-                )? {
-                    return Ok(vec![make_error_item(url, "Pixeldrain", &cd, Some(true))]);
-                }
+                && let Some(cd) =
+                    check_html_cooldown(&body, "pixeldrain", "Pixeldrain", ctx.raise_on_cooldown)?
+            {
+                return Ok(vec![make_error_item(url, "Pixeldrain", &cd, Some(true))]);
+            }
             return Ok(vec![make_error_item(
                 url,
                 "Pixeldrain",
@@ -902,7 +931,9 @@ pub async fn resolve_pixeldrain(
             return Ok(vec![make_error_item(
                 url,
                 "Pixeldrain",
-                &format!("Pixeldrain limit/CAPTCHA active ({msg}). Open in app or wait for cooldown."),
+                &format!(
+                    "Pixeldrain limit/CAPTCHA active ({msg}). Open in app or wait for cooldown."
+                ),
                 Some(true),
             )]);
         }
@@ -912,24 +943,24 @@ pub async fn resolve_pixeldrain(
                 .get("name")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-            {
-                let mut dl_hdrs = HashMap::new();
-                let ck = scoped_cookie_header(&jar, &direct, url);
-                if !ck.is_empty() {
-                    dl_hdrs.insert("Cookie".into(), ck);
-                }
-                return Ok(vec![make_direct_item(
-                    url,
-                    &direct,
-                    &sanitize_filename(name),
-                    "Pixeldrain",
-                    json_u64(info.get("size")),
-                    true,
-                    info.get("mime_type").and_then(Value::as_str).unwrap_or(""),
-                    dl_hdrs,
-                    "pixeldrain",
-                )]);
+        {
+            let mut dl_hdrs = HashMap::new();
+            let ck = scoped_cookie_header(&jar, &direct, url);
+            if !ck.is_empty() {
+                dl_hdrs.insert("Cookie".into(), ck);
             }
+            return Ok(vec![make_direct_item(
+                url,
+                &direct,
+                &sanitize_filename(name),
+                "Pixeldrain",
+                json_u64(info.get("size")),
+                true,
+                info.get("mime_type").and_then(Value::as_str).unwrap_or(""),
+                dl_hdrs,
+                "pixeldrain",
+            )]);
+        }
         // Fallback probe of direct endpoint
         let mut probe_hdrs = base_hdrs.clone();
         let ck_probe = scoped_cookie_header(&jar, &direct, url);
@@ -1034,7 +1065,10 @@ pub async fn resolve_pixeldrain(
         let mut items = Vec::new();
         if let Some(files) = data.get("files").and_then(Value::as_array) {
             for f in files {
-                let Some(fid) = f.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                let Some(fid) = f
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                 else {
                     continue;
                 };
@@ -1145,7 +1179,10 @@ pub async fn resolve_buzzheavier(
             return Ok(vec![make_error_item(
                 url,
                 "Buzzheavier",
-                &format!("Buzzheavier error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                &format!(
+                    "Buzzheavier error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
                 Some(true),
             )]);
         }
@@ -1205,7 +1242,10 @@ pub async fn resolve_buzzheavier(
             return Ok(vec![make_error_item(
                 url,
                 "Buzzheavier",
-                &format!("Buzzheavier error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                &format!(
+                    "Buzzheavier error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
                 Some(true),
             )]);
         }
@@ -1320,7 +1360,10 @@ pub async fn resolve_buzzheavier(
         Err(e) => Ok(vec![make_error_item(
             url,
             "Buzzheavier",
-            &format!("Buzzheavier error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+            &format!(
+                "Buzzheavier error: {}",
+                redact_err_for_ctx(&e.to_string(), ctx)
+            ),
             Some(true),
         )]),
     }
@@ -1329,7 +1372,10 @@ pub async fn resolve_buzzheavier(
 // ── 5. KrakenFiles ─────────────────────────────────────────────────────────────────────────
 
 /// Extract `(action_url, token, filename)` from a KrakenFiles HTML page (`form#dl-form`).
-pub fn parse_krakenfiles_html(html_text: &str, page_url: &str) -> (Option<String>, Option<String>, String) {
+pub fn parse_krakenfiles_html(
+    html_text: &str,
+    page_url: &str,
+) -> (Option<String>, Option<String>, String) {
     let doc = Html::parse_document(html_text);
     let Ok(form_sel) = Selector::parse("form#dl-form") else {
         return (None, None, String::new());
@@ -1391,7 +1437,10 @@ pub async fn resolve_krakenfiles(
             return Ok(vec![make_error_item(
                 url,
                 "Krakenfiles",
-                &format!("Krakenfiles error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                &format!(
+                    "Krakenfiles error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
                 Some(true),
             )]);
         }
@@ -1447,7 +1496,10 @@ pub async fn resolve_krakenfiles(
             return Ok(vec![make_error_item(
                 url,
                 "Krakenfiles",
-                &format!("Krakenfiles error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                &format!(
+                    "Krakenfiles error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
                 Some(true),
             )]);
         }
@@ -1459,7 +1511,10 @@ pub async fn resolve_krakenfiles(
             return Ok(vec![make_error_item(
                 url,
                 "Krakenfiles",
-                &format!("Krakenfiles error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                &format!(
+                    "Krakenfiles error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
                 Some(true),
             )]);
         }
@@ -1475,11 +1530,7 @@ pub async fn resolve_krakenfiles(
             Some(true),
         )]);
     };
-    let raw_direct = data
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+    let raw_direct = data.get("url").and_then(Value::as_str).unwrap_or("").trim();
     if raw_direct.is_empty() {
         let st = data
             .get("status")
@@ -1492,7 +1543,8 @@ pub async fn resolve_krakenfiles(
             Some(true),
         )]);
     }
-    let direct = resolve_relative_url(&res.final_url, raw_direct).unwrap_or_else(|| raw_direct.to_string());
+    let direct =
+        resolve_relative_url(&res.final_url, raw_direct).unwrap_or_else(|| raw_direct.to_string());
     let mut extra = HashMap::new();
     extra.insert("Referer".into(), res.final_url.clone());
     let ck = scoped_cookie_header(&jar, &direct, &res.final_url);
@@ -1541,7 +1593,10 @@ pub async fn resolve_krakenfiles(
         Err(e) => Ok(vec![make_error_item(
             url,
             "Krakenfiles",
-            &format!("Krakenfiles probe failed: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+            &format!(
+                "Krakenfiles probe failed: {}",
+                redact_err_for_ctx(&e.to_string(), ctx)
+            ),
             Some(true),
         )]),
     }
@@ -1589,7 +1644,10 @@ pub async fn resolve_workupload(
             return Ok(vec![make_error_item(
                 url,
                 "Workupload",
-                &format!("Workupload error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                &format!(
+                    "Workupload error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
                 Some(true),
             )]);
         }
@@ -1636,7 +1694,10 @@ pub async fn resolve_workupload(
             return Ok(vec![make_error_item(
                 url,
                 "Workupload",
-                &format!("Workupload error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                &format!(
+                    "Workupload error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
                 Some(true),
             )]);
         }
@@ -1664,7 +1725,10 @@ pub async fn resolve_workupload(
             return Ok(vec![make_error_item(
                 url,
                 "Workupload",
-                &format!("Workupload error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                &format!(
+                    "Workupload error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
                 Some(true),
             )]);
         }
@@ -1676,7 +1740,10 @@ pub async fn resolve_workupload(
             return Ok(vec![make_error_item(
                 url,
                 "Workupload",
-                &format!("Workupload error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                &format!(
+                    "Workupload error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
                 Some(true),
             )]);
         }
@@ -1743,7 +1810,10 @@ pub async fn resolve_workupload(
         Err(e) => Ok(vec![make_error_item(
             url,
             "Workupload",
-            &format!("Workupload error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+            &format!(
+                "Workupload error: {}",
+                redact_err_for_ctx(&e.to_string(), ctx)
+            ),
             Some(true),
         )]),
     }
@@ -1794,7 +1864,10 @@ pub async fn resolve_fuckingfast(
             return Ok(vec![make_error_item(
                 url,
                 "FuckingFast",
-                &format!("FuckingFast error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                &format!(
+                    "FuckingFast error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
                 Some(true),
             )]);
         }
@@ -1851,7 +1924,10 @@ pub async fn resolve_fuckingfast(
         Err(e) => Ok(vec![make_error_item(
             url,
             "FuckingFast",
-            &format!("FuckingFast error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+            &format!(
+                "FuckingFast error: {}",
+                redact_err_for_ctx(&e.to_string(), ctx)
+            ),
             Some(true),
         )]),
     }
@@ -1872,10 +1948,11 @@ pub fn parse_1fichier_html(
     let doc = Html::parse_document(html_text);
     if let Ok(sel) = Selector::parse("a.ok.btn-general, a[href*='1fichier.com/c']")
         && let Some(ok_btn) = doc.select(&sel).next()
-            && let Some(href) = ok_btn.value().attr("href")
-                && let Some(joined) = resolve_relative_url(page_url, href) {
-                    return (Some(joined), None);
-                }
+        && let Some(href) = ok_btn.value().attr("href")
+        && let Some(joined) = resolve_relative_url(page_url, href)
+    {
+        return (Some(joined), None);
+    }
     if let Some(wait_s) = parse_host_cooldown_seconds(html_text, true) {
         return (
             None,
@@ -1909,16 +1986,23 @@ pub fn parse_1fichier_html(
         );
     }
     if let Ok(sel) = Selector::parse(r#"input[name="adz"]"#)
-        && doc.select(&sel).next().is_some() {
-            return (
-                None,
-                Some("1Fichier requires clicking through its browser download page.".into()),
-            );
-        }
-    (None, Some("Could not locate direct 1Fichier download link.".into()))
+        && doc.select(&sel).next().is_some()
+    {
+        return (
+            None,
+            Some("1Fichier requires clicking through its browser download page.".into()),
+        );
+    }
+    (
+        None,
+        Some("Could not locate direct 1Fichier download link.".into()),
+    )
 }
 
-fn extract_1fichier_adz_form(html_text: &str, page_url: &str) -> Option<(String, Vec<(String, String)>)> {
+fn extract_1fichier_adz_form(
+    html_text: &str,
+    page_url: &str,
+) -> Option<(String, Vec<(String, String)>)> {
     let doc = Html::parse_document(html_text);
     let adz_sel = Selector::parse(r#"input[name="adz"]"#).ok()?;
     let adz_el = doc.select(&adz_sel).next()?;
@@ -1935,9 +2019,10 @@ fn extract_1fichier_adz_form(html_text: &str, page_url: &str) -> Option<(String,
         if form.select(&adz_sel).next().is_some() {
             matched_form = true;
             if let Some(act) = form.value().attr("action").filter(|s| !s.trim().is_empty())
-                && let Some(joined) = resolve_relative_url(page_url, act) {
-                    action = joined;
-                }
+                && let Some(joined) = resolve_relative_url(page_url, act)
+            {
+                action = joined;
+            }
             let mut fields_vec = extract_html_form_fields(form, &["dl_no_ssl"], None);
             for (k, v) in fields_vec.drain(..) {
                 fields.insert(k, v);
@@ -1949,12 +2034,17 @@ fn extract_1fichier_adz_form(html_text: &str, page_url: &str) -> Option<(String,
         fields.insert("adz".into(), adz_val);
     }
     fields.remove("dl_no_ssl");
-    fields.entry("dlinline".into()).or_insert_with(|| "on".into());
+    fields
+        .entry("dlinline".into())
+        .or_insert_with(|| "on".into());
 
     Some((action, fields.into_iter().collect()))
 }
 
-fn check_1fichier_cooldown_err(html_text: &str, raise_on_cooldown: bool) -> Result<(), ResolverError> {
+fn check_1fichier_cooldown_err(
+    html_text: &str,
+    raise_on_cooldown: bool,
+) -> Result<(), ResolverError> {
     if !raise_on_cooldown || html_text.is_empty() {
         return Ok(());
     }
@@ -2005,7 +2095,10 @@ pub async fn resolve_1fichier(
             return Ok(vec![make_error_item(
                 url,
                 "1Fichier",
-                &format!("1Fichier error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+                &format!(
+                    "1Fichier error: {}",
+                    redact_err_for_ctx(&e.to_string(), ctx)
+                ),
                 Some(true),
             )]);
         }
@@ -2031,82 +2124,89 @@ pub async fn resolve_1fichier(
     if direct.is_none()
         && res.status_code < 400
         && detect_captcha_or_challenge(&res.html, res.status_code).is_none()
-        && let Some((action, post_fields)) = extract_1fichier_adz_form(&res.html, &eff_url) {
-            let mut post_hdrs = HashMap::new();
-            post_hdrs.insert("User-Agent".into(), DEFAULT_USER_AGENT.into());
-            post_hdrs.insert("Referer".into(), eff_url.clone());
+        && let Some((action, post_fields)) = extract_1fichier_adz_form(&res.html, &eff_url)
+    {
+        let mut post_hdrs = HashMap::new();
+        post_hdrs.insert("User-Agent".into(), DEFAULT_USER_AGENT.into());
+        post_hdrs.insert("Referer".into(), eff_url.clone());
 
-            let (post_r, post_final_url) = match send_post_form(
-                &client,
-                url,
-                &action,
-                &post_fields,
-                &post_hdrs,
-                true,
-                ctx,
-                &mut jar,
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(e @ ResolverError::ProxyRequired(_)) => return Err(e),
-                Err(ResolverError::BlockedInternal(_)) => {
-                    return Ok(vec![blocked_error_item(url, "1Fichier")]);
-                }
-                Err(e) => {
-                    return Ok(vec![make_error_item(
-                        url,
-                        "1Fichier",
-                        &format!("1Fichier error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
-                        Some(true),
-                    )]);
-                }
-            };
-            let post_status = post_r.status().as_u16();
-            let (is_html, is_attach, ctype, fname, clen, supports_range) =
-                extract_direct_meta(&post_r, &post_final_url);
-            if !is_html
-                && post_status < 400
-                && (is_attach || (!ctype.is_empty() && !ctype.starts_with("text/")))
-            {
-                let mut extra_p = HashMap::new();
-                extra_p.insert("Referer".into(), eff_url.clone());
-                crate::strip_https_referer_on_http_target(&mut extra_p, &post_final_url);
-                let ck_p = scoped_cookie_header(&jar, &post_final_url, &eff_url);
-                if !ck_p.is_empty() {
-                    extra_p.insert("Cookie".into(), ck_p);
-                }
-                return Ok(vec![make_direct_item(
+        let (post_r, post_final_url) = match send_post_form(
+            &client,
+            url,
+            &action,
+            &post_fields,
+            &post_hdrs,
+            true,
+            ctx,
+            &mut jar,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e @ ResolverError::ProxyRequired(_)) => return Err(e),
+            Err(ResolverError::BlockedInternal(_)) => {
+                return Ok(vec![blocked_error_item(url, "1Fichier")]);
+            }
+            Err(e) => {
+                return Ok(vec![make_error_item(
                     url,
-                    &post_final_url,
-                    &fname,
                     "1Fichier",
-                    clen,
-                    supports_range,
-                    &ctype,
-                    extra_p,
-                    "1fichier",
+                    &format!(
+                        "1Fichier error: {}",
+                        redact_err_for_ctx(&e.to_string(), ctx)
+                    ),
+                    Some(true),
                 )]);
             }
-            eff_url = post_final_url;
-            let post_html = match try_read_bounded_text(post_r, MAX_RESOLVER_HTML_BYTES).await {
-                Ok(h) => h,
-                Err(e) => {
-                    return Ok(vec![make_error_item(
-                        url,
-                        "1Fichier",
-                        &format!("1Fichier error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
-                        Some(true),
-                    )]);
-                }
-            };
-            let (d2, e2) = parse_1fichier_html(&post_html, &eff_url, post_status);
-            direct = d2;
-            err = e2;
-            if direct.is_none() {
-                check_1fichier_cooldown_err(&post_html, ctx.raise_on_cooldown)?;
+        };
+        let post_status = post_r.status().as_u16();
+        let (is_html, is_attach, ctype, fname, clen, supports_range) =
+            extract_direct_meta(&post_r, &post_final_url);
+        if !is_html
+            && post_status < 400
+            && (is_attach || (!ctype.is_empty() && !ctype.starts_with("text/")))
+        {
+            let mut extra_p = HashMap::new();
+            extra_p.insert("Referer".into(), eff_url.clone());
+            crate::strip_https_referer_on_http_target(&mut extra_p, &post_final_url);
+            let ck_p = scoped_cookie_header(&jar, &post_final_url, &eff_url);
+            if !ck_p.is_empty() {
+                extra_p.insert("Cookie".into(), ck_p);
             }
+            return Ok(vec![make_direct_item(
+                url,
+                &post_final_url,
+                &fname,
+                "1Fichier",
+                clen,
+                supports_range,
+                &ctype,
+                extra_p,
+                "1fichier",
+            )]);
         }
+        eff_url = post_final_url;
+        let post_html = match try_read_bounded_text(post_r, MAX_RESOLVER_HTML_BYTES).await {
+            Ok(h) => h,
+            Err(e) => {
+                return Ok(vec![make_error_item(
+                    url,
+                    "1Fichier",
+                    &format!(
+                        "1Fichier error: {}",
+                        redact_err_for_ctx(&e.to_string(), ctx)
+                    ),
+                    Some(true),
+                )]);
+            }
+        };
+        let (d2, e2) = parse_1fichier_html(&post_html, &eff_url, post_status);
+        direct = d2;
+        err = e2;
+        if direct.is_none() {
+            check_1fichier_cooldown_err(&post_html, ctx.raise_on_cooldown)?;
+        }
+    }
 
     let Some(direct_url) = direct else {
         return Ok(vec![make_error_item(
@@ -2155,7 +2255,10 @@ pub async fn resolve_1fichier(
         Err(e) => Ok(vec![make_error_item(
             url,
             "1Fichier",
-            &format!("1Fichier error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+            &format!(
+                "1Fichier error: {}",
+                redact_err_for_ctx(&e.to_string(), ctx)
+            ),
             Some(true),
         )]),
     }
@@ -2187,9 +2290,10 @@ pub fn parse_qiwigg_html(html_text: &str, page_url: &str) -> (Option<String>, St
         };
         if let Some(el) = doc.select(&sel).next()
             && let Some(href) = el.value().attr("href")
-                && let Some(joined) = resolve_relative_url(page_url, href) {
-                    return (Some(joined), fname);
-                }
+            && let Some(joined) = resolve_relative_url(page_url, href)
+        {
+            return (Some(joined), fname);
+        }
     }
 
     let re = CDN_RE.get_or_init(|| {
@@ -2326,13 +2430,21 @@ fn extract_html_form_fields(
         }
         let tag = el.name();
         if tag.eq_ignore_ascii_case("input") {
-            let itype = el.attr("type").unwrap_or("text").trim().to_ascii_lowercase();
+            let itype = el
+                .attr("type")
+                .unwrap_or("text")
+                .trim()
+                .to_ascii_lowercase();
             let val = el.attr("value").unwrap_or("").to_string();
             match itype.as_str() {
                 "button" | "reset" | "image" | "file" => continue,
                 "checkbox" | "radio" => {
                     if el.attr("checked").is_some() {
-                        let v = if val.is_empty() { "on".to_string() } else { val };
+                        let v = if val.is_empty() {
+                            "on".to_string()
+                        } else {
+                            val
+                        };
                         fields.push((name.to_string(), v));
                     }
                 }
@@ -2340,7 +2452,11 @@ fn extract_html_form_fields(
                 _ => fields.push((name.to_string(), val)),
             }
         } else if tag.eq_ignore_ascii_case("button") {
-            let btype = el.attr("type").unwrap_or("submit").trim().to_ascii_lowercase();
+            let btype = el
+                .attr("type")
+                .unwrap_or("submit")
+                .trim()
+                .to_ascii_lowercase();
             if btype.is_empty() || btype == "submit" {
                 let val = el.attr("value").unwrap_or("").to_string();
                 submits.push((name.to_string(), val));
@@ -2361,8 +2477,7 @@ fn extract_html_form_fields(
                 }
                 let in_disabled_optgroup = opt.ancestors().any(|anc| {
                     anc.value().as_element().is_some_and(|ae| {
-                        ae.name().eq_ignore_ascii_case("optgroup")
-                            && ae.attr("disabled").is_some()
+                        ae.name().eq_ignore_ascii_case("optgroup") && ae.attr("disabled").is_some()
                     })
                 });
                 if in_disabled_optgroup {
@@ -2439,34 +2554,37 @@ fn extract_xfs_post_url(post_html: &str, ct_post: &str, page_eff_url: &str) -> O
     let trimmed = post_html.trim_start();
     if (ct_post.contains("json") || trimmed.starts_with('{'))
         && let Ok(val) = serde_json::from_str::<Value>(post_html)
-            && let Some(u) = val
-                .get("url")
-                .or_else(|| val.pointer("/data/url"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return resolve_relative_url(page_eff_url, u).or_else(|| Some(u.to_string()));
-            }
+        && let Some(u) = val
+            .get("url")
+            .or_else(|| val.pointer("/data/url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return resolve_relative_url(page_eff_url, u).or_else(|| Some(u.to_string()));
+    }
 
     let doc = Html::parse_document(post_html);
     if let Ok(a_sel) = Selector::parse("a[href]") {
         for a_tag in doc.select(&a_sel) {
-            if let Some(href) = a_tag.value().attr("href").map(str::trim).filter(|s| !s.is_empty())
+            if let Some(href) = a_tag
+                .value()
+                .attr("href")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 && let Some(abs_href) = resolve_relative_url(page_eff_url, href)
-                    && let Ok(p) = Url::parse(&abs_href)
-                        && (p.path().contains("/d/") || p.path().contains("/cgi-bin/dl.cgi")) {
-                            return Some(abs_href);
-                        }
+                && let Ok(p) = Url::parse(&abs_href)
+                && (p.path().contains("/d/") || p.path().contains("/cgi-bin/dl.cgi"))
+            {
+                return Some(abs_href);
+            }
         }
     }
 
     let dl_re = DL_RE.get_or_init(|| {
         Regex::new(r#"(?i)https?://[^\s"'<>]+(?:/d/|/cgi-bin/dl\.cgi)[^\s"'<>]*"#).unwrap()
     });
-    dl_re
-        .find(post_html)
-        .map(|m| html_unescape(m.as_str()))
+    dl_re.find(post_html).map(|m| html_unescape(m.as_str()))
 }
 
 /// Resolve a Send.cm / Send.now or DataNodes XFileSharing link.
@@ -2532,11 +2650,10 @@ pub async fn resolve_sendcm_or_datanodes(
     }
     if let Some(wait_pre) = parse_host_cooldown_seconds(&res.html, false)
         && (wait_pre >= 30 || has_strong_cooldown_context(&res.html))
-            && let Some(cd) =
-                check_html_cooldown(&res.html, &hkey, label, ctx.raise_on_cooldown)?
-            {
-                return Ok(vec![make_error_item(url, label, &cd, Some(true))]);
-            }
+        && let Some(cd) = check_html_cooldown(&res.html, &hkey, label, ctx.raise_on_cooldown)?
+    {
+        return Ok(vec![make_error_item(url, label, &cd, Some(true))]);
+    }
 
     if let Some((action, form_fields)) = extract_xfs_form(&res.html, &res.final_url) {
         let mut post_hdrs = HashMap::new();
@@ -2635,9 +2752,10 @@ pub async fn resolve_sendcm_or_datanodes(
             }
         }
         if !loc.is_empty()
-            && let Some(resolved_loc) = resolve_relative_url(&res.final_url, &loc) {
-                loc = resolved_loc;
-            }
+            && let Some(resolved_loc) = resolve_relative_url(&res.final_url, &loc)
+        {
+            loc = resolved_loc;
+        }
         if loc.starts_with("http://") || loc.starts_with("https://") {
             let mut extra = HashMap::new();
             extra.insert("Referer".into(), res.final_url.clone());
@@ -2693,11 +2811,10 @@ pub async fn resolve_sendcm_or_datanodes(
             }
         }
         if !post_html.is_empty()
-            && let Some(cd) =
-                check_html_cooldown(&post_html, &hkey, label, ctx.raise_on_cooldown)?
-            {
-                return Ok(vec![make_error_item(url, label, &cd, Some(true))]);
-            }
+            && let Some(cd) = check_html_cooldown(&post_html, &hkey, label, ctx.raise_on_cooldown)?
+        {
+            return Ok(vec![make_error_item(url, label, &cd, Some(true))]);
+        }
     }
 
     if let Some(cd) = check_html_cooldown(&res.html, &hkey, label, ctx.raise_on_cooldown)? {
@@ -2717,13 +2834,44 @@ mod tests {
 
     #[test]
     fn mediafire_scrambled_url_and_fallback() {
+        let page = "https://www.mediafire.com/file/xyz/game.zip/file";
+
+        // 1. Valid base64 `data-scrambled-url`
         let encoded = B64_STD.encode("https://download1234.mediafire.com/abc/game.zip");
         let html = format!(r#"<a id="downloadButton" data-scrambled-url="{encoded}">Download</a>"#);
         assert_eq!(
-            parse_mediafire_html(&html, "https://www.mediafire.com/file/xyz/game.zip/file")
-                .as_deref(),
+            parse_mediafire_html(&html, page).as_deref(),
             Some("https://download1234.mediafire.com/abc/game.zip")
         );
+
+        // 2. Malformed/non-HTTP `data-scrambled-url` falls back cleanly to `href`
+        let bad_b64 = B64_STD.encode("javascript:alert(1)");
+        let html_fallback_href = format!(
+            r#"<a id="downloadButton" data-scrambled-url="{bad_b64}" href="//download2264.mediafire.com/tok/game.zip">Download</a>"#
+        );
+        assert_eq!(
+            parse_mediafire_html(&html_fallback_href, page).as_deref(),
+            Some("https://download2264.mediafire.com/tok/game.zip")
+        );
+
+        // 3. Relative `href` resolves against `page_url`
+        let html_rel = r#"<a id="downloadButton" href="/dl/game.zip">Download</a>"#;
+        assert_eq!(
+            parse_mediafire_html(html_rel, page).as_deref(),
+            Some("https://www.mediafire.com/dl/game.zip")
+        );
+
+        // 4. Missing `#downloadButton` falls back to inline download URL regex
+        let html_regex =
+            r#"<script>var u = "https://download99.mediafire.com/xyz/game.zip";</script>"#;
+        assert_eq!(
+            parse_mediafire_html(html_regex, page).as_deref(),
+            Some("https://download99.mediafire.com/xyz/game.zip")
+        );
+
+        // 5. Missing attributes & no download URL returns None
+        let html_empty = r#"<a id="downloadButton" href="/?promo=1">Download</a>"#;
+        assert_eq!(parse_mediafire_html(html_empty, page), None);
     }
 
     #[test]
@@ -2734,7 +2882,8 @@ mod tests {
         assert_eq!(title, "Archive.7z");
 
         let kf_html = r#"<h5 class="coin-name">Pack.rar</h5><form id="dl-form" action="/download/xyz"><input name="token" value="TOK42"></form>"#;
-        let (act, tok, fname) = parse_krakenfiles_html(kf_html, "https://krakenfiles.com/view/xyz/file.html");
+        let (act, tok, fname) =
+            parse_krakenfiles_html(kf_html, "https://krakenfiles.com/view/xyz/file.html");
         assert_eq!(act.as_deref(), Some("https://krakenfiles.com/download/xyz"));
         assert_eq!(tok.as_deref(), Some("TOK42"));
         assert_eq!(fname, "Pack.rar");
@@ -2745,7 +2894,8 @@ mod tests {
             Some("https://fuckingfast.co/dl/ABCDEF123")
         );
 
-        let f1_ok = r#"<a class="ok btn-general" href="https://a-12.1fichier.com/c999">Click here</a>"#;
+        let f1_ok =
+            r#"<a class="ok btn-general" href="https://a-12.1fichier.com/c999">Click here</a>"#;
         let (d1, e1) = parse_1fichier_html(f1_ok, "https://1fichier.com/?abc", 200);
         assert_eq!(d1.as_deref(), Some("https://a-12.1fichier.com/c999"));
         assert!(e1.is_none());
@@ -2794,7 +2944,8 @@ mod tests {
                 }
             }
         });
-        let filtered = parse_gofile_response(&evil_payload, "GUESTTOK", "https://gofile.io/d/abc", false);
+        let filtered =
+            parse_gofile_response(&evil_payload, "GUESTTOK", "https://gofile.io/d/abc", false);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].filename, "ok.bin");
     }
@@ -2842,7 +2993,11 @@ mod tests {
                     if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
                         return;
                     }
-                    let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let path = req_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).await.unwrap_or(0) == 0

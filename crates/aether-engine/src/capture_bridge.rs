@@ -10,8 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use aether_capture::policy::{
@@ -19,21 +19,19 @@ use aether_capture::policy::{
     should_use_hidden_first,
 };
 use aether_capture::{
-    clear_browser_cookie_cache, clear_capture_cookies, validate_capture_target_url,
     CaptureActivity, CaptureEvent, CaptureSessionRequest, DownloadHandoffCallback,
     PreInterceptInfo, PreInterceptVerdict as CapturePreInterceptVerdict,
+    clear_browser_cookie_cache, clear_capture_cookies, validate_capture_target_url,
 };
 use aether_core::fs_io::{part_path, safe_replace, safe_unlink, win_long_fs_path};
-use aether_core::models::{
-    infer_category, unix_now_f64, DownloadItem, DownloadStatus, RouteSpec,
-};
-use aether_core::proxy::{is_debrid_cdn_url, DUAL_STACK_DIRECT_IDS};
+use aether_core::models::{DownloadItem, DownloadStatus, RouteSpec, infer_category, unix_now_f64};
+use aether_core::proxy::{DUAL_STACK_DIRECT_IDS, is_debrid_cdn_url};
 use aether_core::quotas::host_key_from_url;
 use aether_core::security::{is_internal_url, is_loopback_url, sanitize_filename};
 use aether_net::archives::is_extractable_archive_name;
 use aether_net::client::{
-    get_or_build_http_client, probe_http, probe_http_with_client_guarded, HttpClientConfig,
-    ProbeResult, RedirectHopGuard,
+    HttpClientConfig, ProbeResult, RedirectHopGuard, get_or_build_http_client, probe_http,
+    probe_http_with_client_guarded,
 };
 use aether_net::{CancelToken, NetError};
 use anyhow::Result;
@@ -42,9 +40,9 @@ use tracing::{debug, info, warn};
 
 use crate::archives_ctrl::{ExtractOutcome, PostExtractDecision};
 use crate::manager::{
-    clean_route_label, normalized_filename_key, normalized_save_dir_key,
-    normalized_save_dir_key_cached, safe_delete_contained_path, scrub_url_for_log,
-    unique_filename_avoiding_set, ActiveTaskGuard, AetherEngine, CaptureSessionMeta, ExitSignal,
+    ActiveTaskGuard, AetherEngine, CaptureSessionMeta, ExitSignal, clean_route_label,
+    normalized_filename_key, normalized_save_dir_key, normalized_save_dir_key_cached,
+    safe_delete_contained_path, scrub_url_for_log, unique_filename_avoiding_set,
 };
 use crate::{CaptureOpenOutcome, EngineEvent};
 
@@ -397,7 +395,10 @@ impl AetherEngine {
                 if !d.save_dir.trim().is_empty() {
                     save_dir = PathBuf::from(&d.save_dir);
                 }
-                if settings.proxy_capture_affinity && pref_route_id.is_empty() && !d.route_id.is_empty() {
+                if settings.proxy_capture_affinity
+                    && pref_route_id.is_empty()
+                    && !d.route_id.is_empty()
+                {
                     pref_route_id = d.route_id.clone();
                 }
                 if d.quality_label == "Captured" {
@@ -438,11 +439,12 @@ impl AetherEngine {
             {
                 let mut list = self.grabbed.write();
                 if let Some(g) = list.iter_mut().find(|x| x.id == gid)
-                    && (g.route_id != route.route_id || g.route_label != new_label) {
-                        g.route_id = route.route_id.clone();
-                        g.route_label = new_label;
-                        changed = true;
-                    }
+                    && (g.route_id != route.route_id || g.route_label != new_label)
+                {
+                    g.route_id = route.route_id.clone();
+                    g.route_label = new_label;
+                    changed = true;
+                }
             }
             if changed {
                 self.emit_grabber_updated();
@@ -460,10 +462,11 @@ impl AetherEngine {
         if reset_rotation_state {
             let mut rot = self.capture_rot_state.lock();
             if rot.len() >= 128
-                && let Some(k) = rot.keys().next().cloned() {
-                    rot.remove(&k);
-                    self.capture_cooled_routes.lock().remove(&k);
-                }
+                && let Some(k) = rot.keys().next().cloned()
+            {
+                rot.remove(&k);
+                self.capture_cooled_routes.lock().remove(&k);
+            }
             let mut init_set = HashSet::new();
             init_set.insert(route.route_id.clone());
             rot.insert(rot_key.clone(), (init_set, 0));
@@ -584,7 +587,15 @@ impl AetherEngine {
         };
         let route = self
             .proxies
-            .pick_route(settings, &self.quotas, url, &hk, quality_hint, &excluded, pref)
+            .pick_route(
+                settings,
+                &self.quotas,
+                url,
+                &hk,
+                quality_hint,
+                &excluded,
+                pref,
+            )
             .map_err(|e| e.to_string())?;
         if DUAL_STACK_DIRECT_IDS.contains(&route.route_id.as_str()) {
             Ok(RouteSpec::direct())
@@ -1108,8 +1119,7 @@ impl AetherEngine {
                                         && p.content_length != existing.total_bytes)
                                         || (existing.downloaded_bytes > 0
                                             && p.content_length < existing.downloaded_bytes));
-                                let range_lost =
-                                    existing.downloaded_bytes > 0 && !p.supports_range;
+                                let range_lost = existing.downloaded_bytes > 0 && !p.supports_range;
                                 etag_conflict || lm_conflict || len_conflict || range_lost
                             });
                             let reset_transfer_state =
@@ -1119,10 +1129,8 @@ impl AetherEngine {
                                             != normalized_filename_key(&existing.filename)
                                     })
                                     || probe_conflicts;
-                            old_resolved_url = std::mem::replace(
-                                &mut existing.resolved_url,
-                                resolved_url.clone(),
-                            );
+                            old_resolved_url =
+                                std::mem::replace(&mut existing.resolved_url, resolved_url.clone());
                             if reset_transfer_state {
                                 // Unlink stale `.aetherpart` BEFORE starting the new HTTP worker so it
                                 // never resumes against conflicting/stale partial bytes.
@@ -1224,11 +1232,8 @@ impl AetherEngine {
                             .collect();
                         let unique_name =
                             unique_filename_avoiding_set(&meta.save_dir, &safe_name, &occupied);
-                        let mut item = DownloadItem::new(
-                            meta.orig_url.clone(),
-                            unique_name,
-                            meta_dir_str,
-                        );
+                        let mut item =
+                            DownloadItem::new(meta.orig_url.clone(), unique_name, meta_dir_str);
                         item.resolved_url = resolved_url;
                         item.engine = "http".into();
                         item.quality_label = "Captured".into();
@@ -1359,9 +1364,7 @@ impl AetherEngine {
                             && normalized_filename_key(&other.filename) == old_name_key
                     })
                 });
-                if !other_owns_old_path
-                    && let Some(existing_ref) = map.get(rid)
-                {
+                if !other_owns_old_path && let Some(existing_ref) = map.get(rid) {
                     let save_root = PathBuf::from(&existing_ref.save_dir);
                     let old_target = save_root.join(sanitize_filename(&existing_ref.filename));
                     let old_part = part_path(&old_target);
@@ -1626,12 +1629,8 @@ impl AetherEngine {
             let run_id = reg.run_id;
             let cancel_tok = Arc::clone(&reg.cancel_token);
             let prior_exits = reg.prior_exits;
-            let task_guard = ActiveTaskGuard::worker(
-                Arc::clone(self),
-                dl_id.clone(),
-                run_id,
-                reg.exit_guard,
-            );
+            let task_guard =
+                ActiveTaskGuard::worker(Arc::clone(self), dl_id.clone(), run_id, reg.exit_guard);
             ClaimedBrowserStreamFinish {
                 dl_id,
                 save_dir: sd,
@@ -1724,21 +1723,18 @@ impl AetherEngine {
         let cancelled = cancel_tok.load(Ordering::Acquire);
         let shutting_down = self.shutting_down.load(Ordering::Acquire);
         let is_current = self.is_current_worker(&dl_id, run_id);
-        let can_commit_superseded_webkit = !cancelled
-            && !shutting_down
-            && !is_current
-            && {
-                let map = self.downloads.read();
-                self.coord.lock().has_worker(&dl_id)
-                    && map.get(&dl_id).is_some_and(|it| {
-                        it.completed_at.is_none()
-                            && it.engine.eq_ignore_ascii_case("webkit")
-                            && !matches!(
-                                it.status,
-                                DownloadStatus::Completed | DownloadStatus::Extracting
-                            )
-                    })
-            };
+        let can_commit_superseded_webkit = !cancelled && !shutting_down && !is_current && {
+            let map = self.downloads.read();
+            self.coord.lock().has_worker(&dl_id)
+                && map.get(&dl_id).is_some_and(|it| {
+                    it.completed_at.is_none()
+                        && it.engine.eq_ignore_ascii_case("webkit")
+                        && !matches!(
+                            it.status,
+                            DownloadStatus::Completed | DownloadStatus::Extracting
+                        )
+                })
+        };
         if cancelled || shutting_down || (!is_current && !can_commit_superseded_webkit) {
             unlink_staging();
             if shutting_down {
@@ -1793,8 +1789,7 @@ impl AetherEngine {
                     })
                     .map(|other| normalized_filename_key(&other.filename))
                     .collect();
-                let final_name =
-                    unique_filename_avoiding_set(&save_dir, &desired_name, &occupied);
+                let final_name = unique_filename_avoiding_set(&save_dir, &desired_name, &occupied);
                 let prev_filename = map
                     .get_mut(&dl_id)
                     .map(|it| std::mem::replace(&mut it.filename, final_name.clone()))
@@ -1955,8 +1950,7 @@ impl AetherEngine {
                                 return;
                             }
                             Err(other) => {
-                                let mut outcome =
-                                    ExtractOutcome::empty(Arc::clone(&self.coord));
+                                let mut outcome = ExtractOutcome::empty(Arc::clone(&self.coord));
                                 outcome.warning = format!(
                                     "Download saved, but extraction failed: {}",
                                     self.redact_error(&other.to_string(), None)
@@ -2505,7 +2499,8 @@ mod tests {
 
     #[test]
     fn scrub_url_for_log_strips_credentials_query_and_fragment() {
-        let raw = "https://alice:s3cr3t@cdn.example.com/dl/file.zip?token=TOPSECRET&sig=xyz#MEGAKEY123";
+        let raw =
+            "https://alice:s3cr3t@cdn.example.com/dl/file.zip?token=TOPSECRET&sig=xyz#MEGAKEY123";
         let clean = scrub_url_for_log(raw);
         assert_eq!(clean, "https://cdn.example.com/dl/file.zip");
         assert!(!clean.contains("alice"));
@@ -2542,7 +2537,10 @@ mod tests {
             })
             .await
         );
-        let dl_id1 = engine.coord.lock().browser_stream_download_id("guid-cancel-1")
+        let dl_id1 = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-cancel-1")
             .unwrap();
         assert_eq!(
             engine.downloads.read().get(&dl_id1).unwrap().status,
@@ -2584,7 +2582,10 @@ mod tests {
             })
             .await
         );
-        let dl_id2 = engine.coord.lock().browser_stream_download_id("guid-drop-2")
+        let dl_id2 = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-drop-2")
             .unwrap();
 
         drop(tx2);
@@ -2627,7 +2628,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let dl_rem = engine.coord.lock().browser_stream_download_id("guid-rem")
+        let dl_rem = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-rem")
             .unwrap();
         assert!(engine.has_active_worker(&dl_rem));
         assert!(engine.has_active_worker(&dl_rem));
@@ -2656,7 +2660,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let dl_pause = engine.coord.lock().browser_stream_download_id("guid-pause")
+        let dl_pause = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-pause")
             .unwrap();
         assert!(engine.pause_download(&dl_pause));
         engine.handle_browser_stream_progress("guid-pause", 250, 500, 100.0);
@@ -2664,7 +2671,10 @@ mod tests {
             let map = engine.downloads.read();
             let it = map.get(&dl_pause).unwrap();
             assert_eq!(it.status, DownloadStatus::Paused);
-            assert_eq!(it.downloaded_bytes, 0, "paused webkit item must ignore late progress");
+            assert_eq!(
+                it.downloaded_bytes, 0,
+                "paused webkit item must ignore late progress"
+            );
         }
         let staged_pause = stage_dir.join("pause.part");
         fs::write(&staged_pause, b"staged-bytes-paused").unwrap();
@@ -2729,13 +2739,21 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let dl_id = engine.coord.lock().browser_stream_download_id("guid-zip")
+        let dl_id = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-zip")
             .unwrap();
 
         // Simulate shutdown occurring right as post-capture finish runs
         engine.shutting_down.store(true, Ordering::SeqCst);
         engine
-            .handle_browser_stream_finished("guid-zip", staged_zip.clone(), "bundle.zip".into(), 512)
+            .handle_browser_stream_finished(
+                "guid-zip",
+                staged_zip.clone(),
+                "bundle.zip".into(),
+                512,
+            )
             .await;
 
         assert!(
@@ -2796,7 +2814,10 @@ mod tests {
             })
             .await
         );
-        let dl_id2 = engine.coord.lock().browser_stream_download_id("guid-s2-live")
+        let dl_id2 = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-s2-live")
             .unwrap();
 
         // Drain events emitted by Session 2 startup
@@ -3125,7 +3146,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let stream_id = engine.coord.lock().browser_stream_download_id("guid-dedup")
+        let stream_id = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-dedup")
             .unwrap();
         assert_eq!(
             engine.downloads.read().get(&stream_id).unwrap().filename,
@@ -3144,8 +3168,14 @@ mod tests {
             "clip (3).mp4"
         );
         assert!(dl_dir.join("clip (3).mp4").is_file());
-        assert_eq!(engine.downloads.read().get(&existing_id).unwrap().filename, "clip.mp4");
-        assert_eq!(engine.downloads.read().get(&pre_id).unwrap().filename, "clip (2).mp4");
+        assert_eq!(
+            engine.downloads.read().get(&existing_id).unwrap().filename,
+            "clip.mp4"
+        );
+        assert_eq!(
+            engine.downloads.read().get(&pre_id).unwrap().filename,
+            "clip (2).mp4"
+        );
 
         engine.shutdown().await;
     }
@@ -3178,7 +3208,10 @@ mod tests {
             })
             .await
         );
-        let dl_id = engine.coord.lock().browser_stream_download_id("guid-seq-race")
+        let dl_id = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-seq-race")
             .unwrap();
 
         // Simulate `start_capture(req).await` advancing `session_seq` BEFORE `spawn_capture_event_bridge`
@@ -3257,7 +3290,10 @@ mod tests {
             })
             .await
         );
-        let dl_id = engine.coord.lock().browser_stream_download_id("guid-fail-1")
+        let dl_id = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-fail-1")
             .unwrap();
         assert!(engine.has_active_worker(&dl_id));
         assert!(engine.has_active_worker(&dl_id));
@@ -3315,12 +3351,13 @@ mod tests {
         {
             let mut map = engine.downloads.write();
             map.insert(paused_id.clone(), paused_item);
-            engine.coord.lock().bind_browser_stream("guid-paused-race".into(), paused_id.clone());
+            engine
+                .coord
+                .lock()
+                .bind_browser_stream("guid-paused-race".into(), paused_id.clone());
         }
         engine.handle_browser_stream_failed("guid-paused-race", "late browser error");
-        assert!(
-            !engine.coord.lock().has_browser_stream("guid-paused-race")
-        );
+        assert!(!engine.coord.lock().has_browser_stream("guid-paused-race"));
         assert_eq!(
             engine.downloads.read().get(&paused_id).unwrap().status,
             DownloadStatus::Paused,
@@ -3332,7 +3369,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drain_abandoned_browser_streams_respects_lock_ordering_and_preserves_non_downloading() {
+    async fn drain_abandoned_browser_streams_respects_lock_ordering_and_preserves_non_downloading()
+    {
         let dir = tempdir().unwrap();
         let dl_dir = dir.path().join("downloads");
         fs::create_dir_all(&dl_dir).unwrap();
@@ -3350,7 +3388,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let live_id = engine.coord.lock().browser_stream_download_id("guid-live")
+        let live_id = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-live")
             .unwrap();
 
         // 2. Non-`Downloading` items (Paused & Extracting) that still have active worker tokens
@@ -3375,7 +3416,10 @@ mod tests {
             reg_paused.run_id,
             reg_paused.exit_guard,
         );
-        engine.coord.lock().bind_browser_stream("guid-stale-paused".into(), paused_id.clone());
+        engine
+            .coord
+            .lock()
+            .bind_browser_stream("guid-stale-paused".into(), paused_id.clone());
 
         let mut ext_item = DownloadItem::new(
             "https://cdn.example.com/archive.zip".into(),
@@ -3394,7 +3438,10 @@ mod tests {
             reg_ext.run_id,
             reg_ext.exit_guard,
         );
-        engine.coord.lock().bind_browser_stream("guid-stale-ext".into(), ext_id.clone());
+        engine
+            .coord
+            .lock()
+            .bind_browser_stream("guid-stale-ext".into(), ext_id.clone());
 
         // 3. Detached/paused browser stream that was restarted with a fresh active worker ->
         //    detached by `pause_download`, must remain completely untouched by drain.
@@ -3408,7 +3455,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let detached_id = engine.coord.lock().browser_stream_download_id("guid-detached")
+        let detached_id = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-detached")
             .unwrap();
         assert!(engine.pause_download(&detached_id));
         assert!(!engine.coord.lock().has_browser_stream("guid-detached"));
@@ -3428,7 +3478,10 @@ mod tests {
         //    token maps -> drain MUST still clean up its stale worker tokens cleanly.
         let missing_id = "dl-missing-orphan".to_string();
         let _ = engine.register_browser_stream_tokens(&missing_id);
-        engine.coord.lock().bind_browser_stream("guid-missing".into(), missing_id.clone());
+        engine
+            .coord
+            .lock()
+            .bind_browser_stream("guid-missing".into(), missing_id.clone());
 
         // 5. Verify strict lock ordering (`downloads.write()` acquired BEFORE draining
         //    `browser_stream_ids`): while another thread holds `downloads.write()`, calling
@@ -3489,7 +3542,15 @@ mod tests {
             engine.downloads.read().get(&paused_id).unwrap().status,
             DownloadStatus::Paused
         );
-        assert!(engine.downloads.read().get(&paused_id).unwrap().error.is_empty());
+        assert!(
+            engine
+                .downloads
+                .read()
+                .get(&paused_id)
+                .unwrap()
+                .error
+                .is_empty()
+        );
         assert!(engine.is_current_worker(&paused_id, reg_paused.run_id));
         assert!(engine.has_active_worker(&paused_id));
         assert!(engine.has_active_worker(&paused_id));
@@ -3498,7 +3559,15 @@ mod tests {
             engine.downloads.read().get(&ext_id).unwrap().status,
             DownloadStatus::Extracting
         );
-        assert!(engine.downloads.read().get(&ext_id).unwrap().error.is_empty());
+        assert!(
+            engine
+                .downloads
+                .read()
+                .get(&ext_id)
+                .unwrap()
+                .error
+                .is_empty()
+        );
         assert!(engine.is_current_worker(&ext_id, reg_ext.run_id));
         assert!(engine.has_active_worker(&ext_id));
         assert!(engine.has_active_worker(&ext_id));
@@ -3529,7 +3598,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let shutdown_id = engine.coord.lock().browser_stream_download_id("guid-shutdown")
+        let shutdown_id = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-shutdown")
             .unwrap();
         engine.drain_abandoned_browser_streams("shutdown interrupted", true);
         assert_eq!(
@@ -3660,7 +3732,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let dl_id = engine.coord.lock().browser_stream_download_id("guid-lock-order")
+        let dl_id = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-lock-order")
             .unwrap();
         let staged = stage_dir.join("ordered.part");
         fs::write(&staged, b"ordered-data").unwrap();
@@ -3707,9 +3782,7 @@ mod tests {
             .expect("claim_browser_stream_finish must not deadlock")
             .unwrap()
             .expect("live browser stream should be claimed");
-        assert!(
-            !engine.coord.lock().has_browser_stream("guid-lock-order")
-        );
+        assert!(!engine.coord.lock().has_browser_stream("guid-lock-order"));
         assert!(
             engine.coord.lock().active_task_count(&dl_id) > 0,
             "claimed browser stream must immediately register active_tasks barrier"
@@ -3719,7 +3792,10 @@ mod tests {
             engine.downloads.read().get(&dl_id).unwrap().status,
             DownloadStatus::Completed
         );
-        assert_eq!(fs::read(dl_dir.join("ordered.bin")).unwrap(), b"ordered-data");
+        assert_eq!(
+            fs::read(dl_dir.join("ordered.bin")).unwrap(),
+            b"ordered-data"
+        );
 
         // 2. Verify `spawn_capture_event_bridge` claims inline and spawns finish off the bridge
         //    loop so subsequent events (`Activity`) are processed immediately even if a prior
@@ -3744,7 +3820,10 @@ mod tests {
             })
             .await
         );
-        let async_dl_id = engine.coord.lock().browser_stream_download_id("guid-bridge-async")
+        let async_dl_id = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-bridge-async")
             .unwrap();
         // Attach a synthetic prior task barrier on `async_dl_id` so `finish_claimed_browser_stream`
         // waits on `prior_exits` until we release it.
@@ -3808,7 +3887,7 @@ mod tests {
 
     #[tokio::test]
     async fn finish_claimed_browser_stream_preserves_file_on_shutdown_and_cleans_orphan_on_supersede()
-    {
+     {
         let dir = tempdir().unwrap();
         let dl_dir = dir.path().join("downloads");
         let stage_dir = dir.path().join("staging");
@@ -3865,7 +3944,12 @@ mod tests {
             "graceful shutdown MUST NOT delete completed final_dest"
         );
         {
-            let mem = engine.downloads.read().get(&claimed_bin.dl_id).unwrap().clone();
+            let mem = engine
+                .downloads
+                .read()
+                .get(&claimed_bin.dl_id)
+                .unwrap()
+                .clone();
             assert_eq!(mem.status, DownloadStatus::Completed);
             assert!(mem.completed_at.is_some());
             assert_eq!(mem.downloaded_bytes, 16);
@@ -4047,7 +4131,7 @@ mod tests {
 
     #[tokio::test]
     async fn browser_stream_shutdown_after_post_extract_preserves_completed_extracted_dir_and_strips_headers()
-    {
+     {
         use std::io::{Cursor, Write};
         use zip::write::SimpleFileOptions;
         use zip::{CompressionMethod, ZipWriter};
@@ -4209,7 +4293,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let dl_fail = engine.coord.lock().browser_stream_download_id("guid-sd-fail")
+        let dl_fail = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-sd-fail")
             .unwrap();
         while events_rx.try_recv().is_ok() {}
 
@@ -4251,7 +4338,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let dl_claim = engine.coord.lock().browser_stream_download_id("guid-sd-claim")
+        let dl_claim = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-sd-claim")
             .unwrap();
         let staged_claim = stage_dir.join("sd_claim.part");
         fs::write(&staged_claim, b"partial-staged").unwrap();
@@ -4423,7 +4513,10 @@ mod tests {
             })
             .await
         );
-        let dl_cancel_evt = engine.coord.lock().browser_stream_download_id("guid-sd-cancel-evt")
+        let dl_cancel_evt = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-sd-cancel-evt")
             .unwrap();
         while events_rx.try_recv().is_ok() {}
 
@@ -4512,7 +4605,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let prog_dl_id = engine.coord.lock().browser_stream_download_id("guid-prog-sd")
+        let prog_dl_id = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-prog-sd")
             .unwrap();
         while ev_rx.try_recv().is_ok() {}
 
@@ -4564,7 +4660,10 @@ mod tests {
             "example".into(),
             "direct".into(),
         );
-        let clear_dl_id = engine.coord.lock().browser_stream_download_id("guid-clear-sd")
+        let clear_dl_id = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-clear-sd")
             .unwrap();
         while ev_rx.try_recv().is_ok() {}
 
@@ -4711,8 +4810,12 @@ mod tests {
         engine.downloads.write().insert(busy_id.clone(), busy_item);
         let (aux_run_id, _aux_pt, _aux_ct, _aux_cn, aux_exit_guard) =
             engine.register_auxiliary_task(&busy_id);
-        let aux_guard =
-            ActiveTaskGuard::auxiliary(Arc::clone(&engine), busy_id.clone(), aux_run_id, aux_exit_guard);
+        let aux_guard = ActiveTaskGuard::auxiliary(
+            Arc::clone(&engine),
+            busy_id.clone(),
+            aux_run_id,
+            aux_exit_guard,
+        );
 
         let before_busy = engine.downloads.read().len();
         let mut meta_busy = test_meta(dl_dir.clone());
@@ -4751,7 +4854,12 @@ mod tests {
             DownloadStatus::Paused
         );
         assert_eq!(
-            engine.downloads.read().get(&busy_id).unwrap().downloaded_bytes,
+            engine
+                .downloads
+                .read()
+                .get(&busy_id)
+                .unwrap()
+                .downloaded_bytes,
             512
         );
         drop(aux_guard);
@@ -5001,7 +5109,7 @@ mod tests {
 
     #[tokio::test]
     async fn preintercept_replace_cleans_torrent_and_non_http_metadata_and_retry_reuses_card() {
-        use aether_core::models::{new_short_id, ChunkState};
+        use aether_core::models::{ChunkState, new_short_id};
         use aether_resolvers::bencode::torrents_store_dir;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -5035,8 +5143,10 @@ mod tests {
         // 1. Replacing a `Failed` `torrent`/`ytdlp`-polluted item cleans up its orphan cached
         //    `torrent-file://`, clears `torrent_gid` & `item_passwords`, resets all non-HTTP UI
         //    metadata, and returns `Some(dl_id)`.
-        let orphan_torrent =
-            torrents_store_dir().join(format!("test_preintercept_orphan_{}.torrent", new_short_id()));
+        let orphan_torrent = torrents_store_dir().join(format!(
+            "test_preintercept_orphan_{}.torrent",
+            new_short_id()
+        ));
         fs::write(&orphan_torrent, b"d4:infod4:name4:teste").unwrap();
         let _orphan_cleanup = RemoveFileOnDrop(orphan_torrent.clone());
         assert!(orphan_torrent.exists());
@@ -5075,7 +5185,10 @@ mod tests {
         let stale_id = stale.id.clone();
         engine.db.upsert_download(&stale, true).unwrap();
         engine.downloads.write().insert(stale_id.clone(), stale);
-        engine.coord.lock().set_item_password(&stale_id, "top-secret".into());
+        engine
+            .coord
+            .lock()
+            .set_item_password(&stale_id, "top-secret".into());
         engine.coord.lock().set_downloaded_ready(&stale_id, true);
 
         let mut meta_rep = test_meta(dl_dir.clone());
@@ -5258,7 +5371,12 @@ mod tests {
             "second PreInterceptDownload after failure must replace card in place"
         );
         assert_eq!(
-            engine.downloads.read().get(&first_card_id).unwrap().filename,
+            engine
+                .downloads
+                .read()
+                .get(&first_card_id)
+                .unwrap()
+                .filename,
             "slot_file.bin"
         );
 
@@ -5293,7 +5411,11 @@ mod tests {
             })
             .await,
             "PreInterceptRetry must complete on the original card; got: {:?}",
-            engine.downloads.read().get(&first_card_id).map(|d| (d.status, d.error.clone(), d.filename.clone()))
+            engine.downloads.read().get(&first_card_id).map(|d| (
+                d.status,
+                d.error.clone(),
+                d.filename.clone()
+            ))
         );
         ok_server.abort();
         drop(tx);
@@ -5368,7 +5490,8 @@ mod tests {
                     let mut range_hdr: Option<String> = None;
                     for line in lines {
                         if let Some((k, v)) = line.split_once(':') {
-                            if k.eq_ignore_ascii_case("cookie") && v.contains("cf_clearance=handoff123")
+                            if k.eq_ignore_ascii_case("cookie")
+                                && v.contains("cf_clearance=handoff123")
                             {
                                 ck_flag.store(true, Ordering::Release);
                             }
@@ -5494,7 +5617,9 @@ mod tests {
         );
         stale_seq_info.session_seq = engine.capture.session_seq().wrapping_add(99);
         assert!(
-            !engine.handle_download_will_begin_handoff(stale_seq_info).await,
+            !engine
+                .handle_download_will_begin_handoff(stale_seq_info)
+                .await,
             "mismatched session_seq must abort handoff"
         );
         set_active_meta("https://other-session.example/page");
@@ -5526,50 +5651,60 @@ mod tests {
 
         set_active_meta(&format!("{base}/page"));
         // 1. Non-Range, HTML, and 403 must return `false` (let Chromium keep single-stream)
-        assert!(!engine
-            .handle_download_will_begin_handoff(mk_info(
-                &format!("{base}/page"),
-                &format!("{base}/no_range.bin"),
-                "no_range.bin",
-            ))
-            .await);
-        assert!(!engine
-            .handle_download_will_begin_handoff(mk_info(
-                &format!("{base}/page"),
-                &format!("{base}/page.html"),
-                "page.html",
-            ))
-            .await);
-        assert!(!engine
-            .handle_download_will_begin_handoff(mk_info(
-                &format!("{base}/page"),
-                &format!("{base}/forbidden.bin"),
-                "forbidden.bin",
-            ))
-            .await);
+        assert!(
+            !engine
+                .handle_download_will_begin_handoff(mk_info(
+                    &format!("{base}/page"),
+                    &format!("{base}/no_range.bin"),
+                    "no_range.bin",
+                ))
+                .await
+        );
+        assert!(
+            !engine
+                .handle_download_will_begin_handoff(mk_info(
+                    &format!("{base}/page"),
+                    &format!("{base}/page.html"),
+                    "page.html",
+                ))
+                .await
+        );
+        assert!(
+            !engine
+                .handle_download_will_begin_handoff(mk_info(
+                    &format!("{base}/page"),
+                    &format!("{base}/forbidden.bin"),
+                    "forbidden.bin",
+                ))
+                .await
+        );
 
         // 2. SSRF guard: remote orig_url probing loopback target MUST return `false`
         set_active_meta("https://untrusted.example/dl");
-        assert!(!engine
-            .handle_download_will_begin_handoff(mk_info(
-                "https://untrusted.example/dl",
-                &format!("{base}/range.bin"),
-                "ssrf.bin",
-            ))
-            .await);
+        assert!(
+            !engine
+                .handle_download_will_begin_handoff(mk_info(
+                    "https://untrusted.example/dl",
+                    &format!("{base}/range.bin"),
+                    "ssrf.bin",
+                ))
+                .await
+        );
 
         // 3. always_proxy with 0 healthy proxies on remote URL MUST return `false`
         set_active_meta("https://remote.example/dl");
         engine
             .update_settings(|s| s.proxy_mode = "always_proxy".into())
             .unwrap();
-        assert!(!engine
-            .handle_download_will_begin_handoff(mk_info(
-                "https://remote.example/dl",
-                "https://remote.example/file.bin",
-                "file.bin",
-            ))
-            .await);
+        assert!(
+            !engine
+                .handle_download_will_begin_handoff(mk_info(
+                    "https://remote.example/dl",
+                    "https://remote.example/file.bin",
+                    "file.bin",
+                ))
+                .await
+        );
         engine
             .update_settings(|s| s.proxy_mode = "off".into())
             .unwrap();
@@ -5584,18 +5719,19 @@ mod tests {
                 "handoff_ok.bin",
             ))
             .await;
-        assert!(handed_off, "range-capable binary must hand off to native HTTP engine");
+        assert!(
+            handed_off,
+            "range-capable binary must hand off to native HTTP engine"
+        );
         assert!(
             saw_cookie.load(Ordering::Acquire),
             "captured cookies must be forwarded on the handoff probe"
         );
         assert!(
             wait_cond(Duration::from_secs(5), || {
-                engine
-                    .downloads
-                    .read()
-                    .values()
-                    .any(|d| d.filename == "handoff_ok.bin" && d.status == DownloadStatus::Completed)
+                engine.downloads.read().values().any(|d| {
+                    d.filename == "handoff_ok.bin" && d.status == DownloadStatus::Completed
+                })
             })
             .await,
             "handed-off native HTTP download must complete cleanly"
@@ -5644,8 +5780,16 @@ mod tests {
             "direct".into(),
         );
 
-        let dl_a = engine.coord.lock().browser_stream_download_id("guid-sib-a").unwrap();
-        let dl_b = engine.coord.lock().browser_stream_download_id("guid-sib-b").unwrap();
+        let dl_a = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-sib-a")
+            .unwrap();
+        let dl_b = engine
+            .coord
+            .lock()
+            .browser_stream_download_id("guid-sib-b")
+            .unwrap();
         assert_eq!(
             engine.coord.lock().download_stream_guid(&dl_a),
             Some("guid-sib-a")
@@ -5802,7 +5946,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enqueue_captured_http_download_resets_part_and_chunks_on_conflicting_probe_validators() {
+    async fn enqueue_captured_http_download_resets_part_and_chunks_on_conflicting_probe_validators()
+    {
         use aether_core::models::ChunkState;
 
         let dir = tempdir().unwrap();
@@ -5846,26 +5991,25 @@ mod tests {
 
         let mut meta_etag = test_meta(dl_dir.clone());
         meta_etag.replace_download_id = Some(etag_id.clone());
-        let mk_probe = |url: String,
-                        filename: &str,
-                        content_length: u64,
-                        etag: &str,
-                        last_modified: &str| ProbeResult {
-            status_code: 206,
-            final_url: url,
-            filename: filename.into(),
-            has_content_disposition: false,
-            is_attachment: true,
-            content_length,
-            supports_range: true,
-            etag: etag.into(),
-            last_modified: last_modified.into(),
-            content_type: "application/octet-stream".into(),
-            is_html: false,
-            challenge_detected: None,
-            resolved_cookie_header: String::new(),
-            used_chrome_tls: false,
-        };
+        let mk_probe =
+            |url: String, filename: &str, content_length: u64, etag: &str, last_modified: &str| {
+                ProbeResult {
+                    status_code: 206,
+                    final_url: url,
+                    filename: filename.into(),
+                    has_content_disposition: false,
+                    is_attachment: true,
+                    content_length,
+                    supports_range: true,
+                    etag: etag.into(),
+                    last_modified: last_modified.into(),
+                    content_type: "application/octet-stream".into(),
+                    is_html: false,
+                    challenge_detected: None,
+                    resolved_cookie_header: String::new(),
+                    used_chrome_tls: false,
+                }
+            };
         let probe_etag_conflict = mk_probe(
             dead_url("etag_conflict.bin"),
             "etag_conflict.bin",
@@ -5888,7 +6032,13 @@ mod tests {
             .await;
         assert_eq!(res1.as_deref(), Some(etag_id.as_str()));
         let _ = tokio::time::timeout(Duration::from_secs(5), vrx1).await;
-        assert!(wait_cond(Duration::from_secs(3), || !engine.coord.lock().is_any_active_task_registered()).await);
+        assert!(
+            wait_cond(Duration::from_secs(3), || !engine
+                .coord
+                .lock()
+                .is_any_active_task_registered())
+            .await
+        );
         assert!(
             !etag_part.exists(),
             "stale .aetherpart must be unlinked when probe_hint ETag conflicts"
@@ -5948,7 +6098,13 @@ mod tests {
             .await;
         assert_eq!(res2.as_deref(), Some(len_id.as_str()));
         let _ = tokio::time::timeout(Duration::from_secs(5), vrx2).await;
-        assert!(wait_cond(Duration::from_secs(3), || !engine.coord.lock().is_any_active_task_registered()).await);
+        assert!(
+            wait_cond(Duration::from_secs(3), || !engine
+                .coord
+                .lock()
+                .is_any_active_task_registered())
+            .await
+        );
         assert!(
             !len_part.exists(),
             "stale .aetherpart must be unlinked when probe_hint content_length conflicts"
@@ -5983,7 +6139,10 @@ mod tests {
         let match_part = part_path(&dl_dir.join("match_ok.bin"));
         fs::write(&match_part, vec![0xCCu8; 1500]).unwrap();
         engine.db.upsert_download(&item_match, true).unwrap();
-        engine.downloads.write().insert(match_id.clone(), item_match);
+        engine
+            .downloads
+            .write()
+            .insert(match_id.clone(), item_match);
 
         let mut meta_match = test_meta(dl_dir);
         meta_match.replace_download_id = Some(match_id.clone());
@@ -6009,7 +6168,13 @@ mod tests {
             .await;
         assert_eq!(res3.as_deref(), Some(match_id.as_str()));
         let _ = tokio::time::timeout(Duration::from_secs(5), vrx3).await;
-        assert!(wait_cond(Duration::from_secs(3), || !engine.coord.lock().is_any_active_task_registered()).await);
+        assert!(
+            wait_cond(Duration::from_secs(3), || !engine
+                .coord
+                .lock()
+                .is_any_active_task_registered())
+            .await
+        );
         assert!(
             match_part.exists(),
             "matching validators must preserve valid .aetherpart for HTTP resume"
@@ -6565,7 +6730,7 @@ mod tests {
 
     #[tokio::test]
     async fn finalize_moved_browser_stream_atomically_transitions_status_preventing_post_move_pause_resume_race()
-    {
+     {
         use std::io::{Cursor, Write as _};
         use zip::write::SimpleFileOptions;
         use zip::{AesMode, CompressionMethod, ZipWriter};
@@ -6825,7 +6990,12 @@ mod tests {
         assert!(engine.is_current_worker(&dl_zip, claimed_zip.run_id));
 
         let mut outcome = engine
-            .maybe_extract_completed(&dl_zip, claimed_zip.run_id, &final_zip, &claimed_zip.cancel_tok)
+            .maybe_extract_completed(
+                &dl_zip,
+                claimed_zip.run_id,
+                &final_zip,
+                &claimed_zip.cancel_tok,
+            )
             .await
             .expect("maybe_extract_completed must succeed");
         let dec = engine.finalize_post_extract_step(

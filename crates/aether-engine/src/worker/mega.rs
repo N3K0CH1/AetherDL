@@ -18,10 +18,7 @@ impl AetherEngine {
         pause_notify: &Arc<Notify>,
         cancel_notify: &Arc<Notify>,
     ) -> NetResult<PathBuf> {
-        let quota_batcher = Arc::new(QuotaBatcher::new(
-            "mega".into(),
-            Arc::clone(&self.quotas),
-        ));
+        let quota_batcher = Arc::new(QuotaBatcher::new("mega".into(), Arc::clone(&self.quotas)));
         let prev_dl_bytes = Arc::new(AtomicU64::new(item.downloaded_bytes));
         let last_db_flush = Arc::new(Mutex::new(Instant::now()));
 
@@ -160,5 +157,4 @@ impl AetherEngine {
         )?;
         Ok(outcome.final_path)
     }
-
 }

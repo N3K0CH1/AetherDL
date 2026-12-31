@@ -4,6 +4,7 @@
 
 import { Theme } from "../theme.slint";
 import { Tr } from "../i18n.slint";
+import { SettingsStore } from "../stores.slint";
 import { SettingsState, ProxyRow } from "../types.slint";
 import {
     GlassCard, GlassButton, GlowButton, DangerButton, IconButton,
@@ -84,10 +85,7 @@ export component SettingsLeftColumn inherits VerticalLayout {
     }
 
     property <bool> speed-limit-invalid:
-        root.speed-limit-input != ""
-        && (!root.speed-limit-input.is-float()
-            || root.speed-limit-input.to-float() < 0.0
-            || root.speed-limit-input != ("" + round(root.speed-limit-input.to-float())));
+        SettingsStore.is-invalid-uint(root.speed-limit-input, 0, -1, true);
 
     callback set-language(string);
     callback set-theme(string);

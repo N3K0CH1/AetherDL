@@ -15,10 +15,10 @@ use aether_core::quotas::host_key_from_url;
 use aether_core::security::{is_valid_remote_http_url, normalize_host_dots, sanitize_filename};
 use aether_net::client::{detect_captcha_or_challenge, filename_from_url};
 use aether_net::mega::resolve_mega_url;
-use aether_net::{NetError, DEFAULT_USER_AGENT};
+use aether_net::{DEFAULT_USER_AGENT, NetError};
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
-use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use regex::Regex;
 use scraper::{Html, Selector};
 use serde_json::Value;
@@ -38,12 +38,12 @@ use crate::filehosters::{
     resolve_sendcm_or_datanodes, resolve_workupload,
 };
 use crate::{
+    DIRECT_EPHEMERAL_HOSTS, MAX_RESOLVER_HTML_BYTES, ResolverContext, ResolverError,
     browser_headers, build_initial_jar, build_resolver_client, fetch_html_or_direct,
     guard_resolved_items, host_matches_domain, is_bunkr_or_cyberdrop, is_remote_to_internal,
     is_viking_mirror, looks_like_nextcloud_url, make_direct_item, make_error_item,
     probe_resolved_direct, redact_err_for_ctx, resolve_generic_direct, resolve_relative_url,
-    scoped_cookie_header, send_get_single, try_read_bounded_text, ResolverContext, ResolverError,
-    DIRECT_EPHEMERAL_HOSTS, MAX_RESOLVER_HTML_BYTES,
+    scoped_cookie_header, send_get_single, try_read_bounded_text,
 };
 
 fn json_u64(v: Option<&Value>) -> u64 {
@@ -76,11 +76,7 @@ pub async fn resolve_github(
     let Ok(parsed) = Url::parse(url) else {
         return Ok(Vec::new());
     };
-    let parts: Vec<&str> = parsed
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let parts: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
 
     // /owner/repo/blob/ref/path... -> raw.githubusercontent.com
     if parts.len() >= 5 && parts[2] == "blob" {
@@ -335,7 +331,11 @@ pub fn parse_archive_org_metadata(identifier: &str, data: &Value) -> Vec<Grabbed
         return Vec::new();
     };
     for f in files {
-        let Some(name) = f.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(name) = f
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let fmt = f.get("format").and_then(Value::as_str).unwrap_or("");
@@ -478,11 +478,7 @@ pub async fn resolve_filebin(
     let Ok(parsed) = Url::parse(url) else {
         return Ok(Vec::new());
     };
-    let parts: Vec<&str> = parsed
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let parts: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return Ok(Vec::new());
     }
@@ -603,11 +599,7 @@ async fn resolve_modrinth_with_api_base(
             _ => Ok(Vec::new()),
         };
     }
-    let parts: Vec<&str> = parsed
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let parts: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
     if parts.len() < 2 {
         return Ok(Vec::new());
     }
@@ -620,7 +612,9 @@ async fn resolve_modrinth_with_api_base(
     }
     let slug = parts[1];
     let specific_ver = if parts.len() >= 4 && parts[2].eq_ignore_ascii_case("version") {
-        percent_decode_str(parts[3]).decode_utf8_lossy().into_owned()
+        percent_decode_str(parts[3])
+            .decode_utf8_lossy()
+            .into_owned()
     } else {
         String::new()
     };
@@ -692,7 +686,10 @@ async fn resolve_modrinth_with_api_base(
         Err(e) => Ok(vec![make_error_item(
             url,
             "Modrinth",
-            &format!("Modrinth error: {}", redact_err_for_ctx(&e.to_string(), ctx)),
+            &format!(
+                "Modrinth error: {}",
+                redact_err_for_ctx(&e.to_string(), ctx)
+            ),
             Some(true),
         )]),
         _ => Ok(Vec::new()),
@@ -972,7 +969,11 @@ pub async fn resolve_bunkr_cyberdrop(
 // ── Declarative Hoster Registry (`HosterSpec`) ─────────────────────────────────────────────
 
 type HosterResolverFn =
-    for<'a> fn(&'a str, &'a str, &'a ResolverContext) -> BoxFuture<'a, Result<Option<Vec<GrabbedItem>>, ResolverError>>;
+    for<'a> fn(
+        &'a str,
+        &'a str,
+        &'a ResolverContext,
+    ) -> BoxFuture<'a, Result<Option<Vec<GrabbedItem>>, ResolverError>>;
 
 #[derive(Clone, Copy)]
 enum HosterMatcher {
@@ -1003,11 +1004,7 @@ struct HosterSpec {
 }
 
 fn non_empty_items(items: Vec<GrabbedItem>) -> Option<Vec<GrabbedItem>> {
-    if items.is_empty() {
-        None
-    } else {
-        Some(items)
-    }
+    if items.is_empty() { None } else { Some(items) }
 }
 
 fn match_bunkr_or_cyberdrop(host: &str, _parsed: &Url) -> bool {
@@ -1355,8 +1352,7 @@ async fn resolve_file_host_inner(
 
     // 1. MEGA native engine + Debrid fallback on bandwidth quota
     if host_matches_domain(&host, "mega.nz") || host_matches_domain(&host, "mega.co.nz") {
-        if ctx.check_proxy_required(url)
-            || ctx.check_proxy_required(aether_net::mega::MEGA_API_URL)
+        if ctx.check_proxy_required(url) || ctx.check_proxy_required(aether_net::mega::MEGA_API_URL)
         {
             return Err(ResolverError::ProxyRequired(
                 crate::ALWAYS_PROXY_BLOCK_MSG.into(),
@@ -1381,9 +1377,10 @@ async fn resolve_file_host_inner(
                         local_addr,
                     )
                     .await
-                        && deb_item.status == "ready" {
-                            return Ok(Some(vec![deb_item]));
-                        }
+                    && deb_item.status == "ready"
+                {
+                    return Ok(Some(vec![deb_item]));
+                }
                 return Ok(Some(mega_items));
             }
             Err(NetError::MegaQuotaExceeded {
@@ -1399,9 +1396,10 @@ async fn resolve_file_host_inner(
                         local_addr,
                     )
                     .await
-                        && deb_item.status == "ready" {
-                            return Ok(Some(vec![deb_item]));
-                        }
+                    && deb_item.status == "ready"
+                {
+                    return Ok(Some(vec![deb_item]));
+                }
                 let wait_u64 = wait_seconds.ceil().max(5.0) as u64;
                 let msg = format!(
                     "MEGA bandwidth quota exceeded (resets in {})",
@@ -1451,12 +1449,12 @@ async fn resolve_file_host_inner(
                 local_addr,
             )
             .await
-            {
-                if item.status == "error" && item.host_key.is_empty() {
-                    item.host_key = host_key_from_url(url);
-                }
-                return Ok(Some(vec![item]));
+        {
+            if item.status == "error" && item.host_key.is_empty() {
+                item.host_key = host_key_from_url(url);
             }
+            return Ok(Some(vec![item]));
+        }
         let mut err_item = make_error_item(
             url,
             &host,
@@ -1507,10 +1505,13 @@ async fn resolve_file_host_inner(
 
     // Automatic Debrid fallback when a free host hits an interactive gate or cooldown
     if let Some(ref items) = res
-        && items.len() == 1 && items[0].status == "error" && items[0].can_open_browser
-            && let Some(deb_item) = try_debrid_fallback(url, ctx).await {
-                return Ok(Some(vec![deb_item]));
-            }
+        && items.len() == 1
+        && items[0].status == "error"
+        && items[0].can_open_browser
+        && let Some(deb_item) = try_debrid_fallback(url, ctx).await
+    {
+        return Ok(Some(vec![deb_item]));
+    }
 
     Ok(res)
 }
@@ -1532,7 +1533,10 @@ mod tests {
         assert_eq!(HOSTER_REGISTRY.len(), 29);
 
         let samples: &[(&str, &str)] = &[
-            ("https://www.mediafire.com/file/abc/test.zip/file", "mediafire"),
+            (
+                "https://www.mediafire.com/file/abc/test.zip/file",
+                "mediafire",
+            ),
             ("https://drive.google.com/file/d/123/view", "gdrive"),
             ("https://gofile.io/d/abc123", "gofile"),
             ("https://pixeldrain.com/u/xyz", "pixeldrain"),
@@ -1545,12 +1549,21 @@ mod tests {
             ("https://files.catbox.moe/abc.zip", "ephemeral_direct"),
             ("https://github.com/owner/repo/releases/latest", "github"),
             ("https://gitlab.com/org/repo/-/blob/main/a.bin", "gitlab"),
-            ("https://codeberg.org/org/repo/src/branch/main/a.bin", "codeberg"),
-            ("https://sourceforge.net/projects/foo/files/a.zip/download", "sourceforge"),
+            (
+                "https://codeberg.org/org/repo/src/branch/main/a.bin",
+                "codeberg",
+            ),
+            (
+                "https://sourceforge.net/projects/foo/files/a.zip/download",
+                "sourceforge",
+            ),
             ("https://buzzheavier.com/abc", "buzzheavier"),
             ("https://bunkr.si/f/abc", "bunkr_cyberdrop"),
             ("https://www.dropbox.com/s/abc123/file.zip?dl=0", "dropbox"),
-            ("https://huggingface.co/org/model/blob/main/weights.bin", "huggingface"),
+            (
+                "https://huggingface.co/org/model/blob/main/weights.bin",
+                "huggingface",
+            ),
             ("https://onedrive.live.com/?cid=1&id=2", "onedrive"),
             ("https://disk.yandex.ru/d/abc", "yandex_disk"),
             ("https://u.pcloud.link/publink/show?code=abc", "pcloud"),
@@ -1606,7 +1619,11 @@ mod tests {
         let fb_items = parse_filebin_response(&fb, "bin99");
         assert_eq!(fb_items.len(), 1);
         assert_eq!(fb_items[0].filename, "report final.pdf");
-        assert!(fb_items[0].resolved_url.starts_with("https://filebin.net/bin99/"));
+        assert!(
+            fb_items[0]
+                .resolved_url
+                .starts_with("https://filebin.net/bin99/")
+        );
 
         let mod_vers = vec![serde_json::json!({
             "files": [
@@ -1614,7 +1631,8 @@ mod tests {
                 {"url": "https://cdn.modrinth.com/data/a/b/sodium.jar", "filename": "sodium.jar", "size": 50000, "primary": true}
             ]
         })];
-        let m_items = parse_modrinth_versions(&mod_vers, "sodium", "https://modrinth.com/mod/sodium");
+        let m_items =
+            parse_modrinth_versions(&mod_vers, "sodium", "https://modrinth.com/mod/sodium");
         assert_eq!(m_items.len(), 1);
         assert_eq!(m_items[0].filename, "sodium.jar");
         assert_eq!(m_items[0].size_bytes, 50000);
@@ -1631,7 +1649,10 @@ mod tests {
         let cross_site_page = "https://evil-tracker.example/f/item1";
 
         let jar = build_initial_jar(&ctx, origin_album);
-        assert_eq!(jar.cookie_header_for_url(same_site_page), "session=BUNKR_SECRET");
+        assert_eq!(
+            jar.cookie_header_for_url(same_site_page),
+            "session=BUNKR_SECRET"
+        );
         assert_eq!(
             jar.cookie_header_for_url(cross_site_page),
             "",
@@ -1683,8 +1704,7 @@ mod tests {
 
     #[tokio::test]
     async fn mega_always_proxy_blocks_when_only_mega_api_host_requires_proxy() {
-        let only_mega_api: crate::ProxyRequiredCheck =
-            Arc::new(|u| u.contains("g.api.mega.co.nz"));
+        let only_mega_api: crate::ProxyRequiredCheck = Arc::new(|u| u.contains("g.api.mega.co.nz"));
         let ctx = ResolverContext {
             proxy_url: None,
             proxy_required_check: Some(only_mega_api),
@@ -1727,7 +1747,8 @@ mod tests {
                     }
                     drop(reader);
                     // Return 404 on ep1 (/v2/version/{ver}) so resolve_modrinth falls back to ep2 (/v2/project/{slug}/version/{ver})
-                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = sock.write_all(resp.as_bytes()).await;
                 });
             }

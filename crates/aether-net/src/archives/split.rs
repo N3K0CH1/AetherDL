@@ -63,7 +63,10 @@ impl MultiVolumeReader {
                 continue;
             }
             let next_offset = offset.checked_add(len).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "Multi-volume archive size overflow")
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Multi-volume archive size overflow",
+                )
             })?;
             volumes.push(VolumeSlice {
                 path,
@@ -143,12 +146,12 @@ impl Seek for MultiVolumeReader {
     fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
         let target: i128 = match style {
             SeekFrom::Start(n) => n as i128,
-            SeekFrom::End(delta) => (self.total_len as i128).checked_add(delta as i128).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "Seek overflow")
-            })?,
-            SeekFrom::Current(delta) => (self.pos as i128).checked_add(delta as i128).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "Seek overflow")
-            })?,
+            SeekFrom::End(delta) => (self.total_len as i128)
+                .checked_add(delta as i128)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Seek overflow"))?,
+            SeekFrom::Current(delta) => (self.pos as i128)
+                .checked_add(delta as i128)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Seek overflow"))?,
         };
         if target < 0 {
             return Err(io::Error::new(
@@ -189,9 +192,9 @@ pub(super) fn collect_byte_split_volumes_with_width(
         if !is_regular_vol {
             let part_cand = aether_core::fs_io::part_path(&cand);
             let has_later = (vol_idx + 1..vol_idx + 16).any(|later| {
-                fs::symlink_metadata(win_long_fs_path(&parent_dir.join(
-                    format_split_volume_name(base_inner, later, num_width),
-                )))
+                fs::symlink_metadata(win_long_fs_path(
+                    &parent_dir.join(format_split_volume_name(base_inner, later, num_width)),
+                ))
                 .is_ok()
             });
             if fs::symlink_metadata(win_long_fs_path(&part_cand)).is_ok() || has_later {
@@ -315,8 +318,9 @@ pub(super) fn join_byte_split_volumes_with_width(
     }
     let mut total_bytes = 0u64;
     for vp in &vols {
-        let meta = fs::symlink_metadata(win_long_fs_path(vp))
-            .map_err(|e| ArchiveError::Failed(format!("Failed reading split volume metadata: {e}")))?;
+        let meta = fs::symlink_metadata(win_long_fs_path(vp)).map_err(|e| {
+            ArchiveError::Failed(format!("Failed reading split volume metadata: {e}"))
+        })?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(ArchiveError::UnsafePath(format!(
                 "Refusing to read symlinked or non-regular split archive volume: {}",
@@ -373,4 +377,3 @@ pub(super) fn join_byte_split_volumes_with_width(
     }
     Ok(Some(joined))
 }
-

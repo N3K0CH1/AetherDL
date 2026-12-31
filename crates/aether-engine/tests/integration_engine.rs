@@ -7,14 +7,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Cursor, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use aether_core::database::Database;
 use aether_core::models::{DownloadItem, DownloadStatus, GrabbedItem};
 use aether_engine::{AetherEngine, EngineEvent};
-use aether_resolvers::bencode::{bencode, BencodeValue};
+use aether_resolvers::bencode::{BencodeValue, bencode};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -75,9 +75,10 @@ async fn start_mock_http_server(routes: HashMap<String, MockRoute>) -> u16 {
                         break;
                     }
                     if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("range") {
-                            range_hdr = Some(v.trim().to_string());
-                        }
+                        && k.trim().eq_ignore_ascii_case("range")
+                    {
+                        range_hdr = Some(v.trim().to_string());
+                    }
                 }
                 drop(reader);
 
@@ -94,7 +95,12 @@ async fn start_mock_http_server(routes: HashMap<String, MockRoute>) -> u16 {
                         content_type,
                         etag,
                         delay_ms,
-                    } => (Arc::clone(data), content_type.clone(), etag.clone(), *delay_ms),
+                    } => (
+                        Arc::clone(data),
+                        content_type.clone(),
+                        etag.clone(),
+                        *delay_ms,
+                    ),
                     MockRoute::QuotaOnceThenFile {
                         attempts,
                         retry_after,
@@ -153,24 +159,28 @@ async fn start_mock_http_server(routes: HashMap<String, MockRoute>) -> u16 {
 
                 if let Some(ref rh) = range_hdr
                     && let Some(spec) = rh.strip_prefix("bytes=")
-                        && let Some((s_str, e_str)) = spec.split_once('-') {
-                            let start: usize = s_str.parse().unwrap_or(0);
-                            let end: usize = if e_str.is_empty() {
-                                total.saturating_sub(1)
-                            } else {
-                                e_str.parse().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))
-                            };
-                            if start <= end && end < total {
-                                let slice = &data[start..=end];
-                                let hdr = format!(
-                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
-                                    slice.len()
-                                );
-                                let _ = stream.write_all(hdr.as_bytes()).await;
-                                let _ = stream.write_all(slice).await;
-                                return;
-                            }
-                        }
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                {
+                    let start: usize = s_str.parse().unwrap_or(0);
+                    let end: usize = if e_str.is_empty() {
+                        total.saturating_sub(1)
+                    } else {
+                        e_str
+                            .parse()
+                            .unwrap_or(total.saturating_sub(1))
+                            .min(total.saturating_sub(1))
+                    };
+                    if start <= end && end < total {
+                        let slice = &data[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(slice).await;
+                        return;
+                    }
+                }
 
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n"
@@ -231,7 +241,10 @@ fn build_zip_bytes(inner_path: &str, content: &[u8], password: Option<&str>) -> 
 fn build_sample_torrent_bytes() -> Vec<u8> {
     let mut info = BTreeMap::new();
     info.insert(b"length".to_vec(), BencodeValue::Int(65536));
-    info.insert(b"name".to_vec(), BencodeValue::Bytes(b"distro.iso".to_vec()));
+    info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(b"distro.iso".to_vec()),
+    );
     info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
     info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xAB; 80]));
     let mut root = BTreeMap::new();
@@ -427,19 +440,14 @@ async fn grabber_pattern_expansion_sort_clear_race_immunity_and_import_bytes() {
         .into_iter()
         .map(|g| g.filename)
         .collect();
-    assert_eq!(
-        order,
-        vec!["deb.iso", "gf.zip", "std.bin", "rg.rar", "a"]
-    );
+    assert_eq!(order, vec!["deb.iso", "gf.zip", "std.bin", "rg.rar", "a"]);
     assert_eq!(engine.grabber_clear_errors(), 1);
     assert_eq!(engine.grabber_snapshot().items.len(), 4);
 
     // 4. `grabber_clear()` race immunity against an in-flight slow analyzer!
     engine.grabber_clear();
-    let slow_cnt = engine.grab_links_from_text(
-        &format!("http://127.0.0.1:{port}/slow.bin"),
-        Some(false),
-    );
+    let slow_cnt =
+        engine.grab_links_from_text(&format!("http://127.0.0.1:{port}/slow.bin"), Some(false));
     assert_eq!(slow_cnt, 1);
     // Clear immediately while the 350ms server probe is still in-flight
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -471,11 +479,13 @@ async fn grabber_pattern_expansion_sort_clear_race_immunity_and_import_bytes() {
     let good_tor = engine.import_file_bytes("distro.torrent", &build_sample_torrent_bytes());
     assert_eq!(good_tor.accepted_urls, 1);
     assert!(good_tor.rejected_reason.is_none());
-    assert!(engine
-        .grabber_snapshot()
-        .items
-        .iter()
-        .any(|g| g.engine == "torrent" && g.filename == "distro.iso"));
+    assert!(
+        engine
+            .grabber_snapshot()
+            .items
+            .iter()
+            .any(|g| g.engine == "torrent" && g.filename == "distro.iso")
+    );
 
     // UTF-16LE BOM text file with URL
     let utf16_text = format!("http://127.0.0.1:{port}/ep01.bin\r\n");
@@ -525,13 +535,17 @@ async fn quota_cooldown_auto_resume_and_always_proxy_fail_closed() {
     engine.enqueue_items(vec![item]).unwrap();
 
     // First attempt hits 429 Retry-After -> item pauses with quota_reset_at > 0 and active cooldown
-    let paused_on_quota = wait_until(Duration::from_secs(10), || {
-        engine.snapshot().downloads.iter().any(|d| {
-            d.id == dl_id && d.status == DownloadStatus::Paused && d.quota_reset_at > 0.0
+    let paused_on_quota =
+        wait_until(Duration::from_secs(10), || {
+            engine.snapshot().downloads.iter().any(|d| {
+                d.id == dl_id && d.status == DownloadStatus::Paused && d.quota_reset_at > 0.0
+            })
         })
-    })
-    .await;
-    assert!(paused_on_quota, "item should pause cleanly on HTTP 429 quota");
+        .await;
+    assert!(
+        paused_on_quota,
+        "item should pause cleanly on HTTP 429 quota"
+    );
     assert!(engine.quotas.is_route_cooling("mega", "direct").is_some());
 
     // `start_all()` must keep actively cooling items paused
@@ -567,7 +581,12 @@ async fn quota_cooldown_auto_resume_and_always_proxy_fail_closed() {
     engine.quotas.clear_cooldown("rapidgator", None);
     assert!(!engine.reconcile_quota_auto_resume());
     assert_eq!(
-        engine.downloads.read().get(&remote_paused_id).unwrap().status,
+        engine
+            .downloads
+            .read()
+            .get(&remote_paused_id)
+            .unwrap()
+            .status,
         DownloadStatus::Paused,
         "always_proxy with 0 healthy proxies MUST keep remote quota-paused item paused"
     );
@@ -593,7 +612,10 @@ async fn quota_cooldown_auto_resume_and_always_proxy_fail_closed() {
         })
     })
     .await;
-    assert!(remote_failed, "always_proxy with 0 proxies must fail closed");
+    assert!(
+        remote_failed,
+        "always_proxy with 0 proxies must fail closed"
+    );
 
     // 3) Direct FTP under always_proxy fails closed
     let mut ftp_item = DownloadItem::new(
@@ -638,7 +660,10 @@ async fn quota_cooldown_auto_resume_and_always_proxy_fail_closed() {
             .any(|d| d.id == dl_id && d.status == DownloadStatus::Completed)
     })
     .await;
-    assert!(recovered, "item should auto-resume and complete once cooldown clears");
+    assert!(
+        recovered,
+        "item should auto-resume and complete once cooldown clears"
+    );
     assert_eq!(fs::read(dl_dir.join("rate_limited.bin")).unwrap(), payload);
 
     engine.shutdown().await;
@@ -820,17 +845,24 @@ async fn multipart_archive_concurrent_finish_barrier_and_password_learning() {
         )
     })
     .await;
-    assert!(both_enc_done, "encrypted split volumes must save cleanly on disk");
+    assert!(
+        both_enc_done,
+        "encrypted split volumes must save cleanly on disk"
+    );
 
     // Verify ArchivePasswordDetected event fired
     let mut saw_pw_event = false;
     while let Ok(ev) = rx.try_recv() {
         if let EngineEvent::ArchivePasswordDetected { download_id, .. } = ev
-            && (download_id == v1_id || download_id == v2_id) {
-                saw_pw_event = true;
-            }
+            && (download_id == v1_id || download_id == v2_id)
+        {
+            saw_pw_event = true;
+        }
     }
-    assert!(saw_pw_event, "expected ArchivePasswordDetected event for encrypted ZIP");
+    assert!(
+        saw_pw_event,
+        "expected ArchivePasswordDetected event for encrypted ZIP"
+    );
 
     // Provide password with save_to_list = true -> extracts multi-part set & saves password
     let pw_out = engine.set_archive_password(&v1_id, secret_pw, true).await;
@@ -849,21 +881,28 @@ async fn multipart_archive_concurrent_finish_barrier_and_password_learning() {
         flag.is_file() && done_status
     })
     .await;
-    assert!(unlocked, "encrypted split archive did not extract after password supplied");
+    assert!(
+        unlocked,
+        "encrypted split archive did not extract after password supplied"
+    );
     assert_eq!(
         fs::read_to_string(dl_dir.join("vault").join("secret").join("flag.txt")).unwrap(),
         "UNLOCKED-42"
     );
-    assert!(engine
-        .get_settings()
-        .archive_passwords
-        .contains(&secret_pw.to_string()));
-    assert!(engine
-        .db
-        .load_settings()
-        .unwrap()
-        .archive_passwords
-        .contains(&secret_pw.to_string()));
+    assert!(
+        engine
+            .get_settings()
+            .archive_passwords
+            .contains(&secret_pw.to_string())
+    );
+    assert!(
+        engine
+            .db
+            .load_settings()
+            .unwrap()
+            .archive_passwords
+            .contains(&secret_pw.to_string())
+    );
 
     // Part C: Subsequent encrypted archive `vault2.zip` auto-extracts immediately using learned password!
     let v3 = DownloadItem::new(
@@ -883,7 +922,10 @@ async fn multipart_archive_concurrent_finish_barrier_and_password_learning() {
             .unwrap_or(false)
     })
     .await;
-    assert!(v3_extracted, "vault2.zip should auto-extract using saved learned password");
+    assert!(
+        v3_extracted,
+        "vault2.zip should auto-extract using saved learned password"
+    );
     assert_eq!(
         fs::read_to_string(dl_dir.join("vault2").join("bonus").join("ok.txt")).unwrap(),
         "LEARNED-REUSE-OK"
@@ -1008,7 +1050,11 @@ async fn grabber_batch_start_data_uri_redownload_and_clear_completed() {
     {
         let mut g = engine.grabbed.write();
         for item in g.iter_mut() {
-            item.package_name = if item.id == id1 { "PkgA".into() } else { "PkgB".into() };
+            item.package_name = if item.id == id1 {
+                "PkgA".into()
+            } else {
+                "PkgB".into()
+            };
         }
     }
     engine.grabber_set_package_dir("PkgA", &dl_dir.to_string_lossy());
@@ -1030,8 +1076,14 @@ async fn grabber_batch_start_data_uri_redownload_and_clear_completed() {
     })
     .await;
     assert!(both_done, "both data: URI downloads should complete");
-    assert_eq!(fs::read_to_string(dl_dir.join("first.txt")).unwrap(), "AetherDL-1");
-    assert_eq!(fs::read_to_string(dl_dir.join("second.txt")).unwrap(), "AetherDL-2");
+    assert_eq!(
+        fs::read_to_string(dl_dir.join("first.txt")).unwrap(),
+        "AetherDL-1"
+    );
+    assert_eq!(
+        fs::read_to_string(dl_dir.join("second.txt")).unwrap(),
+        "AetherDL-2"
+    );
 
     // Redownload item 1 -> completes again cleanly
     let d1_id = engine
@@ -1080,9 +1132,7 @@ async fn proxy_crud_wreq_probe_engines_and_update_check() {
                 let _ = reader.read_line(&mut line).await;
                 loop {
                     let mut h = String::new();
-                    if reader.read_line(&mut h).await.unwrap_or(0) == 0
-                        || h == "\r\n"
-                        || h == "\n"
+                    if reader.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" || h == "\n"
                     {
                         break;
                     }
@@ -1136,13 +1186,15 @@ async fn proxy_crud_wreq_probe_engines_and_update_check() {
     let preset = engine.add_proxy_preset("tor_local").unwrap();
     assert!(preset.is_some());
     engine.toggle_proxy(&pid, false).unwrap();
-    assert!(!engine
-        .proxies
-        .get_ui_list()
-        .iter()
-        .find(|p| p.id == pid)
-        .unwrap()
-        .enabled);
+    assert!(
+        !engine
+            .proxies
+            .get_ui_list()
+            .iter()
+            .find(|p| p.id == pid)
+            .unwrap()
+            .enabled
+    );
     engine.remove_proxy(&pid).unwrap();
     engine.clear_all_proxies().unwrap();
     assert!(engine.proxies.list_entries().is_empty());
@@ -1242,7 +1294,10 @@ async fn stop_seeding_restricted_to_seeding_and_cleaned_on_remove_and_clear() {
     stale_t.engine = "torrent".into();
     stale_t.status = DownloadStatus::Seeding;
     let completed_id = stale_t.id.clone();
-    engine.downloads.write().insert(completed_id.clone(), stale_t);
+    engine
+        .downloads
+        .write()
+        .insert(completed_id.clone(), stale_t);
     assert!(engine.stop_seeding(&completed_id));
     assert!(engine.has_stop_seed_flag(&completed_id));
     engine
@@ -1349,7 +1404,10 @@ async fn force_start_guards_and_rapid_pause_resume_preserves_file_integrity() {
             .any(|d| d.id == dl_id && d.status == DownloadStatus::Completed)
     })
     .await;
-    assert!(done, "download did not complete after rapid Pause->Resume cycles");
+    assert!(
+        done,
+        "download did not complete after rapid Pause->Resume cycles"
+    );
 
     let actual_sha = engine.compute_sha256(&dl_id).await.unwrap();
     assert_eq!(
@@ -1412,7 +1470,10 @@ async fn remove_download_cancels_and_awaits_extraction_and_suppresses_stale_toas
     assert!(engine.remove_download(&dl_id, true).await);
 
     // Target archive must be deleted and extracting_sets must be empty after awaited exit
-    assert!(!zip_path.exists(), "target archive must be deleted after awaiting extraction");
+    assert!(
+        !zip_path.exists(),
+        "target archive must be deleted after awaiting extraction"
+    );
     assert_eq!(engine.extracting_set_count(), 0);
 
     // Give a brief window and verify NO stale extraction success/error toast leaked out
@@ -1598,7 +1659,9 @@ async fn subscribe_imperative_lossless_under_lag_resync_apis_and_grabber_coalesc
     for i in 0..700 {
         if i == 10 {
             engine.grabber_clear(); // emits GrabberUpdated
-            let _ = engine.open_capture_for_url("file:///etc/passwd", None, None).await;
+            let _ = engine
+                .open_capture_for_url("file:///etc/passwd", None, None)
+                .await;
             // Trigger real Toast via always_proxy capture fail-closed
             engine
                 .update_settings(|s| s.proxy_mode = "always_proxy".into())
@@ -1625,7 +1688,10 @@ async fn subscribe_imperative_lossless_under_lag_resync_apis_and_grabber_coalesc
             Err(_) => break,
         }
     }
-    assert!(saw_lagged, "expected broadcast channel to lag under 700-event flood");
+    assert!(
+        saw_lagged,
+        "expected broadcast channel to lag under 700-event flood"
+    );
 
     // Imperative channel MUST have received the Toast without any drop!
     let mut saw_toast = false;
@@ -1669,7 +1735,10 @@ async fn subscribe_imperative_lossless_under_lag_resync_apis_and_grabber_coalesc
         s.analyzing_count == 0 && s.items.len() == 36
     })
     .await;
-    assert!(all_ready, "all 36 bulk links must resolve via bounded worker queue");
+    assert!(
+        all_ready,
+        "all 36 bulk links must resolve via bounded worker queue"
+    );
 
     let mut grab_events = 0usize;
     while let Ok(ev) = grab_rx.try_recv() {
@@ -1726,14 +1795,16 @@ async fn grabber_snapshot_sanitizes_headers_torrent_b64_and_redacts_secrets() {
         "torrent-b64:// blob MUST be stripped from grabber_snapshot()"
     );
     // Underlying internal item still retains torrent-b64:// so starting it works!
-    assert!(engine
-        .grabbed
-        .read()
-        .iter()
-        .find(|i| i.engine == "torrent")
-        .unwrap()
-        .resolved_url
-        .starts_with("torrent-b64://"));
+    assert!(
+        engine
+            .grabbed
+            .read()
+            .iter()
+            .find(|i| i.engine == "torrent")
+            .unwrap()
+            .resolved_url
+            .starts_with("torrent-b64://")
+    );
 
     let err_ui = snap.items.iter().find(|i| i.status == "error").unwrap();
     assert!(
@@ -1804,13 +1875,26 @@ async fn clear_all_proxies_clears_route_cooldowns_emits_and_shutdown_guards_entr
     );
     let item_id = item.id.clone();
     assert!(engine.enqueue_items(vec![item]).is_err());
-    assert_eq!(engine.grab_links_from_text("https://example.com/a.bin", None), 0);
-    assert_eq!(engine.import_file_bytes("a.txt", b"https://example.com/a.bin").accepted_urls, 0);
+    assert_eq!(
+        engine.grab_links_from_text("https://example.com/a.bin", None),
+        0
+    );
+    assert_eq!(
+        engine
+            .import_file_bytes("a.txt", b"https://example.com/a.bin")
+            .accepted_urls,
+        0
+    );
     assert!(!engine.resume_download(&item_id));
     assert!(!engine.force_start_download(&item_id));
     assert_eq!(engine.start_all(), 0);
     assert!(!engine.redownload_item(&item_id).await);
-    assert!(!engine.open_capture_for_url("https://example.com/a", None, None).await.opened);
+    assert!(
+        !engine
+            .open_capture_for_url("https://example.com/a", None, None)
+            .await
+            .opened
+    );
     assert!(!engine.set_archive_password(&item_id, "pw", false).await.ok);
 }
 
@@ -1908,7 +1992,10 @@ async fn colliding_filename_never_unlinks_other_aetherpart_and_sole_owner_orphan
             .any(|d| d.id == collider_id && d.status == DownloadStatus::Completed)
     })
     .await;
-    assert!(collider_done, "colliding download should complete under unique filename");
+    assert!(
+        collider_done,
+        "colliding download should complete under unique filename"
+    );
 
     // `dl_owner`'s `.aetherpart` MUST remain completely intact!
     assert!(
@@ -1926,7 +2013,10 @@ async fn colliding_filename_never_unlinks_other_aetherpart_and_sole_owner_orphan
     let db_rows = engine.db.load_downloads().unwrap();
     let db_collider = db_rows.iter().find(|d| d.id == collider_id).unwrap();
     assert_eq!(db_collider.filename, "shared (2).bin");
-    assert_eq!(fs::read(dl_dir.join("shared (2).bin")).unwrap(), payload_shared);
+    assert_eq!(
+        fs::read(dl_dir.join("shared (2).bin")).unwrap(),
+        payload_shared
+    );
 
     // 2. Sole-owner orphaned preallocated `.aetherpart` guard STILL runs cleanly:
     //    Write an all-zero preallocated `orphan.bin.aetherpart` with no other download owning `orphan.bin`.
@@ -2024,7 +2114,10 @@ async fn webkit_browser_stream_resume_retries_http_or_returns_browser_recapture_
             .any(|d| d.id == ok_id && d.status == DownloadStatus::Completed)
     })
     .await;
-    assert!(done_ok, "webkit item with live resolved_url should resume and complete via HTTP");
+    assert!(
+        done_ok,
+        "webkit item with live resolved_url should resume and complete via HTTP"
+    );
     assert_eq!(fs::read(dl_dir.join("webkit_ok.bin")).unwrap(), ok_payload);
 
     // Case 2: `"webkit"` item whose `resolved_url` returns HTTP 403 -> actionable "browser" error
@@ -2042,14 +2135,13 @@ async fn webkit_browser_stream_resume_retries_http_or_returns_browser_recapture_
     engine.downloads.write().insert(id_403.clone(), wk_403);
 
     assert!(engine.retry_download(&id_403));
-    let failed_403 = wait_until(Duration::from_secs(10), || {
-        engine
-            .snapshot()
-            .downloads
-            .iter()
-            .any(|d| d.id == id_403 && d.status == DownloadStatus::Failed && !d.error.is_empty())
-    })
-    .await;
+    let failed_403 =
+        wait_until(Duration::from_secs(10), || {
+            engine.snapshot().downloads.iter().any(|d| {
+                d.id == id_403 && d.status == DownloadStatus::Failed && !d.error.is_empty()
+            })
+        })
+        .await;
     assert!(failed_403);
     {
         let err = engine.downloads.read().get(&id_403).unwrap().error.clone();
@@ -2078,14 +2170,13 @@ async fn webkit_browser_stream_resume_retries_http_or_returns_browser_recapture_
     engine.downloads.write().insert(id_html.clone(), wk_html);
 
     assert!(engine.force_start_download(&id_html));
-    let failed_html = wait_until(Duration::from_secs(10), || {
-        engine
-            .snapshot()
-            .downloads
-            .iter()
-            .any(|d| d.id == id_html && d.status == DownloadStatus::Failed && !d.error.is_empty())
-    })
-    .await;
+    let failed_html =
+        wait_until(Duration::from_secs(10), || {
+            engine.snapshot().downloads.iter().any(|d| {
+                d.id == id_html && d.status == DownloadStatus::Failed && !d.error.is_empty()
+            })
+        })
+        .await;
     assert!(failed_html);
     {
         let err = engine.downloads.read().get(&id_html).unwrap().error.clone();
@@ -2111,17 +2202,22 @@ async fn webkit_browser_stream_resume_retries_http_or_returns_browser_recapture_
     engine.downloads.write().insert(id_empty.clone(), wk_empty);
 
     assert!(engine.force_start_download(&id_empty));
-    let failed_empty = wait_until(Duration::from_secs(5), || {
-        engine
-            .snapshot()
-            .downloads
-            .iter()
-            .any(|d| d.id == id_empty && d.status == DownloadStatus::Failed && !d.error.is_empty())
-    })
-    .await;
+    let failed_empty =
+        wait_until(Duration::from_secs(5), || {
+            engine.snapshot().downloads.iter().any(|d| {
+                d.id == id_empty && d.status == DownloadStatus::Failed && !d.error.is_empty()
+            })
+        })
+        .await;
     assert!(failed_empty);
     {
-        let err = engine.downloads.read().get(&id_empty).unwrap().error.clone();
+        let err = engine
+            .downloads
+            .read()
+            .get(&id_empty)
+            .unwrap()
+            .error
+            .clone();
         assert!(!err.contains("Unsupported download engine"));
         assert!(
             err.to_ascii_lowercase().contains("browser") && err.contains("Verify in App"),
@@ -2176,7 +2272,10 @@ async fn paused_single_stream_http_resume_keeps_own_aetherpart_when_zero_byte_si
     zero_sibling.chunks.clear();
     let sib_id = zero_sibling.id.clone();
     engine.db.upsert_download(&zero_sibling, true).unwrap();
-    engine.downloads.write().insert(sib_id.clone(), zero_sibling);
+    engine
+        .downloads
+        .write()
+        .insert(sib_id.clone(), zero_sibling);
 
     // Paused single-stream HTTP download (`chunks` empty, `downloaded_bytes > 0`)
     let mut single_owner = DownloadItem::new(
@@ -2207,7 +2306,10 @@ async fn paused_single_stream_http_resume_keeps_own_aetherpart_when_zero_byte_si
             .any(|d| d.id == owner_id && d.status == DownloadStatus::Completed)
     })
     .await;
-    assert!(done, "paused single-stream HTTP item should resume and complete");
+    assert!(
+        done,
+        "paused single-stream HTTP item should resume and complete"
+    );
 
     // Must have kept its own filename (not abandoned its `.aetherpart` for `single_resume (1).bin`)!
     assert_eq!(
@@ -2215,7 +2317,10 @@ async fn paused_single_stream_http_resume_keeps_own_aetherpart_when_zero_byte_si
         "single_resume.bin",
         "paused single-stream download with downloaded_bytes > 0 must NOT abandon its own .aetherpart"
     );
-    assert!(!part_file.exists(), "resumed .aetherpart should be promoted to final file");
+    assert!(
+        !part_file.exists(),
+        "resumed .aetherpart should be promoted to final file"
+    );
     assert_eq!(
         fs::read(dl_dir.join("single_resume.bin")).unwrap(),
         full_payload
@@ -2323,8 +2428,7 @@ fn off_tokio_ui_thread_sync_methods_succeed_with_attached_runtime_handle() {
     assert!(tokio::runtime::Handle::try_current().is_err());
 
     // 1. grab_links_from_text
-    let grabbed_n =
-        engine.grab_links_from_text("data:text/plain;base64,T2ZmVG9raW8=", Some(false));
+    let grabbed_n = engine.grab_links_from_text("data:text/plain;base64,T2ZmVG9raW8=", Some(false));
     assert_eq!(grabbed_n, 1);
     assert!(wait_until_sync(Duration::from_secs(5), || {
         let snap = engine.grabber_snapshot();
@@ -2346,7 +2450,10 @@ fn off_tokio_ui_thread_sync_methods_succeed_with_attached_runtime_handle() {
         }),
         "add_direct_urls from plain OS thread must complete download"
     );
-    assert_eq!(fs::read(dl_dir.join("sync_direct.bin")).unwrap(), payload_direct);
+    assert_eq!(
+        fs::read(dl_dir.join("sync_direct.bin")).unwrap(),
+        payload_direct
+    );
 
     // 3. resume_download
     let mut resume_item = DownloadItem::new(
@@ -2366,7 +2473,10 @@ fn off_tokio_ui_thread_sync_methods_succeed_with_attached_runtime_handle() {
             .iter()
             .any(|d| d.id == resume_id && d.status == DownloadStatus::Completed)
     }));
-    assert_eq!(fs::read(dl_dir.join("sync_resume.bin")).unwrap(), payload_resume);
+    assert_eq!(
+        fs::read(dl_dir.join("sync_resume.bin")).unwrap(),
+        payload_resume
+    );
 
     // 4. force_start_download
     let mut force_item = DownloadItem::new(
@@ -2386,7 +2496,10 @@ fn off_tokio_ui_thread_sync_methods_succeed_with_attached_runtime_handle() {
             .iter()
             .any(|d| d.id == force_id && d.status == DownloadStatus::Completed)
     }));
-    assert_eq!(fs::read(dl_dir.join("sync_force.bin")).unwrap(), payload_force);
+    assert_eq!(
+        fs::read(dl_dir.join("sync_force.bin")).unwrap(),
+        payload_force
+    );
 
     // 5. start_all
     let mut start_all_item = DownloadItem::new(
@@ -2478,10 +2591,7 @@ fn sync_methods_without_runtime_handle_never_panic_or_wedge_state() {
         0
     );
     assert_eq!(engine.grabber_snapshot().analyzing_count, 0);
-    assert_eq!(
-        engine.add_direct_urls("https://example.com/c.bin", true),
-        0
-    );
+    assert_eq!(engine.add_direct_urls("https://example.com/c.bin", true), 0);
     assert_eq!(engine.grabber_snapshot().analyzing_count, 0);
 
     // Enqueue a Queued data-URI download -> `schedule_queued_downloads` must NOT wedge it in Downloading
@@ -2536,7 +2646,10 @@ fn sync_methods_without_runtime_handle_never_panic_or_wedge_state() {
         }),
         "attaching runtime handle later must recover cleanly and complete the previously queued item"
     );
-    assert_eq!(fs::read_to_string(dl_dir.join("no_rt.txt")).unwrap(), "NORT");
+    assert_eq!(
+        fs::read_to_string(dl_dir.join("no_rt.txt")).unwrap(),
+        "NORT"
+    );
 
     rt.block_on(engine.shutdown());
 }
@@ -2607,10 +2720,7 @@ async fn instant_pause_and_cancel_wake_stalled_http_sockets_immediately() {
     // 1. Instant Pause on stalled socket must unwind worker well under 150ms (vs 30s stall timeout)
     let pause_t0 = Instant::now();
     assert!(engine.pause_download(&id));
-    let unwound_pause = wait_until(Duration::from_secs(2), || {
-        !engine.has_active_worker(&id)
-    })
-    .await;
+    let unwound_pause = wait_until(Duration::from_secs(2), || !engine.has_active_worker(&id)).await;
     let pause_elapsed = pause_t0.elapsed();
     assert!(unwound_pause, "paused worker must unwind");
     assert!(

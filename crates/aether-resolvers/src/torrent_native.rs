@@ -14,8 +14,8 @@ use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aether_core::fs_io::{enforce_private_permissions, safe_replace};
 use aether_core::models::AppSettings;
@@ -39,8 +39,7 @@ use crate::bencode::{
 
 /// Actionable fail-closed error returned whenever forced BitTorrent MSE/PE peer encryption
 /// is required and the embedded `librqbit` backend is selected.
-pub const NATIVE_ENCRYPTION_UNSUPPORTED_ERR: &str =
-    "Embedded librqbit engine does not support forced BitTorrent peer encryption (MSE/PE). \
+pub const NATIVE_ENCRYPTION_UNSUPPORTED_ERR: &str = "Embedded librqbit engine does not support forced BitTorrent peer encryption (MSE/PE). \
      Install and select qBittorrent, Transmission, aria2c, or rTorrent, or disable 'Require \
      BitTorrent Encryption' in Settings.";
 
@@ -461,10 +460,12 @@ impl NativeTorrentManager {
                 ipv4_only: cfg.ipv4_only,
                 max_pending_incoming_handshake_checks: 256,
             }),
-            connect: cfg.peer_connection_options().map(|peer_opts| ConnectionOptions {
-                peer_opts: Some(peer_opts),
-                ..ConnectionOptions::default()
-            }),
+            connect: cfg
+                .peer_connection_options()
+                .map(|peer_opts| ConnectionOptions {
+                    peer_opts: Some(peer_opts),
+                    ..ConnectionOptions::default()
+                }),
             ratelimits: LimitsConfig {
                 download_bps: kbps_to_non_zero_bps(cfg.dl_limit_kbps),
                 upload_bps: kbps_to_non_zero_bps(cfg.ul_limit_kbps),
@@ -494,6 +495,95 @@ impl NativeTorrentManager {
         cfg: &NativeTorrentConfig,
         is_private: bool,
     ) -> Result<Arc<Session>, String> {
+        self.ensure_session_for_privacy_inner(cfg, is_private, None)
+            .await
+    }
+
+    /// Shared guarded eviction & restart helper used by both `sync_dht()` and lazy
+    /// `ensure_session_for_privacy()`.
+    ///
+    /// Checks both active torrents and concurrent public `inflight_infohashes` (excluding
+    /// `caller_reserved_canon`'s single self-reservation when called during an add) before
+    /// stopping the public session, and records every evicted public GID in `self.evicted_gids`.
+    async fn maybe_restart_public_session_for_dht(
+        &self,
+        guard: &mut Option<Arc<Session>>,
+        enable_dht: bool,
+        caller_reserved_canon: Option<&str>,
+        error_on_enable_deferred: bool,
+    ) -> Result<(), String> {
+        let Some(ref sess) = *guard else {
+            return Ok(());
+        };
+        let prev_dht = *self.public_session_dht_enabled.lock();
+        let Some(prev) = prev_dht else {
+            return Ok(());
+        };
+        if prev == enable_dht {
+            return Ok(());
+        }
+
+        let active_count = sess.with_torrents(|torrents| {
+            torrents
+                .filter(|(_, h)| {
+                    matches!(
+                        h.stats().state,
+                        TorrentStatsState::Live | TorrentStatsState::Initializing { paused: false }
+                    )
+                })
+                .count()
+        });
+        let has_other_inflight_public = {
+            let inflight = self.inflight_infohashes.lock();
+            inflight.iter().any(|(k, (is_priv, count))| {
+                if *is_priv || *count == 0 {
+                    return false;
+                }
+                match caller_reserved_canon {
+                    Some(own) if k == own => *count > 1,
+                    _ => true,
+                }
+            })
+        };
+
+        if active_count == 0 && !has_other_inflight_public {
+            if let Some(old_sess) = guard.take() {
+                let evicted: Vec<String> = {
+                    let mut handles = self.handles.write();
+                    let keys: Vec<String> = handles
+                        .iter()
+                        .filter(|(_, h)| !h.is_private)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    handles.retain(|_, h| h.is_private);
+                    keys
+                };
+                if !evicted.is_empty() {
+                    self.evicted_gids.lock().extend(evicted);
+                }
+                *self.public_session_dht_enabled.lock() = None;
+                old_sess.stop().await;
+            }
+        } else if prev && !enable_dht {
+            return Err(
+                "Cannot disable DHT/LSD while active public native torrents are running; pause or stop them first."
+                    .into(),
+            );
+        } else if error_on_enable_deferred && !prev && enable_dht {
+            return Err(
+                "DHT/LSD will take effect once active public native torrents are paused or finished."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    async fn ensure_session_for_privacy_inner(
+        &self,
+        cfg: &NativeTorrentConfig,
+        is_private: bool,
+        caller_reserved_canon: Option<&str>,
+    ) -> Result<Arc<Session>, String> {
         if cfg.require_encryption {
             return Err(NATIVE_ENCRYPTION_UNSUPPORTED_ERR.to_string());
         }
@@ -505,37 +595,14 @@ impl NativeTorrentManager {
             &self.public_session
         };
         let mut guard = slot.lock().await;
-        if let Some(ref sess) = *guard
-            && !effective_private
-        {
-            let prev_dht = *self.public_session_dht_enabled.lock();
-            if let Some(prev) = prev_dht
-                && prev != cfg.enable_dht
-            {
-                let active_count = sess.with_torrents(|torrents| {
-                    torrents
-                        .filter(|(_, h)| {
-                            matches!(
-                                h.stats().state,
-                                TorrentStatsState::Live
-                                    | TorrentStatsState::Initializing { paused: false }
-                            )
-                        })
-                        .count()
-                });
-                if active_count == 0 {
-                    if let Some(old_sess) = guard.take() {
-                        self.handles.write().retain(|_, h| h.is_private);
-                        *self.public_session_dht_enabled.lock() = None;
-                        old_sess.stop().await;
-                    }
-                } else if prev && !cfg.enable_dht {
-                    return Err(
-                        "Cannot disable DHT/LSD while active public native torrents are running; pause or stop them first."
-                            .into(),
-                    );
-                }
-            }
+        if !effective_private {
+            self.maybe_restart_public_session_for_dht(
+                &mut guard,
+                cfg.enable_dht,
+                caller_reserved_canon,
+                false,
+            )
+            .await?;
         }
         if let Some(ref sess) = *guard {
             sess.ratelimits
@@ -600,8 +667,16 @@ impl NativeTorrentManager {
         if canon.is_empty() {
             return Ok(None);
         }
-        let target_label = if target_is_private { "private" } else { "public" };
-        let opp_label = if target_is_private { "public" } else { "private" };
+        let target_label = if target_is_private {
+            "private"
+        } else {
+            "public"
+        };
+        let opp_label = if target_is_private {
+            "public"
+        } else {
+            "private"
+        };
 
         let guard = {
             let mut inflight = self.inflight_infohashes.lock();
@@ -761,11 +836,7 @@ impl NativeTorrentManager {
         };
 
         let gid = handle.info_hash().as_string().to_ascii_lowercase();
-        let key = if gid.is_empty() {
-            id.to_string()
-        } else {
-            gid
-        };
+        let key = if gid.is_empty() { id.to_string() } else { gid };
 
         // Serialize `AlreadyManaged` mutations with any concurrent `pause`/`resume`/`remove`
         // on the existing handle so an in-flight pause loop cannot re-pause the re-added torrent.
@@ -834,7 +905,9 @@ impl NativeTorrentManager {
                         .update_only_files(&handle, &all_raw)
                         .await
                         .map_err(|e| {
-                            format!("librqbit update_only_files (clear filter) on re-add failed: {e}")
+                            format!(
+                                "librqbit update_only_files (clear filter) on re-add failed: {e}"
+                            )
                         })?;
                 }
             }
@@ -858,12 +931,12 @@ impl NativeTorrentManager {
                 &self.public_session
             };
             let guard = slot.lock().await;
-            guard
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &session))
+            guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &session))
         };
         if !session_still_current {
-            return Err("BitTorrent session restarted while adding torrent; retry to re-add".into());
+            return Err(
+                "BitTorrent session restarted while adding torrent; retry to re-add".into(),
+            );
         }
 
         let mut handles = self.handles.write();
@@ -918,7 +991,13 @@ impl NativeTorrentManager {
         let _inflight_guard = self
             .ensure_no_cross_session_collision_and_reserve(&parsed.info_hash, is_priv)
             .await?;
-        let sess = self.ensure_session_for_privacy(cfg, is_priv).await?;
+        let sess = self
+            .ensure_session_for_privacy_inner(
+                cfg,
+                is_priv,
+                _inflight_guard.as_ref().map(|g| g.key.as_str()),
+            )
+            .await?;
         let _ = fs::create_dir_all(save_dir);
         let payload = if is_priv {
             raw.to_vec()
@@ -969,7 +1048,13 @@ impl NativeTorrentManager {
         } else {
             None
         };
-        let sess = self.ensure_session_for_privacy(cfg, is_priv).await?;
+        let sess = self
+            .ensure_session_for_privacy_inner(
+                cfg,
+                is_priv,
+                _inflight_guard.as_ref().map(|g| g.key.as_str()),
+            )
+            .await?;
         let _ = fs::create_dir_all(save_dir);
         let target_url = if is_priv {
             clean_url.to_string()
@@ -1113,7 +1198,10 @@ impl NativeTorrentManager {
             }
             let was_init = matches!(h.stats().state, TorrentStatsState::Initializing { .. });
             if let Err(e) = sess.pause(&h).await
-                && !e.to_string().to_ascii_lowercase().contains("already paused")
+                && !e
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("already paused")
             {
                 return Err(format!("librqbit pause failed: {e}"));
             }
@@ -1201,6 +1289,7 @@ impl NativeTorrentManager {
                     (
                         key.clone(),
                         e.id,
+                        Arc::clone(&e.handle),
                         Arc::clone(&e.session),
                         Arc::clone(&e.op_epoch),
                         Arc::clone(&e.op_lock),
@@ -1214,6 +1303,7 @@ impl NativeTorrentManager {
                             (
                                 k.clone(),
                                 e.id,
+                                Arc::clone(&e.handle),
                                 Arc::clone(&e.session),
                                 Arc::clone(&e.op_epoch),
                                 Arc::clone(&e.op_lock),
@@ -1221,15 +1311,17 @@ impl NativeTorrentManager {
                         })
                 })
         };
-        if let Some((matched_key, id, session, op_epoch, op_lock)) = existing {
+        if let Some((matched_key, id, handle, session, op_epoch, op_lock)) = existing {
             let _op = op_lock.lock().await;
-            // Re-verify under `op_lock` that this exact handle was not already removed by a
-            // concurrent `remove()` call (keeping concurrent removals strictly idempotent).
-            let still_present = self
-                .handles
-                .read()
-                .get(&matched_key)
-                .is_some_and(|e| e.id == id && Arc::ptr_eq(&e.session, &session));
+            // Re-verify under `op_lock` that this exact handle registration (same `Arc<ManagedTorrent>`
+            // and `Arc<AtomicU64>` generation) is still installed — prevents both duplicate removals
+            // AND deleting a replacement torrent re-added concurrently with the same ID/session.
+            let still_present = self.handles.read().get(&matched_key).is_some_and(|e| {
+                e.id == id
+                    && Arc::ptr_eq(&e.handle, &handle)
+                    && Arc::ptr_eq(&e.session, &session)
+                    && Arc::ptr_eq(&e.op_epoch, &op_epoch)
+            });
             if !still_present {
                 return Ok(());
             }
@@ -1238,7 +1330,16 @@ impl NativeTorrentManager {
                 .delete(TorrentIdOrHash::Id(id), delete_files)
                 .await
                 .map_err(|e| format!("librqbit delete failed: {e}"))?;
-            self.handles.write().remove(&matched_key);
+            // Only remove our exact generation entry from `self.handles`.
+            let mut handles = self.handles.write();
+            if handles.get(&matched_key).is_some_and(|e| {
+                e.id == id
+                    && Arc::ptr_eq(&e.handle, &handle)
+                    && Arc::ptr_eq(&e.session, &session)
+                    && Arc::ptr_eq(&e.op_epoch, &op_epoch)
+            }) {
+                handles.remove(&matched_key);
+            }
             return Ok(());
         }
 
@@ -1291,7 +1392,9 @@ impl NativeTorrentManager {
             };
             let temp_sess = Session::new_with_opts(persist_dir.clone(), offline_opts)
                 .await
-                .map_err(|e| format!("Failed opening offline persistence session for delete: {e}"))?;
+                .map_err(|e| {
+                    format!("Failed opening offline persistence session for delete: {e}")
+                })?;
             let matched = temp_sess.with_torrents(|torrents| {
                 for (id, h) in torrents {
                     if infohash_matches_key(&h.info_hash().as_string(), &key)
@@ -1365,59 +1468,8 @@ impl NativeTorrentManager {
     /// fails closed if active public downloads are still transferring and DHT is being disabled.
     pub async fn sync_dht(&self, enable_dht: bool) -> Result<(), String> {
         let mut guard = self.public_session.lock().await;
-        if let Some(ref sess) = *guard {
-            let prev_dht = *self.public_session_dht_enabled.lock();
-            if let Some(prev) = prev_dht
-                && prev != enable_dht
-            {
-                let active_count = sess.with_torrents(|torrents| {
-                    torrents
-                        .filter(|(_, h)| {
-                            matches!(
-                                h.stats().state,
-                                TorrentStatsState::Live
-                                    | TorrentStatsState::Initializing { paused: false }
-                            )
-                        })
-                        .count()
-                });
-                let has_inflight_public = self
-                    .inflight_infohashes
-                    .lock()
-                    .values()
-                    .any(|(is_priv, count)| !*is_priv && *count > 0);
-                if active_count == 0 && !has_inflight_public {
-                    if let Some(old_sess) = guard.take() {
-                        let evicted: Vec<String> = {
-                            let mut handles = self.handles.write();
-                            let keys: Vec<String> = handles
-                                .iter()
-                                .filter(|(_, h)| !h.is_private)
-                                .map(|(k, _)| k.clone())
-                                .collect();
-                            handles.retain(|_, h| h.is_private);
-                            keys
-                        };
-                        if !evicted.is_empty() {
-                            self.evicted_gids.lock().extend(evicted);
-                        }
-                        *self.public_session_dht_enabled.lock() = None;
-                        old_sess.stop().await;
-                    }
-                } else if prev && !enable_dht {
-                    return Err(
-                        "Cannot disable DHT/LSD while active public native torrents are running; pause or stop them first."
-                            .into(),
-                    );
-                } else if !prev && enable_dht {
-                    return Err(
-                        "DHT/LSD will take effect once active public native torrents are paused or finished."
-                            .into(),
-                    );
-                }
-            }
-        }
-        Ok(())
+        self.maybe_restart_public_session_for_dht(&mut guard, enable_dht, None, true)
+            .await
     }
 
     /// Gracefully stop both public and private embedded `librqbit` sessions.
@@ -1441,12 +1493,15 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    use crate::bencode::{bencode, BencodeValue};
+    use crate::bencode::{BencodeValue, bencode};
 
     fn sample_single_file_torrent() -> Vec<u8> {
         let mut info = BTreeMap::new();
         info.insert(b"length".to_vec(), BencodeValue::Int(64));
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"sample.bin".to_vec()));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"sample.bin".to_vec()),
+        );
         info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xAA; 20]));
         let mut root = BTreeMap::new();
@@ -1560,7 +1615,13 @@ mod tests {
         assert!(pub_opts.fastresume, "public session MUST enable fastresume");
         assert!(pub_opts.dht.is_some());
         assert!(!pub_opts.disable_local_service_discovery);
-        assert!(pub_opts.listen.as_ref().unwrap().enable_upnp_port_forwarding);
+        assert!(
+            pub_opts
+                .listen
+                .as_ref()
+                .unwrap()
+                .enable_upnp_port_forwarding
+        );
         assert_eq!(pub_opts.listen.as_ref().unwrap().listen_addr.port(), 6881);
         match &pub_opts.persistence {
             Some(SessionPersistenceConfig::Json { folder: Some(f) }) => {
@@ -1571,14 +1632,21 @@ mod tests {
 
         let priv_opts =
             NativeTorrentManager::build_session_options_with_persistence_root(&cfg, true, root);
-        assert!(priv_opts.fastresume, "private session MUST enable fastresume");
+        assert!(
+            priv_opts.fastresume,
+            "private session MUST enable fastresume"
+        );
         assert!(priv_opts.dht.is_none(), "private session MUST disable DHT");
         assert!(
             priv_opts.disable_local_service_discovery,
             "private session MUST disable LSD"
         );
         assert!(
-            !priv_opts.listen.as_ref().unwrap().enable_upnp_port_forwarding,
+            !priv_opts
+                .listen
+                .as_ref()
+                .unwrap()
+                .enable_upnp_port_forwarding,
             "private session MUST disable UPnP"
         );
         assert_eq!(
@@ -1980,6 +2048,148 @@ mod tests {
         );
 
         mgr.remove(&gid, false).await.unwrap();
+        mgr.shutdown().await;
+    }
+
+    fn make_single_file_test_torrent(name: &str, len: i64, is_private: bool) -> Vec<u8> {
+        let mut info = BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(len));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(name.as_bytes().to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xCC; 20]));
+        if is_private {
+            info.insert(b"private".to_vec(), BencodeValue::Int(1));
+        }
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        bencode(&BencodeValue::Dict(root))
+    }
+
+    #[tokio::test]
+    async fn remove_generation_check_does_not_delete_concurrently_readded_torrent() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist_dir = dir.path().join("persist");
+        let save_dir = dir.path().join("dl");
+        fs::create_dir_all(&save_dir).unwrap();
+        let cfg = NativeTorrentConfig {
+            default_save_dir: save_dir.clone(),
+            listen_port: 0,
+            enable_dht: false,
+            private_mode: true,
+            ..NativeTorrentConfig::default()
+        };
+        let raw = make_single_file_test_torrent("gen-guard.bin", 32, true);
+        let mgr = Arc::new(NativeTorrentManager::with_persistence_root(persist_dir));
+
+        let gid = mgr.add_torrent_bytes(&raw, &save_dir, &cfg).await.unwrap();
+        let file_path = save_dir.join("gen-guard.bin");
+        fs::write(&file_path, b"keep-me-after-readd").unwrap();
+
+        // Hold `op_lock` so a concurrent `remove(&gid, true)` captures the OLD generation
+        // `(id, handle, session, op_epoch, op_lock)` and parks waiting for `op_lock`.
+        let old_lock = {
+            let handles = mgr.handles.read();
+            Arc::clone(&handles.get(&gid).unwrap().op_lock)
+        };
+        let held = old_lock.lock().await;
+
+        let mgr_rm = Arc::clone(&mgr);
+        let gid_rm = gid.clone();
+        let rm_task = tokio::spawn(async move { mgr_rm.remove(&gid_rm, true).await });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // While the stale `remove` is waiting on `old_lock`, simulate a replacement re-add
+        // installing a new `op_epoch` Arc for the same `(id, session, key)` (just like
+        // `register_response` does on `AlreadyManaged` or delete-then-readd reusing `id`).
+        {
+            let mut handles = mgr.handles.write();
+            let entry = handles.get_mut(&gid).unwrap();
+            entry.op_epoch = Arc::new(AtomicU64::new(0));
+        }
+        drop(held);
+
+        rm_task.await.unwrap().unwrap();
+        assert!(
+            mgr.handles.read().contains_key(&gid),
+            "stale remove() must NOT delete a concurrently re-added replacement handle"
+        );
+        assert!(
+            file_path.exists(),
+            "stale remove(..., delete_files=true) must NOT delete the replacement torrent's files"
+        );
+
+        mgr.remove(&gid, false).await.unwrap();
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lazy_dht_restart_records_evicted_gids_and_respects_other_inflight_public_adds() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist_dir = dir.path().join("persist");
+        let save_dir = dir.path().join("dl");
+        fs::create_dir_all(&save_dir).unwrap();
+        let mut cfg = NativeTorrentConfig {
+            default_save_dir: save_dir.clone(),
+            listen_port: 0,
+            enable_dht: true,
+            private_mode: false,
+            ..NativeTorrentConfig::default()
+        };
+        let raw = make_single_file_test_torrent("dht-evict.bin", 32, false);
+        let mgr = NativeTorrentManager::with_persistence_root(persist_dir);
+
+        let gid = mgr.add_torrent_bytes(&raw, &save_dir, &cfg).await.unwrap();
+        mgr.pause(&gid).await.unwrap();
+
+        // 1. When ANOTHER public infohash is in-flight, lazy DHT disable MUST fail closed
+        //    instead of stopping the public session under the concurrent add.
+        mgr.inflight_infohashes.lock().insert(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            (false, 1),
+        );
+        cfg.enable_dht = false;
+        let err = match mgr
+            .ensure_session_for_privacy_inner(
+                &cfg,
+                false,
+                Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            )
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => {
+                panic!("lazy DHT disable must fail closed when another public add is in-flight")
+            }
+        };
+        assert!(err.contains("Cannot disable DHT/LSD"));
+        assert!(mgr.take_evicted_gids().is_empty());
+
+        // 2. Once only the caller's own reservation (or none) is present and active_count == 0,
+        //    lazy DHT restart stops the old public session AND records the evicted GID!
+        mgr.inflight_infohashes.lock().clear();
+        mgr.inflight_infohashes.lock().insert(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            (false, 1),
+        );
+        let _new_sess = mgr
+            .ensure_session_for_privacy_inner(
+                &cfg,
+                false,
+                Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            )
+            .await
+            .expect("caller's own single reservation must not block lazy DHT restart");
+        mgr.inflight_infohashes.lock().clear();
+
+        let evicted = mgr.take_evicted_gids();
+        assert!(
+            evicted.contains(&gid),
+            "lazy DHT restart must record evicted public GID {gid}, got {evicted:?}"
+        );
         mgr.shutdown().await;
     }
 }

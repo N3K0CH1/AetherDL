@@ -193,13 +193,34 @@ fn generate_design_tokens(out_dir: &Path) {
     for (prop, key) in color_keys {
         slint_out.push_str(&format!("    out property <color> {prop}: {};\n", get(key)));
     }
-    slint_out.push_str(&format!("    out property <length> radius-sm: {}px;\n", get("metrics.radius_sm")));
-    slint_out.push_str(&format!("    out property <length> radius-md: {}px;\n", get("metrics.radius_md")));
-    slint_out.push_str(&format!("    out property <length> radius-lg: {}px;\n", get("metrics.radius_lg")));
-    slint_out.push_str(&format!("    out property <length> blur-overlay: {}px;\n", get("metrics.blur_overlay")));
-    slint_out.push_str(&format!("    out property <length> blur-chrome: {}px;\n", get("metrics.blur_chrome")));
-    slint_out.push_str(&format!("    out property <length> hero-height: {}px;\n", get("metrics.hero_height")));
-    slint_out.push_str(&format!("    out property <length> hero-compact-height: {}px;\n", get("metrics.hero_compact_height")));
+    slint_out.push_str(&format!(
+        "    out property <length> radius-sm: {}px;\n",
+        get("metrics.radius_sm")
+    ));
+    slint_out.push_str(&format!(
+        "    out property <length> radius-md: {}px;\n",
+        get("metrics.radius_md")
+    ));
+    slint_out.push_str(&format!(
+        "    out property <length> radius-lg: {}px;\n",
+        get("metrics.radius_lg")
+    ));
+    slint_out.push_str(&format!(
+        "    out property <length> blur-overlay: {}px;\n",
+        get("metrics.blur_overlay")
+    ));
+    slint_out.push_str(&format!(
+        "    out property <length> blur-chrome: {}px;\n",
+        get("metrics.blur_chrome")
+    ));
+    slint_out.push_str(&format!(
+        "    out property <length> hero-height: {}px;\n",
+        get("metrics.hero_height")
+    ));
+    slint_out.push_str(&format!(
+        "    out property <length> hero-compact-height: {}px;\n",
+        get("metrics.hero_compact_height")
+    ));
     slint_out.push_str("}\n");
 
     std::fs::write(out_dir.join("tokens_generated.slint"), slint_out)
@@ -349,8 +370,8 @@ fn parse_flat_json_strings(src: &str) -> BTreeMap<String, String> {
                                 "invalid UTF-16 low surrogate \\u{low:04X} in en.json"
                             );
                             *idx += 6;
-                            let cp = 0x10000
-                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let cp =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                             out.push(char::from_u32(cp).expect("invalid unicode scalar"));
                         } else {
                             out.push(char::from_u32(code as u32).expect("invalid unicode scalar"));
@@ -455,14 +476,19 @@ fn generate_i18n_bindings(out_dir: &Path) {
 
     let mut rs_out = String::with_capacity(48 * 1024);
     rs_out.push_str("// AUTO-GENERATED from i18n_bindings.toml + locales/en.json by build.rs\n");
-    rs_out.push_str("fn apply_generated_translations(g: &crate::Tr<'_>, tr: aether_i18n::Translator) {\n");
+    rs_out.push_str(
+        "fn apply_generated_translations(g: &crate::Tr<'_>, tr: aether_i18n::Translator) {\n",
+    );
     rs_out.push_str("    let s = |key: &str, fallback: &str| -> slint::SharedString {\n");
     rs_out.push_str("        slint::SharedString::from(tr.t_or(key, fallback))\n");
     rs_out.push_str("    };\n");
     rs_out.push_str("    let s_no_emoji = |key: &str, fallback: &str| -> slint::SharedString {\n");
     rs_out.push_str("        let raw = tr.t_or(key, fallback);\n");
-    rs_out.push_str("        let cleaned = raw.trim_start_matches(['⚡', '🔒', '⚠', '📁', ' ']);\n");
-    rs_out.push_str("        slint::SharedString::from(if cleaned.is_empty() { fallback } else { cleaned })\n");
+    rs_out
+        .push_str("        let cleaned = raw.trim_start_matches(['⚡', '🔒', '⚠', '📁', ' ']);\n");
+    rs_out.push_str(
+        "        slint::SharedString::from(if cleaned.is_empty() { fallback } else { cleaned })\n",
+    );
     rs_out.push_str("    };\n");
 
     let mut section = String::new();
@@ -483,7 +509,9 @@ fn generate_i18n_bindings(out_dir: &Path) {
             .trim()
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or_else(|| panic!("Expected quoted value for `{prop_kebab}` in i18n_bindings.toml"));
+            .unwrap_or_else(|| {
+                panic!("Expected quoted value for `{prop_kebab}` in i18n_bindings.toml")
+            });
         let prop_snake = prop_kebab.replace('-', "_");
 
         match section.as_str() {
@@ -567,7 +595,10 @@ fn main() {
                     .expect("OUT_DIR manifest path must be valid UTF-8"),
             );
             res.set("ProductName", "AetherDL");
-            res.set("FileDescription", "AetherDL - Universal Optical Kinetic Download Manager");
+            res.set(
+                "FileDescription",
+                "AetherDL - Universal Optical Kinetic Download Manager",
+            );
             res.set("CompanyName", "N3K0CH1");
             res.set(
                 "LegalCopyright",

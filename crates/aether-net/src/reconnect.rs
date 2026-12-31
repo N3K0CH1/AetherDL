@@ -11,13 +11,13 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use aether_core::models::AppSettings;
 use aether_core::platform::{
-    configure_async_background_command, spawn_async_command_retry_busy, ChildProcessTreeGuard,
+    ChildProcessTreeGuard, configure_async_background_command, spawn_async_command_retry_busy,
 };
 use aether_core::quotas::QuotaTracker;
 use aether_core::security::redact_proxy_secrets;
@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::client::{
-    clear_chrome_tls_hosts, clear_dns_cache, clear_http_client_pool, get_or_build_http_client,
-    send_with_redirects, HttpClientConfig,
+    HttpClientConfig, clear_chrome_tls_hosts, clear_dns_cache, clear_http_client_pool,
+    get_or_build_http_client, send_with_redirects,
 };
 use crate::{CancelToken, RECONNECT_MIN_INTERVAL_SECONDS};
 
@@ -153,9 +153,7 @@ impl Drop for PendingReconnectGuard<'_> {
     fn drop(&mut self) {
         self.active_child_guard = None;
         self.pending.store(false, Ordering::Release);
-        if !self.temporarily_paused.is_empty()
-            && !self.shutdown_token.load(Ordering::Relaxed)
-        {
+        if !self.temporarily_paused.is_empty() && !self.shutdown_token.load(Ordering::Relaxed) {
             (self.hooks.resume_transfers)(&self.temporarily_paused);
         }
     }
@@ -287,10 +285,11 @@ impl ReconnectCoordinator {
         if aborted_now() {
             return String::new();
         }
-        let candidates: Vec<&str> = match probe_url_override.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(u) => vec![u],
-            None => DEFAULT_IP_PROBES.to_vec(),
-        };
+        let candidates: Vec<&str> =
+            match probe_url_override.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(u) => vec![u],
+                None => DEFAULT_IP_PROBES.to_vec(),
+            };
 
         for target in candidates {
             if aborted_now() {
@@ -384,9 +383,8 @@ impl ReconnectCoordinator {
         manual_test: bool,
         probe_url_override: Option<&str>,
     ) -> ReconnectResult {
-        let is_stopped = || {
-            cancel_token.load(Ordering::Relaxed) || shutdown_token.load(Ordering::Relaxed)
-        };
+        let is_stopped =
+            || cancel_token.load(Ordering::Relaxed) || shutdown_token.load(Ordering::Relaxed);
         let is_always_proxy_now = || {
             settings.proxy_mode.eq_ignore_ascii_case("always_proxy")
                 || hooks.is_always_proxy.as_ref().is_some_and(|f| f())
@@ -442,17 +440,19 @@ impl ReconnectCoordinator {
             };
         }
 
-        if !manual_test && self.success_gen.load(Ordering::Acquire) != entry_gen
+        if !manual_test
+            && self.success_gen.load(Ordering::Acquire) != entry_gen
             && let Some(last) = self.state.lock().last_ok.clone()
-                && last.ok {
-                    drop(guard);
-                    return ReconnectResult {
-                        ok: true,
-                        old_ip: last.old_ip,
-                        new_ip: last.new_ip,
-                        message: "Public IP was already rotated by a concurrent reconnect".into(),
-                    };
-                }
+            && last.ok
+        {
+            drop(guard);
+            return ReconnectResult {
+                ok: true,
+                old_ip: last.old_ip,
+                new_ip: last.new_ip,
+                message: "Public IP was already rotated by a concurrent reconnect".into(),
+            };
+        }
 
         let res = self
             .execute_locked(
@@ -482,9 +482,8 @@ impl ReconnectCoordinator {
         manual_test: bool,
         probe_url_override: Option<&str>,
     ) -> ReconnectResult {
-        let is_stopped = || {
-            cancel_token.load(Ordering::Relaxed) || shutdown_token.load(Ordering::Relaxed)
-        };
+        let is_stopped =
+            || cancel_token.load(Ordering::Relaxed) || shutdown_token.load(Ordering::Relaxed);
         let is_always_proxy_now = || {
             settings.proxy_mode.eq_ignore_ascii_case("always_proxy")
                 || hooks.is_always_proxy.as_ref().is_some_and(|f| f())
@@ -534,19 +533,18 @@ impl ReconnectCoordinator {
 
         if !manual_test
             && let Some(last) = self.state.lock().last_auto_mono
-                && last.elapsed().as_secs_f64() < RECONNECT_MIN_INTERVAL_SECONDS {
-                    return ReconnectResult {
-                        ok: false,
-                        old_ip: String::new(),
-                        new_ip: String::new(),
-                        message:
-                            "Reconnect skipped (minimum 60s interval between automatic reconnects)"
-                                .into(),
-                    };
-                }
+            && last.elapsed().as_secs_f64() < RECONNECT_MIN_INTERVAL_SECONDS
+        {
+            return ReconnectResult {
+                ok: false,
+                old_ip: String::new(),
+                new_ip: String::new(),
+                message: "Reconnect skipped (minimum 60s interval between automatic reconnects)"
+                    .into(),
+            };
+        }
 
-        let mut pending_guard =
-            PendingReconnectGuard::new(&self.pending, hooks, shutdown_token);
+        let mut pending_guard = PendingReconnectGuard::new(&self.pending, hooks, shutdown_token);
 
         if !manual_test {
             loop {
@@ -890,7 +888,11 @@ impl ReconnectCoordinator {
             quotas.clear_direct_ip_scoped_cooldowns();
             let msg = format!(
                 "Reconnected successfully ({} -> {new_ip})",
-                if old_ip.is_empty() { "offline" } else { &old_ip }
+                if old_ip.is_empty() {
+                    "offline"
+                } else {
+                    &old_ip
+                }
             );
             let res_ok = ReconnectResult {
                 ok: true,
@@ -1058,7 +1060,11 @@ mod tests {
                 let n = calls_srv.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 1024];
                 let _ = sock.read(&mut buf).await;
-                let ip = if n == 0 { "198.51.100.10" } else { "203.0.113.99" };
+                let ip = if n == 0 {
+                    "198.51.100.10"
+                } else {
+                    "203.0.113.99"
+                };
                 let body = format!(r#"{{"ip":"{ip}"}}"#);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1085,7 +1091,16 @@ mod tests {
             ..Default::default()
         };
         let blocked = coord
-            .try_reconnect(&s_ap, &quotas, &hooks, "", &cancel, &shutdown, false, Some(&probe_url))
+            .try_reconnect(
+                &s_ap,
+                &quotas,
+                &hooks,
+                "",
+                &cancel,
+                &shutdown,
+                false,
+                Some(&probe_url),
+            )
             .await;
         assert!(!blocked.ok);
 
@@ -1097,7 +1112,16 @@ mod tests {
             ..Default::default()
         };
         let ok = coord
-            .try_reconnect(&s_ok, &quotas, &hooks, "dl1", &cancel, &shutdown, false, Some(&probe_url))
+            .try_reconnect(
+                &s_ok,
+                &quotas,
+                &hooks,
+                "dl1",
+                &cancel,
+                &shutdown,
+                false,
+                Some(&probe_url),
+            )
             .await;
         assert!(ok.ok, "expected ok, got: {:?}", ok);
         assert_eq!(ok.old_ip, "198.51.100.10");
@@ -1107,7 +1131,16 @@ mod tests {
 
         // Second immediate call must respect 60s minimum interval
         let skipped = coord
-            .try_reconnect(&s_ok, &quotas, &hooks, "dl2", &cancel, &shutdown, false, Some(&probe_url))
+            .try_reconnect(
+                &s_ok,
+                &quotas,
+                &hooks,
+                "dl2",
+                &cancel,
+                &shutdown,
+                false,
+                Some(&probe_url),
+            )
             .await;
         assert!(!skipped.ok);
         assert!(skipped.message.contains("60s"));
@@ -1145,11 +1178,19 @@ mod tests {
         // Drop the future mid-execution -> RAII guard MUST clear `pending` and resume paused transfer!
         let _ = tokio::time::timeout(
             Duration::from_millis(120),
-            coord.try_reconnect(&s, &quotas, &hooks, "trig1", &cancel, &shutdown, false, None),
+            coord.try_reconnect(
+                &s, &quotas, &hooks, "trig1", &cancel, &shutdown, false, None,
+            ),
         )
         .await;
-        assert!(!coord.is_pending(), "pending flag must clear on future drop");
-        assert!(coord.state.lock().waiters.is_empty(), "waiters must clear on drop");
+        assert!(
+            !coord.is_pending(),
+            "pending flag must clear on future drop"
+        );
+        assert!(
+            coord.state.lock().waiters.is_empty(),
+            "waiters must clear on drop"
+        );
         assert_eq!(*resumed.lock(), vec!["dl_paused".to_string()]);
 
         // Verbose reconnect command (>128 KiB stdout+stderr) must not deadlock on pipe buffer
@@ -1186,7 +1227,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_aborts_immediately_on_live_always_proxy_switch_and_clears_caches_on_rotation()
-    {
+     {
         let dir = tempdir().unwrap();
         let db = Arc::new(Database::open(&dir.path().join("r_live.db")).unwrap());
         let quotas = QuotaTracker::new(db);
@@ -1221,11 +1262,16 @@ mod tests {
         });
         let started = Instant::now();
         let aborted = coord_wait
-            .try_reconnect(&s_wait, &quotas, &hooks, "trig", &cancel, &shutdown, false, None)
+            .try_reconnect(
+                &s_wait, &quotas, &hooks, "trig", &cancel, &shutdown, false, None,
+            )
             .await;
         assert!(!aborted.ok);
         assert!(
-            aborted.message.to_ascii_lowercase().contains("always proxy"),
+            aborted
+                .message
+                .to_ascii_lowercase()
+                .contains("always proxy"),
             "expected always-proxy abort message, got: {}",
             aborted.message
         );
@@ -1241,8 +1287,12 @@ mod tests {
             "reconnect-cache-check.example",
             "93.184.216.34".parse().unwrap(),
         );
-        assert!(crate::client::is_chrome_tls_host("reconnect-cache-check.example"));
-        assert!(crate::client::dns_cache_contains_for_test("reconnect-cache-check.example"));
+        assert!(crate::client::is_chrome_tls_host(
+            "reconnect-cache-check.example"
+        ));
+        assert!(crate::client::dns_cache_contains_for_test(
+            "reconnect-cache-check.example"
+        ));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1253,7 +1303,11 @@ mod tests {
                 let n = calls_srv.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 1024];
                 let _ = sock.read(&mut buf).await;
-                let ip = if n == 0 { "198.51.100.11" } else { "203.0.113.88" };
+                let ip = if n == 0 {
+                    "198.51.100.11"
+                } else {
+                    "203.0.113.88"
+                };
                 let body = format!(r#"{{"ip":"{ip}"}}"#);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

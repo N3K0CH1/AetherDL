@@ -25,20 +25,20 @@ use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
     enforce_private_permissions, ensure_disk_space, fast_preallocate_async, is_enospc, part_path,
-    pread_at, reserve_unique_target_filename, safe_replace_async, safe_unlink,
-    safe_unlink_async, win_long_fs_path,
+    pread_at, reserve_unique_target_filename, safe_replace_async, safe_unlink, safe_unlink_async,
+    win_long_fs_path,
 };
 use aether_core::models::RouteSpec;
 use aether_core::platform::{
-    configure_async_background_command, find_binary, spawn_async_command_retry_busy,
-    ChildProcessTreeGuard,
+    ChildProcessTreeGuard, configure_async_background_command, find_binary,
+    spawn_async_command_retry_busy,
 };
-use aether_core::proxy::{normalize_proxy_url, LocalSocksHttpRelay};
+use aether_core::proxy::{LocalSocksHttpRelay, normalize_proxy_url};
 use aether_core::security::{
     is_internal_host, is_internal_ip, is_loopback_url, redact_proxy_secrets, sanitize_filename,
 };
-use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use percent_encoding::percent_decode_str;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
@@ -50,11 +50,11 @@ use url::Url;
 
 use crate::archives::detect_archive_encryption;
 use crate::http_engine::{
-    wait_for_stop_signal, wait_or_cancel, EncryptionDetectedCallback, MetadataCallback,
-    MetadataUpdate, ProgressCallback, ProgressUpdate, StopOrTimeout,
+    EncryptionDetectedCallback, MetadataCallback, MetadataUpdate, ProgressCallback, ProgressUpdate,
+    StopOrTimeout, wait_for_stop_signal, wait_or_cancel,
 };
 use crate::limiter::{SpeedMeter, TokenBucketLimiter};
-use crate::{CancelToken, NetError, NetResult, HTTP_SLICE_MAX};
+use crate::{CancelToken, HTTP_SLICE_MAX, NetError, NetResult};
 
 pub(crate) const AMBIENT_PROXY_ENV_VARS: &[&str] = &[
     "HTTP_PROXY",
@@ -110,8 +110,7 @@ pub fn download_data_uri(
         percent_decode_str(payload).collect()
     };
 
-    ensure_disk_space(save_dir, raw.len() as u64, None)
-        .map_err(NetError::InsufficientDiskSpace)?;
+    ensure_disk_space(save_dir, raw.len() as u64, None).map_err(NetError::InsufficientDiskSpace)?;
     if cancel_token.load(Ordering::Relaxed) {
         return Err(NetError::Cancelled);
     }
@@ -431,7 +430,9 @@ impl FtpControl {
         let (code, msg) = ctl.read_response().await?;
         if code / 100 != 2 {
             let safe = ctl.sanitize_reply(&msg);
-            return Err(NetError::Other(format!("FTP rejected connection ({code}): {safe}")));
+            return Err(NetError::Other(format!(
+                "FTP rejected connection ({code}): {safe}"
+            )));
         }
 
         // Explicit FTPS: AUTH TLS before sending credentials
@@ -491,12 +492,16 @@ impl FtpControl {
             let (pb_c, pb_m) = ctl.send_cmd("PBSZ 0").await?;
             if pb_c / 100 != 2 {
                 let safe = ctl.sanitize_reply(&pb_m);
-                return Err(NetError::Other(format!("FTPS PBSZ 0 failed ({pb_c}): {safe}")));
+                return Err(NetError::Other(format!(
+                    "FTPS PBSZ 0 failed ({pb_c}): {safe}"
+                )));
             }
             let (pr_c, pr_m) = ctl.send_cmd("PROT P").await?;
             if pr_c / 100 != 2 {
                 let safe = ctl.sanitize_reply(&pr_m);
-                return Err(NetError::Other(format!("FTPS PROT P failed ({pr_c}): {safe}")));
+                return Err(NetError::Other(format!(
+                    "FTPS PROT P failed ({pr_c}): {safe}"
+                )));
             }
         }
 
@@ -509,10 +514,16 @@ impl FtpControl {
     }
 
     async fn read_response(&mut self) -> NetResult<(u16, String)> {
-        let Some(first) =
-            read_bounded_ftp_line(&mut self.reader, FTP_MAX_CONTROL_LINE_BYTES, Duration::from_secs(20)).await?
+        let Some(first) = read_bounded_ftp_line(
+            &mut self.reader,
+            FTP_MAX_CONTROL_LINE_BYTES,
+            Duration::from_secs(20),
+        )
+        .await?
         else {
-            return Err(NetError::Other("FTP control connection closed unexpectedly".into()));
+            return Err(NetError::Other(
+                "FTP control connection closed unexpectedly".into(),
+            ));
         };
         let code: u16 = first
             .get(0..3)
@@ -614,9 +625,10 @@ impl FtpControl {
 
     async fn upgrade_data_stream(&self, tcp: TcpStream) -> NetResult<FtpStream> {
         if self.is_ftps {
-            let conn = self.tls_connector.as_ref().ok_or_else(|| {
-                NetError::Other("FTPS data TLS connector not initialized".into())
-            })?;
+            let conn = self
+                .tls_connector
+                .as_ref()
+                .ok_or_else(|| NetError::Other("FTPS data TLS connector not initialized".into()))?;
             let sni = ServerName::try_from(self.host.clone())
                 .map_err(|_| NetError::Other(format!("Invalid FTPS data SNI: {}", self.host)))?;
             let tls = tokio::time::timeout(Duration::from_secs(15), conn.connect(sni, tcp))
@@ -771,7 +783,9 @@ fn parse_pasv_port(msg: &str) -> NetResult<u16> {
         .ok_or_else(|| NetError::Other(format!("Malformed PASV response: {msg}")))?;
     let parts: Vec<&str> = msg[start + 1..end].split(',').collect();
     if parts.len() != 6 {
-        return Err(NetError::Other(format!("Invalid PASV address tuple: {msg}")));
+        return Err(NetError::Other(format!(
+            "Invalid PASV address tuple: {msg}"
+        )));
     }
     let mut octets = [0u8; 6];
     for (slot, raw) in octets.iter_mut().zip(parts.iter()) {
@@ -791,7 +805,10 @@ fn parse_pasv_port(msg: &str) -> NetResult<u16> {
 pub async fn probe_ftp(raw_url: &str) -> NetResult<FtpProbeResult> {
     let parsed = Url::parse(raw_url.trim())
         .map_err(|e| NetError::permanent_http(400, format!("Invalid FTP URL: {e}")))?;
-    if !matches!(parsed.scheme().to_ascii_lowercase().as_str(), "ftp" | "ftps") {
+    if !matches!(
+        parsed.scheme().to_ascii_lowercase().as_str(),
+        "ftp" | "ftps"
+    ) {
         return Err(NetError::permanent_http(
             400,
             format!("Expected ftp:// or ftps:// URL, got {}", parsed.scheme()),
@@ -823,7 +840,10 @@ pub async fn probe_ftp(raw_url: &str) -> NetResult<FtpProbeResult> {
 pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutcome> {
     let parsed = Url::parse(opts.url.trim())
         .map_err(|e| NetError::permanent_http(400, format!("Invalid FTP URL: {e}")))?;
-    if !matches!(parsed.scheme().to_ascii_lowercase().as_str(), "ftp" | "ftps") {
+    if !matches!(
+        parsed.scheme().to_ascii_lowercase().as_str(),
+        "ftp" | "ftps"
+    ) {
         return Err(NetError::permanent_http(
             400,
             format!("Unsupported FTP scheme: {}", parsed.scheme()),
@@ -839,8 +859,7 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
     let clean_filename = sanitize_filename(&opts.filename);
     let cand_target = opts.save_dir.join(&clean_filename);
     let cand_part = part_path(&cand_target);
-    let can_resume =
-        win_long_fs_path(&cand_part).exists() && opts.persisted_downloaded_bytes > 0;
+    let can_resume = win_long_fs_path(&cand_part).exists() && opts.persisted_downloaded_bytes > 0;
     let (mut filename, mut target_path, part_file_path, _target_slot_guard) = if can_resume {
         (clean_filename, cand_target, cand_part, None)
     } else {
@@ -876,9 +895,8 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
         }
     }
 
-    let should_stop = || {
-        opts.pause_token.load(Ordering::Relaxed) || opts.cancel_token.load(Ordering::Relaxed)
-    };
+    let should_stop =
+        || opts.pause_token.load(Ordering::Relaxed) || opts.cancel_token.load(Ordering::Relaxed);
     if opts.cancel_token.load(Ordering::Relaxed) {
         return Err(NetError::Cancelled);
     }
@@ -1063,10 +1081,8 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
     if !use_rest && total_sz > 0 {
         let _ = fast_preallocate_async(&fp, total_sz, true).await;
     }
-    let mut writer = crate::http_engine::SequentialWritePipeline::new(
-        fp,
-        Vec::with_capacity(HTTP_SLICE_MAX),
-    );
+    let mut writer =
+        crate::http_engine::SequentialWritePipeline::new(fp, Vec::with_capacity(HTTP_SLICE_MAX));
 
     let mut written = existing;
     let mut meter = SpeedMeter::new();
@@ -1448,9 +1464,7 @@ impl TempCookieCopyGuard {
             .read_to_end(&mut data)
             .map_err(|e| NetError::Other(format!("Failed reading cookies file: {e}")))?;
         if data.len() > MAX_STAGED_COOKIES_BYTES {
-            return Err(NetError::Other(
-                "Cookies file exceeds 16 MiB limit".into(),
-            ));
+            return Err(NetError::Other("Cookies file exceeds 16 MiB limit".into()));
         }
         let path = std::env::temp_dir().join(format!(
             "aether-ytdlp-cookies-{}-{}.txt",
@@ -1737,7 +1751,12 @@ pub fn parse_ytdlp_progress_line(line: &str) -> Option<(u64, u64, f64, u64, Stri
         let t = s.trim();
         t.parse::<u64>()
             .ok()
-            .or_else(|| t.parse::<f64>().ok().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+            .or_else(|| {
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f as u64)
+            })
             .unwrap_or(0)
     };
     let parse_f64 = |s: &str| -> f64 {
@@ -1791,9 +1810,15 @@ fn build_ytdlp_format_arg(opts: &YtdlpOptions, ffmpeg_ok: bool) -> NetResult<Str
     };
     let fmt = match opts.format_id.as_str() {
         "audio_mp3" | "audio_flac" => "bestaudio/best".to_string(),
-        "2160p" => format!("bestvideo[height<=2160]{vcodec_filter}+bestaudio/best[height<=2160]/best"),
-        "1440p" => format!("bestvideo[height<=1440]{vcodec_filter}+bestaudio/best[height<=1440]/best"),
-        "1080p" => format!("bestvideo[height<=1080]{vcodec_filter}+bestaudio/best[height<=1080]/best"),
+        "2160p" => {
+            format!("bestvideo[height<=2160]{vcodec_filter}+bestaudio/best[height<=2160]/best")
+        }
+        "1440p" => {
+            format!("bestvideo[height<=1440]{vcodec_filter}+bestaudio/best[height<=1440]/best")
+        }
+        "1080p" => {
+            format!("bestvideo[height<=1080]{vcodec_filter}+bestaudio/best[height<=1080]/best")
+        }
         "720p" => format!("bestvideo[height<=720]{vcodec_filter}+bestaudio/best[height<=720]/best"),
         "480p" => format!("bestvideo[height<=480]{vcodec_filter}+bestaudio/best[height<=480]/best"),
         "360p" => format!("bestvideo[height<=360]{vcodec_filter}+bestaudio/best[height<=360]/best"),
@@ -1859,8 +1884,8 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
         return Err(NetError::Paused);
     }
     let target_url = opts.url.trim();
-    let parsed_target_url = Url::parse(target_url)
-        .map_err(|e| NetError::Other(format!("Invalid yt-dlp URL: {e}")))?;
+    let parsed_target_url =
+        Url::parse(target_url).map_err(|e| NetError::Other(format!("Invalid yt-dlp URL: {e}")))?;
     if !matches!(
         parsed_target_url.scheme().to_ascii_lowercase().as_str(),
         "http" | "https"
@@ -1925,12 +1950,11 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
             ));
         };
         let parsed_proxy = Url::parse(&norm).map_err(|_| {
-            NetError::ProxyTransport(
-                "Invalid normalized proxy URL for yt-dlp (fail-closed)".into(),
-            )
+            NetError::ProxyTransport("Invalid normalized proxy URL for yt-dlp (fail-closed)".into())
         })?;
         let scheme = parsed_proxy.scheme().to_ascii_lowercase();
-        let has_proxy_auth = !parsed_proxy.username().is_empty() || parsed_proxy.password().is_some();
+        let has_proxy_auth =
+            !parsed_proxy.username().is_empty() || parsed_proxy.password().is_some();
         if matches!(scheme.as_str(), "socks5" | "socks5h") && has_proxy_auth {
             let raw_host = parsed_proxy
                 .host_str()
@@ -2064,7 +2088,8 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
             let mut _temp_cookie_guard: Option<TempCookieCopyGuard> = None;
             if use_cookies {
                 if opts.cookies_browser == "file" && !opts.cookies_file.trim().is_empty() {
-                    let staged = TempCookieCopyGuard::stage_copy(Path::new(opts.cookies_file.trim()))?;
+                    let staged =
+                        TempCookieCopyGuard::stage_copy(Path::new(opts.cookies_file.trim()))?;
                     args.push("--cookies".into());
                     args.push(staged.path.to_string_lossy().into_owned());
                     _temp_cookie_guard = Some(staged);
@@ -2426,12 +2451,18 @@ mod tests {
 
     #[test]
     fn pasv_and_epsv_validate_octets_and_nonzero_port_and_ipv6_sni() {
-        assert_eq!(parse_pasv_port("227 Entering Passive Mode (127,0,0,1,195,149)").unwrap(), 50069);
+        assert_eq!(
+            parse_pasv_port("227 Entering Passive Mode (127,0,0,1,195,149)").unwrap(),
+            50069
+        );
         assert!(parse_pasv_port("227 Entering Passive Mode (127,0,0,1,0,0)").is_err());
         assert!(parse_pasv_port("227 Entering Passive Mode (127,0,0,1,300,1)").is_err());
         assert!(parse_pasv_port("227 Entering Passive Mode (127,0,0,1,10,20,30)").is_err());
         assert!(parse_epsv_port("229 Entering Extended Passive Mode (|||0|)").is_err());
-        assert_eq!(parse_epsv_port("229 Entering Extended Passive Mode (|||2121|)").unwrap(), 2121);
+        assert_eq!(
+            parse_epsv_port("229 Entering Extended Passive Mode (|||2121|)").unwrap(),
+            2121
+        );
         // Unbracketed IPv6 works with rustls ServerName
         assert!(ServerName::try_from("::1".to_string()).is_ok());
     }
@@ -2516,8 +2547,14 @@ mod tests {
         .await
         .unwrap_err();
         let msg = err_socks.to_string();
-        assert!(!msg.contains("SUPERSECRET99"), "upstream password leaked: {msg}");
-        assert!(!msg.contains("socks5h://"), "should have relayed over local HTTP relay: {msg}");
+        assert!(
+            !msg.contains("SUPERSECRET99"),
+            "upstream password leaked: {msg}"
+        );
+        assert!(
+            !msg.contains("socks5h://"),
+            "should have relayed over local HTTP relay: {msg}"
+        );
 
         // 3. Loopback bypass MUST still pass `--proxy ""` so env proxies are never used
         let args_log = dir.path().join("lb_args.txt");
@@ -2572,21 +2609,20 @@ mod tests {
         // Unix `/` path must keep `/` separator on both Linux and Windows
         let unix_tmpl = escape_ytdlp_output_template(Path::new("/tmp/100%dir"), "video_50%_ok");
         assert_eq!(unix_tmpl, "/tmp/100%%dir/video_50%%_ok.%(ext)s");
-        let unix_trailing = escape_ytdlp_output_template(Path::new("/tmp/100%dir/"), "video_50%_ok");
+        let unix_trailing =
+            escape_ytdlp_output_template(Path::new("/tmp/100%dir/"), "video_50%_ok");
         assert_eq!(unix_trailing, "/tmp/100%%dir/video_50%%_ok.%(ext)s");
 
         // Windows `\` path must keep `\` separator on both Linux and Windows
-        let win_tmpl =
-            escape_ytdlp_output_template(Path::new(r"C:\Users\100%dir"), "video_50%_ok");
+        let win_tmpl = escape_ytdlp_output_template(Path::new(r"C:\Users\100%dir"), "video_50%_ok");
         assert_eq!(win_tmpl, r"C:\Users\100%%dir\video_50%%_ok.%(ext)s");
         let win_trailing =
             escape_ytdlp_output_template(Path::new(r"C:\Users\100%dir\"), "video_50%_ok");
         assert_eq!(win_trailing, r"C:\Users\100%%dir\video_50%%_ok.%(ext)s");
 
-        let parsed = parse_ytdlp_progress_line(
-            "AETHER_PROG|1048576|10485760|NA|524288.5|18|movie.mp4",
-        )
-        .unwrap();
+        let parsed =
+            parse_ytdlp_progress_line("AETHER_PROG|1048576|10485760|NA|524288.5|18|movie.mp4")
+                .unwrap();
         assert_eq!(parsed.0, 1048576);
         assert_eq!(parsed.1, 10485760);
         assert!((parsed.2 - 524288.5).abs() < 0.01);
@@ -2631,7 +2667,13 @@ mod tests {
         }
 
         // Remote hostname -> public IP allowed
-        assert!(validate_ftp_peer_ip("ftp.example.com", IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))).is_ok());
+        assert!(
+            validate_ftp_peer_ip(
+                "ftp.example.com",
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))
+            )
+            .is_ok()
+        );
         // Explicit loopback host -> loopback IP allowed
         assert!(validate_ftp_peer_ip("127.0.0.1", IpAddr::V4(Ipv4Addr::LOCALHOST)).is_ok());
         assert!(validate_ftp_peer_ip("localhost", IpAddr::V4(Ipv4Addr::LOCALHOST)).is_ok());
@@ -2680,12 +2722,16 @@ mod tests {
                         } else if cmd.starts_with("RETR ") {
                             let _ = reader.get_mut().write_all(b"150 Opening data\r\n").await;
                             if let Some(dl) = data_listener.take()
-                                && let Ok((mut ds, _)) = dl.accept().await {
-                                    let slice = &payload[rest_offset.min(payload.len())..];
-                                    let _ = ds.write_all(slice).await;
-                                    let _ = ds.shutdown().await;
-                                }
-                            let _ = reader.get_mut().write_all(b"226 Transfer complete\r\n").await;
+                                && let Ok((mut ds, _)) = dl.accept().await
+                            {
+                                let slice = &payload[rest_offset.min(payload.len())..];
+                                let _ = ds.write_all(slice).await;
+                                let _ = ds.shutdown().await;
+                            }
+                            let _ = reader
+                                .get_mut()
+                                .write_all(b"226 Transfer complete\r\n")
+                                .await;
                         } else if cmd == "QUIT" {
                             let _ = reader.get_mut().write_all(b"221 Bye\r\n").await;
                             break;
@@ -2701,7 +2747,11 @@ mod tests {
         assert_eq!(probe.filename, "test.bin");
 
         // Reject CRLF injection in remote path
-        assert!(probe_ftp(&format!("ftp://127.0.0.1:{ctl_port}/a%0d%0aDELE%20x")).await.is_err());
+        assert!(
+            probe_ftp(&format!("ftp://127.0.0.1:{ctl_port}/a%0d%0aDELE%20x"))
+                .await
+                .is_err()
+        );
 
         // Download with partial resume from byte 12
         let dir = tempdir().unwrap();
@@ -2806,8 +2856,7 @@ mod tests {
                                     }
                                 }
                             });
-                            let resp =
-                                format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
+                            let resp = format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
                             let _ = reader.get_mut().write_all(resp.as_bytes()).await;
                         } else if cmd.starts_with("REST ") {
                             events.lock().push("REST".into());
@@ -2887,7 +2936,10 @@ mod tests {
             .await
             .err()
             .expect("mock closes retry data socket after observing ClientHello");
-        assert_eq!(existing2, 0, "failed REST retry must reset existing offset to 0");
+        assert_eq!(
+            existing2, 0,
+            "failed REST retry must reset existing offset to 0"
+        );
         assert!(
             err2.to_string().contains("FTPS data TLS handshake failed"),
             "unexpected error: {err2}"
@@ -3201,8 +3253,7 @@ mod tests {
                             let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
                             let dp = dl.local_addr().unwrap().port();
                             data_listener = Some(dl);
-                            let resp =
-                                format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
+                            let resp = format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
                             let _ = reader.get_mut().write_all(resp.as_bytes()).await;
                         } else if let Some(off_s) = cmd.strip_prefix("REST ") {
                             rest_offset = off_s.trim().parse().unwrap_or(0);
@@ -3256,7 +3307,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(fs::read(&existing_target).unwrap(), b"ORIGINAL-EXISTING-FILE");
+        assert_eq!(
+            fs::read(&existing_target).unwrap(),
+            b"ORIGINAL-EXISTING-FILE"
+        );
         assert_eq!(out_complete.filename, "complete (1).bin");
         assert_eq!(out_complete.final_path, dir.path().join("complete (1).bin"));
         assert_eq!(fs::read(&out_complete.final_path).unwrap(), *payload);
@@ -3339,8 +3393,7 @@ mod tests {
                             let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
                             let dp = dl.local_addr().unwrap().port();
                             data_listener = Some(dl);
-                            let resp =
-                                format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
+                            let resp = format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
                             let _ = reader.get_mut().write_all(resp.as_bytes()).await;
                         } else if cmd.starts_with("REST ") {
                             // Reject REST so open_transfer_stream sets use_rest = false!
@@ -3353,11 +3406,9 @@ mod tests {
                             allow_150_c.notified().await;
                             let _ = reader.get_mut().write_all(b"150 Opening data\r\n").await;
                             if let Some(dl) = data_listener.take() {
-                                let _ = tokio::time::timeout(
-                                    Duration::from_millis(200),
-                                    dl.accept(),
-                                )
-                                .await;
+                                let _ =
+                                    tokio::time::timeout(Duration::from_millis(200), dl.accept())
+                                        .await;
                             }
                             break;
                         } else if cmd == "QUIT" {
@@ -3502,8 +3553,7 @@ mod tests {
                             let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
                             let dp = dl.local_addr().unwrap().port();
                             _data_listener = Some(dl);
-                            let resp =
-                                format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
+                            let resp = format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
                             let _ = reader.get_mut().write_all(resp.as_bytes()).await;
                         } else if cmd.starts_with("REST ") {
                             saw_rest = cmd != "REST 0";
@@ -3567,7 +3617,10 @@ mod tests {
             })
             .await
             .unwrap_err();
-            assert!(!err.is_permanent(), "{fname} must be transient, got: {err:?}");
+            assert!(
+                !err.is_permanent(),
+                "{fname} must be transient, got: {err:?}"
+            );
             assert!(
                 matches!(&err, NetError::Other(msg) if msg.contains(expected_code)),
                 "expected NetError::Other with {expected_code}, got: {err:?}"
@@ -3759,8 +3812,7 @@ mod tests {
                             let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
                             let dp = dl.local_addr().unwrap().port();
                             data_listener = Some(dl);
-                            let resp =
-                                format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
+                            let resp = format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
                             let _ = reader.get_mut().write_all(resp.as_bytes()).await;
                         } else if let Some(path) = cmd.strip_prefix("RETR ") {
                             let _ = reader.get_mut().write_all(b"150 Opening data\r\n").await;
@@ -3911,7 +3963,8 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let orig_cookies = dir.path().join("user_cookies.txt");
-        let original_cookie_text = "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tsid\tabc123\n";
+        let original_cookie_text =
+            "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tsid\tabc123\n";
         fs::write(&orig_cookies, original_cookie_text).unwrap();
 
         let args_log = dir.path().join("args.log");
@@ -4020,7 +4073,10 @@ mod tests {
             "all 8 ambient proxy env vars must be stripped"
         );
         // 4. Original user cookies.txt was NEVER mutated and staged temp copy was deleted on Drop
-        assert_eq!(fs::read_to_string(&orig_cookies).unwrap(), original_cookie_text);
+        assert_eq!(
+            fs::read_to_string(&orig_cookies).unwrap(),
+            original_cookie_text
+        );
         let cookies_path_arg = argv_txt
             .lines()
             .skip_while(|l| *l != "--cookies")
@@ -4066,7 +4122,9 @@ mod tests {
         #[cfg(all(unix, not(target_os = "macos")))]
         let (lw_prof, wf_prof) = (
             home.join(".librewolf").join("abc123.default-release"),
-            home.join(".waterfox").join("Profiles").join("xyz789.default"),
+            home.join(".waterfox")
+                .join("Profiles")
+                .join("xyz789.default"),
         );
 
         // When no profile with cookies.sqlite exists, MUST return None (never nonexistent fallback!)
@@ -4401,7 +4459,8 @@ mod tests {
             .await
             .expect_err("non-http/https URL must fail");
             assert!(
-                err.to_string().contains("scheme") || err.to_string().contains("Invalid yt-dlp URL"),
+                err.to_string().contains("scheme")
+                    || err.to_string().contains("Invalid yt-dlp URL"),
                 "unexpected error for {bad_url}: {err}"
             );
         }
@@ -4556,15 +4615,35 @@ mod tests {
             ytdlp_bin_override: None,
         };
 
-        assert!(build_ytdlp_format_arg(&mk_opts("av01"), true).unwrap().contains("[vcodec^=av01]"));
-        assert!(build_ytdlp_format_arg(&mk_opts("avc1"), true).unwrap().contains("[vcodec^=avc1]"));
-        assert!(build_ytdlp_format_arg(&mk_opts("vp9"), true).unwrap().contains("[vcodec~=^vp0?9]"));
-        assert!(build_ytdlp_format_arg(&mk_opts("vp09"), true).unwrap().contains("[vcodec~=^vp0?9]"));
-        assert!(build_ytdlp_format_arg(&mk_opts("hevc"), true)
-            .unwrap()
-            .contains("[vcodec~=^(?:hev1|hvc1|hevc|h265)]"));
-        assert!(build_ytdlp_format_arg(&mk_opts("hvc1"), true)
-            .unwrap()
-            .contains("[vcodec~=^(?:hev1|hvc1|hevc|h265)]"));
+        assert!(
+            build_ytdlp_format_arg(&mk_opts("av01"), true)
+                .unwrap()
+                .contains("[vcodec^=av01]")
+        );
+        assert!(
+            build_ytdlp_format_arg(&mk_opts("avc1"), true)
+                .unwrap()
+                .contains("[vcodec^=avc1]")
+        );
+        assert!(
+            build_ytdlp_format_arg(&mk_opts("vp9"), true)
+                .unwrap()
+                .contains("[vcodec~=^vp0?9]")
+        );
+        assert!(
+            build_ytdlp_format_arg(&mk_opts("vp09"), true)
+                .unwrap()
+                .contains("[vcodec~=^vp0?9]")
+        );
+        assert!(
+            build_ytdlp_format_arg(&mk_opts("hevc"), true)
+                .unwrap()
+                .contains("[vcodec~=^(?:hev1|hvc1|hevc|h265)]")
+        );
+        assert!(
+            build_ytdlp_format_arg(&mk_opts("hvc1"), true)
+                .unwrap()
+                .contains("[vcodec~=^(?:hev1|hvc1|hevc|h265)]")
+        );
     }
 }

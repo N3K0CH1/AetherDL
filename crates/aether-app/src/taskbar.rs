@@ -133,8 +133,9 @@ pub fn update_dock_progress(
 }
 
 #[cfg(target_os = "linux")]
-static LINUX_LAUNCHER_TX: std::sync::OnceLock<tokio::sync::watch::Sender<(TaskbarState, f64, u32)>> =
-    std::sync::OnceLock::new();
+static LINUX_LAUNCHER_TX: std::sync::OnceLock<
+    tokio::sync::watch::Sender<(TaskbarState, f64, u32)>,
+> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "linux")]
 static LINUX_CLEAR_ACK: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
@@ -231,17 +232,17 @@ mod win_taskbar {
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
-    use windows_sys::core::{BOOL, GUID, HRESULT, IUnknown_Vtbl};
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
     };
     use windows_sys::Win32::UI::Shell::{
         TBPF_ERROR, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TBPFLAG,
     };
+    use windows_sys::core::{BOOL, GUID, HRESULT, IUnknown_Vtbl};
 
-    use super::{windows_taskbar_completed, TaskbarState};
+    use super::{TaskbarState, windows_taskbar_completed};
 
     const CLSID_TASKBAR_LIST: GUID = GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
     const IID_ITASKBAR_LIST3: GUID = GUID::from_u128(0xea1afb91_9e28_4b86_90e9_9e9f8a5eefaf);
@@ -410,7 +411,10 @@ mod tests {
     #[test]
     fn windows_taskbar_completed_floors_zero_error_and_paused_for_visibility() {
         assert_eq!(windows_taskbar_completed(TaskbarState::Error, 0.0), 1000);
-        assert_eq!(windows_taskbar_completed(TaskbarState::Error, f64::NAN), 1000);
+        assert_eq!(
+            windows_taskbar_completed(TaskbarState::Error, f64::NAN),
+            1000
+        );
         assert_eq!(windows_taskbar_completed(TaskbarState::Error, 0.45), 450);
 
         assert_eq!(windows_taskbar_completed(TaskbarState::Paused, 0.0), 100);

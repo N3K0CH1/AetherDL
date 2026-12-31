@@ -16,19 +16,19 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{enforce_private_permissions, safe_replace, win_long_fs_path};
-use aether_core::models::{infer_category, GrabbedItem};
+use aether_core::models::{GrabbedItem, infer_category};
 use aether_core::platform::app_data_dir;
 use aether_core::security::{
     is_internal_host, is_internal_ip, is_internal_url, is_valid_remote_api_host,
     is_valid_remote_http_url, sanitize_filename,
 };
-use aether_net::client::{build_http_client, send_with_redirects_guarded, HttpClientConfig};
 use aether_net::DEFAULT_USER_AGENT;
-use base64::engine::general_purpose::STANDARD as B64_STD;
+use aether_net::client::{HttpClientConfig, build_http_client, send_with_redirects_guarded};
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use futures::stream::{FuturesUnordered, StreamExt};
 use http::Method;
-use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as Sha1Digest, Sha1};
@@ -164,10 +164,9 @@ fn bdecode_next(
                 && !num_bytes.starts_with(b"+")
                 && !(num_bytes.len() > 1 && num_bytes[0] == b'0')
                 && !(num_bytes.len() > 2 && num_bytes[0] == b'-' && num_bytes[1] == b'0')
-                && num_bytes
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &b)| b.is_ascii_digit() || (i == 0 && b == b'-' && num_bytes.len() > 1));
+                && num_bytes.iter().enumerate().all(|(i, &b)| {
+                    b.is_ascii_digit() || (i == 0 && b == b'-' && num_bytes.len() > 1)
+                });
             if !canonical_int {
                 return Err(ResolverError::Other(format!(
                     "Non-canonical bencode integer: {num_str}"
@@ -384,16 +383,14 @@ pub struct MagnetInfo {
 
 fn validate_torrent_name(raw_bytes: &[u8]) -> Result<(), ResolverError> {
     let name = String::from_utf8_lossy(raw_bytes);
-    let has_drive_prefix = raw_bytes.len() >= 2
-        && raw_bytes[0].is_ascii_alphabetic()
-        && raw_bytes[1] == b':';
+    let has_drive_prefix =
+        raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':';
     // Reject NTFS Alternate Data Stream suffixes (`file:$DATA`, `file:Zone.Identifier`,
     // `file:stream`, leading `:`, trailing `:`) while still permitting benign display titles
     // with a colon separator like `"Movie: Part 1"`.
-    let has_ntfs_ads = raw_bytes
-        .iter()
-        .enumerate()
-        .any(|(i, &b)| b == b':' && (i == 0 || i + 1 >= raw_bytes.len() || raw_bytes[i + 1] != b' '));
+    let has_ntfs_ads = raw_bytes.iter().enumerate().any(|(i, &b)| {
+        b == b':' && (i == 0 || i + 1 >= raw_bytes.len() || raw_bytes[i + 1] != b' ')
+    });
     if raw_bytes.is_empty()
         || name == "."
         || name == ".."
@@ -469,9 +466,7 @@ fn validate_bep47_symlink_fields(
         validate_torrent_path_list(sym_utf8)?;
     }
     if let Some(attr_val) = dict.get(b"attr".as_slice())
-        && attr_val
-            .as_bytes()
-            .is_some_and(|attr| attr.contains(&b'l'))
+        && attr_val.as_bytes().is_some_and(|attr| attr.contains(&b'l'))
         && !dict.contains_key(b"symlink path".as_slice())
     {
         return Err(ResolverError::Other(
@@ -633,10 +628,7 @@ pub fn is_valid_remote_peer_addr(raw: &str) -> bool {
         }
         (h, p, false)
     };
-    if host.is_empty()
-        || port_str.is_empty()
-        || !port_str.bytes().all(|b| b.is_ascii_digit())
-    {
+    if host.is_empty() || port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
     let Ok(port) = port_str.parse::<u16>() else {
@@ -734,7 +726,9 @@ fn validate_torrent_root_endpoints(
             BencodeValue::Bytes(b) => {
                 if !b.is_empty() {
                     let s = std::str::from_utf8(b).map_err(|_| {
-                        ResolverError::Other("Invalid .torrent file (non-UTF-8 url-list URL)".into())
+                        ResolverError::Other(
+                            "Invalid .torrent file (non-UTF-8 url-list URL)".into(),
+                        )
                     })?;
                     if !is_valid_remote_http_url_strict(s) {
                         return Err(ResolverError::Other(
@@ -1025,127 +1019,129 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMetadataInfo, ResolverEr
     }
 
     let mut files_out = Vec::new();
-    let (total_size, raw_file_count): (u64, usize) = if let Some(files_val) =
-        info.get(b"files".as_slice())
-    {
-        let Some(file_list) = files_val.as_list() else {
-            return Err(ResolverError::Other(
-                "Invalid .torrent file (files is not a list)".into(),
-            ));
-        };
-        let mut tot = 0u64;
-        for (raw_idx, f) in file_list.iter().enumerate() {
-            let Some(fd) = f.as_dict() else {
+    let (total_size, raw_file_count): (u64, usize) =
+        if let Some(files_val) = info.get(b"files".as_slice()) {
+            let Some(file_list) = files_val.as_list() else {
                 return Err(ResolverError::Other(
-                    "Invalid .torrent file (file entry is not a dictionary)".into(),
+                    "Invalid .torrent file (files is not a list)".into(),
                 ));
             };
-            // Validate BOTH `path.utf-8` and `path` (whenever present) BEFORE skipping BEP 47
-            // padding files so clients that read `path` or ignore BEP 47 (`attr="p"`) can never
-            // receive traversal paths smuggled inside pad entries or alternate keys.
-            let utf8_parts = match fd.get(b"path.utf-8".as_slice()) {
-                Some(v) => Some(validate_torrent_path_list(v)?),
-                None => None,
-            };
-            let raw_path_parts = match fd.get(b"path".as_slice()) {
-                Some(v) => Some(validate_torrent_path_list(v)?),
-                None => None,
-            };
-            validate_bep47_symlink_fields(fd)?;
-            let Some(parts) = utf8_parts.or(raw_path_parts) else {
-                return Err(ResolverError::Other(
-                    "Invalid .torrent file (missing file path list)".into(),
-                ));
-            };
-            let is_symlink = fd.contains_key(b"symlink path".as_slice())
-                || fd
-                    .get(b"attr".as_slice())
-                    .and_then(BencodeValue::as_bytes)
-                    .is_some_and(|attr| attr.contains(&b'l'));
-            // Validate `length` BEFORE skipping BEP 47 pad/symlink entries so malformed/negative
-            // lengths cannot smuggle through; BEP 47 symlinks legitimately omit `length`.
-            let raw_sz = match fd.get(b"length".as_slice()) {
-                Some(v) => {
-                    let Some(n) = v.as_int() else {
+            let mut tot = 0u64;
+            for (raw_idx, f) in file_list.iter().enumerate() {
+                let Some(fd) = f.as_dict() else {
+                    return Err(ResolverError::Other(
+                        "Invalid .torrent file (file entry is not a dictionary)".into(),
+                    ));
+                };
+                // Validate BOTH `path.utf-8` and `path` (whenever present) BEFORE skipping BEP 47
+                // padding files so clients that read `path` or ignore BEP 47 (`attr="p"`) can never
+                // receive traversal paths smuggled inside pad entries or alternate keys.
+                let utf8_parts = match fd.get(b"path.utf-8".as_slice()) {
+                    Some(v) => Some(validate_torrent_path_list(v)?),
+                    None => None,
+                };
+                let raw_path_parts = match fd.get(b"path".as_slice()) {
+                    Some(v) => Some(validate_torrent_path_list(v)?),
+                    None => None,
+                };
+                validate_bep47_symlink_fields(fd)?;
+                let Some(parts) = utf8_parts.or(raw_path_parts) else {
+                    return Err(ResolverError::Other(
+                        "Invalid .torrent file (missing file path list)".into(),
+                    ));
+                };
+                let is_symlink = fd.contains_key(b"symlink path".as_slice())
+                    || fd
+                        .get(b"attr".as_slice())
+                        .and_then(BencodeValue::as_bytes)
+                        .is_some_and(|attr| attr.contains(&b'l'));
+                // Validate `length` BEFORE skipping BEP 47 pad/symlink entries so malformed/negative
+                // lengths cannot smuggle through; BEP 47 symlinks legitimately omit `length`.
+                let raw_sz = match fd.get(b"length".as_slice()) {
+                    Some(v) => {
+                        let Some(n) = v.as_int() else {
+                            return Err(ResolverError::Other(
+                                "Invalid .torrent file (missing or non-integer file length)".into(),
+                            ));
+                        };
+                        if n < 0 {
+                            return Err(ResolverError::Other(
+                                "Invalid .torrent file (negative file length)".into(),
+                            ));
+                        }
+                        n
+                    }
+                    None if is_symlink => 0,
+                    None => {
                         return Err(ResolverError::Other(
                             "Invalid .torrent file (missing or non-integer file length)".into(),
                         ));
-                    };
-                    if n < 0 {
-                        return Err(ResolverError::Other(
-                            "Invalid .torrent file (negative file length)".into(),
-                        ));
                     }
-                    n
+                };
+                let is_pad_attr = fd
+                    .get(b"attr".as_slice())
+                    .and_then(BencodeValue::as_bytes)
+                    .is_some_and(|attr| attr.contains(&b'p'));
+                if is_pad_attr || is_symlink || parts.first().map(String::as_str) == Some(".pad") {
+                    continue;
                 }
-                None if is_symlink => 0,
-                None => {
+                let sz = raw_sz as u64;
+                let path = parts.join("/");
+                if path.is_empty() {
                     return Err(ResolverError::Other(
-                        "Invalid .torrent file (missing or non-integer file length)".into(),
+                        "Invalid .torrent file (empty joined file path)".into(),
                     ));
                 }
-            };
-            let is_pad_attr = fd
-                .get(b"attr".as_slice())
-                .and_then(BencodeValue::as_bytes)
-                .is_some_and(|attr| attr.contains(&b'p'));
-            if is_pad_attr || is_symlink || parts.first().map(String::as_str) == Some(".pad") {
-                continue;
+                files_out.push(TorrentFileEntry {
+                    path,
+                    size: sz,
+                    raw_index: raw_idx,
+                });
+                tot = tot.saturating_add(sz);
             }
-            let sz = raw_sz as u64;
-            let path = parts.join("/");
-            if path.is_empty() {
-                return Err(ResolverError::Other(
-                    "Invalid .torrent file (empty joined file path)".into(),
-                ));
+            // In hybrid torrents, also validate the v2 `file tree` so unsafe segments cannot smuggle through
+            if let Some(ftree_val) = info.get(b"file tree".as_slice()) {
+                let Some(ftree) = ftree_val.as_dict() else {
+                    return Err(ResolverError::Other(
+                        "Invalid .torrent file (file tree is not a dictionary)".into(),
+                    ));
+                };
+                let mut v2_check = Vec::new();
+                let mut v2_raw_idx = 0usize;
+                walk_v2_file_tree(ftree, &[], &mut v2_check, &mut v2_raw_idx)?;
             }
-            files_out.push(TorrentFileEntry {
-                path,
-                size: sz,
-                raw_index: raw_idx,
-            });
-            tot = tot.saturating_add(sz);
-        }
-        // In hybrid torrents, also validate the v2 `file tree` so unsafe segments cannot smuggle through
-        if let Some(ftree_val) = info.get(b"file tree".as_slice()) {
+            (tot, file_list.len())
+        } else if let Some(ftree_val) = info.get(b"file tree".as_slice()) {
             let Some(ftree) = ftree_val.as_dict() else {
                 return Err(ResolverError::Other(
                     "Invalid .torrent file (file tree is not a dictionary)".into(),
                 ));
             };
-            let mut v2_check = Vec::new();
             let mut v2_raw_idx = 0usize;
-            walk_v2_file_tree(ftree, &[], &mut v2_check, &mut v2_raw_idx)?;
-        }
-        (tot, file_list.len())
-    } else if let Some(ftree_val) = info.get(b"file tree".as_slice()) {
-        let Some(ftree) = ftree_val.as_dict() else {
-            return Err(ResolverError::Other(
-                "Invalid .torrent file (file tree is not a dictionary)".into(),
-            ));
+            let tot = walk_v2_file_tree(ftree, &[], &mut files_out, &mut v2_raw_idx)?;
+            (tot, v2_raw_idx)
+        } else {
+            let Some(raw_sz) = info
+                .get(b"length".as_slice())
+                .and_then(BencodeValue::as_int)
+            else {
+                return Err(ResolverError::Other(
+                    "Invalid .torrent file (missing or non-integer length)".into(),
+                ));
+            };
+            if raw_sz < 0 {
+                return Err(ResolverError::Other(
+                    "Invalid .torrent file (negative file length)".into(),
+                ));
+            }
+            let sz = raw_sz as u64;
+            files_out.push(TorrentFileEntry {
+                path: name.clone(),
+                size: sz,
+                raw_index: 0,
+            });
+            (sz, 1)
         };
-        let mut v2_raw_idx = 0usize;
-        let tot = walk_v2_file_tree(ftree, &[], &mut files_out, &mut v2_raw_idx)?;
-        (tot, v2_raw_idx)
-    } else {
-        let Some(raw_sz) = info.get(b"length".as_slice()).and_then(BencodeValue::as_int) else {
-            return Err(ResolverError::Other(
-                "Invalid .torrent file (missing or non-integer length)".into(),
-            ));
-        };
-        if raw_sz < 0 {
-            return Err(ResolverError::Other(
-                "Invalid .torrent file (negative file length)".into(),
-            ));
-        }
-        let sz = raw_sz as u64;
-        files_out.push(TorrentFileEntry {
-            path: name.clone(),
-            size: sz,
-            raw_index: 0,
-        });
-        (sz, 1)
-    };
 
     validate_torrent_root_endpoints(root)?;
 
@@ -1190,25 +1186,20 @@ fn decode_base32_20(s: &str) -> Option<[u8; 20]> {
             idx += 1;
         }
     }
-    if idx == 20 {
-        Some(out)
-    } else {
-        None
-    }
+    if idx == 20 { Some(out) } else { None }
 }
 
 /// Normalize a 40-char hex v1, 64-char hex v2, or 32-char Base32 v1 infohash to uppercase hex.
 pub fn normalize_infohash_hex(info_hash: &str) -> Option<String> {
     let clean = info_hash.trim();
-    if (clean.len() == 40 || clean.len() == 64)
-        && clean.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if (clean.len() == 40 || clean.len() == 64) && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Some(clean.to_ascii_uppercase());
     }
     if clean.len() == 32
-        && let Some(bytes) = decode_base32_20(clean) {
-            return Some(hex::encode_upper(bytes));
-        }
+        && let Some(bytes) = decode_base32_20(clean)
+    {
+        return Some(hex::encode_upper(bytes));
+    }
     None
 }
 
@@ -1546,7 +1537,10 @@ pub fn inject_trackers_into_torrent(raw: &[u8], extra_trackers: &[String]) -> Ve
 
     // Preserve the EXACT original `info` byte slice verbatim so the infohash NEVER changes!
     if let Some((start, end)) = info_span {
-        root.insert(b"info".to_vec(), BencodeValue::Raw(raw[start..end].to_vec()));
+        root.insert(
+            b"info".to_vec(),
+            BencodeValue::Raw(raw[start..end].to_vec()),
+        );
     }
 
     bencode(&root_val)
@@ -1706,9 +1700,10 @@ pub fn load_torrent_b64_from_resolved(resolved_url: &str) -> Option<String> {
     if let Some(path_str) = resolved_url.strip_prefix("torrent-file://") {
         let path = resolve_local_torrent_path(path_str);
         if path.is_file()
-            && let Ok(raw) = read_bounded_torrent_bytes(&path) {
-                return Some(B64_STD.encode(raw));
-            }
+            && let Ok(raw) = read_bounded_torrent_bytes(&path)
+        {
+            return Some(B64_STD.encode(raw));
+        }
         return None;
     }
     if let Some(b64) = resolved_url.strip_prefix("torrent-b64://") {
@@ -1735,15 +1730,16 @@ pub fn resolve_local_torrent_path(url_or_path: &str) -> PathBuf {
         .as_bytes()
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"file:"))
-        && let Ok(parsed) = Url::parse(raw) {
-            if let Ok(p) = parsed.to_file_path() {
-                return p;
-            }
-            let decoded = percent_decode_str(parsed.path())
-                .decode_utf8_lossy()
-                .into_owned();
-            return PathBuf::from(decoded);
+        && let Ok(parsed) = Url::parse(raw)
+    {
+        if let Ok(p) = parsed.to_file_path() {
+            return p;
         }
+        let decoded = percent_decode_str(parsed.path())
+            .decode_utf8_lossy()
+            .into_owned();
+        return PathBuf::from(decoded);
+    }
     PathBuf::from(raw)
 }
 
@@ -1753,7 +1749,8 @@ fn build_magnet_cache_client_config(
     local_address: Option<&str>,
 ) -> Option<HttpClientConfig> {
     let validated_proxy = crate::resolve_validated_proxy(cache_url, proxy_url).ok()?;
-    let mut cfg = HttpClientConfig::for_target(cache_url, validated_proxy.as_deref(), local_address);
+    let mut cfg =
+        HttpClientConfig::for_target(cache_url, validated_proxy.as_deref(), local_address);
     cfg.connect_timeout = Duration::from_secs(2);
     cfg.read_timeout = Some(Duration::from_millis(2500));
     cfg.timeout = Some(Duration::from_secs(5));
@@ -1788,10 +1785,9 @@ pub async fn fetch_magnet_torrent_bytes_with_ctx(
     let local_path = torrents_store_dir().join(format!("{lower_hash}.torrent"));
     if local_path.is_file()
         && let Ok(raw) = read_bounded_torrent_bytes(&local_path)
-            && let Ok(meta) = parse_torrent_bytes(&raw)
-                && (meta.info_hash.eq_ignore_ascii_case(&hex_hash)
-                    || (!meta.info_hash_v2.is_empty()
-                        && meta.info_hash_v2.eq_ignore_ascii_case(&hex_hash)))
+        && let Ok(meta) = parse_torrent_bytes(&raw)
+        && (meta.info_hash.eq_ignore_ascii_case(&hex_hash)
+            || (!meta.info_hash_v2.is_empty() && meta.info_hash_v2.eq_ignore_ascii_case(&hex_hash)))
     {
         return Some(raw);
     }
@@ -1839,9 +1835,10 @@ pub async fn fetch_magnet_torrent_bytes_with_ctx(
         .get(http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<usize>().ok())
-        && clen > MAX_MAGNET_TORRENT_BYTES {
-            return None;
-        }
+        && clen > MAX_MAGNET_TORRENT_BYTES
+    {
+        return None;
+    }
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut buf = Vec::new();
@@ -1975,8 +1972,12 @@ async fn scrape_http_tracker(
     let root = bdecode(&body).ok()?;
     let files = root.get(b"files")?.as_dict()?;
     let entry = files.get(ih_raw.as_slice())?.as_dict()?;
-    let complete_opt = entry.get(b"complete".as_slice()).and_then(BencodeValue::as_int);
-    let incomplete_opt = entry.get(b"incomplete".as_slice()).and_then(BencodeValue::as_int);
+    let complete_opt = entry
+        .get(b"complete".as_slice())
+        .and_then(BencodeValue::as_int);
+    let incomplete_opt = entry
+        .get(b"incomplete".as_slice())
+        .and_then(BencodeValue::as_int);
     if complete_opt.is_none() && incomplete_opt.is_none() {
         return None;
     }
@@ -2066,7 +2067,9 @@ async fn scrape_udp_addrs(
     per_addr_timeout: Duration,
 ) -> Option<(u32, u32)> {
     for &remote_addr in addrs.iter().take(6) {
-        if let Some(res) = scrape_udp_single_addr(remote_addr, ih_raw, local_ip, per_addr_timeout).await {
+        if let Some(res) =
+            scrape_udp_single_addr(remote_addr, ih_raw, local_ip, per_addr_timeout).await
+        {
             return Some(res);
         }
     }
@@ -2225,8 +2228,13 @@ async fn scrape_torrent_trackers_inner(
             let l_clone = eff_local.clone();
             futs.push(async move {
                 if scheme == "udp" {
-                    scrape_udp_tracker(&tr_url, &ih_raw, l_clone.as_deref(), allow_loopback_for_test)
-                        .await
+                    scrape_udp_tracker(
+                        &tr_url,
+                        &ih_raw,
+                        l_clone.as_deref(),
+                        allow_loopback_for_test,
+                    )
+                    .await
                 } else {
                     scrape_http_tracker(
                         &tr_url,
@@ -2388,47 +2396,43 @@ pub async fn analyze_torrent_source(
         let mut scrape_trackers = meta.trackers.clone();
         if !is_priv_magnet {
             let allow_net_cache = should_allow_magnet_net_cache(&norm_hash, ctx);
-            if let Some(mut cached_raw) = fetch_magnet_torrent_bytes_with_ctx(
-                &norm_hash,
-                ctx,
-                allow_net_cache,
-            )
-            .await
-                && let Ok(t_pre) = parse_torrent_bytes(&cached_raw) {
-                    let mut use_cached = true;
-                    if t_pre.is_private {
-                        is_priv_effective = true;
-                        if !meta.trackers.is_empty() {
-                            cached_raw = inject_trackers_into_torrent(&cached_raw, &meta.trackers);
-                        } else if t_pre.trackers.is_empty() {
-                            use_cached = false;
-                        }
-                    } else {
+            if let Some(mut cached_raw) =
+                fetch_magnet_torrent_bytes_with_ctx(&norm_hash, ctx, allow_net_cache).await
+                && let Ok(t_pre) = parse_torrent_bytes(&cached_raw)
+            {
+                let mut use_cached = true;
+                if t_pre.is_private {
+                    is_priv_effective = true;
+                    if !meta.trackers.is_empty() {
                         cached_raw = inject_trackers_into_torrent(&cached_raw, &meta.trackers);
+                    } else if t_pre.trackers.is_empty() {
+                        use_cached = false;
                     }
-                    if use_cached
-                        && let Ok(t_meta) = parse_torrent_bytes(&cached_raw) {
-                            if !t_meta.name.is_empty() {
-                                fname = t_meta.name;
-                            }
-                            if t_meta.total_size > 0 {
-                                sz = t_meta.total_size;
-                            }
-                            if !t_meta.is_private {
-                                for tr in t_meta.trackers {
-                                    if !scrape_trackers.contains(&tr) {
-                                        scrape_trackers.push(tr);
-                                    }
-                                }
-                            }
-                            resolved = format!("torrent-b64://{}", B64_STD.encode(&cached_raw));
-                            cat = if t_meta.files.len() == 1 {
-                                infer_category(&fname, "")
-                            } else {
-                                "archive".into()
-                            };
-                        }
+                } else {
+                    cached_raw = inject_trackers_into_torrent(&cached_raw, &meta.trackers);
                 }
+                if use_cached && let Ok(t_meta) = parse_torrent_bytes(&cached_raw) {
+                    if !t_meta.name.is_empty() {
+                        fname = t_meta.name;
+                    }
+                    if t_meta.total_size > 0 {
+                        sz = t_meta.total_size;
+                    }
+                    if !t_meta.is_private {
+                        for tr in t_meta.trackers {
+                            if !scrape_trackers.contains(&tr) {
+                                scrape_trackers.push(tr);
+                            }
+                        }
+                    }
+                    resolved = format!("torrent-b64://{}", B64_STD.encode(&cached_raw));
+                    cat = if t_meta.files.len() == 1 {
+                        infer_category(&fname, "")
+                    } else {
+                        "archive".into()
+                    };
+                }
+            }
         }
 
         let mut item = GrabbedItem::ready(url_or_path.to_string(), fname);
@@ -2472,8 +2476,7 @@ pub async fn analyze_torrent_source(
             match read_bounded_torrent_bytes(&p) {
                 Ok(b) => b,
                 Err(e) => {
-                    let mut err =
-                        GrabbedItem::error(url_or_path.to_string(), e.to_string(), false);
+                    let mut err = GrabbedItem::error(url_or_path.to_string(), e.to_string(), false);
                     err.package_name = "BitTorrent".into();
                     err.engine = "torrent".into();
                     return vec![err];
@@ -2525,7 +2528,10 @@ mod tests {
     fn build_sample_v1_torrent(private: bool) -> Vec<u8> {
         let mut info = BTreeMap::new();
         info.insert(b"length".to_vec(), BencodeValue::Int(123456));
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"ubuntu.iso".to_vec()));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"ubuntu.iso".to_vec()),
+        );
         info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xAA; 20]));
         if private {
@@ -2566,11 +2572,23 @@ mod tests {
         let pre = parse_torrent_bytes(&raw).unwrap();
         assert_eq!(pre.info_hash, expected_hash);
 
-        let injected = inject_trackers_into_torrent(&raw, &["udp://extra.example:6969/announce".into()]);
+        let injected =
+            inject_trackers_into_torrent(&raw, &["udp://extra.example:6969/announce".into()]);
         let post = parse_torrent_bytes(&injected).unwrap();
-        assert_eq!(post.info_hash, expected_hash, "infohash MUST NOT change on tracker injection");
-        assert!(post.trackers.iter().any(|t| t == "udp://extra.example:6969/announce"));
-        assert!(post.trackers.iter().any(|t| t == DEFAULT_PUBLIC_TRACKERS[0]));
+        assert_eq!(
+            post.info_hash, expected_hash,
+            "infohash MUST NOT change on tracker injection"
+        );
+        assert!(
+            post.trackers
+                .iter()
+                .any(|t| t == "udp://extra.example:6969/announce")
+        );
+        assert!(
+            post.trackers
+                .iter()
+                .any(|t| t == DEFAULT_PUBLIC_TRACKERS[0])
+        );
     }
 
     #[test]
@@ -2582,7 +2600,10 @@ mod tests {
             d.insert(b"length".to_vec(), BencodeValue::Int(4096));
             d.insert(
                 b"path".to_vec(),
-                BencodeValue::List(vec![BencodeValue::Bytes(b".pad".to_vec()), BencodeValue::Bytes(b"4096".to_vec())]),
+                BencodeValue::List(vec![
+                    BencodeValue::Bytes(b".pad".to_vec()),
+                    BencodeValue::Bytes(b"4096".to_vec()),
+                ]),
             );
             BencodeValue::Dict(d)
         };
@@ -2591,7 +2612,10 @@ mod tests {
             d.insert(b"length".to_vec(), BencodeValue::Int(1000));
             d.insert(
                 b"path".to_vec(),
-                BencodeValue::List(vec![BencodeValue::Bytes(b"docs".to_vec()), BencodeValue::Bytes(b"readme.txt".to_vec())]),
+                BencodeValue::List(vec![
+                    BencodeValue::Bytes(b"docs".to_vec()),
+                    BencodeValue::Bytes(b"readme.txt".to_vec()),
+                ]),
             );
             BencodeValue::Dict(d)
         };
@@ -2599,7 +2623,10 @@ mod tests {
         info.insert(b"name".to_vec(), BencodeValue::Bytes(b"pack".to_vec()));
         info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
-        info.insert(b"files".to_vec(), BencodeValue::List(vec![real_file, pad_file]));
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![real_file, pad_file]),
+        );
         let mut root = BTreeMap::new();
         root.insert(b"info".to_vec(), BencodeValue::Dict(info));
         let raw_v1 = bencode(&BencodeValue::Dict(root));
@@ -2755,13 +2782,20 @@ mod tests {
             fd.insert(b"length".to_vec(), BencodeValue::Int(100));
             fd.insert(
                 b"path".to_vec(),
-                BencodeValue::List(segs.iter().map(|s| BencodeValue::Bytes(s.to_vec())).collect()),
+                BencodeValue::List(
+                    segs.iter()
+                        .map(|s| BencodeValue::Bytes(s.to_vec()))
+                        .collect(),
+                ),
             );
             let mut info = BTreeMap::new();
             info.insert(b"name".to_vec(), BencodeValue::Bytes(b"pack".to_vec()));
             info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
             info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
-            info.insert(b"files".to_vec(), BencodeValue::List(vec![BencodeValue::Dict(fd)]));
+            info.insert(
+                b"files".to_vec(),
+                BencodeValue::List(vec![BencodeValue::Dict(fd)]),
+            );
             let mut root = BTreeMap::new();
             root.insert(b"info".to_vec(), BencodeValue::Dict(info));
             bencode(&BencodeValue::Dict(root))
@@ -2908,7 +2942,10 @@ mod tests {
             Some("127.0.0.1"),
         )
         .unwrap();
-        assert_eq!(proxied.proxy_url.as_deref(), Some("socks5h://127.0.0.1:1080"));
+        assert_eq!(
+            proxied.proxy_url.as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
         assert!(proxied.local_address.is_none());
     }
 
@@ -3066,24 +3103,25 @@ mod tests {
 
     #[test]
     fn parse_torrent_bytes_validates_info_name_bep47_pads_dual_paths_and_nonzero_private() {
-        let make_single = |name: Option<&[u8]>, name_utf8: Option<&[u8]>, private: Option<BencodeValue>| {
-            let mut info = BTreeMap::new();
-            info.insert(b"length".to_vec(), BencodeValue::Int(1024));
-            info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
-            info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x11; 20]));
-            if let Some(n) = name {
-                info.insert(b"name".to_vec(), BencodeValue::Bytes(n.to_vec()));
-            }
-            if let Some(nu) = name_utf8 {
-                info.insert(b"name.utf-8".to_vec(), BencodeValue::Bytes(nu.to_vec()));
-            }
-            if let Some(p) = private {
-                info.insert(b"private".to_vec(), p);
-            }
-            let mut root = BTreeMap::new();
-            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
-            bencode(&BencodeValue::Dict(root))
-        };
+        let make_single =
+            |name: Option<&[u8]>, name_utf8: Option<&[u8]>, private: Option<BencodeValue>| {
+                let mut info = BTreeMap::new();
+                info.insert(b"length".to_vec(), BencodeValue::Int(1024));
+                info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+                info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x11; 20]));
+                if let Some(n) = name {
+                    info.insert(b"name".to_vec(), BencodeValue::Bytes(n.to_vec()));
+                }
+                if let Some(nu) = name_utf8 {
+                    info.insert(b"name.utf-8".to_vec(), BencodeValue::Bytes(nu.to_vec()));
+                }
+                if let Some(p) = private {
+                    info.insert(b"private".to_vec(), p);
+                }
+                let mut root = BTreeMap::new();
+                root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+                bencode(&BencodeValue::Dict(root))
+            };
 
         // 1. Unsafe info["name"] values MUST be rejected
         for bad_name in [
@@ -3200,7 +3238,10 @@ mod tests {
         ] {
             let raw = make_single(Some(b"secret.iso"), None, Some(priv_val.clone()));
             let meta = parse_torrent_bytes(&raw).unwrap();
-            assert!(meta.is_private, "private={priv_val:?} must set is_private=true");
+            assert!(
+                meta.is_private,
+                "private={priv_val:?} must set is_private=true"
+            );
             assert!(
                 is_raw_torrent_private(&raw, &[]),
                 "is_raw_torrent_private must return true for private={priv_val:?}"
@@ -3215,7 +3256,10 @@ mod tests {
         for pub_val in [BencodeValue::Int(0), BencodeValue::Bytes(b"0".to_vec())] {
             let raw = make_single(Some(b"public.iso"), None, Some(pub_val.clone()));
             let meta = parse_torrent_bytes(&raw).unwrap();
-            assert!(!meta.is_private, "private={pub_val:?} must set is_private=false");
+            assert!(
+                !meta.is_private,
+                "private={pub_val:?} must set is_private=false"
+            );
             assert!(!is_raw_torrent_private(&raw, &[]));
         }
     }
@@ -3250,15 +3294,21 @@ mod tests {
             format!("magnet:?xt=urn:btih:{hex40}#"),
             format!("magnet:?xt=urn:btih:{hex40}&xs=file%3A%2F%2F%2Fetc%2Fpasswd"),
             format!("magnet:?xt=urn:btih:{hex40}&xs=http%3A%2F%2F127.0.0.1%3A9222%2Fjson"),
-            format!("magnet:?xt=urn:btih:{hex40}&XS=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F"),
-            format!("magnet:?xt=urn:btih:{hex40}&ws=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F"),
+            format!(
+                "magnet:?xt=urn:btih:{hex40}&XS=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F"
+            ),
+            format!(
+                "magnet:?xt=urn:btih:{hex40}&ws=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F"
+            ),
             format!("magnet:?xt=urn:btih:{hex40}&ws=file%3A%2F%2F%2Fetc%2Fhosts"),
             format!("magnet:?xt=urn:btih:{hex40}&as=http%3A%2F%2F%5B%3A%3A1%5D%3A8080%2Ffile"),
             format!("magnet:?xt=urn:btih:{hex40}&as=ftp%3A%2F%2Fcdn.example.com%2Ffile"),
             format!("magnet:?xt=urn:btih:{hex40}&tr=http%3A%2F%2F127.0.0.1%3A9222%2Fjson"),
             format!("magnet:?xt=urn:btih:{hex40}&tr=file%3A%2F%2F%2Fetc%2Fpasswd"),
             format!("magnet:?xt=urn:btih:{hex40}&TR=udp%3A%2F%2F%5B%3A%3A1%5D%3A6969%2Fannounce"),
-            format!("magnet:?xt=urn:btih:{hex40}&tr=udp%3A%2F%2Ftracker.example.com%3A0%2Fannounce"),
+            format!(
+                "magnet:?xt=urn:btih:{hex40}&tr=udp%3A%2F%2Ftracker.example.com%3A0%2Fannounce"
+            ),
             format!("magnet:?xt=urn:btih:{hex40}&tr.1=http%3A%2F%2F169.254.169.254%2Fannounce"),
             format!("magnet:?xt=urn:btih:{hex40}&x.pe=127.0.0.1%3A6881"),
             format!("magnet:?xt=urn:btih:{hex40}&X.PE=169.254.169.254%3A80"),
@@ -3280,7 +3330,10 @@ mod tests {
         let make_base_root = || -> BTreeMap<Vec<u8>, BencodeValue> {
             let mut info = BTreeMap::new();
             info.insert(b"length".to_vec(), BencodeValue::Int(1024));
-            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"distro.iso".to_vec()));
+            info.insert(
+                b"name".to_vec(),
+                BencodeValue::Bytes(b"distro.iso".to_vec()),
+            );
             info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
             info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x33; 20]));
             let mut root = BTreeMap::new();
@@ -3510,7 +3563,10 @@ mod tests {
             info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x44; 20]));
             let mut root = BTreeMap::new();
             root.insert(b"info".to_vec(), BencodeValue::Dict(info));
-            root.insert(b"announce".to_vec(), BencodeValue::Bytes(bad_tr.as_bytes().to_vec()));
+            root.insert(
+                b"announce".to_vec(),
+                BencodeValue::Bytes(bad_tr.as_bytes().to_vec()),
+            );
             assert!(
                 parse_torrent_bytes(&bencode(&BencodeValue::Dict(root))).is_err(),
                 "parse_torrent_bytes MUST reject announce={bad_tr:?}"
@@ -3589,7 +3645,10 @@ mod tests {
                 mag,
                 &crate::torrent_native::NativeTorrentConfig::default(),
             );
-            assert!(rpc_is_priv, "prepare_rpc_magnet_url must mark {mag:?} private");
+            assert!(
+                rpc_is_priv,
+                "prepare_rpc_magnet_url must mark {mag:?} private"
+            );
             assert_eq!(rpc_url, *mag);
 
             // analyze_torrent_source MUST skip itorrents.org cache lookup entirely
@@ -3772,8 +3831,8 @@ mod tests {
 
     #[tokio::test]
     async fn tracker_scrape_http_and_bep15_udp_validate_responses_ssrf_and_privacy_guards() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -3925,32 +3984,16 @@ mod tests {
 
         // C. HTTP /announce -> /scrape succeeds and parses bencode complete/incomplete
         assert_eq!(
-            scrape_torrent_trackers_inner(
-                ih_hex,
-                &[http_tracker],
-                false,
-                "off",
-                None,
-                None,
-                true,
-            )
-            .await,
+            scrape_torrent_trackers_inner(ih_hex, &[http_tracker], false, "off", None, None, true,)
+                .await,
             Some((42, 7))
         );
         assert_eq!(http_hits.load(Ordering::SeqCst), 1);
 
         // D. BEP-15 UDP connect + scrape succeeds with transaction-ID validation
         assert_eq!(
-            scrape_torrent_trackers_inner(
-                ih_hex,
-                &[udp_tracker],
-                false,
-                "off",
-                None,
-                None,
-                true,
-            )
-            .await,
+            scrape_torrent_trackers_inner(ih_hex, &[udp_tracker], false, "off", None, None, true,)
+                .await,
             Some((128, 19))
         );
         assert_eq!(udp_hits.load(Ordering::SeqCst), 2);
@@ -3978,25 +4021,28 @@ mod tests {
             ..Default::default()
         };
         ctx_always.settings.proxy_mode = "always_proxy".into();
-        let items_priv = analyze_torrent_source("priv.torrent", Some(&priv_raw), &ResolverContext {
-            allow_magnet_cache: false,
-            ..Default::default()
-        })
+        let items_priv = analyze_torrent_source(
+            "priv.torrent",
+            Some(&priv_raw),
+            &ResolverContext {
+                allow_magnet_cache: false,
+                ..Default::default()
+            },
+        )
         .await;
         assert_eq!(items_priv.len(), 1);
         assert!(items_priv[0].uploader.is_empty());
 
-        let items_always =
-            analyze_torrent_source("pub.torrent", Some(&pub_raw), &ctx_always).await;
+        let items_always = analyze_torrent_source("pub.torrent", Some(&pub_raw), &ctx_always).await;
         assert_eq!(items_always.len(), 1);
         assert!(items_always[0].uploader.is_empty());
     }
 
     #[tokio::test]
     async fn tracker_scrape_blocks_passkey_torrents_skips_udp_when_proxied_and_falls_back_across_udp_addrs()
-    {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+     {
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -4158,7 +4204,10 @@ mod tests {
             bdecode_with_info_span(b"i-42e").unwrap().0.as_int(),
             Some(-42)
         );
-        assert_eq!(bdecode_with_info_span(b"0:").unwrap().0.as_bytes(), Some(b"".as_slice()));
+        assert_eq!(
+            bdecode_with_info_span(b"0:").unwrap().0.as_bytes(),
+            Some(b"".as_slice())
+        );
 
         // Empty info dict rejected
         assert!(parse_torrent_bytes(b"d4:infodee").is_err());
@@ -4220,17 +4269,20 @@ mod tests {
             BencodeValue::Dict(d)
         };
         let mut info = BTreeMap::new();
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"bep47-pack".to_vec()));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"bep47-pack".to_vec()),
+        );
         info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x11; 20]));
         info.insert(
             b"files".to_vec(),
             BencodeValue::List(vec![
-                mk_file(&[b"alpha.bin"], 12000, false),         // raw 0 -> logical 0
-                mk_file(&[b".pad", b"4384"], 4384, true),       // raw 1 -> skipped
-                mk_file(&[b"sub", b"beta.bin"], 10000, false),  // raw 2 -> logical 1
-                mk_file(&[b".pad", b"6384"], 6384, false),      // raw 3 -> skipped (.pad path)
-                mk_file(&[b"gamma.bin"], 8192, false),          // raw 4 -> logical 2
+                mk_file(&[b"alpha.bin"], 12000, false),   // raw 0 -> logical 0
+                mk_file(&[b".pad", b"4384"], 4384, true), // raw 1 -> skipped
+                mk_file(&[b"sub", b"beta.bin"], 10000, false), // raw 2 -> logical 1
+                mk_file(&[b".pad", b"6384"], 6384, false), // raw 3 -> skipped (.pad path)
+                mk_file(&[b"gamma.bin"], 8192, false),    // raw 4 -> logical 2
             ]),
         );
         let mut root = BTreeMap::new();
@@ -4304,7 +4356,9 @@ mod tests {
             node.insert(Vec::new(), BencodeValue::Dict(leaf));
             let mut ftree = BTreeMap::new();
             ftree.insert(b"bad.bin".to_vec(), BencodeValue::Dict(node));
-            let err = parse_torrent_bytes(&wrap_v2(ftree)).unwrap_err().to_string();
+            let err = parse_torrent_bytes(&wrap_v2(ftree))
+                .unwrap_err()
+                .to_string();
             assert!(
                 err.contains("negative file length"),
                 "expected negative file length error, got: {err}"
@@ -4437,7 +4491,10 @@ mod tests {
             info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x33; 20]));
             info.insert(
                 b"files".to_vec(),
-                BencodeValue::List(vec![BencodeValue::Dict(real), BencodeValue::Dict(pad_entry)]),
+                BencodeValue::List(vec![
+                    BencodeValue::Dict(real),
+                    BencodeValue::Dict(pad_entry),
+                ]),
             );
             let mut root = BTreeMap::new();
             root.insert(b"info".to_vec(), BencodeValue::Dict(info));

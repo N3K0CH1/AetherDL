@@ -14,13 +14,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::fs_io::{enforce_private_permissions, win_long_fs_path};
 use crate::models::{
-    clean_chunks, is_sensitive_header_name, sanitize_route_label, unix_now_f64, AppSettings,
-    ChunkState, DownloadItem, DownloadStatus, ProxyEntry,
+    AppSettings, ChunkState, DownloadItem, DownloadStatus, ProxyEntry, clean_chunks,
+    is_sensitive_header_name, sanitize_route_label, unix_now_f64,
 };
 use crate::platform::{app_data_dir, default_download_dir};
 use crate::security::{redact_proxy_secrets, sanitize_filename};
@@ -35,11 +35,7 @@ fn clamp_u64_i64(v: u64) -> i64 {
 
 #[inline]
 fn finite_non_neg(v: f64) -> f64 {
-    if v.is_finite() && v > 0.0 {
-        v
-    } else {
-        0.0
-    }
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -652,29 +648,40 @@ impl Database {
         )?;
         let fallback_dir = default_download_dir().to_string_lossy().into_owned();
         let iter = stmt.query_map([], |r| {
-            let chunks_raw: String = r.get::<_, Option<String>>(17)?.unwrap_or_else(|| "[]".into());
+            let chunks_raw: String = r
+                .get::<_, Option<String>>(17)?
+                .unwrap_or_else(|| "[]".into());
             let mut downloaded = r.get::<_, i64>(12).unwrap_or(0).max(0) as u64;
-            let parsed_chunks: Vec<ChunkState> = match serde_json::from_str::<Vec<ChunkState>>(&chunks_raw) {
-                Ok(v) => match clean_chunks(&v) {
-                    Some(clean) => clean,
-                    None => {
-                        downloaded = 0;
+            let parsed_chunks: Vec<ChunkState> =
+                match serde_json::from_str::<Vec<ChunkState>>(&chunks_raw) {
+                    Ok(v) => match clean_chunks(&v) {
+                        Some(clean) => clean,
+                        None => {
+                            downloaded = 0;
+                            Vec::new()
+                        }
+                    },
+                    Err(_) => {
+                        if !chunks_raw.trim().is_empty() && chunks_raw.trim() != "[]" {
+                            downloaded = 0;
+                        }
                         Vec::new()
                     }
-                },
-                Err(_) => {
-                    if !chunks_raw.trim().is_empty() && chunks_raw.trim() != "[]" {
-                        downloaded = 0;
-                    }
-                    Vec::new()
-                }
-            };
-            let hdr_raw: String = r.get::<_, Option<String>>(30)?.unwrap_or_else(|| "{}".into());
+                };
+            let hdr_raw: String = r
+                .get::<_, Option<String>>(30)?
+                .unwrap_or_else(|| "{}".into());
             let extra_headers: HashMap<String, String> =
                 serde_json::from_str(&hdr_raw).unwrap_or_default();
-            let raw_name: String = r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "download".into());
-            let raw_dir: String = r.get::<_, Option<String>>(5)?.unwrap_or_else(|| fallback_dir.clone());
-            let route_id: String = r.get::<_, Option<String>>(43)?.unwrap_or_else(|| "direct".into());
+            let raw_name: String = r
+                .get::<_, Option<String>>(3)?
+                .unwrap_or_else(|| "download".into());
+            let raw_dir: String = r
+                .get::<_, Option<String>>(5)?
+                .unwrap_or_else(|| fallback_dir.clone());
+            let route_id: String = r
+                .get::<_, Option<String>>(43)?
+                .unwrap_or_else(|| "direct".into());
             let raw_rlabel: String = r.get::<_, Option<String>>(44)?.unwrap_or_default();
 
             let raw_created = r.get::<_, f64>(19).unwrap_or_else(|_| unix_now_f64());
@@ -694,19 +701,38 @@ impl Database {
                 url: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                 resolved_url: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
                 filename: sanitize_filename(&raw_name),
-                package_name: r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "Direct Downloads".into()),
-                save_dir: if raw_dir.trim().is_empty() { fallback_dir.clone() } else { raw_dir },
-                engine: r.get::<_, Option<String>>(6)?.unwrap_or_else(|| "http".into()),
-                format_id: r.get::<_, Option<String>>(7)?.unwrap_or_else(|| "best".into()),
-                quality_label: r.get::<_, Option<String>>(8)?.unwrap_or_else(|| "Original".into()),
-                category: r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "other".into()),
+                package_name: r
+                    .get::<_, Option<String>>(4)?
+                    .unwrap_or_else(|| "Direct Downloads".into()),
+                save_dir: if raw_dir.trim().is_empty() {
+                    fallback_dir.clone()
+                } else {
+                    raw_dir
+                },
+                engine: r
+                    .get::<_, Option<String>>(6)?
+                    .unwrap_or_else(|| "http".into()),
+                format_id: r
+                    .get::<_, Option<String>>(7)?
+                    .unwrap_or_else(|| "best".into()),
+                quality_label: r
+                    .get::<_, Option<String>>(8)?
+                    .unwrap_or_else(|| "Original".into()),
+                category: r
+                    .get::<_, Option<String>>(9)?
+                    .unwrap_or_else(|| "other".into()),
                 thumbnail: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                 total_bytes: r.get::<_, i64>(11).unwrap_or(0).max(0) as u64,
                 downloaded_bytes: downloaded,
                 speed_bps: finite_non_neg(r.get::<_, f64>(13).unwrap_or(0.0)),
                 eta_seconds: r.get::<_, i64>(14).unwrap_or(0).max(0) as u64,
-                status: DownloadStatus::from_str_lossy(&r.get::<_, Option<String>>(15)?.unwrap_or_default()),
-                error: redact_proxy_secrets(&r.get::<_, Option<String>>(16)?.unwrap_or_default(), &[]),
+                status: DownloadStatus::from_str_lossy(
+                    &r.get::<_, Option<String>>(15)?.unwrap_or_default(),
+                ),
+                error: redact_proxy_secrets(
+                    &r.get::<_, Option<String>>(16)?.unwrap_or_default(),
+                    &[],
+                ),
                 chunks: parsed_chunks,
                 supports_range: r.get::<_, i32>(18).unwrap_or(0) != 0,
                 created_at,
@@ -717,8 +743,12 @@ impl Database {
                 bitrate_kbps: r.get::<_, i64>(24).unwrap_or(0).max(0) as u32,
                 is_live: r.get::<_, i32>(25).unwrap_or(0) != 0,
                 live_from_start: r.get::<_, i32>(26).unwrap_or(0) != 0,
-                container: r.get::<_, Option<String>>(27)?.unwrap_or_else(|| "auto".into()),
-                codec: r.get::<_, Option<String>>(28)?.unwrap_or_else(|| "auto".into()),
+                container: r
+                    .get::<_, Option<String>>(27)?
+                    .unwrap_or_else(|| "auto".into()),
+                codec: r
+                    .get::<_, Option<String>>(28)?
+                    .unwrap_or_else(|| "auto".into()),
                 ydl_format_spec: r.get::<_, Option<String>>(29)?.unwrap_or_default(),
                 extra_headers,
                 host_key: r.get::<_, Option<String>>(31)?.unwrap_or_default(),
@@ -733,7 +763,11 @@ impl Database {
                 password_protected: r.get::<_, i32>(40).unwrap_or(0) != 0,
                 uploaded_bytes: r.get::<_, i64>(41).unwrap_or(0).max(0) as u64,
                 seeding_elapsed_secs: finite_non_neg(r.get::<_, f64>(42).unwrap_or(0.0)),
-                route_label: if route_id == "direct" { String::new() } else { sanitize_route_label(&raw_rlabel) },
+                route_label: if route_id == "direct" {
+                    String::new()
+                } else {
+                    sanitize_route_label(&raw_rlabel)
+                },
                 route_id,
                 extracted_dir: r.get::<_, Option<String>>(45)?.unwrap_or_default(),
             })
@@ -743,7 +777,9 @@ impl Database {
             match row {
                 Ok(item) => out.push(item),
                 Err(err) => {
-                    eprintln!("[aether-core] warning: skipping malformed download row in SQLite: {err}");
+                    eprintln!(
+                        "[aether-core] warning: skipping malformed download row in SQLite: {err}"
+                    );
                 }
             }
         }
@@ -821,9 +857,11 @@ impl Database {
     pub fn get_meta_flag(&self, name: &str) -> bool {
         let key = format!("_meta_{name}");
         let conn = self.conn.lock();
-        conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| {
-            r.get::<_, String>(0)
-        })
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
         .optional()
         .ok()
         .flatten()
@@ -949,7 +987,10 @@ impl Database {
 
     pub fn prune_expired_cooldowns(&self, now: f64) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?1", params![now])?;
+        conn.execute(
+            "DELETE FROM host_cooldowns WHERE reset_at <= ?1",
+            params![now],
+        )?;
         Ok(())
     }
 
@@ -978,7 +1019,11 @@ impl Database {
                 exact = excluded.exact",
             params![
                 host_key,
-                if route_id.is_empty() { "direct" } else { route_id },
+                if route_id.is_empty() {
+                    "direct"
+                } else {
+                    route_id
+                },
                 finite_non_neg(reset_at),
                 clean_reason,
                 exact as i32
@@ -991,7 +1036,10 @@ impl Database {
 
     pub fn load_active_cooldowns(&self, now: f64) -> Result<Vec<ActiveCooldownRow>> {
         let conn = self.conn.lock();
-        let _ = conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?1", params![now]);
+        let _ = conn.execute(
+            "DELETE FROM host_cooldowns WHERE reset_at <= ?1",
+            params![now],
+        );
         let mut stmt = conn.prepare(
             "SELECT host_key, route_id, reset_at, reason, exact FROM host_cooldowns WHERE reset_at > ?1",
         )?;
@@ -1282,8 +1330,8 @@ mod tests {
 
     #[test]
     fn concurrent_delete_and_upsert_progress_never_resurrects_deleted_row() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let dir = tempdir().unwrap();
         let db = Database::open(&dir.path().join("race.db")).unwrap();
@@ -1529,7 +1577,11 @@ mod tests {
         db.upsert_downloads_batch(&items, false).unwrap();
         let updated = db.load_downloads().unwrap();
         assert_eq!(updated.len(), 199);
-        assert!(updated.iter().all(|x| x.status == DownloadStatus::Completed));
+        assert!(
+            updated
+                .iter()
+                .all(|x| x.status == DownloadStatus::Completed)
+        );
     }
 
     #[test]
@@ -1544,11 +1596,8 @@ mod tests {
             save_dir.clone(),
         );
         item_a.total_bytes = 1024;
-        let item_b = DownloadItem::new(
-            "https://example.com/b.bin".into(),
-            "b.bin".into(),
-            save_dir,
-        );
+        let item_b =
+            DownloadItem::new("https://example.com/b.bin".into(), "b.bin".into(), save_dir);
 
         // Insert and delete item_a so its ID is tombstoned
         db.upsert_download(&item_a, true).unwrap();
@@ -1633,11 +1682,16 @@ mod tests {
         ext.eta_seconds = u64::MAX;
         ext.uploaded_bytes = u64::MAX;
         ext.speed_bps = f64::INFINITY;
-        ext.extra_headers.insert("X-Api-Key".into(), "secret-key".into());
-        ext.extra_headers.insert("X-Auth-Token".into(), "secret-tok".into());
-        ext.extra_headers.insert("Set-Cookie".into(), "sid=abc".into());
-        ext.extra_headers.insert(" Cookie ".into(), "sid=def".into());
-        ext.extra_headers.insert("Referer".into(), "https://example.com/".into());
+        ext.extra_headers
+            .insert("X-Api-Key".into(), "secret-key".into());
+        ext.extra_headers
+            .insert("X-Auth-Token".into(), "secret-tok".into());
+        ext.extra_headers
+            .insert("Set-Cookie".into(), "sid=abc".into());
+        ext.extra_headers
+            .insert(" Cookie ".into(), "sid=def".into());
+        ext.extra_headers
+            .insert("Referer".into(), "https://example.com/".into());
         db.upsert_download(&ext, true).unwrap();
 
         // Inject non-finite floats directly via raw SQL to verify load_downloads guards them

@@ -2,6 +2,21 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.2.5] — 2026-12-31
+
+### Windows Direct Job Object Attachment, Toast Focus, Seed-Time Bounds & CI Polish (777 Rust Tests + 303 JS Security Assertions)
+
+- **Direct Windows Process-Handle Job Object Attachment (`aether-core/src/platform.rs`, `aether-capture/src/chromium/launcher.rs`):**
+  - Added `ChildProcessTreeGuard::attach_windows_handle(pid, raw_proc_handle)` so both `spawn_windows_noactivate` (`PROCESS_INFORMATION.hProcess` before `ResumeThread`) and standard Windows capture spawns (`Child::as_raw_handle()`) assign the live process handle directly to their per-session Win32 Job Object without an `OpenProcess` round-trip or failure window, keeping the shared process-wide `OnceLock` fallback untouched.
+- **Toast Activation Focus Restoration (`aether-app/src/controller/overlays.rs`):**
+  - Invoked `restore-key-focus-from-toast()` when activating non-view-switching toasts (`reveal_capture`, empty route, or already-removed toasts) so keyboard focus is never orphaned on a dismissed toast while preserving active inputs and modals.
+- **Exact `u32::MAX` Seed-Time Validation (`aether-app/src/controller/settings.rs`, `ui/settings/right_column.slint`):**
+  - Added a `u32::MAX` sentinel (`max_val == -2`) to `is_valid_settings_uint` and wired `torrent-seed-time-invalid` to it so values above `u32::MAX` (e.g., `4294967296`) are rejected in the UI matching the `u32` backend parser.
+- **Deflate Cleanup, Per-File CI Shell Syntax Check & Cross-Platform 7z Test (`aether-net/src/{client.rs,archives/tests.rs}`, `.github/workflows/ci.yml`):**
+  - Removed the dead write-only `had_prior_chunk` field from `StreamDecoderInner::DeflateZlib`.
+  - Fixed `ci.yml` shell syntax checking to loop per-file (`for f in run.sh install-desktop.sh scripts/*.sh; do bash -n "$f"; done`) instead of passing multiple files to a single `bash -n` call.
+  - Enabled `real_7z_cli_slt_listing_validates_zip_7z_and_tar` on both Unix and Windows CI and added unit tests for Windows direct-handle Job attachment, `u32::MAX` seed-time boundaries, and toast activation focus routing.
+
 ## [3.2.4] — 2026-12-31
 
 ### External Audit Remediation, Pre-Intercept Handoff, BitTorrent Concurrency, Process-Group & CI Hardening (776 Rust Tests + 303 JS Security Assertions)

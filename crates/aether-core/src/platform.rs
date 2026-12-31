@@ -150,6 +150,59 @@ pub struct ChildProcessTreeGuard {
     job: Option<isize>,
 }
 
+#[cfg(windows)]
+fn assign_per_child_job_from_handle(pid: u32, raw_proc_handle: Option<isize>) -> Option<isize> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    let mut per_child_job: Option<isize> = None;
+    unsafe {
+        let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if !h.is_null() {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                h,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
+            {
+                let (proc_handle, should_close) = match raw_proc_handle {
+                    Some(raw) if raw != 0 => (raw as HANDLE, false),
+                    _ => (
+                        OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid),
+                        true,
+                    ),
+                };
+                if !proc_handle.is_null() {
+                    let ok = AssignProcessToJobObject(h, proc_handle);
+                    if should_close {
+                        CloseHandle(proc_handle);
+                    }
+                    if ok != 0 {
+                        per_child_job = Some(h as isize);
+                    }
+                }
+            }
+            if per_child_job.is_none() {
+                CloseHandle(h);
+            }
+        }
+    }
+    if per_child_job.is_none() {
+        let _ = attach_child_to_kill_on_close_job(pid);
+    }
+    per_child_job
+}
+
 impl ChildProcessTreeGuard {
     /// Attach to a spawned child process PID (`0` or unsafe PID creates an inert guard).
     pub fn attach(pid: u32) -> Self {
@@ -164,49 +217,7 @@ impl ChildProcessTreeGuard {
             };
         }
         #[cfg(windows)]
-        let job = {
-            use windows_sys::Win32::Foundation::CloseHandle;
-            use windows_sys::Win32::System::JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                SetInformationJobObject,
-            };
-            use windows_sys::Win32::System::Threading::{
-                OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-            };
-            let mut per_child_job: Option<isize> = None;
-            unsafe {
-                let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-                if !h.is_null() {
-                    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                    if SetInformationJobObject(
-                        h,
-                        JobObjectExtendedLimitInformation,
-                        &info as *const _ as *const std::ffi::c_void,
-                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                    ) != 0
-                    {
-                        let proc_handle =
-                            OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-                        if !proc_handle.is_null() {
-                            let ok = AssignProcessToJobObject(h, proc_handle);
-                            CloseHandle(proc_handle);
-                            if ok != 0 {
-                                per_child_job = Some(h as isize);
-                            }
-                        }
-                    }
-                    if per_child_job.is_none() {
-                        CloseHandle(h);
-                    }
-                }
-            }
-            if per_child_job.is_none() {
-                let _ = attach_child_to_kill_on_close_job(pid);
-            }
-            per_child_job
-        };
+        let job = assign_per_child_job_from_handle(pid, None);
         Self {
             pid,
             disarmed: false,
@@ -215,6 +226,33 @@ impl ChildProcessTreeGuard {
             #[cfg(windows)]
             job,
         }
+    }
+
+    /// Attach to a spawned Windows child using its live process `HANDLE` (e.g.
+    /// `PROCESS_INFORMATION.hProcess` before `ResumeThread` or `Child::as_raw_handle()`),
+    /// eliminating `OpenProcess` races/failures when assigning the per-child Job Object.
+    /// Does not take ownership of `raw_proc_handle`.
+    #[cfg(windows)]
+    pub fn attach_windows_handle(pid: u32, raw_proc_handle: isize) -> Self {
+        if !is_safe_kill_target_pid(pid) {
+            return Self {
+                pid: 0,
+                disarmed: true,
+                job: None,
+            };
+        }
+        let job = assign_per_child_job_from_handle(pid, Some(raw_proc_handle));
+        Self {
+            pid,
+            disarmed: false,
+            job,
+        }
+    }
+
+    /// Returns `true` when this Windows guard owns a dedicated per-child Job Object.
+    #[cfg(windows)]
+    pub fn has_per_child_job(&self) -> bool {
+        self.job.is_some()
     }
 
     pub fn pid(&self) -> u32 {
@@ -2895,6 +2933,47 @@ mod tests {
             !unix_group_alive(wrapper_pid as libc::pid_t),
             "PGID-only terminate() must kill surviving grandchild after wrapper exited 0"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_attach_handle_keeps_per_child_job_after_clear_pid_and_terminates_child() {
+        use std::os::windows::io::AsRawHandle;
+
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_background_command(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn windows child");
+        let pid = child.id();
+        let mut guard =
+            ChildProcessTreeGuard::attach_windows_handle(pid, child.as_raw_handle() as isize);
+        assert!(
+            guard.has_per_child_job(),
+            "attach_windows_handle must attach a dedicated per-child Win32 Job Object"
+        );
+
+        // Clearing raw PID preserves the per-child Job Object and terminates cleanly
+        guard.clear_pid_keep_job();
+        assert_eq!(guard.pid(), 0);
+        assert!(guard.has_per_child_job());
+        guard.terminate();
+
+        let status = child.wait().expect("reap terminated windows child");
+        assert!(!status.success());
+
+        // Simulated fallback guard without per-child job clears PID safely without touching global job
+        let mut fallback_guard = ChildProcessTreeGuard {
+            pid: 999_999,
+            disarmed: false,
+            job: None,
+        };
+        fallback_guard.clear_pid_keep_job();
+        assert_eq!(fallback_guard.pid(), 0);
+        assert!(!fallback_guard.has_per_child_job());
+        fallback_guard.terminate();
     }
 
     #[test]

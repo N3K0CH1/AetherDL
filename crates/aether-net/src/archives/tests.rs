@@ -1011,13 +1011,12 @@ Comment = Build 2026/12 (see https://example.com/docs)\n";
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn real_7z_cli_slt_listing_validates_zip_7z_and_tar() {
     let Some(bin) = find_7z_bin() else {
         assert!(
             std::env::var_os("CI").is_none(),
-            "7z CLI (`p7zip-full`) is required in Linux CI for real_7z_cli_slt_listing_validates_zip_7z_and_tar"
+            "7z CLI (`p7zip-full` / 7-Zip) is required in CI for real_7z_cli_slt_listing_validates_zip_7z_and_tar"
         );
         return;
     };

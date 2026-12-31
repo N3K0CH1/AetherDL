@@ -35,7 +35,7 @@ export component SettingsRightColumn inherits VerticalLayout {
     in property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
     in-out property <bool> show-advanced-torrent: false;
     in property <string> updater-summary-text: "";
-    in property <string> app-version: "3.2.4";
+    in property <string> app-version: "3.2.5";
     in-out property <string> torrent-upload-input: "0";
     in-out property <string> torrent-seed-time-input: "0";
     in-out property <string> torrent-max-peers-input: "200";
@@ -96,7 +96,7 @@ export component SettingsRightColumn inherits VerticalLayout {
     property <bool> torrent-upload-invalid:
         SettingsStore.is-invalid-uint(root.torrent-upload-input, 0, -1, true);
     property <bool> torrent-seed-time-invalid:
-        SettingsStore.is-invalid-uint(root.torrent-seed-time-input, 0, -1, true);
+        SettingsStore.is-invalid-uint(root.torrent-seed-time-input, 0, -2, true);
     property <bool> torrent-max-peers-invalid:
         SettingsStore.is-invalid-uint(root.torrent-max-peers-input, 10, 500, false);
     property <bool> torrent-listen-port-invalid:

@@ -18,7 +18,10 @@ use crate::{AppWindow, SettingsStore};
 /// Validate unsigned integer settings inputs using the exact same `trimmed.parse::<u64>()`
 /// rules as the Rust setters (accepting `01`, `+1`, and surrounding whitespace while rejecting
 /// decimals, scientific notation, negatives, and out-of-range values).
-/// Pass `max_val < 0` for an unbounded upper limit (`u64::MAX`).
+/// Upper-bound sentinels for `max_val`:
+/// - `-1`: unbounded `u64::MAX`
+/// - `-2`: `u32::MAX` (for `u32`-backed fields such as `torrent_seed_time_mins`)
+/// - `>= 0`: explicit inclusive upper bound
 pub(super) fn is_valid_settings_uint(
     raw: &str,
     min_val: i32,
@@ -36,10 +39,12 @@ pub(super) fn is_valid_settings_uint(
     if val < min_u {
         return false;
     }
-    if max_val >= 0 && val > max_val as u64 {
-        return false;
+    match max_val {
+        -1 => true,
+        -2 => val <= u32::MAX as u64,
+        m if m >= 0 => val <= m as u64,
+        _ => false,
     }
-    true
 }
 
 impl UiController {

@@ -1685,7 +1685,6 @@ enum StreamDecoderInner {
         dec: Box<flate2::write::ZlibDecoder<BoundedDecompressSink>>,
         initial_buf: Vec<u8>,
         seen_output: bool,
-        had_prior_chunk: bool,
         probe_overflowed: bool,
     },
     DeflateRaw(Box<flate2::write::DeflateDecoder<BoundedDecompressSink>>),
@@ -1704,7 +1703,6 @@ impl StreamDecoderInner {
                 dec: Box::new(flate2::write::ZlibDecoder::new(BoundedDecompressSink::new())),
                 initial_buf: Vec::new(),
                 seen_output: false,
-                had_prior_chunk: false,
                 probe_overflowed: false,
             })),
             ContentEncodingKind::Zstd => {
@@ -1758,7 +1756,6 @@ impl StreamDecoderInner {
                 dec,
                 initial_buf,
                 seen_output,
-                had_prior_chunk,
                 probe_overflowed,
             } => {
                 // Before feeding ZlibDecoder on an unverified prefix, check the 2-byte RFC 1950
@@ -1808,7 +1805,6 @@ impl StreamDecoderInner {
                 let can_fallback_now = !*seen_output && !*probe_overflowed;
                 match dec.write_all(input) {
                     Ok(()) => {
-                        *had_prior_chunk = true;
                         if !dec.get_ref().as_slice().is_empty() {
                             *seen_output = true;
                             initial_buf.clear();

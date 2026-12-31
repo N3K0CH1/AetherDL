@@ -67,7 +67,10 @@ jobs:
 
       - name: Check shell script syntax
         run: |
-          bash -n run.sh install-desktop.sh scripts/build-release.sh
+          set -euo pipefail
+          for f in run.sh install-desktop.sh scripts/*.sh; do
+            bash -n "$f"
+          done
 
       - name: Run capture JS security behavioral suite (Node.js)
         run: |

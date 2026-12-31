@@ -20,6 +20,16 @@ use crate::models_bridge::{
 };
 use crate::{AppWindow, GrabberStore, OverlayStore, SettingsStore};
 
+pub(super) fn toast_route_handles_focus(route: Option<&str>) -> bool {
+    match route {
+        Some(r) => {
+            matches!(r, "grabber" | "downloads" | "quotas" | "settings")
+                || r.starts_with("archive_pw:")
+        }
+        None => false,
+    }
+}
+
 impl UiController {
     pub(super) fn present_archive_password_modal(
         &self,
@@ -739,6 +749,7 @@ impl UiController {
             };
             if let Some(w) = weak.upgrade() {
                 ctrl.refresh_toasts(&w);
+                let handled_focus = toast_route_handles_focus(route_opt.as_deref());
                 if let Some(route) = route_opt {
                     if route == "grabber"
                         || route == "downloads"
@@ -754,6 +765,9 @@ impl UiController {
                     } else if let Some(dl_id) = route.strip_prefix("archive_pw:") {
                         w.invoke_open_archive_password_modal(SharedString::from(dl_id));
                     }
+                }
+                if !handled_focus {
+                    w.invoke_restore_key_focus_from_toast();
                 }
             }
         });

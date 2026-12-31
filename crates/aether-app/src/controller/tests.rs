@@ -1670,4 +1670,35 @@ fn is_valid_settings_uint_accepts_backend_integer_spellings_and_rejects_invalid(
     assert!(is_valid_settings_uint("+65535", 1024, 65535, false));
     assert!(!is_valid_settings_uint("1023", 1024, 65535, false));
     assert!(!is_valid_settings_uint("65536", 1024, 65535, false));
+
+    // u32-bounded optional field (torrent_seed_time_mins: sentinel max_val == -2)
+    assert!(is_valid_settings_uint("", 0, -2, true));
+    assert!(is_valid_settings_uint("01", 0, -2, true));
+    assert!(is_valid_settings_uint("+1", 0, -2, true));
+    assert!(is_valid_settings_uint("4294967295", 0, -2, true));
+    assert!(!is_valid_settings_uint("4294967296", 0, -2, true));
+}
+
+#[test]
+fn toast_route_handles_focus_distinguishes_nav_and_modal_routes_from_passive_toasts() {
+    use super::overlays::toast_route_handles_focus;
+
+    for r in [
+        "grabber",
+        "downloads",
+        "quotas",
+        "settings",
+        "archive_pw:dl-1",
+    ] {
+        assert!(
+            toast_route_handles_focus(Some(r)),
+            "route '{r}' manages focus itself via switch_view or modal"
+        );
+    }
+    for r in [None, Some(""), Some("reveal_capture"), Some("unknown")] {
+        assert!(
+            !toast_route_handles_focus(r),
+            "route '{r:?}' must invoke restore-key-focus-from-toast()"
+        );
+    }
 }

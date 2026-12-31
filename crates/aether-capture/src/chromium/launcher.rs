@@ -2254,6 +2254,7 @@ fn spawn_chromium_process(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        use std::os::windows::io::AsRawHandle;
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(
             aether_core::platform::CREATE_NO_WINDOW
@@ -2261,7 +2262,8 @@ fn spawn_chromium_process(
         );
         let child = cmd.spawn()?;
         let pid = child.id();
-        let guard = ChildProcessTreeGuard::attach(pid);
+        let guard =
+            ChildProcessTreeGuard::attach_windows_handle(pid, child.as_raw_handle() as isize);
         Ok((pid, Some(SpawnedChild::Std(child)), guard))
     }
 
@@ -2366,8 +2368,9 @@ fn spawn_windows_noactivate(
     }
     let pid = pi.dwProcessId;
     // Attach to a dedicated per-session Win32 Job Object BEFORE resuming the primary thread
+    // using the live `pi.hProcess` handle directly (avoiding `OpenProcess` races/failures)
     // so even launcher stubs (like Opera `launcher.exe`) propagate job membership to `opera.exe`.
-    let guard = ChildProcessTreeGuard::attach(pid);
+    let guard = ChildProcessTreeGuard::attach_windows_handle(pid, pi.hProcess as isize);
     unsafe {
         let _ = ResumeThread(pi.hThread);
         let _ = CloseHandle(pi.hThread);

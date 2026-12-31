@@ -1702,3 +1702,32 @@ fn toast_route_handles_focus_distinguishes_nav_and_modal_routes_from_passive_toa
         );
     }
 }
+
+#[test]
+fn parse_torrent_max_peers_and_listen_port_reject_out_of_range_values_before_persistence() {
+    use super::settings::{parse_torrent_listen_port, parse_torrent_max_peers};
+
+    // Out-of-range values MUST return None so intermediate/invalid edits leave saved settings untouched
+    for bad_peers in ["", "0", "1", "9", "501", "9999", "-1", "10.5", "abc"] {
+        assert_eq!(
+            parse_torrent_max_peers(bad_peers),
+            None,
+            "max_peers '{bad_peers}' must be rejected before persistence"
+        );
+    }
+    assert_eq!(parse_torrent_max_peers("10"), Some(10));
+    assert_eq!(parse_torrent_max_peers("010"), Some(10));
+    assert_eq!(parse_torrent_max_peers("+200"), Some(200));
+    assert_eq!(parse_torrent_max_peers(" 500 "), Some(500));
+
+    for bad_port in ["", "0", "80", "1023", "65536", "-1", "6881.0", "abc"] {
+        assert_eq!(
+            parse_torrent_listen_port(bad_port),
+            None,
+            "listen_port '{bad_port}' must be rejected before persistence"
+        );
+    }
+    assert_eq!(parse_torrent_listen_port("1024"), Some(1024));
+    assert_eq!(parse_torrent_listen_port("06881"), Some(6881));
+    assert_eq!(parse_torrent_listen_port("+65535"), Some(65535));
+}

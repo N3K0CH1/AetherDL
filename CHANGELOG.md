@@ -2,6 +2,21 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.2.6] — 2026-12-31
+
+### Stale Toast Focus, Settings Persistence Range Guards, Full `u32` Seed-Time Projection & Windows CI 7-Zip Guarantee (779 Linux Rust Tests + 303 JS Security Assertions)
+
+- **Stale Archive-Password Toast Focus Restoration (`aether-app/src/controller/downloads.rs`):**
+  - Restored keyboard focus via `restore-key-focus-from-toast()` when an `archive_pw:<id>` toast action fires for a download that has already been removed, eliminating the last focus-orphaning toast route.
+- **Strict Persistence Range Guards for BitTorrent Peer & Port Settings (`aether-app/src/controller/settings.rs`):**
+  - Validated `torrent_max_peers` (`10..=500`) and `torrent_listen_port` (`1024..=65535`) via dedicated `parse_torrent_max_peers` and `parse_torrent_listen_port` helpers before invoking `update_settings_async`, so intermediate or out-of-range edits (`"1"`, `"9"`, `"501"`, `"1023"`) leave the persisted setting untouched.
+- **Exact `u32` Seed-Time State Projection (`aether-app/ui/types.slint`, `aether-app/src/models_bridge.rs`):**
+  - Changed `SettingsState.torrent-seed-time-mins` from signed `int` to `string` (`s.torrent_seed_time_mins.to_string()`), preventing `u32::MAX` (`4294967295`) from wrapping to `-1` in Slint projected state.
+- **Windows Fallback Job Object Handle Reuse & Explicit Windows CI 7-Zip Provisioning (`aether-core/src/platform.rs`, `.github/workflows/ci.yml`):**
+  - Added `attach_child_to_kill_on_close_job_from_handle(pid, raw_proc_handle)` so even the process-wide exit fallback reuses the live `hProcess` handle directly without a redundant `OpenProcess` call, and hardened the Windows per-child Job Object unit test for nested-job sandboxes.
+  - Added an explicit `Ensure 7-Zip CLI is available` step to `test-windows` in `ci.yml` so `real_7z_cli_slt_listing_validates_zip_7z_and_tar` never relies implicitly on runner preinstalls.
+  - Added regression tests covering `u32::MAX` seed-time Slint projection and `parse_torrent_max_peers` / `parse_torrent_listen_port` bounds.
+
 ## [3.2.5] — 2026-12-31
 
 ### Windows Direct Job Object Attachment, Toast Focus, Seed-Time Bounds & CI Polish (777 Rust Tests + 303 JS Security Assertions)

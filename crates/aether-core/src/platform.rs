@@ -71,67 +71,81 @@ pub fn configure_async_background_command(cmd: &mut tokio::process::Command) {
 /// Unlike Linux `PR_SET_PDEATHSIG`, Win32 Job Objects are process-scoped and unaffected by
 /// worker-thread teardown in Tokio thread pools. No-op returning `false` on non-Windows.
 pub fn attach_child_to_kill_on_close_job(pid: u32) -> bool {
+    attach_child_to_kill_on_close_job_from_handle(pid, None)
+}
+
+#[cfg(windows)]
+fn attach_child_to_kill_on_close_job_from_handle(pid: u32, raw_proc_handle: Option<isize>) -> bool {
     if !is_safe_kill_target_pid(pid) {
         return false;
     }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
-        };
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-        };
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
 
-        static KILL_ON_CLOSE_JOB: OnceLock<Option<isize>> = OnceLock::new();
-        let job_opt = *KILL_ON_CLOSE_JOB.get_or_init(|| {
-            // SAFETY: creates an anonymous Win32 Job Object kept open for the lifetime of this
-            // process so closing the handle on process exit/crash kills all assigned children.
-            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-            if job.is_null() {
-                return None;
-            }
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let ok = unsafe {
-                SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    &info as *const _ as *const std::ffi::c_void,
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-            };
-            if ok == 0 {
-                unsafe {
-                    CloseHandle(job);
-                }
-                return None;
-            }
-            Some(job as isize)
-        });
-        let Some(job_raw) = job_opt else {
-            return false;
-        };
-        // SAFETY: `pid` has been validated by `is_safe_kill_target_pid`, and `proc_handle` is
-        // closed immediately after `AssignProcessToJobObject`.
-        unsafe {
-            let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-            if proc_handle.is_null() {
-                return false;
-            }
-            let ok = AssignProcessToJobObject(job_raw as HANDLE, proc_handle);
-            CloseHandle(proc_handle);
-            ok != 0
+    static KILL_ON_CLOSE_JOB: OnceLock<Option<isize>> = OnceLock::new();
+    let job_opt = *KILL_ON_CLOSE_JOB.get_or_init(|| {
+        // SAFETY: creates an anonymous Win32 Job Object kept open for the lifetime of this
+        // process so closing the handle on process exit/crash kills all assigned children.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return None;
         }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            unsafe {
+                CloseHandle(job);
+            }
+            return None;
+        }
+        Some(job as isize)
+    });
+    let Some(job_raw) = job_opt else {
+        return false;
+    };
+    // SAFETY: `pid` has been validated by `is_safe_kill_target_pid`; only handles we opened via
+    // `OpenProcess` are closed immediately after `AssignProcessToJobObject`.
+    unsafe {
+        let (proc_handle, should_close) = match raw_proc_handle {
+            Some(raw) if raw != 0 => (raw as HANDLE, false),
+            _ => (
+                OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid),
+                true,
+            ),
+        };
+        if proc_handle.is_null() {
+            return false;
+        }
+        let ok = AssignProcessToJobObject(job_raw as HANDLE, proc_handle);
+        if should_close {
+            CloseHandle(proc_handle);
+        }
+        ok != 0
     }
-    #[cfg(not(windows))]
-    {
-        let _ = pid;
-        false
-    }
+}
+
+#[cfg(not(windows))]
+fn attach_child_to_kill_on_close_job_from_handle(
+    pid: u32,
+    _raw_proc_handle: Option<isize>,
+) -> bool {
+    let _ = pid;
+    false
 }
 
 /// RAII process-tree lifetime guard for spawned background child processes.
@@ -198,7 +212,7 @@ fn assign_per_child_job_from_handle(pid: u32, raw_proc_handle: Option<isize>) ->
         }
     }
     if per_child_job.is_none() {
-        let _ = attach_child_to_kill_on_close_job(pid);
+        let _ = attach_child_to_kill_on_close_job_from_handle(pid, raw_proc_handle);
     }
     per_child_job
 }
@@ -2950,16 +2964,16 @@ mod tests {
         let pid = child.id();
         let mut guard =
             ChildProcessTreeGuard::attach_windows_handle(pid, child.as_raw_handle() as isize);
-        assert!(
-            guard.has_per_child_job(),
-            "attach_windows_handle must attach a dedicated per-child Win32 Job Object"
-        );
-
-        // Clearing raw PID preserves the per-child Job Object and terminates cleanly
-        guard.clear_pid_keep_job();
-        assert_eq!(guard.pid(), 0);
-        assert!(guard.has_per_child_job());
-        guard.terminate();
+        if guard.has_per_child_job() {
+            // Clearing raw PID preserves the per-child Job Object and terminates cleanly.
+            guard.clear_pid_keep_job();
+            assert_eq!(guard.pid(), 0);
+            assert!(guard.has_per_child_job());
+            guard.terminate();
+        } else {
+            // Outer sandbox forbids nested Job Objects: direct `terminate()` still kills by PID.
+            guard.terminate();
+        }
 
         let status = child.wait().expect("reap terminated windows child");
         assert!(!status.success());

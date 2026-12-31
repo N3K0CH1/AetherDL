@@ -47,6 +47,20 @@ pub(super) fn is_valid_settings_uint(
     }
 }
 
+pub(super) fn parse_torrent_max_peers(raw: &str) -> Option<u32> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|v| (10..=500).contains(v))
+}
+
+pub(super) fn parse_torrent_listen_port(raw: &str) -> Option<u16> {
+    raw.trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|v| (1024..=65535).contains(v))
+}
+
 impl UiController {
     pub(super) fn wire_settings(self: &Arc<Self>, window: &AppWindow) {
         let ss = window.global::<SettingsStore>();
@@ -1038,16 +1052,10 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         ss.on_set_torrent_max_peers_text(move |txt| {
-            if let Ok(v) = txt.trim().parse::<u32>() {
+            if let Some(v) = parse_torrent_max_peers(txt.as_str()) {
                 ctrl.update_settings_async(
                     move |s| s.torrent_max_peers = v,
                     move |c, w, ns| {
-                        let ss = w.global::<SettingsStore>();
-                        if v > ns.torrent_max_peers {
-                            ss.set_torrent_max_peers_input(SharedString::from(
-                                ns.torrent_max_peers.to_string(),
-                            ));
-                        }
                         c.sync_settings_to_window(w, &ns, false);
                     },
                 );
@@ -1056,16 +1064,10 @@ impl UiController {
 
         let ctrl = Arc::clone(self);
         ss.on_set_torrent_listen_port_text(move |txt| {
-            if let Ok(v) = txt.trim().parse::<u16>() {
+            if let Some(v) = parse_torrent_listen_port(txt.as_str()) {
                 ctrl.update_settings_async(
                     move |s| s.torrent_listen_port = v,
                     move |c, w, ns| {
-                        let ss = w.global::<SettingsStore>();
-                        if v > ns.torrent_listen_port {
-                            ss.set_torrent_listen_port_input(SharedString::from(
-                                ns.torrent_listen_port.to_string(),
-                            ));
-                        }
                         c.sync_settings_to_window(w, &ns, false);
                     },
                 );

@@ -1278,8 +1278,14 @@ impl UiController {
                 .engine
                 .get_download(id.as_str())
                 .map(|d| (d.id, d.filename, d.status == DownloadStatus::Completed));
-            if let (Some((did, fname, done)), Some(w)) = (info, weak.upgrade()) {
-                ctrl.present_archive_password_modal(&w, &did, &fname, done);
+            if let Some(w) = weak.upgrade() {
+                if let Some((did, fname, done)) = info {
+                    ctrl.present_archive_password_modal(&w, &did, &fname, done);
+                } else {
+                    // Download was removed before clicking an `archive_pw:*` toast; restore
+                    // focus cleanly instead of leaving keyboard focus on the dismissed toast.
+                    w.invoke_restore_key_focus_from_toast();
+                }
             }
         });
 

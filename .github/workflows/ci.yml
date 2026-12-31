@@ -144,6 +144,19 @@ jobs:
           node crates/aether-capture/tests/js_security_test.js
           if ($LASTEXITCODE -ne 0) { throw "Capture JS security behavioral suite failed" }
 
+      - name: Ensure 7-Zip CLI is available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $has7z = (Get-Command "7z" -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath "C:\Program Files\7-Zip\7z.exe")
+          if (-not $has7z) {
+            choco install 7zip -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install 7-Zip on Windows CI runner" }
+          }
+          if (Test-Path -LiteralPath "C:\Program Files\7-Zip\7z.exe") {
+            "C:\Program Files\7-Zip" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
       - name: Configure LLVM/Clang for BoringSSL bindgen
         shell: pwsh
         run: |

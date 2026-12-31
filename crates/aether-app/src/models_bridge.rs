@@ -1289,7 +1289,7 @@ pub fn settings_to_slint(s: &AppSettings) -> SettingsState {
         torrent_engine: SharedString::from(ui_torrent_engine),
         torrent_upload_limit_kbps: s.torrent_upload_limit_kbps.min(i32::MAX as u64) as i32,
         torrent_seed_ratio: SharedString::from(ui_seed_ratio),
-        torrent_seed_time_mins: s.torrent_seed_time_mins as i32,
+        torrent_seed_time_mins: SharedString::from(s.torrent_seed_time_mins.to_string()),
         torrent_max_peers: s.torrent_max_peers as i32,
         torrent_listen_port: s.torrent_listen_port as i32,
         torrent_enable_dht: s.torrent_enable_dht,
@@ -3306,5 +3306,15 @@ mod tests {
                 .any(|w| w[0].is_separator && w[1].is_separator),
             "Package context menu must never contain consecutive separators"
         );
+    }
+
+    #[test]
+    fn settings_to_slint_projects_u32_max_seed_time_without_signed_wrap() {
+        let s = AppSettings {
+            torrent_seed_time_mins: u32::MAX,
+            ..AppSettings::default()
+        };
+        let projected = settings_to_slint(&s);
+        assert_eq!(projected.torrent_seed_time_mins.as_str(), "4294967295");
     }
 }

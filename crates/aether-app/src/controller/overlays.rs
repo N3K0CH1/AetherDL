@@ -37,9 +37,9 @@ impl UiController {
         download_id: &str,
         filename: &str,
         is_completed: bool,
-    ) {
+    ) -> bool {
         let Some(item) = self.engine.get_download(download_id) else {
-            return;
+            return false;
         };
         let display_filename = if !item.filename.is_empty() {
             item.filename.as_str()
@@ -79,6 +79,7 @@ impl UiController {
         os.set_pw_modal_can_pause(can_pause);
         os.set_pw_modal_input(SharedString::default());
         os.set_active_modal(SharedString::from("archive-password"));
+        true
     }
 
     pub(super) fn open_modal_by_name(self: &Arc<Self>, window: &AppWindow, modal: &str) {

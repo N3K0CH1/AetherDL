@@ -316,6 +316,9 @@ impl OffscreenTarget {
             let prev_color_mask = gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK);
             let mut prev_clear_color = [0.0f32; 4];
             gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut prev_clear_color);
+            let mut prev_viewport = [0i32; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut prev_viewport);
+            gl.viewport(0, 0, width as i32, height as i32);
             gl.disable(glow::SCISSOR_TEST);
             gl.color_mask(true, true, true, true);
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
@@ -335,6 +338,12 @@ impl OffscreenTarget {
             if prev_scissor {
                 gl.enable(glow::SCISSOR_TEST);
             }
+            gl.viewport(
+                prev_viewport[0],
+                prev_viewport[1],
+                prev_viewport[2],
+                prev_viewport[3],
+            );
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             Ok(Self {
                 fbo,
@@ -2866,9 +2875,12 @@ pub fn attach_gpu_renderer(
                             render_particle_overlay(res, &saved, &scene);
                         }
                     }
-                    if let Some(mut cb) = capture_cb {
-                        let w = saved.viewport[2].max(1) as u32;
-                        let h = saved.viewport[3].max(1) as u32;
+                    if let Some(mut cb) = capture_cb
+                        && saved.viewport[2] > 0
+                        && saved.viewport[3] > 0
+                    {
+                        let w = saved.viewport[2] as u32;
+                        let h = saved.viewport[3] as u32;
                         let mut rgba = vec![0u8; (w * h * 4) as usize];
                         unsafe {
                             let fbo = NonZeroU32::new(saved.draw_fbo as u32).map(glow::NativeFramebuffer);

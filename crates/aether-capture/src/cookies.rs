@@ -292,7 +292,8 @@ pub fn parse_cookie_expiry(raw: &str) -> i64 {
 }
 
 /// Build an RFC 6265-compliant `Cookie` header value for `target_url` from a slice of cookies.
-/// Sorts by longest path then longest domain and deduplicates by cookie name.
+/// Sorts by longest path then longest domain and deduplicates by `(name, domain, path)` so
+/// distinct domain/path same-name cookies are preserved in longest-path-first order.
 pub fn cookie_header_for_url(cookies: &[StoredCookie], target_url: &str) -> String {
     let now = Utc::now().timestamp();
     cookie_header_for_url_at(cookies, target_url, now)
@@ -303,19 +304,26 @@ pub fn cookie_header_for_url_at(
     target_url: &str,
     now_unix: i64,
 ) -> String {
-    let mut matched: Vec<(usize, usize, &str, &str)> = Vec::new();
+    let mut matched: Vec<(usize, usize, &str, &str, &str, &str)> = Vec::new();
     for c in cookies {
         if !c.matches_url(target_url, now_unix) {
             continue;
         }
-        let dom_len = c.domain.trim_start_matches('.').len();
-        matched.push((c.path.len(), dom_len, c.name.as_str(), c.value.as_str()));
+        let dom = c.domain.trim_start_matches('.');
+        matched.push((
+            c.path.len(),
+            dom.len(),
+            dom,
+            c.path.as_str(),
+            c.name.as_str(),
+            c.value.as_str(),
+        ));
     }
     matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let mut seen: HashSet<&str> = HashSet::new();
+    let mut seen: HashSet<(&str, String, &str)> = HashSet::new();
     let mut pairs: Vec<String> = Vec::with_capacity(matched.len());
-    for (_, _, name, val) in matched {
-        if seen.insert(name) {
+    for (_, _, dom, path, name, val) in matched {
+        if seen.insert((name, dom.to_ascii_lowercase(), path)) {
             pairs.push(format!("{name}={val}"));
         }
     }
@@ -2937,5 +2945,60 @@ mod tests {
         assert_eq!(ch_leg_cookies.len(), 1);
         assert_eq!(ch_leg_cookies[0].name, "legacy_ch");
         assert_eq!(ch_leg_cookies[0].same_site, None);
+    }
+
+    #[test]
+    fn cookie_header_preserves_same_name_cookies_across_distinct_domains_and_paths() {
+        let now = 1_700_000_000;
+        let cookies = vec![
+            StoredCookie {
+                name: "session".into(),
+                value: "root_dom".into(),
+                domain: ".example.com".into(),
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: 0,
+                include_subdomains: true,
+                same_site: None,
+            },
+            StoredCookie {
+                name: "session".into(),
+                value: "sub_dom".into(),
+                domain: "sub.example.com".into(),
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: 0,
+                include_subdomains: false,
+                same_site: None,
+            },
+            StoredCookie {
+                name: "session".into(),
+                value: "deep_path".into(),
+                domain: ".example.com".into(),
+                path: "/downloads".into(),
+                secure: true,
+                http_only: true,
+                expires: 0,
+                include_subdomains: true,
+                same_site: None,
+            },
+            // Exact (name, domain, path) duplicate should collapse
+            StoredCookie {
+                name: "session".into(),
+                value: "sub_dom_dup".into(),
+                domain: "SUB.EXAMPLE.COM".into(),
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: 0,
+                include_subdomains: false,
+                same_site: None,
+            },
+        ];
+        let hdr =
+            cookie_header_for_url_at(&cookies, "https://sub.example.com/downloads/a.zip", now);
+        assert_eq!(hdr, "session=deep_path; session=sub_dom; session=root_dom");
     }
 }

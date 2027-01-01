@@ -5295,3 +5295,28 @@ async fn strong_etag_downgrade_or_omission_on_206_enforces_last_modified_across_
         );
     }
 }
+
+#[test]
+fn build_initial_chunks_handles_small_and_zero_totals_without_underflow() {
+    use super::multi_chunk::build_initial_chunks;
+
+    assert!(build_initial_chunks(0, 8).is_empty());
+
+    let small = build_initial_chunks(10, 32);
+    assert_eq!(small.len(), 10);
+    assert_eq!(small.first().unwrap().start, 0);
+    assert_eq!(small.last().unwrap().end, 9);
+    for (i, c) in small.iter().enumerate() {
+        assert_eq!(c.id, i as u32);
+        assert_eq!(c.start, i as u64);
+        assert_eq!(c.end, i as u64);
+        assert_eq!(c.current, c.start);
+    }
+
+    let uneven = build_initial_chunks(100, 3);
+    assert_eq!(uneven.len(), 3);
+    assert_eq!(uneven[0].start, 0);
+    assert_eq!(uneven[0].end + 1, uneven[1].start);
+    assert_eq!(uneven[1].end + 1, uneven[2].start);
+    assert_eq!(uneven[2].end, 99);
+}

@@ -39,7 +39,7 @@ pub struct ClipboardMonitorState {
 
 fn normalize_eol(text: &str) -> Cow<'_, str> {
     if text.contains('\r') {
-        Cow::Owned(text.replace("\r\n", "\n"))
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
         Cow::Borrowed(text)
     }
@@ -1144,5 +1144,16 @@ mod tests {
         rt.block_on(async {
             assert!(handle.get_text().await.is_err());
         });
+    }
+
+    #[test]
+    fn normalize_eol_converts_lone_cr_and_crlf_identically() {
+        assert_eq!(normalize_eol("a\rb\r\nc\n"), "a\nb\nc\n");
+        let mut st = ClipboardMonitorState::default();
+        st.seed_initial("https://example.com/a\nhttps://example.com/b");
+        assert!(
+            !st.observe_poll("https://example.com/a\rhttps://example.com/b"),
+            "CR-only clipboard text matching seen LF text must not re-trigger"
+        );
     }
 }

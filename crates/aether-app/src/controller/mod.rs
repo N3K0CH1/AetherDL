@@ -3558,6 +3558,9 @@ pub(super) fn software_starmap_dims(phys_w: u32, phys_h: u32) -> (u32, u32) {
     if h > 512 {
         h = 512;
         w = ((h as f32) * aspect).round().clamp(320.0, 1280.0) as u32;
+    } else if h < 120 {
+        h = 120;
+        w = ((h as f32) * aspect).round().clamp(320.0, 1280.0) as u32;
     }
     (w.max(320), h.max(120))
 }

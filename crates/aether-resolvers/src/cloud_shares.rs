@@ -611,16 +611,35 @@ pub fn parse_yandex_disk_resource(data: &Value, dl_href: &str, url: &str) -> Vec
     Vec::new()
 }
 
+/// Merge additional Yandex Disk `_embedded.items` pages into the root resource payload.
+pub(crate) fn merge_yandex_embedded_page(root: &mut Value, page: &Value) -> usize {
+    let Some(new_items) = page.pointer("/_embedded/items").and_then(Value::as_array) else {
+        return 0;
+    };
+    let added = new_items.len();
+    if added == 0 {
+        return 0;
+    }
+    if let Some(target) = root
+        .pointer_mut("/_embedded/items")
+        .and_then(Value::as_array_mut)
+    {
+        target.extend(new_items.iter().cloned());
+    }
+    added
+}
+
 /// Resolve a Yandex Disk (`disk.yandex.com` / `disk.yandex.ru` / `yadi.sk`) public share.
 pub async fn resolve_yandex_disk(
     url: &str,
     ctx: &ResolverContext,
 ) -> Result<Vec<GrabbedItem>, ResolverError> {
+    const PAGE_LIMIT: usize = 100;
+    const MAX_PAGES: usize = 50;
+
     let api_base = "https://cloud-api.yandex.net/v1/disk/public/resources";
-    let meta_url = format!(
-        "{api_base}?public_key={}&limit=100",
-        utf8_percent_encode(url, NON_ALPHANUMERIC)
-    );
+    let encoded_key = utf8_percent_encode(url, NON_ALPHANUMERIC).to_string();
+    let meta_url = format!("{api_base}?public_key={encoded_key}&limit={PAGE_LIMIT}");
     let client = build_resolver_client(api_base, ctx, 15)?;
     let mut jar = build_initial_jar(ctx, api_base);
     let mut hdrs = HashMap::new();
@@ -667,7 +686,7 @@ pub async fn resolve_yandex_disk(
             )]);
         }
     };
-    let Ok(data) = serde_json::from_str::<Value>(&body) else {
+    let Ok(mut data) = serde_json::from_str::<Value>(&body) else {
         return Ok(vec![make_error_item(
             url,
             "Yandex Disk",
@@ -675,6 +694,50 @@ pub async fn resolve_yandex_disk(
             Some(true),
         )]);
     };
+
+    // Paginate Yandex Disk folders with >100 items via `offset` so files past the first page
+    // are never silently dropped.
+    if data.get("type").and_then(Value::as_str) == Some("dir") {
+        let initial_len = data
+            .pointer("/_embedded/items")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let declared_total = data
+            .pointer("/_embedded/total")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let mut fetched = initial_len;
+        let mut page_idx = 1usize;
+        while initial_len == PAGE_LIMIT
+            && page_idx < MAX_PAGES
+            && declared_total.is_none_or(|t| fetched < t)
+        {
+            let page_url =
+                format!("{api_base}?public_key={encoded_key}&limit={PAGE_LIMIT}&offset={fetched}");
+            let page_r = match send_get_single(&client, url, &page_url, &hdrs, ctx, &mut jar).await
+            {
+                Ok(r) if r.status().as_u16() == 200 => r,
+                Err(e @ ResolverError::ProxyRequired(_)) => return Err(e),
+                _ => break,
+            };
+            let Ok(page_body) = try_read_bounded_text(page_r, MAX_RESOLVER_HTML_BYTES).await else {
+                break;
+            };
+            let Ok(page_val) = serde_json::from_str::<Value>(&page_body) else {
+                break;
+            };
+            let added = merge_yandex_embedded_page(&mut data, &page_val);
+            if added == 0 {
+                break;
+            }
+            fetched += added;
+            page_idx += 1;
+            if added < PAGE_LIMIT {
+                break;
+            }
+        }
+    }
 
     let has_embedded_files = data
         .pointer("/_embedded/items")
@@ -1794,5 +1857,42 @@ mod tests {
         html2.push_str("end\"}");
         assert!(!html2.is_char_boundary(start2 + 65536));
         assert_eq!(extract_pcloud_metadata_name(&html2), None);
+    }
+
+    #[test]
+    fn yandex_embedded_page_merge_combines_pages_past_100_items() {
+        let mk_entries = |range: std::ops::Range<usize>| -> Vec<Value> {
+            range
+                .map(|i| {
+                    serde_json::json!({
+                        "type": "file",
+                        "name": format!("file_{i:03}.bin"),
+                        "file": format!("https://downloader.disk.yandex.ru/disk/item_{i}"),
+                        "size": 1024 + i as u64,
+                    })
+                })
+                .collect()
+        };
+        let mut root = serde_json::json!({
+            "type": "dir",
+            "name": "BigFolder",
+            "_embedded": {
+                "total": 105,
+                "items": mk_entries(0..100),
+            }
+        });
+        let page2 = serde_json::json!({
+            "type": "dir",
+            "name": "BigFolder",
+            "_embedded": {
+                "total": 105,
+                "items": mk_entries(100..105),
+            }
+        });
+        assert_eq!(merge_yandex_embedded_page(&mut root, &page2), 5);
+        let parsed = parse_yandex_disk_resource(&root, "", "https://disk.yandex.com/d/bigfolder");
+        assert_eq!(parsed.len(), 105);
+        assert_eq!(parsed[0].filename, "file_000.bin");
+        assert_eq!(parsed[104].filename, "file_104.bin");
     }
 }

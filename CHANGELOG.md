@@ -2,6 +2,33 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.2.7] — 2027-01-01
+
+### Whole-Codebase Audit Remediation: Yandex Pagination, RFC 6265 Cookies, Debrid Map Keys, RFC 9110 `Retry-After`, Starmap Aspect & Windows/CI Hardening (791 Linux Rust Tests + 303 JS Security Behavioral Tests)
+
+#### Core, Networking, Resolvers & Capture (`aether-core`, `aether-net`, `aether-resolvers`, `aether-capture`)
+- **Yandex Disk Folder Pagination & Debrid Map-Key Extraction (`cloud_shares.rs`, `debrid.rs`):**
+  - Paginated Yandex Disk public folder `_embedded.items` via `offset` (up to 50 pages / 5,000 items) instead of stopping at the first 100 entries.
+  - Preserved domain keys in `extract_domain_strings` before recursing into object values so map-shaped Debrid `/hosts` responses (e.g., `{"rapidgator.net": {...}}`) never drop domains.
+- **RFC 6265 Multi-Domain Cookie Headers & Strict CDP Verification (`cookies.rs`, `cdp.rs`):**
+  - Deduplicated `cookie_header_for_url_at` on `(name, domain, path)` instead of `name` alone so distinct domain/path same-name cookies are sent longest-path-first per RFC 6265 §5.4.
+  - Returned `CaptureError::CdpProtocol` in `wait_devtools_active_port` when `require_present == true` and the file omits a WebSocket path.
+- **RFC 9110 `Retry-After`, SQLite `u32` Clamping & Boundary-Safe Multi-Chunk (`quotas.rs`, `database.rs`, `multi_chunk.rs`):**
+  - Returned `(MIN_COOLDOWN_SECONDS, true)` for any past HTTP-date `Retry-After` per RFC 9110 §10.2.3 rather than falling through to a 1-hour unknown-cooldown block.
+  - Clamped `bitrate_kbps`, `seeders`, and `peers` with `.clamp(0, u32::MAX as i64) as u32` on SQLite load.
+  - Replaced `total_bytes / num_chunks` division with overflow-safe boundary distribution (`build_initial_chunks`) and a `total_bytes == 0` guard.
+- **Resolver, BitTorrent & Windows Job Object Hardening (`analyzer.rs`, `bencode.rs`, `lib.rs`, `torrent_rpc/*`, `platform.rs`):**
+  - Normalized `www.huggingface.co` `/blob/` URLs, respected existing OneDrive `download` query parameters, expanded batch pattern tokens to 1–8 digits with nested-bracket support, validated `urn:btih:` via `normalize_infohash_hex` in `parse_magnet_url`, handled `format_wait_duration(0) -> "0s"`, and aligned `.clamp(1024, 65520)` across qBittorrent/Transmission/rTorrent.
+  - Switched Windows fallback Job Object cache from sticky `OnceLock<Option<isize>>` to retryable `Mutex<Option<isize>>`, rejected `INVALID_HANDLE_VALUE` (`-1`) with `OpenProcess` retry, tracked `global_job_attached` on `ChildProcessTreeGuard`, and hardened the Windows test to verify `ping` grandchild termination via piped stdout EOF.
+
+#### Engine, App Controller, GPU, Slint UI & CI (`aether-engine`, `aether-app`, `.github/workflows/ci.yml`)
+- **Engine & Controller Reliability (`capture_bridge.rs`, `grabber.rs`, `manager.rs`, `controller/*`, `clipboard.rs`, `motion.rs`, `gpu_renderer.rs`):**
+  - Raised `total_bytes = total_bytes.max(received_bytes)` on short `Content-Length` browser streams, set concise `torrent:<infohash>` URLs for imported `.torrent` files, cleared `grabber_emit_dirty` in the no-runtime branch, and renormalized priorities in `move_to_top` when `max_prio == i32::MAX`.
+  - Returned `bool` from `present_archive_password_modal` to eliminate the residual `archive_pw:*` TOCTOU toast focus race; recomputed `w` after flooring `h = 120` in `software_starmap_dims`; guarded `Spring::step` against non-finite `dt`; normalized lone `\r` in `normalize_eol`; skipped zero-size viewports in `AfterRendering` capture; and preserved/restored `gl.viewport` in `OffscreenTarget::create`.
+- **UI & CI Polish (`ui/settings/*`, `ui/downloads/*`, `examples/*`, `.github/workflows/ci.yml`):**
+  - Styled failed Debrid verification status in rose (and cleared stale status on API key edit), narrowed settings dropdowns to `208px` for cleaner two-column label room, added elide guards on compact Horizon labels and a container accessible label on `CaptureMissionCard`, updated `examples/*` to `env!("CARGO_PKG_VERSION")`, and added post-install `7z i` + `choco` verification in Windows CI.
+  - Added 12 targeted regression tests (**791 Linux Rust tests + 303 JS security behavioral tests**).
+
 ## [3.2.6] — 2026-12-31
 
 ### Stale Toast Focus, Settings Persistence Range Guards, Full `u32` Seed-Time Projection & Windows CI 7-Zip Guarantee (779 Linux Rust Tests + 303 JS Security Assertions)

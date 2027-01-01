@@ -79,6 +79,7 @@ fn attach_child_to_kill_on_close_job_from_handle(pid: u32, raw_proc_handle: Opti
     if !is_safe_kill_target_pid(pid) {
         return false;
     }
+    use parking_lot::Mutex;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -89,52 +90,56 @@ fn attach_child_to_kill_on_close_job_from_handle(pid: u32, raw_proc_handle: Opti
         OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
     };
 
-    static KILL_ON_CLOSE_JOB: OnceLock<Option<isize>> = OnceLock::new();
-    let job_opt = *KILL_ON_CLOSE_JOB.get_or_init(|| {
-        // SAFETY: creates an anonymous Win32 Job Object kept open for the lifetime of this
-        // process so closing the handle on process exit/crash kills all assigned children.
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return None;
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as *const std::ffi::c_void,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if ok == 0 {
-            unsafe {
-                CloseHandle(job);
+    static KILL_ON_CLOSE_JOB: Mutex<Option<isize>> = Mutex::new(None);
+    let job_raw = {
+        let mut guard = KILL_ON_CLOSE_JOB.lock();
+        if let Some(existing) = *guard {
+            existing
+        } else {
+            // SAFETY: creates an anonymous Win32 Job Object kept open for the lifetime of this
+            // process so closing the handle on process exit/crash kills all assigned children.
+            // Cached only on success so a transient failure never permanently disables fallback.
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return false;
             }
-            return None;
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                unsafe {
+                    CloseHandle(job);
+                }
+                return false;
+            }
+            let raw = job as isize;
+            *guard = Some(raw);
+            raw
         }
-        Some(job as isize)
-    });
-    let Some(job_raw) = job_opt else {
-        return false;
     };
-    // SAFETY: `pid` has been validated by `is_safe_kill_target_pid`; only handles we opened via
-    // `OpenProcess` are closed immediately after `AssignProcessToJobObject`.
+    // SAFETY: `pid` has been validated by `is_safe_kill_target_pid`; borrowed handles are never
+    // closed, and any fallback `OpenProcess` handle is closed immediately after assignment.
     unsafe {
-        let (proc_handle, should_close) = match raw_proc_handle {
-            Some(raw) if raw != 0 => (raw as HANDLE, false),
-            _ => (
-                OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid),
-                true,
-            ),
-        };
+        if let Some(raw) = raw_proc_handle
+            && raw != 0
+            && raw != -1
+            && AssignProcessToJobObject(job_raw as HANDLE, raw as HANDLE) != 0
+        {
+            return true;
+        }
+        let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
         if proc_handle.is_null() {
             return false;
         }
         let ok = AssignProcessToJobObject(job_raw as HANDLE, proc_handle);
-        if should_close {
-            CloseHandle(proc_handle);
-        }
+        CloseHandle(proc_handle);
         ok != 0
     }
 }
@@ -162,10 +167,15 @@ pub struct ChildProcessTreeGuard {
     pgid_only: bool,
     #[cfg(windows)]
     job: Option<isize>,
+    #[cfg(windows)]
+    global_job_attached: bool,
 }
 
 #[cfg(windows)]
-fn assign_per_child_job_from_handle(pid: u32, raw_proc_handle: Option<isize>) -> Option<isize> {
+fn assign_per_child_job_from_handle(
+    pid: u32,
+    raw_proc_handle: Option<isize>,
+) -> (Option<isize>, bool) {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -189,21 +199,23 @@ fn assign_per_child_job_from_handle(pid: u32, raw_proc_handle: Option<isize>) ->
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             ) != 0
             {
-                let (proc_handle, should_close) = match raw_proc_handle {
-                    Some(raw) if raw != 0 => (raw as HANDLE, false),
-                    _ => (
-                        OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid),
-                        true,
-                    ),
-                };
-                if !proc_handle.is_null() {
-                    let ok = AssignProcessToJobObject(h, proc_handle);
-                    if should_close {
+                let mut assigned = false;
+                if let Some(raw) = raw_proc_handle
+                    && raw != 0
+                    && raw != -1
+                    && AssignProcessToJobObject(h, raw as HANDLE) != 0
+                {
+                    assigned = true;
+                }
+                if !assigned {
+                    let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                    if !proc_handle.is_null() {
+                        assigned = AssignProcessToJobObject(h, proc_handle) != 0;
                         CloseHandle(proc_handle);
                     }
-                    if ok != 0 {
-                        per_child_job = Some(h as isize);
-                    }
+                }
+                if assigned {
+                    per_child_job = Some(h as isize);
                 }
             }
             if per_child_job.is_none() {
@@ -211,10 +223,12 @@ fn assign_per_child_job_from_handle(pid: u32, raw_proc_handle: Option<isize>) ->
             }
         }
     }
-    if per_child_job.is_none() {
-        let _ = attach_child_to_kill_on_close_job_from_handle(pid, raw_proc_handle);
-    }
-    per_child_job
+    let global_job_attached = if per_child_job.is_none() {
+        attach_child_to_kill_on_close_job_from_handle(pid, raw_proc_handle)
+    } else {
+        false
+    };
+    (per_child_job, global_job_attached)
 }
 
 impl ChildProcessTreeGuard {
@@ -228,10 +242,12 @@ impl ChildProcessTreeGuard {
                 pgid_only: false,
                 #[cfg(windows)]
                 job: None,
+                #[cfg(windows)]
+                global_job_attached: false,
             };
         }
         #[cfg(windows)]
-        let job = assign_per_child_job_from_handle(pid, None);
+        let (job, global_job_attached) = assign_per_child_job_from_handle(pid, None);
         Self {
             pid,
             disarmed: false,
@@ -239,6 +255,8 @@ impl ChildProcessTreeGuard {
             pgid_only: false,
             #[cfg(windows)]
             job,
+            #[cfg(windows)]
+            global_job_attached,
         }
     }
 
@@ -253,13 +271,16 @@ impl ChildProcessTreeGuard {
                 pid: 0,
                 disarmed: true,
                 job: None,
+                global_job_attached: false,
             };
         }
-        let job = assign_per_child_job_from_handle(pid, Some(raw_proc_handle));
+        let (job, global_job_attached) =
+            assign_per_child_job_from_handle(pid, Some(raw_proc_handle));
         Self {
             pid,
             disarmed: false,
             job,
+            global_job_attached,
         }
     }
 
@@ -267,6 +288,13 @@ impl ChildProcessTreeGuard {
     #[cfg(windows)]
     pub fn has_per_child_job(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// Returns `true` when per-child Job creation failed and the child was attached to the
+    /// process-wide `KILL_ON_JOB_CLOSE` fallback Job Object instead.
+    #[cfg(windows)]
+    pub fn has_global_job_fallback(&self) -> bool {
+        self.global_job_attached
     }
 
     pub fn pid(&self) -> u32 {
@@ -2952,41 +2980,71 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_attach_handle_keeps_per_child_job_after_clear_pid_and_terminates_child() {
+        use std::io::Read;
         use std::os::windows::io::AsRawHandle;
 
+        // Pipe stdout so the spawned `ping` grandchild inherits the write end: EOF on `stdout`
+        // proves BOTH the `cmd` child AND the `ping` grandchild were terminated.
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+        cmd.args(["/C", "ping -n 30 127.0.0.1"])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null());
         configure_background_command(&mut cmd);
         let mut child = cmd.spawn().expect("spawn windows child");
+        let mut stdout = child.stdout.take().expect("piped stdout");
         let pid = child.id();
         let mut guard =
             ChildProcessTreeGuard::attach_windows_handle(pid, child.as_raw_handle() as isize);
         if guard.has_per_child_job() {
-            // Clearing raw PID preserves the per-child Job Object and terminates cleanly.
+            // Clearing raw PID preserves the per-child Job Object and terminates child + grandchild.
+            assert!(!guard.has_global_job_fallback());
             guard.clear_pid_keep_job();
             assert_eq!(guard.pid(), 0);
             assert!(guard.has_per_child_job());
             guard.terminate();
         } else {
-            // Outer sandbox forbids nested Job Objects: direct `terminate()` still kills by PID.
+            // Outer sandbox forbids nested Job Objects: terminate kills child + grandchild via /T.
             guard.terminate();
         }
 
         let status = child.wait().expect("reap terminated windows child");
         assert!(!status.success());
 
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = stdout.read_to_end(&mut sink);
+            let _ = eof_tx.send(());
+        });
+        assert!(
+            eof_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "grandchild `ping` must exit promptly and close inherited stdout pipe"
+        );
+
+        // Bogus handle (-1 / INVALID_HANDLE_VALUE) falls back cleanly to OpenProcess on a live child
+        let mut cmd2 = Command::new("cmd");
+        cmd2.args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_background_command(&mut cmd2);
+        let mut child2 = cmd2.spawn().expect("spawn second windows child");
+        let mut guard2 = ChildProcessTreeGuard::attach_windows_handle(child2.id(), -1);
+        guard2.terminate();
+        let _ = child2.wait();
+
         // Simulated fallback guard without per-child job clears PID safely without touching global job
         let mut fallback_guard = ChildProcessTreeGuard {
             pid: 999_999,
             disarmed: false,
             job: None,
+            global_job_attached: true,
         };
         fallback_guard.clear_pid_keep_job();
         assert_eq!(fallback_guard.pid(), 0);
         assert!(!fallback_guard.has_per_child_job());
+        assert!(fallback_guard.has_global_job_fallback());
         fallback_guard.terminate();
     }
 

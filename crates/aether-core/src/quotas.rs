@@ -303,10 +303,12 @@ pub fn parse_retry_after_header(
                     let secs = dur.as_secs_f64();
                     return (secs.clamp(MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS), true);
                 }
-                Err(skew) if skew.duration() <= Duration::from_secs(300) => {
+                Err(_) => {
+                    // RFC 9110 §10.2.3: any HTTP-date in the past means the retry window has
+                    // already elapsed; clamp to MIN_COOLDOWN_SECONDS rather than falling through
+                    // to the 1-hour unknown-cooldown default.
                     return (MIN_COOLDOWN_SECONDS, true);
                 }
-                Err(_) => {}
             }
         }
     }
@@ -1027,6 +1029,13 @@ mod tests {
             httpdate::fmt_http_date(std::time::SystemTime::now() - Duration::from_secs(10));
         assert_eq!(
             parse_retry_after_header(None, Some(&behind_str)),
+            (MIN_COOLDOWN_SECONDS, true)
+        );
+        // Any past HTTP-date (even >300s ago) also clamps to MIN_COOLDOWN_SECONDS per RFC 9110
+        let stale_past_str =
+            httpdate::fmt_http_date(std::time::SystemTime::now() - Duration::from_secs(600));
+        assert_eq!(
+            parse_retry_after_header(None, Some(&stale_past_str)),
             (MIN_COOLDOWN_SECONDS, true)
         );
 

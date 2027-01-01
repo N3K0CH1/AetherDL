@@ -212,14 +212,13 @@ fn extract_domain_strings(val: &Value, out: &mut HashSet<String>) {
         }
         Value::Object(map) => {
             for (k, v) in map {
+                let d = k.trim().to_ascii_lowercase();
+                let d = d.trim_start_matches('.');
+                if !d.is_empty() && d.contains('.') && !d.contains(' ') {
+                    out.insert(d.to_string());
+                }
                 if v.is_array() || v.is_object() {
                     extract_domain_strings(v, out);
-                } else {
-                    let d = k.trim().to_ascii_lowercase();
-                    let d = d.trim_start_matches('.');
-                    if !d.is_empty() && d.contains('.') && !d.contains(' ') {
-                        out.insert(d.to_string());
-                    }
                 }
             }
         }
@@ -1475,5 +1474,21 @@ mod tests {
         let guard = domain_cache().lock();
         assert!(guard.entries.is_empty());
         assert!(guard.locks.is_empty());
+    }
+
+    #[test]
+    fn extract_domain_strings_preserves_map_shaped_domain_keys_with_object_values() {
+        let payload = serde_json::json!({
+            "hosts": {
+                "rapidgator.net": { "id": "rg", "status": "up" },
+                ".1fichier.com": { "id": "1f", "domains": ["alterupload.com"] }
+            }
+        });
+        let mut out = HashSet::new();
+        extract_domain_strings(&payload, &mut out);
+        assert!(out.contains("rapidgator.net"), "got {out:?}");
+        assert!(out.contains("1fichier.com"), "got {out:?}");
+        assert!(out.contains("alterupload.com"), "got {out:?}");
+        assert!(!out.contains("hosts"), "wrapper key must not be added");
     }
 }

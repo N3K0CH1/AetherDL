@@ -740,7 +740,7 @@ impl Database {
                 auto_extract: r.get::<_, i32>(21).unwrap_or(1) != 0,
                 priority: r.get::<_, i32>(22).unwrap_or(0),
                 sha256: r.get::<_, Option<String>>(23)?.unwrap_or_default(),
-                bitrate_kbps: r.get::<_, i64>(24).unwrap_or(0).max(0) as u32,
+                bitrate_kbps: r.get::<_, i64>(24).unwrap_or(0).clamp(0, u32::MAX as i64) as u32,
                 is_live: r.get::<_, i32>(25).unwrap_or(0) != 0,
                 live_from_start: r.get::<_, i32>(26).unwrap_or(0) != 0,
                 container: r
@@ -753,8 +753,8 @@ impl Database {
                 extra_headers,
                 host_key: r.get::<_, Option<String>>(31)?.unwrap_or_default(),
                 quota_reset_at: finite_non_neg(r.get::<_, f64>(32).unwrap_or(0.0)),
-                seeders: r.get::<_, i64>(33).unwrap_or(0).max(0) as u32,
-                peers: r.get::<_, i64>(34).unwrap_or(0).max(0) as u32,
+                seeders: r.get::<_, i64>(33).unwrap_or(0).clamp(0, u32::MAX as i64) as u32,
+                peers: r.get::<_, i64>(34).unwrap_or(0).clamp(0, u32::MAX as i64) as u32,
                 upload_bps: finite_non_neg(r.get::<_, f64>(35).unwrap_or(0.0)),
                 share_ratio: finite_non_neg(r.get::<_, f64>(36).unwrap_or(0.0)),
                 torrent_gid: r.get::<_, Option<String>>(37)?.unwrap_or_default(),
@@ -1760,5 +1760,38 @@ mod tests {
             .query_row("PRAGMA cache_size;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cache_size, -8000);
+    }
+
+    #[test]
+    fn load_downloads_clamps_u32_fields_without_wrapping_overflowing_sqlite_i64() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("clamp.db")).unwrap();
+        let item = DownloadItem::new(
+            "https://example.com/file.bin".into(),
+            "file.bin".into(),
+            "/tmp".into(),
+        );
+        let id = item.id.clone();
+        db.upsert_download(&item, true).unwrap();
+
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "UPDATE downloads SET bitrate_kbps = ?1, seeders = ?2, peers = ?3 WHERE id = ?4",
+                params![
+                    (u32::MAX as i64) + 1,
+                    (u32::MAX as i64) + 2,
+                    -50i64,
+                    id.as_str()
+                ],
+            )
+            .unwrap();
+        }
+
+        let loaded = db.load_downloads().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].bitrate_kbps, u32::MAX);
+        assert_eq!(loaded[0].seeders, u32::MAX);
+        assert_eq!(loaded[0].peers, 0);
     }
 }

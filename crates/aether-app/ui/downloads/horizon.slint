@@ -178,6 +178,8 @@ export component AetherCoreHorizon inherits GlassSurface {
                 letter-spacing: -0.7px;
                 color: root.speed-record-active ? Theme.accent-gold : Theme.text-primary;
                 vertical-alignment: center;
+                min-width: 0px;
+                overflow: elide;
             }
 
             Text {
@@ -188,6 +190,7 @@ export component AetherCoreHorizon inherits GlassSurface {
                 font-family: Theme.font-mono;
                 color: Theme.text-secondary;
                 vertical-alignment: center;
+                min-width: 0px;
                 overflow: elide;
             }
 

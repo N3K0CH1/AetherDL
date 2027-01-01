@@ -1251,9 +1251,9 @@ pub fn parse_magnet_url(raw_url: &str) -> MagnetInfo {
             } else if k_low == "xt" || k_low.starts_with("xt.") {
                 if let Some(rest) = strip_ascii_prefix_ignore_case(&v, "urn:btih:") {
                     if info_hash.is_empty()
-                        && !rest.is_empty()
                         && !contains_disallowed_magnet_control(rest)
                         && !rest.chars().any(char::is_whitespace)
+                        && normalize_infohash_hex(rest).is_some()
                     {
                         info_hash = rest.to_string();
                     }
@@ -4587,5 +4587,19 @@ mod tests {
             parse_torrent_bytes(&make_single(b"payload.exe:Zone.Identifier")).is_err(),
             "NTFS ADS colon segment must be rejected"
         );
+    }
+
+    #[test]
+    fn parse_magnet_url_rejects_malformed_btih_hashes() {
+        let bad = parse_magnet_url("magnet:?xt=urn:btih:not-a-valid-hash&dn=Bad");
+        assert!(
+            bad.info_hash.is_empty(),
+            "invalid btih must be rejected: {:?}",
+            bad.info_hash
+        );
+        // Valid 32-char Base32 btih is accepted
+        let b32 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let ok = parse_magnet_url(&format!("magnet:?xt=urn:btih:{b32}&dn=Good"));
+        assert_eq!(ok.info_hash, b32);
     }
 }

@@ -593,8 +593,13 @@ impl AetherEngine {
             match parse_torrent_bytes(bytes) {
                 Ok(meta) => {
                     let settings = self.settings.read().clone();
+                    let torrent_url_id = if !meta.info_hash.is_empty() {
+                        format!("torrent:{}", meta.info_hash)
+                    } else {
+                        sanitize_filename(filename)
+                    };
                     let mut item = GrabbedItem::ready(
-                        sanitize_filename(filename),
+                        torrent_url_id,
                         if meta.name.is_empty() {
                             sanitize_filename(filename)
                         } else {

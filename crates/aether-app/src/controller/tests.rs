@@ -1731,3 +1731,45 @@ fn parse_torrent_max_peers_and_listen_port_reject_out_of_range_values_before_per
     assert_eq!(parse_torrent_listen_port("06881"), Some(6881));
     assert_eq!(parse_torrent_listen_port("+65535"), Some(65535));
 }
+
+#[test]
+fn software_starmap_dims_preserves_aspect_ratio_when_height_floored() {
+    use super::software_starmap_dims;
+
+    // Wide-short viewport >= 64px tall where `w / aspect < 120`: `w` must recompute from floored `h`
+    let (w1, h1) = software_starmap_dims(640, 64);
+    assert_eq!(h1, 120);
+    assert_eq!(w1, 1200);
+    assert!(((w1 as f32 / h1 as f32) - 10.0).abs() < 0.05);
+
+    let (w2, h2) = software_starmap_dims(320, 64);
+    assert_eq!(h2, 120);
+    assert_eq!(w2, 600);
+    assert!(((w2 as f32 / h2 as f32) - 5.0).abs() < 0.05);
+}
+
+#[test]
+fn spring_step_ignores_nan_dt_and_preview_batch_handles_nested_and_6digit_tokens() {
+    use crate::models_bridge::preview_batch_pattern;
+    use crate::motion::{Spring, SpringPreset};
+    use aether_i18n::Translator;
+
+    let mut sp = Spring::new(0.0, SpringPreset::Snappy);
+    sp.target = 1.0;
+    let v = sp.step(f32::NAN);
+    assert!(v.is_finite(), "NaN dt must not poison spring value");
+    assert!(sp.velocity.is_finite(), "NaN dt must not poison velocity");
+    sp.step(f32::INFINITY);
+    assert!(sp.value.is_finite());
+
+    let tr = Translator::new("en");
+    let (urls_nested, cnt_nested, _) =
+        preview_batch_pattern("https://example.com/[[01-02]].bin", tr);
+    assert_eq!(cnt_nested, 2);
+    assert_eq!(urls_nested[0], "https://example.com/[01].bin");
+
+    let (urls_6, cnt_6, _) = preview_batch_pattern("https://example.com/p[000001-000004].bin", tr);
+    assert_eq!(cnt_6, 4);
+    assert_eq!(urls_6[0], "https://example.com/p000001.bin");
+    assert_eq!(urls_6[3], "https://example.com/p000004.bin");
+}

@@ -47,18 +47,23 @@ pub(super) fn is_valid_settings_uint(
     }
 }
 
+pub(super) const TORRENT_MAX_PEERS_MIN: u32 = 10;
+pub(super) const TORRENT_MAX_PEERS_MAX: u32 = 500;
+pub(super) const TORRENT_LISTEN_PORT_MIN: u16 = 1024;
+pub(super) const TORRENT_LISTEN_PORT_MAX: u16 = 65535;
+
 pub(super) fn parse_torrent_max_peers(raw: &str) -> Option<u32> {
     raw.trim()
         .parse::<u32>()
         .ok()
-        .filter(|v| (10..=500).contains(v))
+        .filter(|v| (TORRENT_MAX_PEERS_MIN..=TORRENT_MAX_PEERS_MAX).contains(v))
 }
 
 pub(super) fn parse_torrent_listen_port(raw: &str) -> Option<u16> {
     raw.trim()
         .parse::<u16>()
         .ok()
-        .filter(|v| (1024..=65535).contains(v))
+        .filter(|v| (TORRENT_LISTEN_PORT_MIN..=TORRENT_LISTEN_PORT_MAX).contains(v))
 }
 
 impl UiController {
@@ -1124,7 +1129,9 @@ impl UiController {
             ctrl.update_settings_async(
                 move |s| s.debrid_api_key = val,
                 |c, w, _| {
-                    w.global::<SettingsStore>().set_debrid_connected(false);
+                    let ss = w.global::<SettingsStore>();
+                    ss.set_debrid_connected(false);
+                    ss.set_debrid_status_text(SharedString::default());
                     c.refresh_telemetry_and_sparkline(w);
                 },
             );

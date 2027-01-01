@@ -78,7 +78,11 @@ impl Spring {
 
     /// Advance spring by `dt` seconds using fixed <= 1/240s substeps so large frame drops never explode.
     pub fn step(&mut self, dt: f32) -> f32 {
-        let clamped_dt = dt.clamp(0.0, 0.08);
+        let clamped_dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.08)
+        } else {
+            0.0
+        };
         if clamped_dt <= 0.0 || self.is_settled() {
             self.value = self.target;
             self.velocity = 0.0;

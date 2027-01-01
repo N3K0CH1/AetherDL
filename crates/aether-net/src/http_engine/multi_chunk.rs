@@ -396,6 +396,32 @@ pub(super) async fn execute_multi_chunk_with_stepdown(
     Ok(())
 }
 
+/// Partition `total_bytes` into contiguous, non-overlapping byte chunks using boundary
+/// distribution so `total_bytes < num_chunks` never underflows and empty slices are skipped.
+pub(super) fn build_initial_chunks(total_bytes: u64, num_chunks: usize) -> Vec<ChunkState> {
+    if total_bytes == 0 {
+        return Vec::new();
+    }
+    let effective = num_chunks.max(1);
+    let mut init = Vec::with_capacity(effective.min(total_bytes as usize));
+    let mut chunk_id = 0u32;
+    for idx in 0..effective {
+        let start = ((idx as u128 * total_bytes as u128) / effective as u128) as u64;
+        let next_start = (((idx + 1) as u128 * total_bytes as u128) / effective as u128) as u64;
+        if next_start <= start {
+            continue;
+        }
+        init.push(ChunkState {
+            id: chunk_id,
+            start,
+            end: next_start - 1,
+            current: start,
+        });
+        chunk_id += 1;
+    }
+    init
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_multi_chunk_once(
     opts: &HttpDownloadOptions,
@@ -443,22 +469,12 @@ async fn run_multi_chunk_once(
     let chunks: Vec<ChunkState> = if reuse_chunks {
         saved_chunks
     } else {
-        let step = total_bytes / num_chunks as u64;
-        let mut init = Vec::with_capacity(num_chunks);
-        for idx in 0..num_chunks {
-            let start = (idx as u64) * step;
-            let end = if idx == num_chunks - 1 {
-                total_bytes - 1
-            } else {
-                start + step - 1
-            };
-            init.push(ChunkState {
-                id: idx as u32,
-                start,
-                end,
-                current: start,
-            });
+        if total_bytes == 0 {
+            return Err(MultiChunkErr::Net(NetError::Other(
+                "Multi-chunk transfer requires non-zero total_bytes".into(),
+            )));
         }
+        let init = build_initial_chunks(total_bytes, num_chunks);
         state.lock().chunks = init.clone();
         init
     };

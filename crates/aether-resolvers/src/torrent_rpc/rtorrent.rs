@@ -166,7 +166,7 @@ pub fn build_rtorrent_rc(
     let escaped_sock = escape_rtorrent_quoted_path(sock_path)?;
     let escaped_sess = escape_rtorrent_quoted_path(sess_dir)?;
     let escaped_dl = escape_rtorrent_quoted_path(dl_dir)?;
-    let lport = cfg.listen_port.max(1024);
+    let lport = cfg.listen_port.clamp(1024, 65520);
     let end_port = lport.saturating_add(10);
     let peers_n = cfg.max_peers.clamp(10, 500);
     let allow_dht = cfg.enable_dht && !cfg.private_mode;

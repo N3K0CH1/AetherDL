@@ -27,6 +27,8 @@ export component CaptureMissionCard inherits GlassSurface {
 
     height: 54px;
     corner-radius: 13px;
+    accessible-role: groupbox;
+    accessible-label: Tr.capture-badge-title + (pill.host != "" ? (" · " + pill.host) : "") + (pill.label != "" ? (" · " + pill.label) : "");
     surface-bg: Theme.high-contrast
         ? Theme.card-bg
         : (Theme.dark-mode

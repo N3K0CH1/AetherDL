@@ -1535,11 +1535,11 @@ impl AetherEngine {
                     drop(coord);
                     it.downloaded_bytes = received_bytes;
                     if total_bytes > 0 {
-                        it.total_bytes = total_bytes;
+                        it.total_bytes = total_bytes.max(received_bytes);
                     }
                     it.speed_bps = speed_bps.max(0.0);
-                    it.eta_seconds = if total_bytes > received_bytes && speed_bps > 1.0 {
-                        ((total_bytes - received_bytes) as f64 / speed_bps) as u64
+                    it.eta_seconds = if it.total_bytes > received_bytes && speed_bps > 1.0 {
+                        ((it.total_bytes - received_bytes) as f64 / speed_bps) as u64
                     } else {
                         0
                     };

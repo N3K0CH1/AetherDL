@@ -94,7 +94,7 @@ pub fn build_qbittorrent_conf(
     let upnp = if cfg.private_mode { "false" } else { "true" };
     let enc = if cfg.require_encryption { 1 } else { 0 };
     let peers_n = cfg.max_peers.clamp(10, 500);
-    let lport = cfg.listen_port.max(1024);
+    let lport = cfg.listen_port.clamp(1024, 65520);
     let safe_digest: String = pb_digest
         .chars()
         .filter(|c| !c.is_control() && *c != '"')

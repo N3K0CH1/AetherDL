@@ -291,7 +291,7 @@ fn decode_base64_urls(raw_text: &str) -> String {
 pub fn expand_url_pattern(url: &str, max_items: usize) -> Vec<String> {
     const MAX_PATTERN_GROUPS: usize = 8;
     static RANGE_RE: OnceLock<Regex> = OnceLock::new();
-    let re = RANGE_RE.get_or_init(|| Regex::new(r"\[(\d{1,5})-(\d{1,5})\]").unwrap());
+    let re = RANGE_RE.get_or_init(|| Regex::new(r"\[(\d{1,8})-(\d{1,8})\]").unwrap());
 
     let mut matches = Vec::new();
     let mut total: usize = 1;
@@ -498,11 +498,15 @@ pub fn normalize_share_url(raw_url: &str) -> String {
         }
     }
 
-    if host == "huggingface.co" && path.contains("/blob/") {
+    if matches!(host.as_str(), "huggingface.co" | "www.huggingface.co") && path.contains("/blob/") {
         return raw_url.replacen("/blob/", "/resolve/", 1);
     }
 
-    if host == "onedrive.live.com" && !parsed.query().unwrap_or("").contains("download=1") {
+    if host == "onedrive.live.com"
+        && !parsed
+            .query_pairs()
+            .any(|(k, _)| k.eq_ignore_ascii_case("download"))
+    {
         parsed.query_pairs_mut().append_pair("download", "1");
         return parsed.to_string();
     }
@@ -5015,5 +5019,36 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].status, "error");
         assert!(items[0].error.contains("Always-Proxy"));
+    }
+
+    #[test]
+    fn normalize_share_url_handles_www_huggingface_and_onedrive_download_param() {
+        assert_eq!(
+            normalize_share_url("https://www.huggingface.co/org/repo/blob/main/model.bin"),
+            "https://www.huggingface.co/org/repo/resolve/main/model.bin"
+        );
+        // Existing download=0 must NOT have download=1 appended
+        assert_eq!(
+            normalize_share_url("https://onedrive.live.com/download?resid=ABC&download=0"),
+            "https://onedrive.live.com/download?resid=ABC&download=0"
+        );
+        assert!(
+            normalize_share_url("https://onedrive.live.com/download?resid=ABC")
+                .contains("download=1")
+        );
+        // Batch pattern supports 6-digit tokens and nested brackets
+        let expanded_6 = expand_url_pattern("https://example.com/p[000001-000003].bin", 200);
+        assert_eq!(expanded_6.len(), 3);
+        assert_eq!(expanded_6[0], "https://example.com/p000001.bin");
+        assert_eq!(expanded_6[2], "https://example.com/p000003.bin");
+
+        let expanded_nested = expand_url_pattern("https://example.com/[[01-02]].bin", 200);
+        assert_eq!(
+            expanded_nested,
+            vec![
+                "https://example.com/[01].bin",
+                "https://example.com/[02].bin",
+            ]
+        );
     }
 }

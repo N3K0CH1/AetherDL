@@ -158,7 +158,7 @@ export component SettingsLeftColumn inherits VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
                     DropdownCycleButton {
-                        width: 228px;
+                        width: 208px;
                         popup-min-width: 252px;
                         window-height: root.window-height;
                         align-right: true;
@@ -1060,7 +1060,9 @@ export component SettingsLeftColumn inherits VerticalLayout {
                 if root.debrid-status-text != "": Text {
                     text: root.debrid-status-text;
                     font-size: 11.5px;
-                    color: root.debrid-connected ? Theme.accent-emerald : Theme.text-secondary;
+                    color: root.debrid-testing
+                        ? Theme.text-secondary
+                        : (root.debrid-connected ? Theme.accent-emerald : Theme.accent-rose);
                     wrap: word-wrap;
                 }
             }

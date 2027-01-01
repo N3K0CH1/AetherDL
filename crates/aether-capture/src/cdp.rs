@@ -243,9 +243,9 @@ pub async fn wait_devtools_active_port(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    if require_present && !found {
+    if require_present && (!found || last_path.is_empty()) {
         return Err(CaptureError::CdpProtocol(
-            "Chromium DevToolsActivePort missing after startup; refusing unverified CDP endpoint"
+            "Chromium DevToolsActivePort missing or incomplete after startup; refusing unverified CDP endpoint"
                 .into(),
         ));
     }
@@ -3025,5 +3025,18 @@ mod extra_cdp_tests {
             "fallback loop must abort immediately on first CdpTimeout (1 batch + 1 ok + 1 timeout)"
         );
         client2.close().await;
+    }
+
+    #[tokio::test]
+    async fn wait_devtools_active_port_errors_when_required_and_ws_path_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("DevToolsActivePort"), "9222\n").unwrap();
+        let err = wait_devtools_active_port(dir.path(), 9222, true, Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CaptureError::CdpProtocol(_)),
+            "expected CdpProtocol error for empty WS path, got: {err:?}"
+        );
     }
 }

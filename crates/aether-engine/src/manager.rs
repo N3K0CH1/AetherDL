@@ -1503,6 +1503,7 @@ impl AetherEngine {
                     }
                 });
             } else {
+                self.grabber_emit_dirty.store(false, Ordering::Release);
                 self.grabber_emit_scheduled.store(false, Ordering::Release);
             }
         }
@@ -1968,17 +1969,38 @@ impl AetherEngine {
         true
     }
 
-    /// Promote a download to the highest queue priority (`max_priority + 1`).
+    /// Promote a download to the highest queue priority (`max_priority + 1`), renormalizing
+    /// other items if `max_priority` has reached `i32::MAX`.
     pub fn move_to_top(self: &Arc<Self>, id: &str) -> bool {
         let updated = {
             let mut map = self.downloads.write();
-            let max_prio = map.values().map(|d| d.priority).max().unwrap_or(0);
-            if let Some(item) = map.get_mut(id) {
-                item.priority = max_prio.saturating_add(1).max(1);
-                self.persist_download(item, false);
-                true
-            } else {
+            if !map.contains_key(id) {
                 false
+            } else {
+                let max_prio = map.values().map(|d| d.priority).max().unwrap_or(0);
+                if max_prio == i32::MAX {
+                    let mut shifted: Vec<DownloadItem> = Vec::new();
+                    for (k, d) in map.iter_mut() {
+                        if k != id && d.priority > i32::MIN {
+                            d.priority -= 1;
+                            shifted.push(d.clone());
+                        }
+                    }
+                    for d in &shifted {
+                        self.persist_download(d, false);
+                    }
+                    if let Some(item) = map.get_mut(id) {
+                        item.priority = i32::MAX;
+                        self.persist_download(item, false);
+                    }
+                    true
+                } else if let Some(item) = map.get_mut(id) {
+                    item.priority = max_prio.saturating_add(1).max(1);
+                    self.persist_download(item, false);
+                    true
+                } else {
+                    false
+                }
             }
         };
         if updated {
@@ -6847,6 +6869,42 @@ mod tests {
 
         // Clean up the synthetic torrent file via remove_download
         assert!(engine.remove_download(&tor_id, false).await);
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn move_to_top_renormalizes_when_max_priority_is_i32_max() {
+        let dir = tempdir().unwrap();
+        let engine = AetherEngine::open(&dir.path().join("top.db")).unwrap();
+
+        let mut a = DownloadItem::new(
+            "https://example.com/a.bin".into(),
+            "a.bin".into(),
+            "/tmp".into(),
+        );
+        a.priority = i32::MAX;
+        let a_id = a.id.clone();
+
+        let mut b = DownloadItem::new(
+            "https://example.com/b.bin".into(),
+            "b.bin".into(),
+            "/tmp".into(),
+        );
+        b.priority = i32::MAX - 1;
+        let b_id = b.id.clone();
+
+        {
+            let mut map = engine.downloads.write();
+            map.insert(a_id.clone(), a);
+            map.insert(b_id.clone(), b);
+        }
+
+        assert!(engine.move_to_top(&b_id));
+        {
+            let map = engine.downloads.read();
+            assert_eq!(map[&b_id].priority, i32::MAX);
+            assert_eq!(map[&a_id].priority, i32::MAX - 1);
+        }
         engine.shutdown().await;
     }
 }

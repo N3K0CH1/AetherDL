@@ -2456,8 +2456,8 @@ pub fn preview_batch_pattern(pattern: &str, tr: Translator) -> (Vec<String>, usi
             if let Some((a, b)) = inner.split_once('-')
                 && !a.is_empty()
                 && !b.is_empty()
-                && a.len() <= 5
-                && b.len() <= 5
+                && a.len() <= 8
+                && b.len() <= 8
                 && a.chars().all(|c| c.is_ascii_digit())
                 && b.chars().all(|c| c.is_ascii_digit())
             {
@@ -2494,9 +2494,9 @@ pub fn preview_batch_pattern(pattern: &str, tr: Translator) -> (Vec<String>, usi
                         ),
                     );
                 }
+                i += rel_end + 2;
+                continue;
             }
-            i += rel_end + 2;
-            continue;
         }
         i += 1;
     }
@@ -3310,11 +3310,13 @@ mod tests {
 
     #[test]
     fn settings_to_slint_projects_u32_max_seed_time_without_signed_wrap() {
-        let s = AppSettings {
-            torrent_seed_time_mins: u32::MAX,
-            ..AppSettings::default()
-        };
-        let projected = settings_to_slint(&s);
-        assert_eq!(projected.torrent_seed_time_mins.as_str(), "4294967295");
+        for (raw, expected) in [(0u32, "0"), (60u32, "60"), (u32::MAX, "4294967295")] {
+            let s = AppSettings {
+                torrent_seed_time_mins: raw,
+                ..AppSettings::default()
+            };
+            let projected = settings_to_slint(&s);
+            assert_eq!(projected.torrent_seed_time_mins.as_str(), expected);
+        }
     }
 }

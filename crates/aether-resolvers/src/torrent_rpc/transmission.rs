@@ -46,7 +46,7 @@ pub fn build_transmission_settings(
 ) -> Value {
     let peers_n = cfg.max_peers.clamp(10, 500);
     let allow_dht = cfg.enable_dht && !cfg.private_mode;
-    let lport = cfg.listen_port.max(1024);
+    let lport = cfg.listen_port.clamp(1024, 65520);
     json!({
         "rpc-enabled": true,
         "rpc-bind-address": "127.0.0.1",
@@ -79,7 +79,7 @@ pub fn build_transmission_launch_args(
     rpc_port: u16,
     config_dir: &Path,
 ) -> Vec<String> {
-    let lport = cfg.listen_port.max(1024);
+    let lport = cfg.listen_port.clamp(1024, 65520);
     let peers_n = cfg.max_peers.clamp(10, 500);
     let allow_dht = cfg.enable_dht && !cfg.private_mode;
     vec![

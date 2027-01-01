@@ -513,11 +513,13 @@ impl ResolverContext {
 
 // ── Cooldown Timer Parsing ─────────────────────────────────────────────────────────────────
 
-/// Format a cooldown duration in seconds cleanly (e.g. `1h 12m`, `45m`, `30s`).
+/// Format a cooldown duration in seconds cleanly (e.g. `1h 12m`, `45m`, `30s`, `0s`).
 pub fn format_wait_duration(wait_seconds: u64) -> String {
-    let rem = wait_seconds.max(1);
-    let hrs = rem / 3600;
-    let rem = rem % 3600;
+    if wait_seconds == 0 {
+        return "0s".into();
+    }
+    let hrs = wait_seconds / 3600;
+    let rem = wait_seconds % 3600;
     let mins = rem / 60;
     let secs = rem % 60;
     let mut parts = Vec::new();
@@ -530,11 +532,7 @@ pub fn format_wait_duration(wait_seconds: u64) -> String {
     if secs > 0 && hrs == 0 {
         parts.push(format!("{secs}s"));
     }
-    if parts.is_empty() {
-        format!("{wait_seconds}s")
-    } else {
-        parts.join(" ")
-    }
+    parts.join(" ")
 }
 
 /// Parse free-tier filehost wait timers (e.g. `"You must wait 45 minutes"`,

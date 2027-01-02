@@ -291,9 +291,13 @@ impl OffscreenTarget {
                 glow::CLAMP_TO_EDGE as i32,
             );
 
-            let fbo = gl
-                .create_framebuffer()
-                .map_err(|e| format!("gl fbo: {e}"))?;
+            let fbo = match gl.create_framebuffer() {
+                Ok(f) => f,
+                Err(e) => {
+                    gl.delete_texture(tex);
+                    return Err(format!("gl fbo: {e}"));
+                }
+            };
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
@@ -618,7 +622,13 @@ unsafe fn compile_program(
             return Err(format!("VS compile error: {log}"));
         }
 
-        let fs = gl.create_shader(glow::FRAGMENT_SHADER)?;
+        let fs = match gl.create_shader(glow::FRAGMENT_SHADER) {
+            Ok(s) => s,
+            Err(e) => {
+                gl.delete_shader(vs);
+                return Err(e);
+            }
+        };
         gl.shader_source(fs, &format!("{header}{fs_body}"));
         gl.compile_shader(fs);
         if !gl.get_shader_compile_status(fs) {
@@ -628,7 +638,14 @@ unsafe fn compile_program(
             return Err(format!("FS compile error: {log}"));
         }
 
-        let prog = gl.create_program()?;
+        let prog = match gl.create_program() {
+            Ok(p) => p,
+            Err(e) => {
+                gl.delete_shader(vs);
+                gl.delete_shader(fs);
+                return Err(e);
+            }
+        };
         gl.attach_shader(prog, vs);
         gl.attach_shader(prog, fs);
         gl.link_program(prog);

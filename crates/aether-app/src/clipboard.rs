@@ -67,10 +67,20 @@ impl ClipboardMonitorState {
         self.last_seen = prev;
     }
 
+    /// Clear `last_seen` when empty or non-text clipboard content (e.g. an image) is observed
+    /// so re-copying the same URL afterward triggers clipboard grab naturally.
+    pub fn clear_last_seen(&mut self) {
+        self.last_seen.clear();
+    }
+
     /// Observe a clipboard string read during periodic polling.
     /// Returns `true` iff the text is non-empty, within `MAX_BG_CLIPBOARD_BYTES`, and new.
     pub fn observe_poll(&mut self, text: &str) -> bool {
-        if text.is_empty() || text.len() > MAX_BG_CLIPBOARD_BYTES {
+        if text.is_empty() {
+            self.last_seen.clear();
+            return false;
+        }
+        if text.len() > MAX_BG_CLIPBOARD_BYTES {
             return false;
         }
         let normalized = normalize_eol(text);
@@ -532,6 +542,7 @@ fn run_actor_loop<B, FShutdown, FOnText>(
                         if let Some(seq) = seq_opt {
                             last_seq = Some(seq);
                         }
+                        state.clear_last_seen();
                     }
                     Err(
                         ClipboardReadError::Occupied(_)
@@ -1155,5 +1166,11 @@ mod tests {
             !st.observe_poll("https://example.com/a\rhttps://example.com/b"),
             "CR-only clipboard text matching seen LF text must not re-trigger"
         );
+
+        // Empty text or NonText (clear_last_seen) resets last_seen so re-copying the same URL triggers
+        assert!(!st.observe_poll(""));
+        assert!(st.observe_poll("https://example.com/a\nhttps://example.com/b"));
+        st.clear_last_seen();
+        assert!(st.observe_poll("https://example.com/a\nhttps://example.com/b"));
     }
 }

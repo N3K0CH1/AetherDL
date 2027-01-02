@@ -490,6 +490,19 @@ async fn run_multi_chunk_once(
         .open(win_long_fs_path(part_path))
         .map_err(|e| MultiChunkErr::Net(NetError::Other(format!("Failed to open part: {e}"))))?;
 
+    if !reuse_chunks && let Some(ref cb) = opts.on_progress {
+        // Persist initial chunk layout before extending `.aetherpart` to `total_bytes` so a
+        // crash during or right after preallocation never leaves a full-length zero file
+        // without chunk metadata.
+        cb(ProgressUpdate {
+            downloaded_bytes: 0,
+            total_bytes,
+            speed_bps: 0.0,
+            eta_seconds: 0,
+            chunks: chunks.clone(),
+        });
+    }
+
     if let Err(e) = fast_preallocate_async(&file, total_bytes, false).await {
         if !reuse_chunks {
             let _ = file.set_len(0);

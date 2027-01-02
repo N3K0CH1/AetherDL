@@ -2381,12 +2381,16 @@ impl AetherEngine {
         }
 
         // 3. Await exit of all active workers & extractions BEFORE touching files on disk
-        if !all_exits.is_empty() {
-            let _ = tokio::time::timeout(
+        let mut timed_out_exits = Vec::new();
+        if !all_exits.is_empty()
+            && tokio::time::timeout(
                 TASK_EXIT_WAIT_TIMEOUT,
                 join_all(all_exits.iter().map(ExitSignal::wait)),
             )
-            .await;
+            .await
+            .is_err()
+        {
+            timed_out_exits = all_exits.into_iter().filter(|ex| !ex.is_done()).collect();
         }
 
         if removed_entries.is_empty() {
@@ -2395,6 +2399,7 @@ impl AetherEngine {
         }
 
         let removed_count = removed_entries.len();
+        let mut deferred_cleanup_targets: Vec<(PathBuf, PathBuf, PathBuf, String)> = Vec::new();
 
         for mut entry in removed_entries {
             let item = &entry.item;
@@ -2448,6 +2453,15 @@ impl AetherEngine {
             let target_path = save_root.join(&safe_leaf);
             let part_p = part_path(&target_path);
 
+            if !timed_out_exits.is_empty() {
+                deferred_cleanup_targets.push((
+                    save_root.clone(),
+                    target_path.clone(),
+                    part_p.clone(),
+                    item.extracted_dir.trim().to_string(),
+                ));
+            }
+
             if let Ok(canon_root) = fs::canonicalize(win_long_fs_path(&save_root)) {
                 if !entry.other_owns_path {
                     safe_delete_contained_path(&part_p, &canon_root, false);
@@ -2464,6 +2478,53 @@ impl AetherEngine {
             }
 
             self.cleanup_orphan_torrent_file(&item.resolved_url);
+        }
+
+        // If any worker exceeded TASK_EXIT_WAIT_TIMEOUT, perform a second containment-verified
+        // cleanup pass once it finally exits so late writes cannot leave orphaned `.aetherpart`
+        // or target files behind (re-checking sibling ownership so re-added downloads stay safe).
+        if !timed_out_exits.is_empty()
+            && !deferred_cleanup_targets.is_empty()
+            && let Some(rt) = self.runtime_handle()
+        {
+            let downloads = Arc::clone(&self.downloads);
+            rt.spawn(async move {
+                join_all(timed_out_exits.iter().map(ExitSignal::wait)).await;
+                let map = downloads.read();
+                for (save_root, target_path, part_p, ext_str) in deferred_cleanup_targets {
+                    let dir_key = normalized_save_dir_key(&save_root);
+                    let leaf_name = target_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let name_key = normalized_filename_key(&leaf_name);
+                    let sibling_owns_path = map.values().any(|other| {
+                        normalized_save_dir_key(Path::new(&other.save_dir)) == dir_key
+                            && normalized_filename_key(&other.filename) == name_key
+                    });
+                    let sibling_owns_ext = !ext_str.is_empty() && {
+                        let ext_key = normalized_save_dir_key(Path::new(&ext_str));
+                        map.values().any(|other| {
+                            let o_ext = other.extracted_dir.trim();
+                            !o_ext.is_empty()
+                                && normalized_save_dir_key(Path::new(o_ext)) == ext_key
+                        })
+                    };
+                    if let Ok(canon_root) = fs::canonicalize(win_long_fs_path(&save_root)) {
+                        if !sibling_owns_path {
+                            safe_delete_contained_path(&part_p, &canon_root, false);
+                        }
+                        if delete_file {
+                            if !sibling_owns_path {
+                                safe_delete_contained_path(&target_path, &canon_root, true);
+                            }
+                            if !sibling_owns_ext && !ext_str.is_empty() {
+                                safe_delete_contained_path(Path::new(&ext_str), &canon_root, true);
+                            }
+                        }
+                    }
+                }
+            });
         }
 
         self.refresh_sleep_inhibitor();

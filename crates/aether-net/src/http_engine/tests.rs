@@ -383,6 +383,7 @@ async fn mode_c_already_complete_fires_positive_verdict() {
         "done.bin",
     );
     opts.total_bytes = 8;
+    opts.saved_downloaded_bytes = 8;
     opts.supports_range = true;
     opts.desired_chunks = 1;
     opts.on_preintercept = Some(Arc::new(move |ok, _| {
@@ -538,13 +539,13 @@ async fn mode_c_content_range_and_content_length_overflow_returns_err_without_pa
             .contains("Invalid Content-Range/Content-Length overflow")
     );
     assert!(
-        compute_single_stream_expected_total(true, 10, u64::MAX - 5, None, None)
+        compute_single_stream_expected_total(206, true, 10, u64::MAX - 5, None, None)
             .unwrap_err()
             .to_string()
             .contains("Invalid Content-Range/Content-Length overflow")
     );
     assert!(
-        compute_single_stream_expected_total(true, 10, 0, None, Some(u64::MAX - 5))
+        compute_single_stream_expected_total(206, true, 10, 0, None, Some(u64::MAX - 5))
             .unwrap_err()
             .to_string()
             .contains("Invalid Content-Range/Content-Length overflow")
@@ -812,15 +813,15 @@ fn chunks_valid_for_file_rejects_u64_max_end_without_overflow() {
 async fn mode_c_capped_206_resume_preserves_total_and_completes_without_retry_burnout() {
     // Unit checks on compute_single_stream_expected_total for capped 206 resume
     assert_eq!(
-        compute_single_stream_expected_total(true, 100, 100, Some(500), Some(100)).unwrap(),
+        compute_single_stream_expected_total(206, true, 100, 100, Some(500), Some(100)).unwrap(),
         500
     );
     assert_eq!(
-        compute_single_stream_expected_total(true, 100, 100, None, Some(100)).unwrap(),
-        200
+        compute_single_stream_expected_total(206, true, 100, 100, None, Some(100)).unwrap(),
+        0
     );
     assert_eq!(
-        compute_single_stream_expected_total(true, 100, 400, Some(500), Some(400)).unwrap(),
+        compute_single_stream_expected_total(206, true, 100, 400, Some(500), Some(400)).unwrap(),
         500
     );
 
@@ -5319,4 +5320,112 @@ fn build_initial_chunks_handles_small_and_zero_totals_without_underflow() {
     assert_eq!(uneven[0].end + 1, uneven[1].start);
     assert_eq!(uneven[1].end + 1, uneven[2].start);
     assert_eq!(uneven[2].end, 99);
+}
+
+#[tokio::test]
+async fn single_stream_unknown_total_206_slices_complete_without_truncation() {
+    let payload = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".to_vec();
+    let payload_arc = Arc::new(payload.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let p_srv = payload_arc.clone();
+
+    tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let range_start = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("range") {
+                        let s = v.trim().strip_prefix("bytes=")?;
+                        let (a, _) = s.split_once('-')?;
+                        a.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+
+            if range_start >= p_srv.len() {
+                let hdr = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    p_srv.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                break;
+            }
+            let slice_end = (range_start + 10).min(p_srv.len()) - 1;
+            let slice = &p_srv[range_start..=slice_end];
+            // Unknown total `*` in Content-Range!
+            let hdr = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range_start}-{slice_end}/*\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                slice.len()
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+            let _ = sock.write_all(slice).await;
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let mut opts = HttpDownloadOptions::simple(
+        format!("http://127.0.0.1:{port}/unknown206.bin"),
+        dir.path().to_path_buf(),
+        "unknown206.bin",
+    );
+    opts.desired_chunks = 1;
+    let out = download_http(opts).await.unwrap();
+    assert_eq!(
+        fs::read(&out.final_path).unwrap(),
+        payload,
+        "unknown-length 206 bytes .../* slices must assemble complete payload without truncation"
+    );
+}
+
+#[tokio::test]
+async fn single_stream_unlinks_preallocated_full_length_part_without_saved_chunks() {
+    let payload = b"REAL-PAYLOAD-BYTES-1234567890".to_vec();
+    let payload_arc = Arc::new(payload.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let p_srv = payload_arc.clone();
+
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                p_srv.len()
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+            let _ = sock.write_all(&p_srv).await;
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("prealloc.bin");
+    let part = aether_core::fs_io::part_path(&target);
+    // Simulate a crashed preallocated multi-chunk `.aetherpart` filled with zeros & 0 saved chunks
+    fs::write(&part, vec![0u8; payload.len()]).unwrap();
+
+    let mut opts = HttpDownloadOptions::simple(
+        format!("http://127.0.0.1:{port}/prealloc.bin"),
+        dir.path().to_path_buf(),
+        "prealloc.bin",
+    );
+    opts.desired_chunks = 1;
+    opts.supports_range = true;
+    opts.total_bytes = payload.len() as u64;
+    let out = download_http(opts).await.unwrap();
+    assert_eq!(
+        fs::read(&out.final_path).unwrap(),
+        payload,
+        "zero-filled preallocated full-length part without saved chunks must be redownloaded"
+    );
 }

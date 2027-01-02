@@ -468,8 +468,10 @@ impl Database {
             let safe_leaf = sanitize_filename(&filename);
             let target = PathBuf::from(&save_dir).join(&safe_leaf);
             let long_t = win_long_fs_path(&target);
-            if let Ok(meta) = fs::metadata(&long_t) {
-                let sz = if meta.is_file() { meta.len() } else { 0 };
+            if let Ok(meta) = fs::metadata(&long_t)
+                && meta.is_file()
+            {
+                let sz = meta.len();
                 let final_tot = (tot.max(0) as u64).max(sz);
                 let final_done = (done.max(0) as u64).max(sz);
                 let mut hdrs: HashMap<String, String> =
@@ -1140,7 +1142,9 @@ impl Database {
                     tor_isolate: r.get::<_, i32>(8)? != 0,
                     priority: r.get(9)?,
                     last_ip: r.get(10)?,
-                    last_latency_ms: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u32),
+                    last_latency_ms: r
+                        .get::<_, Option<i64>>(11)?
+                        .map(|v| v.clamp(0, u32::MAX as i64) as u32),
                     last_ok_at: finite_non_neg(r.get::<_, f64>(12).unwrap_or(0.0)),
                     last_error: r.get(13)?,
                     created_at: finite_non_neg(r.get::<_, f64>(14).unwrap_or(0.0)),
@@ -1793,5 +1797,64 @@ mod tests {
         assert_eq!(loaded[0].bitrate_kbps, u32::MAX);
         assert_eq!(loaded[0].seeders, u32::MAX);
         assert_eq!(loaded[0].peers, 0);
+    }
+
+    #[test]
+    fn recover_interrupted_does_not_promote_directory_and_proxy_latency_clamps_u32() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("recover_dir.db")).unwrap();
+
+        // Destination path is a directory, NOT a regular file
+        let fake_dir = dir.path().join("archive.zip");
+        fs::create_dir_all(&fake_dir).unwrap();
+
+        let mut item = DownloadItem::new(
+            "https://example.com/archive.zip".into(),
+            "archive.zip".into(),
+            dir.path().to_string_lossy().into_owned(),
+        );
+        item.status = DownloadStatus::Extracting;
+        let id = item.id.clone();
+        db.upsert_download(&item, true).unwrap();
+
+        db.recover_interrupted().unwrap();
+        let loaded = db.load_downloads().unwrap();
+        let row = loaded.iter().find(|d| d.id == id).unwrap();
+        assert_eq!(
+            row.status,
+            DownloadStatus::Paused,
+            "directory at destination must NOT be promoted to Completed"
+        );
+
+        // Proxy latency > u32::MAX clamps to u32::MAX instead of wrapping to 0
+        let p = ProxyEntry {
+            id: "proxy-clamp-test".into(),
+            label: "test".into(),
+            scheme: "http".into(),
+            host: "1.2.3.4".into(),
+            port: 8080,
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            tor_isolate: false,
+            priority: 0,
+            last_ip: String::new(),
+            last_latency_ms: Some(10),
+            last_ok_at: 0.0,
+            last_error: String::new(),
+            created_at: 0.0,
+        };
+        let pid = p.id.clone();
+        db.upsert_proxy(&p).unwrap();
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "UPDATE proxies SET last_latency_ms = ?1 WHERE id = ?2",
+                params![(u32::MAX as i64) + 1, pid.as_str()],
+            )
+            .unwrap();
+        }
+        let proxies = db.load_proxies().unwrap();
+        assert_eq!(proxies[0].last_latency_ms, Some(u32::MAX));
     }
 }

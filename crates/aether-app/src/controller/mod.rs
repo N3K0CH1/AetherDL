@@ -1188,18 +1188,46 @@ impl UiController {
 
     /// Update `AppSettings` asynchronously off the UI thread (strict FIFO order) and run
     /// `on_ui` back on the Slint event loop with the sanitized, committed settings.
+    /// On DB persistence failure, logs the error, shows a warning toast, and rolls back
+    /// optimistic UI state to the authoritative persisted settings.
     pub(super) fn update_settings_async<F, U>(self: &Arc<Self>, patch: F, on_ui: U)
     where
         F: FnOnce(&mut AppSettings) + Send + 'static,
         U: FnOnce(&Arc<Self>, &AppWindow, AppSettings) + Send + 'static,
     {
         let ctrl = Arc::clone(self);
-        self.run_bg_db(move |eng| {
-            if let Ok(new_s) = eng.update_settings(patch) {
+        self.run_bg_db(move |eng| match eng.update_settings(patch) {
+            Ok(new_s) => {
                 let c2 = Arc::clone(&ctrl);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = c2.window_weak.upgrade() {
                         on_ui(&c2, &w, new_s);
+                    }
+                });
+            }
+            Err(err) => {
+                tracing::warn!("Failed to persist settings update: {err}");
+                let fallback = eng.get_settings();
+                ctrl.clipboard.set_enabled(fallback.clipboard_monitor);
+                let tr = ctrl.translator();
+                ctrl.push_toast(
+                    "error",
+                    tr.t_or("nav.settings", "Settings"),
+                    tr.fmt_or(
+                        "settings.save_failed",
+                        "Failed to save settings: {error}",
+                        &[("error", &err.to_string())],
+                    ),
+                    false,
+                    "",
+                    "",
+                );
+                let c2 = Arc::clone(&ctrl);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = c2.window_weak.upgrade() {
+                        c2.apply_theme_to_window(&w, &fallback);
+                        c2.sync_settings_to_window(&w, &fallback, true);
+                        c2.refresh_telemetry_and_sparkline(&w);
                     }
                 });
             }
@@ -1584,7 +1612,15 @@ impl UiController {
         sync_numeric_inputs: bool,
     ) {
         let ss = window.global::<SettingsStore>();
-        ss.set_settings(settings_to_slint(settings));
+        let mut next = settings_to_slint(settings);
+        if !sync_numeric_inputs {
+            let focused = ss.get_focused_text_field();
+            if !focused.is_empty() {
+                let current = ss.get_settings();
+                preserve_focused_settings_field(&mut next, &current, focused.as_str());
+            }
+        }
+        ss.set_settings(next);
         let pw_vec: Vec<SharedString> = settings
             .archive_passwords
             .iter()
@@ -3548,6 +3584,21 @@ pub(super) fn build_universe_stars(
 /// Compute aspect-matched software Star Map raster dimensions (capped at 1280px wide / 512px tall)
 /// so rounded corners and circular star sprites match the live viewport aspect ratio without
 /// squishing or bleeding outside `GlassSurface`.
+pub(super) fn preserve_focused_settings_field(
+    next: &mut crate::SettingsState,
+    current: &crate::SettingsState,
+    focused_field: &str,
+) {
+    match focused_field {
+        "download-dir" => next.download_dir = current.download_dir.clone(),
+        "cookies-file" => next.cookies_file = current.cookies_file.clone(),
+        "proxy-hosts-filter" => next.proxy_hosts_filter = current.proxy_hosts_filter.clone(),
+        "reconnect-command" => next.reconnect_command = current.reconnect_command.clone(),
+        "debrid-api-key" => next.debrid_api_key = current.debrid_api_key.clone(),
+        _ => {}
+    }
+}
+
 pub(super) fn software_starmap_dims(phys_w: u32, phys_h: u32) -> (u32, u32) {
     if phys_w < 64 || phys_h < 64 {
         return (1280, 256);

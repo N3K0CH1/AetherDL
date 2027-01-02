@@ -2,6 +2,37 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.2.8] — 2027-01-02
+
+### HTTP `206 .../*` Streaming, Crash-Safe Preallocation Recovery, RFC 6265 Cookie Jar, Capture Flow & CI-Gated Releases (799 Linux Rust Tests + 303 JS Security Behavioral Tests)
+
+#### HTTP Engine, Cookie Jar, Archives & Capture (`aether-net`, `aether-capture`)
+- **Unknown-Length HTTP `206 Content-Range: bytes .../*` Support & Retry Reset (`http_engine/single_stream.rs`):**
+  - Preserved unknown total (`0`) for `206` responses with `*` complete-length (while retaining `u64` overflow checks), continuing `Range: bytes=<written>-` slices until `416 Range Not Satisfiable` EOF instead of truncating after the first slice.
+  - Reset per-stream retry attempts after committed partial progress (`written > written_start`, bounded to 64 progress resets) so long transfers survive intermittent drops.
+- **Crash-Safe Preallocated `.aetherpart` Recovery (`http_engine/{mod,multi_chunk,single_stream}.rs`, `worker/http.rs`):**
+  - Persisted initial multi-chunk metadata before extending `.aetherpart` via `fast_preallocate_async`, and carried `saved_downloaded_bytes` into `HttpDownloadOptions` so full-length `.aetherpart` files lacking chunk metadata are only promoted when `downloaded_bytes >= total_bytes` (unlinking and redownloading zero-filled crashed preallocations).
+- **RFC 6265 Default Path & Multi-Cookie Ordering (`client.rs`, `chunk_pool.rs`, `archives/split.rs`):**
+  - Computed RFC 6265 §5.1.4 default cookie paths from the request URI directory in `ManagedCookieJar::absorb_set_cookie` and sorted matching cookies longest-path-first with `(name, domain, path)` deduplication in `ManagedCookieJar::cookie_header_for_url`.
+  - Added a defense-in-depth `max_total_chunks` clamp in `ChunkPoolCoordinator::try_register_dynamic_split`.
+  - Replaced the 15-volume lookahead in `collect_split_volumes` with a directory scan catching split-archive volume gaps of any size.
+- **Latched Capture Flow Stop & Segment-Safe Pre-Intercept Prefixes (`chromium/{mod,flow}.rs`, `policy.rs`):**
+  - Added `flow_stopped_seq` in `SessionInner` checked before and after sleeping in `flow_assistant_loop` so cooldown/click-cap stops are never lost to `Notify::notify_waiters()` races.
+  - Enforced path-segment boundaries on `PREINTERCEPT_NON_DL_PREFIXES` so real files like `/download/freefile.zip` are not wrongly blocked by `/download/free`.
+
+#### Core DB, Engine Removal, App UI, GPU, Taskbar & CI/Packaging (`aether-core`, `aether-engine`, `aether-app`, `.github/workflows/*`, `scripts/build-release.sh`)
+- **Database & Deferred Post-Timeout Removal Cleanup (`database.rs`, `manager.rs`):**
+  - Required `meta.is_file()` in `recover_interrupted()` so directories at destination paths are never promoted to `Completed`, and clamped `last_latency_ms` via `.clamp(0, u32::MAX as i64) as u32`.
+  - Spawned a sibling-safe deferred cleanup pass in `remove_downloads` whenever a slow worker exceeds `TASK_EXIT_WAIT_TIMEOUT`, preventing late writes from leaving orphaned `.aetherpart` files.
+- **Clipboard Reset, Focused Settings Field Preservation, DB Error Rollback, Taskbar & GL Cleanup (`clipboard.rs`, `controller/{mod,settings}.rs`, `taskbar.rs`, `gpu_renderer.rs`, `ui/*`):**
+  - Cleared `ClipboardMonitorState::last_seen` on empty text and `ClipboardReadError::NonText` so re-copying the same URL afterward triggers clipboard grab.
+  - Tracked `SettingsStore.focused-text-field` so unrelated async settings commits never clobber in-progress edits in `download-dir`, `cookies-file`, `proxy-hosts-filter`, `reconnect-command`, or `debrid-api-key`.
+  - Handled `update_settings` DB errors with warning logs, an error toast, and UI rollback to persisted settings; reset `pw-modal-save-to-list` to `true` on modal open; fixed taskbar dedup recovery after Linux D-Bus / Windows COM init failure; and freed `tex`/`vs`/`fs` on GL setup error paths.
+- **CI-Gated Release Uploads & Installer PID Revalidation (`.github/workflows/build-{linux,windows}.yml`, `scripts/build-release.sh`):**
+  - Gated tag release uploads on passing `ci.yml` for the exact commit SHA and rejected manual `workflow_dispatch` uploads whose target tag does not match `v${VER}`.
+  - Added `is_installed_aether_pid()` revalidating UID and `/proc/<pid>/exe` before every `SIGTERM`/`SIGKILL` and stale `instance.json` removal.
+  - Added 8 new regression tests (**799 Linux Rust tests + 303 JS security behavioral tests**).
+
 ## [3.2.7] — 2027-01-01
 
 ### Whole-Codebase Audit Remediation: Yandex Pagination, RFC 6265 Cookies, Debrid Map Keys, RFC 9110 `Retry-After`, Starmap Aspect & Windows/CI Hardening (791 Linux Rust Tests + 303 JS Security Behavioral Tests)

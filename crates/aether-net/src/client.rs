@@ -2318,7 +2318,7 @@ impl ManagedCookieJar {
         }
 
         let mut domain = normalize_host_dots(req_host);
-        let mut path = "/".to_string();
+        let mut path = default_cookie_path(parsed.path());
         let mut secure = false;
         let mut has_max_age = false;
         let mut max_age_expired = false;
@@ -2437,9 +2437,8 @@ impl ManagedCookieJar {
         let path = parsed.path();
         let is_https = parsed.scheme().eq_ignore_ascii_case("https");
         let now = std::time::SystemTime::now();
-        let mut seen = HashMap::<&str, &str>::new();
-        let mut order = Vec::new();
-        for ck in &self.cookies {
+        let mut matched: Vec<(usize, usize, usize, &str, &str, &str, &str)> = Vec::new();
+        for (idx, ck) in self.cookies.iter().enumerate() {
             if ck.expires.is_some_and(|exp| exp <= now) {
                 continue;
             }
@@ -2452,16 +2451,42 @@ impl ManagedCookieJar {
             if !cookie_path_matches(&ck.path, path) {
                 continue;
             }
-            if !seen.contains_key(ck.name.as_str()) {
-                order.push(ck.name.as_str());
-            }
-            seen.insert(ck.name.as_str(), ck.value.as_str());
+            let dom_norm = ck.domain.trim_start_matches('.');
+            matched.push((
+                ck.path.len(),
+                dom_norm.len(),
+                idx,
+                dom_norm,
+                ck.path.as_str(),
+                ck.name.as_str(),
+                ck.value.as_str(),
+            ));
         }
-        order
-            .into_iter()
-            .filter_map(|k| seen.get(k).map(|v| format!("{k}={v}")))
-            .collect::<Vec<_>>()
-            .join("; ")
+        // RFC 6265 §5.4: longest path first, then longest domain, preserving insertion order on ties
+        matched.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let mut seen: HashSet<(&str, String, &str)> = HashSet::new();
+        let mut pairs: Vec<String> = Vec::with_capacity(matched.len());
+        for (_, _, _, dom_norm, ck_path, name, val) in matched {
+            if seen.insert((name, dom_norm.to_ascii_lowercase(), ck_path)) {
+                pairs.push(format!("{name}={val}"));
+            }
+        }
+        pairs.join("; ")
+    }
+}
+
+/// RFC 6265 §5.1.4 default-path calculation from a request URI path.
+fn default_cookie_path(req_path: &str) -> String {
+    if !req_path.starts_with('/') {
+        return "/".to_string();
+    }
+    match req_path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(idx) => req_path[..idx].to_string(),
     }
 }
 
@@ -5912,6 +5937,29 @@ mod tests {
                 .get(http::header::REFERER)
                 .and_then(|v| v.to_str().ok()),
             Some("https://vault.example/private/file?tok=1")
+        );
+    }
+
+    #[test]
+    fn managed_cookie_jar_uses_rfc_default_path_and_longest_path_multi_cookie_order() {
+        let mut jar = ManagedCookieJar::new();
+        // Missing Path attribute defaults to request directory `/dir`, NOT `/`
+        jar.absorb_set_cookie("tok=dir_only", "https://files.example.com/dir/page.html");
+        assert_eq!(
+            jar.cookie_header_for_url("https://files.example.com/dir/file.bin"),
+            "tok=dir_only"
+        );
+        assert_eq!(
+            jar.cookie_header_for_url("https://files.example.com/other/file.bin"),
+            ""
+        );
+
+        // Same-name cookies on distinct paths are both emitted, longest path first
+        jar.absorb_set_cookie("sid=root; Path=/", "https://files.example.com/");
+        jar.absorb_set_cookie("sid=sub; Path=/dir", "https://files.example.com/dir/a");
+        assert_eq!(
+            jar.cookie_header_for_url("https://files.example.com/dir/file.bin"),
+            "tok=dir_only; sid=sub; sid=root"
         );
     }
 }

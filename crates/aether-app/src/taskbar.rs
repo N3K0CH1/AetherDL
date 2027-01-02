@@ -123,7 +123,9 @@ pub fn update_dock_progress(
         let Some(raw_hwnd) = claim_windows_update(hwnd, key) else {
             return;
         };
-        win_taskbar::update(raw_hwnd, state, safe_progress);
+        if !win_taskbar::update(raw_hwnd, state, safe_progress) {
+            LAST_KEY.store(u64::MAX, Ordering::Release);
+        }
     }
 
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -133,9 +135,9 @@ pub fn update_dock_progress(
 }
 
 #[cfg(target_os = "linux")]
-static LINUX_LAUNCHER_TX: std::sync::OnceLock<
-    tokio::sync::watch::Sender<(TaskbarState, f64, u32)>,
-> = std::sync::OnceLock::new();
+static LINUX_LAUNCHER_TX: parking_lot::Mutex<
+    Option<tokio::sync::watch::Sender<(TaskbarState, f64, u32)>>,
+> = parking_lot::Mutex::new(None);
 
 #[cfg(target_os = "linux")]
 static LINUX_CLEAR_ACK: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
@@ -147,7 +149,7 @@ fn linux_clear_ack() -> &'static tokio::sync::Notify {
 
 #[cfg(target_os = "linux")]
 fn clear_linux_unity_launcher() {
-    if let Some(tx) = LINUX_LAUNCHER_TX.get() {
+    if let Some(tx) = LINUX_LAUNCHER_TX.lock().as_ref() {
         let _ = tx.send((TaskbarState::Idle, 0.0, 0));
     }
 }
@@ -157,7 +159,7 @@ fn clear_linux_unity_launcher() {
 pub async fn flush_linux_taskbar_clear() {
     #[cfg(target_os = "linux")]
     {
-        let Some(tx) = LINUX_LAUNCHER_TX.get() else {
+        let Some(tx) = LINUX_LAUNCHER_TX.lock().clone() else {
             return;
         };
         let ack = linux_clear_ack();
@@ -182,48 +184,51 @@ fn emit_linux_unity_launcher(
     use tokio::sync::watch;
     use zbus::zvariant::Value;
 
-    let mut initialized_here = false;
-    let tx = LINUX_LAUNCHER_TX.get_or_init(|| {
-        initialized_here = true;
-        let (tx, mut rx) = watch::channel((state, progress, count));
-        let app_uri = format!("application://{}.desktop", aether_core::APP_ID);
-        rt.spawn(async move {
-            let Ok(conn) = zbus::Connection::session().await else {
-                linux_clear_ack().notify_waiters();
-                return;
-            };
-            loop {
-                let (st, prog, cnt) = *rx.borrow_and_update();
-                let visible = st != TaskbarState::Idle;
-                let urgent = st == TaskbarState::Error;
-                let mut props: HashMap<&str, Value<'_>> = HashMap::new();
-                props.insert("progress", Value::F64(prog));
-                props.insert("progress-visible", Value::Bool(visible));
-                props.insert("count", Value::I64(cnt as i64));
-                props.insert("count-visible", Value::Bool(cnt > 0));
-                props.insert("urgent", Value::Bool(urgent));
-                let _ = conn
-                    .emit_signal(
-                        Option::<&str>::None,
-                        "/dev/n3k0ch1/AetherDL",
-                        "com.canonical.Unity.LauncherEntry",
-                        "Update",
-                        &(app_uri.as_str(), props),
-                    )
-                    .await;
-                if st == TaskbarState::Idle && cnt == 0 {
-                    linux_clear_ack().notify_waiters();
-                }
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        });
-        tx
-    });
-    if !initialized_here {
-        let _ = tx.send((state, progress, count));
+    let mut slot = LINUX_LAUNCHER_TX.lock();
+    if let Some(tx) = slot.as_ref()
+        && tx.send((state, progress, count)).is_ok()
+    {
+        return;
     }
+    let (tx, mut rx) = watch::channel((state, progress, count));
+    *slot = Some(tx);
+    drop(slot);
+    let app_uri = format!("application://{}.desktop", aether_core::APP_ID);
+    rt.spawn(async move {
+        let Ok(conn) = zbus::Connection::session().await else {
+            // Allow future updates with the same key to retry initialization if D-Bus comes up.
+            *LINUX_LAUNCHER_TX.lock() = None;
+            LAST_KEY.store(u64::MAX, Ordering::Release);
+            linux_clear_ack().notify_waiters();
+            return;
+        };
+        loop {
+            let (st, prog, cnt) = *rx.borrow_and_update();
+            let visible = st != TaskbarState::Idle;
+            let urgent = st == TaskbarState::Error;
+            let mut props: HashMap<&str, Value<'_>> = HashMap::new();
+            props.insert("progress", Value::F64(prog));
+            props.insert("progress-visible", Value::Bool(visible));
+            props.insert("count", Value::I64(cnt as i64));
+            props.insert("count-visible", Value::Bool(cnt > 0));
+            props.insert("urgent", Value::Bool(urgent));
+            let _ = conn
+                .emit_signal(
+                    Option::<&str>::None,
+                    "/dev/n3k0ch1/AetherDL",
+                    "com.canonical.Unity.LauncherEntry",
+                    "Update",
+                    &(app_uri.as_str(), props),
+                )
+                .await;
+            if st == TaskbarState::Idle && cnt == 0 {
+                linux_clear_ack().notify_waiters();
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -355,7 +360,7 @@ mod win_taskbar {
         static TASKBAR_LIST3: RefCell<Option<CachedTaskbarList3>> = const { RefCell::new(None) };
     }
 
-    pub(super) fn update(raw_hwnd: isize, state: TaskbarState, progress: f64) {
+    pub(super) fn update(raw_hwnd: isize, state: TaskbarState, progress: f64) -> bool {
         TASKBAR_LIST3.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.is_none() {
@@ -363,8 +368,11 @@ mod win_taskbar {
             }
             if let Some(tb) = slot.as_ref() {
                 tb.set_progress(raw_hwnd as HWND, state, progress);
+                true
+            } else {
+                false
             }
-        });
+        })
     }
 
     pub(super) fn cleanup() {

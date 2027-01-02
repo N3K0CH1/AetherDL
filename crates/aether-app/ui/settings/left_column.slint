@@ -5,6 +5,7 @@
 import { Theme } from "../theme.slint";
 import { Tr } from "../i18n.slint";
 import { SettingsStore } from "../stores.slint";
+import { SettingsStore } from "../stores.slint";
 import { SettingsState, ProxyRow } from "../types.slint";
 import {
     GlassCard, GlassButton, GlowButton, DangerButton, IconButton,
@@ -56,6 +57,7 @@ export component SettingsLeftColumn inherits VerticalLayout {
         root.proxy-hosts-focused = false;
         root.reconnect-cmd-focused = false;
         root.debrid-key-focused = false;
+        SettingsStore.focused-text-field = "";
     }
 
     changed show-speed => {
@@ -843,7 +845,11 @@ export component SettingsLeftColumn inherits VerticalLayout {
                                 placeholder: Tr.proxy-hosts-filter-placeholder;
                                 accepted(v) => { root.set-proxy-hosts-filter(v); }
                                 edited(v) => { root.set-proxy-hosts-filter(v); }
-                                focus-changed(f) => { root.proxy-hosts-focused = f; }
+                                focus-changed(f) => {
+                                    root.proxy-hosts-focused = f;
+                                    if (f) { SettingsStore.focused-text-field = "proxy-hosts-filter"; }
+                                    else if (SettingsStore.focused-text-field == "proxy-hosts-filter") { SettingsStore.focused-text-field = ""; }
+                                }
                             }
                         }
 
@@ -869,7 +875,11 @@ export component SettingsLeftColumn inherits VerticalLayout {
                                 placeholder: Tr.proxy-reconnect-placeholder;
                                 accepted(v) => { root.set-reconnect-command(v); }
                                 edited(v) => { root.set-reconnect-command(v); }
-                                focus-changed(f) => { root.reconnect-cmd-focused = f; }
+                                focus-changed(f) => {
+                                    root.reconnect-cmd-focused = f;
+                                    if (f) { SettingsStore.focused-text-field = "reconnect-command"; }
+                                    else if (SettingsStore.focused-text-field == "reconnect-command") { SettingsStore.focused-text-field = ""; }
+                                }
                             }
                             VerticalLayout {
                                 alignment: center;
@@ -1034,7 +1044,11 @@ export component SettingsLeftColumn inherits VerticalLayout {
                         placeholder: Tr.settings-debrid-key-placeholder;
                         edited(v) => { root.set-debrid-api-key(v); }
                         accepted(v) => { root.set-debrid-api-key(v); }
-                        focus-changed(f) => { root.debrid-key-focused = f; }
+                        focus-changed(f) => {
+                            root.debrid-key-focused = f;
+                            if (f) { SettingsStore.focused-text-field = "debrid-api-key"; }
+                            else if (SettingsStore.focused-text-field == "debrid-api-key") { SettingsStore.focused-text-field = ""; }
+                        }
                     }
                     VerticalLayout {
                         alignment: center;

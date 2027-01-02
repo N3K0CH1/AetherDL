@@ -150,6 +150,26 @@ find_running_installed_pids() {
   done
 }
 
+is_installed_aether_pid() {
+  local pid="$1"
+  [[ -n "$pid" && "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]] || return 1
+  [[ -d "/proc/$pid" && -O "/proc/$pid" ]] || return 1
+  local app_home_real app_dir_real exe_path exe_clean
+  app_home_real="$(readlink -f "$APP_HOME" 2>/dev/null || printf '%s' "$APP_HOME")"
+  app_dir_real="$(readlink -f "$APP_DIR" 2>/dev/null || printf '%s' "$APP_DIR")"
+  exe_path="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+  [[ -n "$exe_path" ]] || return 1
+  exe_clean="${exe_path% (deleted)}"
+  case "$exe_clean" in
+    "$APP_DIR/aether-dl"|"$app_dir_real/aether-dl"|"${app_home_real}/app/aether-dl"|"$APP_HOME/app.old."*"/aether-dl"|"$app_home_real/app.old."*"/aether-dl")
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 stop_running_installed_pids() {
   local -a pids=("$@")
   local pid still_alive i
@@ -157,14 +177,16 @@ stop_running_installed_pids() {
 
   echo "==> Stopping running AetherDL instance (${pids[*]})..."
   for pid in "${pids[@]}"; do
-    kill -TERM "$pid" 2>/dev/null || true
+    if is_installed_aether_pid "$pid"; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
   done
 
   # Wait up to 10s for graceful shutdown (SQLite flush, worker teardown, lock release)
   for ((i = 0; i < 50; i++)); do
     still_alive=0
     for pid in "${pids[@]}"; do
-      if kill -0 "$pid" 2>/dev/null; then
+      if is_installed_aether_pid "$pid" && kill -0 "$pid" 2>/dev/null; then
         still_alive=1
         break
       fi
@@ -173,10 +195,10 @@ stop_running_installed_pids() {
     sleep 0.2
   done
 
-  # Escalate to SIGKILL only if an older/hung process did not exit within 10s
+  # Escalate to SIGKILL only after re-verifying UID + /proc/<pid>/exe identity
   still_alive=0
   for pid in "${pids[@]}"; do
-    if kill -0 "$pid" 2>/dev/null; then
+    if is_installed_aether_pid "$pid" && kill -0 "$pid" 2>/dev/null; then
       still_alive=1
       kill -KILL "$pid" 2>/dev/null || true
     fi
@@ -185,7 +207,7 @@ stop_running_installed_pids() {
     for ((i = 0; i < 10; i++)); do
       still_alive=0
       for pid in "${pids[@]}"; do
-        if kill -0 "$pid" 2>/dev/null; then
+        if is_installed_aether_pid "$pid" && kill -0 "$pid" 2>/dev/null; then
           still_alive=1
           break
         fi
@@ -195,12 +217,14 @@ stop_running_installed_pids() {
     done
   fi
 
-  # Remove any stale instance.json left by pre-3.1.1 builds that lacked SIGTERM handling
+  # Remove any stale instance.json only if no live installed AetherDL owns that PID
   if [[ -f "$APP_HOME/instance.json" ]]; then
     local inst_pid
     inst_pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$APP_HOME/instance.json" | head -n 1 || true)"
-    if [[ -n "$inst_pid" ]] && ! kill -0 "$inst_pid" 2>/dev/null; then
-      rm -f "$APP_HOME/instance.json"
+    if [[ -n "$inst_pid" ]] && ! is_installed_aether_pid "$inst_pid"; then
+      if ! kill -0 "$inst_pid" 2>/dev/null || [[ ! -O "/proc/$inst_pid" ]]; then
+        rm -f "$APP_HOME/instance.json"
+      fi
     fi
   fi
 }

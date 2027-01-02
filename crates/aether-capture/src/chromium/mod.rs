@@ -413,6 +413,7 @@ pub(super) struct SessionInner {
     pub(super) handoff_cancelled_guids: HashSet<String>,
     pub(super) last_activity: CaptureActivity,
     pub(super) flow_stop: Arc<Notify>,
+    pub(super) flow_stopped_seq: u64,
 }
 
 impl SessionInner {
@@ -484,6 +485,7 @@ impl SessionInner {
             handoff_cancelled_guids: HashSet::new(),
             last_activity: CaptureActivity::default(),
             flow_stop: Arc::new(Notify::new()),
+            flow_stopped_seq: 0,
         }
     }
 

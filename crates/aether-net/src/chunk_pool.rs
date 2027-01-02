@@ -271,8 +271,15 @@ impl ChunkPoolCoordinator {
         } else {
             512 * 1024
         };
-        let max_front = max_chunks.saturating_sub(1).max(1) as u64;
+        let max_addable = g.max_total_chunks.saturating_sub(g.chunks.len());
+        if max_addable == 0 {
+            return None;
+        }
+        let max_front = max_chunks.saturating_sub(1).min(max_addable).max(1) as u64;
         let n_front = (rem_front / min_front).clamp(1, max_front) as usize;
+        if g.chunks.len().saturating_add(n_front) > g.max_total_chunks {
+            return None;
+        }
         let step_f = rem_front / n_front as u64;
         let split_0_end = if n_front == 1 {
             last_start - 1
@@ -1861,6 +1868,31 @@ mod tests {
         assert!(
             coord.try_bisect().is_none(),
             "freshly re-claimed chunk must not inherit stale speed/stall telemetry from prior worker"
+        );
+    }
+
+    #[test]
+    fn try_register_dynamic_split_never_exceeds_max_total_chunks() {
+        let mut chunks = Vec::new();
+        for i in 0..(MAX_TOTAL_CHUNKS - 1) {
+            let start = (i as u64) * 1_048_576;
+            chunks.push(ChunkState {
+                id: i as u32,
+                start,
+                end: start + 1_048_576 - 1,
+                current: start,
+            });
+        }
+        let total = 32 * 1024 * 1024u64;
+        chunks[0].end = total - 1;
+        let coord = ChunkPoolCoordinator::new(chunks, [0], []);
+        let plan = coord
+            .try_register_dynamic_split(total - 1_048_576, total, 16, 131_072)
+            .expect("1 chunk of headroom allows a 1-tail split");
+        assert!(
+            plan.snapshot.len() <= MAX_TOTAL_CHUNKS,
+            "dynamic split must never exceed MAX_TOTAL_CHUNKS ({})",
+            plan.snapshot.len()
         );
     }
 }

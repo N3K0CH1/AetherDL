@@ -216,6 +216,18 @@ impl CaptureSessionManager {
         loop {
             let wait_dur = {
                 let mut inner = self.shared.inner.lock();
+                if inner.shut_down
+                    || inner.session_seq != expected_seq
+                    || inner.flow_stopped_seq == expected_seq
+                    || inner.unwrap_mode
+                    || inner.preintercept_claimed
+                    || inner
+                        .live_downloads
+                        .values()
+                        .any(|d| d.session_seq == expected_seq)
+                {
+                    return;
+                }
                 let d = inner
                     .next_poll_interval
                     .clamp(Duration::from_millis(450), Duration::from_millis(2500));
@@ -231,6 +243,7 @@ impl CaptureSessionManager {
                 let inner = self.shared.inner.lock();
                 if inner.shut_down
                     || inner.session_seq != expected_seq
+                    || inner.flow_stopped_seq == expected_seq
                     || inner.unwrap_mode
                     || inner.preintercept_claimed
                     || inner
@@ -532,6 +545,7 @@ impl CaptureSessionManager {
                     }
                     let popup_cap_hit = inner.popup_retry_count > MAX_POPUP_RETRY_CLICKS;
                     if popup_cap_hit || inner.flow_step_count >= MAX_FLOW_CLICK_STEPS {
+                        inner.flow_stopped_seq = expected_seq;
                         inner.flow_stop.notify_waiters();
                         (false, true)
                     } else {
@@ -731,6 +745,7 @@ impl CaptureSessionManager {
                     inner.stuck_ticks = 0;
                     if inner.cooldown_notified_seq != expected_seq {
                         inner.cooldown_notified_seq = expected_seq;
+                        inner.flow_stopped_seq = expected_seq;
                         inner.flow_stop.notify_waiters();
                         true
                     } else {
@@ -760,6 +775,7 @@ impl CaptureSessionManager {
                 let (had_transient, should_reveal, cap_reached) = {
                     let mut inner = self.shared.inner.lock();
                     if inner.flow_step_count >= MAX_FLOW_CLICK_STEPS {
+                        inner.flow_stopped_seq = expected_seq;
                         inner.flow_stop.notify_waiters();
                         (false, false, true)
                     } else {

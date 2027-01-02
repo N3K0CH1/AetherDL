@@ -404,6 +404,7 @@ pub struct HttpDownloadOptions {
     pub host_key: String,
     pub desired_chunks: usize,
     pub total_bytes: u64,
+    pub saved_downloaded_bytes: u64,
     pub supports_range: bool,
     pub saved_chunks: Vec<ChunkState>,
     pub etag: String,
@@ -440,6 +441,7 @@ impl HttpDownloadOptions {
             host_key: String::new(),
             desired_chunks: 8,
             total_bytes: 0,
+            saved_downloaded_bytes: 0,
             supports_range: false,
             saved_chunks: Vec::new(),
             etag: String::new(),
@@ -1228,7 +1230,11 @@ pub async fn download_http(opts: HttpDownloadOptions) -> NetResult<HttpDownloadO
         part_path: initial_part_path.clone(),
         final_url: opts.url.clone(),
         total_bytes: opts.total_bytes,
-        downloaded_bytes: 0,
+        downloaded_bytes: if resuming {
+            opts.saved_downloaded_bytes
+        } else {
+            0
+        },
         supports_range: opts.supports_range,
         etag: opts.etag.clone(),
         last_modified: opts.last_modified.clone(),

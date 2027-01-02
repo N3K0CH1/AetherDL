@@ -1140,9 +1140,14 @@ pub fn is_preintercept_download_url(
 
     let path_low = parsed.path().to_ascii_lowercase();
     if path_low.contains("/cdn-cgi/")
-        || PREINTERCEPT_NON_DL_PREFIXES
-            .iter()
-            .any(|p| path_low.starts_with(p))
+        || PREINTERCEPT_NON_DL_PREFIXES.iter().any(|p| {
+            if p.ends_with('/') {
+                path_low.starts_with(p)
+            } else {
+                path_low == *p
+                    || (path_low.starts_with(p) && path_low.as_bytes().get(p.len()) == Some(&b'/'))
+            }
+        })
     {
         return false;
     }
@@ -4188,6 +4193,47 @@ mod tests {
         assert!(
             !no_ref.contains_key("Referer"),
             "Captured headers without Referer must not be overridden by fallback referer"
+        );
+    }
+
+    #[test]
+    fn preintercept_non_dl_prefixes_respect_path_segment_boundaries() {
+        let orig = "https://host.example/file/abc";
+        assert!(
+            is_preintercept_download_url(
+                "https://host.example/download/freefile.zip",
+                orig,
+                orig,
+                false,
+                "GET",
+                "",
+                ""
+            ),
+            "/download/freefile.zip must NOT be blocked by /download/free prefix"
+        );
+        assert!(
+            !is_preintercept_download_url(
+                "https://host.example/download/free",
+                orig,
+                orig,
+                false,
+                "GET",
+                "",
+                ""
+            ),
+            "exact /download/free page must remain blocked"
+        );
+        assert!(
+            !is_preintercept_download_url(
+                "https://host.example/download/free/step2",
+                orig,
+                orig,
+                false,
+                "GET",
+                "",
+                ""
+            ),
+            "/download/free/... path must remain blocked"
         );
     }
 }

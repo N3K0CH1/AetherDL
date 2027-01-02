@@ -7,13 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       upload_to_release:
-        description: "Upload built artifacts to GitHub Release (leave empty to skip, or enter 'true' / tag name e.g. v3.2.7)"
+        description: "Upload built artifacts to GitHub Release (leave empty to skip, or enter 'true' / tag name e.g. v3.2.8)"
         required: false
         default: ""
         type: string
 
 permissions:
   contents: write
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -189,6 +190,7 @@ jobs:
           INPUT_RELEASE: ${{ inputs.upload_to_release }}
           REF_NAME: ${{ github.ref_name }}
           REF_FULL: ${{ github.ref }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = "Stop"
           $RawInput = if ($null -ne $env:INPUT_RELEASE) { $env:INPUT_RELEASE.Trim() } else { "" }
@@ -202,6 +204,32 @@ jobs:
           [void]($CargoText -match '(?m)^version\s*=\s*"([^"]+)"')
           $Ver = $Matches[1]
           $Tag = if ($env:REF_FULL -like "refs/tags/v*") { $env:REF_NAME } elseif ($RawInput -match '^(?i)(true|1|yes)$') { "v$Ver" } else { $RawInput }
+          if ($Tag -ne "v$Ver") {
+            throw "Release target tag '$Tag' does not match Cargo.toml version 'v$Ver'"
+          }
+          if ($env:REF_FULL -like "refs/tags/v*") {
+            Write-Host "Waiting for CI workflow on commit $($env:HEAD_SHA) to pass before uploading release assets..."
+            $CiPassed = $false
+            for ($i = 0; $i -lt 90; $i++) {
+              $RunsJson = gh run list --workflow ci.yml --commit $env:HEAD_SHA --limit 10 --json status,conclusion
+              if ($LASTEXITCODE -ne 0) { throw "Failed to query CI workflow status" }
+              $Runs = $RunsJson | ConvertFrom-Json
+              if ($Runs -and $Runs.Count -gt 0) {
+                if ($Runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" }) {
+                  Write-Host "CI passed for $($env:HEAD_SHA); proceeding with release upload."
+                  $CiPassed = $true
+                  break
+                }
+                if (-not ($Runs | Where-Object { $_.status -ne "completed" })) {
+                  throw "CI workflow failed for $($env:HEAD_SHA); aborting release asset upload."
+                }
+              }
+              Start-Sleep -Seconds 20
+            }
+            if (-not $CiPassed) {
+              throw "Timed out waiting for CI success on $($env:HEAD_SHA)"
+            }
+          }
 
           $PrevEap = $ErrorActionPreference
           try {

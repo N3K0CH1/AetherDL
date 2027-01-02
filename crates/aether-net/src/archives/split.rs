@@ -191,12 +191,22 @@ pub(super) fn collect_byte_split_volumes_with_width(
         };
         if !is_regular_vol {
             let part_cand = aether_core::fs_io::part_path(&cand);
-            let has_later = (vol_idx + 1..vol_idx + 16).any(|later| {
-                fs::symlink_metadata(win_long_fs_path(
-                    &parent_dir.join(format_split_volume_name(base_inner, later, num_width)),
-                ))
-                .is_ok()
-            });
+            let prefix_dot = format!("{base_inner}.");
+            let has_later = fs::read_dir(win_long_fs_path(parent_dir))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let stripped = name.strip_suffix(".aetherpart").unwrap_or(&name);
+                    let Some(ext) = stripped.strip_prefix(&prefix_dot) else {
+                        return false;
+                    };
+                    ext.len() >= num_width
+                        && ext.bytes().all(|b| b.is_ascii_digit())
+                        && ext.parse::<u32>().is_ok_and(|n| n > vol_idx)
+                });
             if fs::symlink_metadata(win_long_fs_path(&part_cand)).is_ok() || has_later {
                 return Err(ArchiveError::Failed(format!(
                     "Missing split archive volume: {}",

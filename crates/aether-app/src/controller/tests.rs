@@ -1773,3 +1773,29 @@ fn spring_step_ignores_nan_dt_and_preview_batch_handles_nested_and_6digit_tokens
     assert_eq!(urls_6[0], "https://example.com/p000001.bin");
     assert_eq!(urls_6[3], "https://example.com/p000004.bin");
 }
+
+#[test]
+fn preserve_focused_settings_field_keeps_in_progress_text_edits_across_unrelated_syncs() {
+    use super::preserve_focused_settings_field;
+    use crate::SettingsState;
+
+    let current = SettingsState {
+        download_dir: slint::SharedString::from("/home/user/Downloads/in-progress "),
+        debrid_api_key: slint::SharedString::from("partial-key"),
+        ..SettingsState::default()
+    };
+    let mut next = SettingsState {
+        download_dir: slint::SharedString::from("/home/user/Downloads"),
+        debrid_api_key: slint::SharedString::from("saved-key"),
+        auto_extract: true,
+        ..SettingsState::default()
+    };
+
+    preserve_focused_settings_field(&mut next, &current, "download-dir");
+    assert_eq!(
+        next.download_dir.as_str(),
+        "/home/user/Downloads/in-progress "
+    );
+    assert_eq!(next.debrid_api_key.as_str(), "saved-key");
+    assert!(next.auto_extract);
+}

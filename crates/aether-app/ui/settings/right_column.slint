@@ -5,6 +5,7 @@
 import { Theme } from "../theme.slint";
 import { Tr } from "../i18n.slint";
 import { SettingsStore } from "../stores.slint";
+import { SettingsStore } from "../stores.slint";
 import { SettingsState } from "../types.slint";
 import {
     GlassCard, GlassButton, GlowButton, DangerButton,
@@ -35,7 +36,7 @@ export component SettingsRightColumn inherits VerticalLayout {
     in property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
     in-out property <bool> show-advanced-torrent: false;
     in property <string> updater-summary-text: "";
-    in property <string> app-version: "3.2.7";
+    in property <string> app-version: "3.2.8";
     in-out property <string> torrent-upload-input: "0";
     in-out property <string> torrent-seed-time-input: "0";
     in-out property <string> torrent-max-peers-input: "200";
@@ -162,7 +163,11 @@ export component SettingsRightColumn inherits VerticalLayout {
                         clearable: false;
                         accepted(v) => { root.set-download-dir(v); }
                         edited(v) => { root.set-download-dir(v); }
-                        focus-changed(f) => { root.download-dir-focused = f; }
+                        focus-changed(f) => {
+                            root.download-dir-focused = f;
+                            if (f) { SettingsStore.focused-text-field = "download-dir"; }
+                            else if (SettingsStore.focused-text-field == "download-dir") { SettingsStore.focused-text-field = ""; }
+                        }
                     }
                     VerticalLayout {
                         alignment: center;
@@ -433,7 +438,11 @@ export component SettingsRightColumn inherits VerticalLayout {
                         clearable: false;
                         accepted(v) => { root.set-cookies-file(v); }
                         edited(v) => { root.set-cookies-file(v); }
-                        focus-changed(f) => { root.cookies-file-focused = f; }
+                        focus-changed(f) => {
+                            root.cookies-file-focused = f;
+                            if (f) { SettingsStore.focused-text-field = "cookies-file"; }
+                            else if (SettingsStore.focused-text-field == "cookies-file") { SettingsStore.focused-text-field = ""; }
+                        }
                     }
                     VerticalLayout {
                         alignment: center;

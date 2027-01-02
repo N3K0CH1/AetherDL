@@ -3462,3 +3462,18 @@ fn round3_archive_symlink_unsafe_path_volume_numbering_and_cli_wildcards() {
         ".z00 must be skipped as non-primary volume"
     );
 }
+
+#[test]
+fn split_volume_gap_beyond_15_returns_explicit_missing_volume_error() {
+    let dir = tempdir().unwrap();
+    let v1 = dir.path().join("big.zip.001");
+    let v18 = dir.path().join("big.zip.018");
+    fs::write(&v1, b"PK\x03\x04dummy-part-1").unwrap();
+    fs::write(&v18, b"dummy-part-18").unwrap();
+    let err = extract_archive(&v1, &ExtractOptions::default())
+        .expect_err("gap between .001 and .018 MUST fail with missing volume error");
+    assert!(
+        err.to_string().contains("Missing split archive volume"),
+        "unexpected error: {err}"
+    );
+}

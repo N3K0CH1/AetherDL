@@ -248,8 +248,31 @@ impl UiController {
                 return;
             }
             let val = d.to_string();
+            let c = Arc::clone(&ctrl);
             ctrl.run_bg_db(move |eng| {
-                let _ = eng.update_settings(|s| s.download_dir = val);
+                if let Err(err) = eng.update_settings(|s| s.download_dir = val) {
+                    tracing::warn!("Failed to persist download directory: {err}");
+                    let fallback = eng.get_settings();
+                    let tr = c.translator();
+                    c.push_toast(
+                        "error",
+                        tr.t_or("nav.settings", "Settings"),
+                        tr.fmt_or(
+                            "settings.save_failed",
+                            "Failed to save settings: {error}",
+                            &[("error", &err.to_string())],
+                        ),
+                        false,
+                        "",
+                        "",
+                    );
+                    let c2 = Arc::clone(&c);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = c2.window_weak.upgrade() {
+                            c2.sync_settings_to_window(&w, &fallback, true);
+                        }
+                    });
+                }
             });
         });
 

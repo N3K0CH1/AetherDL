@@ -60,6 +60,7 @@ pub(super) fn compute_single_stream_range_len(
 }
 
 pub(super) fn compute_single_stream_expected_total(
+    status: u16,
     append_mode: bool,
     written_start: u64,
     stream_len: u64,
@@ -70,6 +71,11 @@ pub(super) fn compute_single_stream_expected_total(
         let sum = written_start.checked_add(stream_len).ok_or_else(|| {
             NetError::Other("Invalid Content-Range/Content-Length overflow".into())
         })?;
+        // RFC 9110 §14.4: HTTP 206 with `Content-Range: bytes start-end/*` explicitly declares an
+        // unknown complete-length; never treat the single slice length as the complete file total.
+        if status == 206 && cr_total_opt.is_none() {
+            return Ok(0);
+        }
         Ok(cr_total_opt
             .filter(|&t| t > 0)
             .map_or(sum, |cr_tot| cr_tot.max(sum)))
@@ -77,11 +83,16 @@ pub(super) fn compute_single_stream_expected_total(
         Ok(cr_tot)
     } else if append_mode {
         match cr_range_len {
-            Some(rl) => written_start.checked_add(rl).ok_or_else(|| {
-                NetError::Other("Invalid Content-Range/Content-Length overflow".into())
-            }),
+            Some(rl) => {
+                let sum = written_start.checked_add(rl).ok_or_else(|| {
+                    NetError::Other("Invalid Content-Range/Content-Length overflow".into())
+                })?;
+                if status == 206 { Ok(0) } else { Ok(sum) }
+            }
             None => Ok(0),
         }
+    } else if status == 206 {
+        Ok(0)
     } else if stream_len > 0 {
         Ok(stream_len)
     } else {
@@ -117,7 +128,9 @@ pub(super) async fn run_single_stream_http(
         || opts.pause_token.load(Ordering::Relaxed) || opts.cancel_token.load(Ordering::Relaxed);
 
     let mut attempt = 0u32;
+    let mut progress_retry_resets = 0u32;
     let mut capped_range_slices = 0u32;
+    let mut unknown_total_206_active = false;
     let mut burst_429 = 0u32;
     let mut url_refreshed = false;
     let mut force_no_range = false;
@@ -139,7 +152,14 @@ pub(super) async fn run_single_stream_http(
             return Err(NetError::Paused);
         }
 
-        let (known_total, known_etag, known_last_modified, if_range_val, has_chunks_meta) = {
+        let (
+            known_total,
+            known_downloaded,
+            known_etag,
+            known_last_modified,
+            if_range_val,
+            has_chunks_meta,
+        ) = {
             let st = state.lock();
             if st.supports_range && !caller_no_range {
                 supports_range = true;
@@ -151,6 +171,7 @@ pub(super) async fn run_single_stream_http(
             };
             (
                 st.total_bytes,
+                st.downloaded_bytes,
                 st.etag.clone(),
                 st.last_modified.clone(),
                 ir,
@@ -167,8 +188,15 @@ pub(super) async fn run_single_stream_http(
                     .unwrap_or(0)
             };
         if known_total > 0 && existing == known_total && !has_chunks_meta {
-            fire_verdict(state, &opts.on_preintercept, true, "ok");
-            return Ok(());
+            if known_downloaded >= known_total {
+                fire_verdict(state, &opts.on_preintercept, true, "ok");
+                return Ok(());
+            }
+            // Full-length `.aetherpart` without chunk metadata and with `downloaded_bytes < total`
+            // (e.g. crash right after multi-chunk preallocation before saving chunks): never
+            // promote unverified/zero-filled bytes as complete — unlink and redownload cleanly.
+            let _ = safe_unlink_async(&part_path).await;
+            existing = 0;
         }
         if known_total > 0 && existing > known_total {
             existing = 0;
@@ -406,12 +434,42 @@ pub(super) async fn run_single_stream_http(
             }
         }
 
+        if status == 416 && existing > 0 && unknown_total_206_active {
+            // End-of-file for an unknown-length `206 Content-Range: bytes .../*` sequence:
+            // RFC 9110 §15.5.17 signals no remaining bytes at `Range: bytes=<existing>-`.
+            let cr_tot_416 = rr
+                .response
+                .headers()
+                .get(http::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .and_then(|(_, _, tot)| tot);
+            if cr_tot_416.is_none_or(|t| t == existing) {
+                {
+                    let mut st = state.lock();
+                    st.downloaded_bytes = existing;
+                    st.total_bytes = existing;
+                }
+                if let Some(ref cb) = opts.on_progress {
+                    cb(ProgressUpdate {
+                        downloaded_bytes: existing,
+                        total_bytes: existing,
+                        speed_bps: 0.0,
+                        eta_seconds: 0,
+                        chunks: Vec::new(),
+                    });
+                }
+                return Ok(());
+            }
+        }
+
         if existing > 0
             && req_hdrs.contains_key("Range")
             && !force_no_range
             && !should_stop()
             && (matches!(status, 403 | 416) || (status == 503 && attempt >= 2))
         {
+            unknown_total_206_active = false;
             force_no_range = true;
             continue;
         }
@@ -647,6 +705,7 @@ pub(super) async fn run_single_stream_http(
             0
         } else {
             compute_single_stream_expected_total(
+                status,
                 append_mode,
                 written_start,
                 stream_len,
@@ -654,6 +713,11 @@ pub(super) async fn run_single_stream_http(
                 cr_range_len,
             )?
         };
+        if status == 206 && cr_total_opt.is_none() && !is_encoded_stream {
+            unknown_total_206_active = true;
+        } else if expected_total > 0 {
+            unknown_total_206_active = false;
+        }
 
         fire_verdict(state, &opts.on_preintercept, true, "ok");
 
@@ -1028,6 +1092,10 @@ pub(super) async fn run_single_stream_http(
             if e.is_permanent() || e.is_proxy_transport() {
                 return Err(e);
             }
+            if written > written_start && progress_retry_resets < 64 {
+                attempt = 0;
+                progress_retry_resets += 1;
+            }
             attempt += 1;
             if attempt > MAX_CHUNK_RETRIES {
                 return Err(e);
@@ -1044,6 +1112,19 @@ pub(super) async fn run_single_stream_http(
             continue;
         }
         if should_stop() {
+            return Ok(());
+        }
+        if status == 206 && cr_total_opt.is_none() && !is_encoded_stream {
+            if written > written_start {
+                capped_range_slices += 1;
+                if capped_range_slices > MAX_CAPPED_RANGE_SLICES {
+                    return Err(NetError::Other(format!(
+                        "Exceeded maximum capped HTTP 206 range slices ({MAX_CAPPED_RANGE_SLICES}) at {written} bytes"
+                    )));
+                }
+                attempt = 0;
+                continue;
+            }
             return Ok(());
         }
         if expected_total > 0 && written < expected_total {

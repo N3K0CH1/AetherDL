@@ -393,7 +393,7 @@ component AutoFocusTextInput inherits GlassTextInput {
 // ═══════════════════════════════════════════════════════════════════════════
 export component ModalOverlay inherits Rectangle {
     in property <string> active-modal: "none"; // shortcuts|batch|capture|updater|engines|archive-password|about
-    in property <string> app-version: "3.2.7";
+    in property <string> app-version: "3.2.8";
 
     // 1. Shortcuts
     in property <[ShortcutRow]> shortcuts: [];
@@ -454,6 +454,9 @@ export component ModalOverlay inherits Rectangle {
     changed active-modal => {
         if (root.active-modal == "archive-password" || root.active-modal == "none") {
             root.pw-modal-reveal = false;
+        }
+        if (root.active-modal == "archive-password") {
+            root.pw-modal-save-to-list = true;
         }
         if (root.active-modal != "none") {
             root.rendered-modal = root.active-modal;

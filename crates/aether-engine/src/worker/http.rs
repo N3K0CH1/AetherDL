@@ -443,6 +443,7 @@ impl AetherEngine {
             host_key: host_key.clone(),
             desired_chunks: settings.chunks_per_download.clamp(1, 32) as usize,
             total_bytes,
+            saved_downloaded_bytes: item.downloaded_bytes,
             supports_range,
             saved_chunks,
             etag: item.etag.clone(),
